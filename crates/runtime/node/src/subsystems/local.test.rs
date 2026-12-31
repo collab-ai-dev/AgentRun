@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use agentrun_chains::names::{base_name, image_name, index_name, sealed_name, writer_name};
 use agentrun_chains::writer::is_sealed;
 use agentrun_chains::{DiskChain, HOLD_MOST, Hold, Shards};
+use agentrun_error::ErrorExt as _;
 use agentrun_identity::{BackendId, BackendKind, ExecutionGeneration, SandboxId};
 use agentrun_vmm_driver::{Capture, CaptureForm, MemoryForm};
 use agentrun_vmm_ir::test_support::linux_spec;
@@ -611,6 +612,63 @@ fn a_flat_closure_is_linked_into_the_run_and_a_writer_laid_over_it() {
     // The image is the run's own link: the closure's removal leaves the disk whole.
     fs::remove_dir_all(&dir).unwrap();
     assert_eq!(fs::metadata(&base).unwrap().len(), 1 << 30);
+}
+
+/// The guard takes a laid-out disk back between a start's read of the served record and its look
+/// for the disk's delta: the record names the disk by then, and a file of holes has its name.
+#[test]
+fn a_disk_the_guard_took_back_meanwhile_is_no_flat_disk() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    let saved = VmDescription::new(spec).unwrap();
+    let closure = crate::subsystems::ServedClosure {
+        source: "sha256:source".to_owned(),
+        artifact: None,
+        grants: Vec::new(),
+        memory: None,
+        disks: vec![crate::subsystems::ServedDisk {
+            drive,
+            chain: crate::subsystems::ServedChain {
+                manifest: String::new(),
+                document: agentrun_identity::ObjectDigest::from_bytes([1; 32]),
+            },
+        }],
+        images: Vec::new(),
+        image_reads: None,
+    };
+    for (name, is_refused) in [("remote-taken-back", true), ("captured-here", false)] {
+        let dir = fixture.checkpoint(name);
+        fs::File::create(dir.join(image_name(drive)))
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+        super::write_served(&closure, &dir).unwrap();
+        let checked = super::not_taken_back(&dir, drive);
+        assert_eq!(checked.is_err(), is_refused, "{name}");
+        super::not_taken_back(&dir, drive + 1).unwrap();
+        let run = fixture.dir.path().join(format!("{name}.run"));
+        fs::create_dir(&run).unwrap();
+        let laid = fixture.assembly.lay_out_disks(
+            &agentrun_chains::VmDir::at(&run),
+            &dir,
+            &saved,
+            None,
+            None,
+            &mut super::LayoutLaps::new(),
+        );
+        match laid {
+            Ok(_) => assert!(!is_refused, "{name}"),
+            Err(error) => {
+                assert!(is_refused, "{name}: {error}");
+                assert!(matches!(
+                    error.as_any().downcast_ref::<crate::EngineError>(),
+                    Some(crate::EngineError::ArtifactUnavailable { .. })
+                ));
+            }
+        }
+    }
 }
 
 #[test]

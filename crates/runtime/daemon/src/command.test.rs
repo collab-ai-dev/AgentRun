@@ -54,25 +54,31 @@ fn every_form_parses() {
         parse(args("--doctor --json")).unwrap(),
         Command::Doctor {
             config: None,
-            json: true
+            json: true,
+            proofs: true
         }
     );
     assert_eq!(
-        parse(args(&format!("--doctor --config {node}"))).unwrap(),
+        parse(args(&format!("--doctor --no-proofs --config {node}"))).unwrap(),
         Command::Doctor {
             config: Some(path(node)),
-            json: false
+            json: false,
+            proofs: false
         }
     );
     assert_eq!(
-        parse(args(&format!("--setup-host --config {node}"))).unwrap(),
+        parse(args(&format!("--setup-host --dry-run --config {node}"))).unwrap(),
         Command::SetupHost {
-            config: Some(path(node))
+            config: Some(path(node)),
+            dry: true
         }
     );
     assert_eq!(
         parse(args("--setup-host")).unwrap(),
-        Command::SetupHost { config: None }
+        Command::SetupHost {
+            config: None,
+            dry: false
+        }
     );
     assert_eq!(
         parse(args("--dev /tmp/x --listen 127.0.0.1:9000")).unwrap(),

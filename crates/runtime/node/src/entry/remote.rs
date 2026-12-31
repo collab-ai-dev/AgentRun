@@ -1118,19 +1118,29 @@ impl<D: Driver + 'static> Engine<D> {
             // A chain over a template that this node holds decoded stands on that image: the
             // template's layers are not read again, and its pages are shared.
             let named = disk.base.filter(|base| base.is_under(&document));
+            let left =
+                deadline_unix_ms.saturating_sub(u64::try_from(core.now_ms()).unwrap_or(u64::MAX));
+            let until = Instant::now() + Duration::from_millis(left);
+            // What is brought and decoded has its room before the first byte of it comes.
+            let room = |range: std::ops::Range<usize>| {
+                let layers = document.lowers.get(range).unwrap_or(&document.lowers);
+                let need = crate::entry::pull::need_of(layers, &|layer| {
+                    whole_in(&stores, &layer.name.to_string(), layer.encoded_size).is_some()
+                });
+                core.room_to_bring(data, &need, true, until)
+            };
             let base = match (chain_documents::template_base(data, &document), named) {
                 (Some(held), _) => Some(held),
                 (None, Some(named)) => {
-                    let left = deadline_unix_ms
-                        .saturating_sub(u64::try_from(core.now_ms()).unwrap_or(u64::MAX));
-                    let until = Instant::now() + Duration::from_millis(left);
                     let count = usize::try_from(named.layers).unwrap_or(usize::MAX);
+                    let _room = room(0..count)?;
                     let below = || bring(0..count);
                     Some(decoded::hold_base(data, &document, &named, until, below)?)
                 }
                 (None, None) => None,
             };
             let below = base.as_ref().map_or(0, |(_, count)| *count);
+            let _room = room(below..document.lowers.len())?;
             // No layer beneath the image is read.
             let mut layers: Vec<PathBuf> = (0..below)
                 .map(|at| fetched.join(format!("layer-{at}")))

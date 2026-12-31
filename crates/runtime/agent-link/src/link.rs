@@ -3,11 +3,13 @@
 //!
 //! **An answer the guest gave disqualifies it; a guest that never answered is inconclusive,
 //! never lost.** A connection the agent accepted and did not answer in time is retried on a
-//! fresh connection with the same hello, so a restore's seed is the same on every attempt; the
-//! gap between attempts is one eighth of the time already waited, between 1 ms and the link's
-//! longest. A refusal the guest itself marks retryable is no answer yet, and neither is one
-//! connection that breaks the wire: two in a row are.
+//! fresh connection with the same hello, so a restore's seed names the same restore on every
+//! attempt, at the time of that attempt. The gap between attempts is one eighth of the time
+//! already waited, between 1 ms and the link's longest. A refusal the guest itself marks
+//! retryable is no answer yet, and neither is one connection that breaks the wire: two in a row
+//! are.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use agentrun_guest_client::{GuestSession, SessionConfig};
@@ -200,7 +202,7 @@ impl AgentLink {
     }
 
     /// Waits until the agent answers the handshake, retrying on fresh connections with the same
-    /// hello until `deadline`. An answer that disqualifies the guest (another wire major, a
+    /// hello until `deadline`; the clock that a restore's seed names goes on with the wait. An answer that disqualifies the guest (another wire major, a
     /// refusal, a seed not taken, a `Ready` that differs from its specification) ends the wait at
     /// once, and so do two connections in a row that break the wire; a guest that never answered
     /// is [`Error::Inconclusive`].
@@ -211,7 +213,8 @@ impl AgentLink {
         let mut broken = false;
         loop {
             attempts += 1;
-            let last = match self.connect(hello, deadline).await {
+            let hello = told_after(hello, start.elapsed());
+            let last = match self.connect(&hello, deadline).await {
                 Ok(mut connected) => {
                     connected.attempts = attempts;
                     connected.accepted = accepted + 1;
@@ -272,6 +275,23 @@ impl AgentLink {
             .forward_early(prelude, self.config.attempt_timeout)
             .await
     }
+}
+
+/// `hello` as it is said `waited` after it was made: a guest that is restored sets its clock to
+/// what the hello that it answers names, however long it took to answer one.
+fn told_after(hello: &Hello, waited: Duration) -> Cow<'_, Hello> {
+    let Some(seed) = &hello.restore else {
+        return Cow::Borrowed(hello);
+    };
+    let waited = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+    let seed = RestoreSeed {
+        wall_clock_unix_nanos: seed.wall_clock_unix_nanos.saturating_add(waited),
+        ..seed.clone()
+    };
+    Cow::Owned(Hello {
+        restore: Some(seed),
+        ..hello.clone()
+    })
 }
 
 /// What `error` says with its causes, in one line.

@@ -323,8 +323,10 @@ The control process asks the remote process to stop it, and gives the decode's r
 the remote process says that nothing runs. A new life of the node does the same for whatever the staging directories
 hold, and decodes nothing before.
 
-A restore of an image takes a **lease** before admission; an execution that maps an image as its base
-holds the lease for the VM's life. A lease and an eviction take the same lock. Disk pressure evicts
+A restore of an image takes a **lease** as it plans, before admission; an execution that maps an image as
+its base holds the lease for the VM's life. Where the image, or the filled part beside it, went between the
+plan and the lease, the restore is planned again with what is left, three times at most, and is then refused
+retryably. A lease and an eviction take the same lock. Disk pressure evicts
 idle images that no distribution asked for first, least recently used first, and those a
 distribution asked for last. Eviction skips an image another name links. A failed build retries after
 5 minutes; a build that found a corrupt object after 6 hours.

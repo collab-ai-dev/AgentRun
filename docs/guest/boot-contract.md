@@ -43,8 +43,9 @@ The changes, and no others:
 
 The build refuses a kernel whose resolved configuration differs from these changes. It also checks, and refuses a kernel
 without, options the base configuration turns on and every guest depends on: `VMGENID` (the kernel reseeds its generator as
-a restored guest resumes, [Entropy](#entropy-after-a-restore)), `CGROUP_BPF` (the SDK daemon's metadata address), and
-`PTP_1588_CLOCK` with the `NET_PTP_CLASSIFY` it selects. The PTP classifier is the first BPF program every guest compiles,
+a restored guest resumes, [Entropy](#entropy-after-a-restore)), `CGROUP_BPF` (the SDK daemon's metadata address),
+`DAMON`, `DAMON_PADDR`, `DAMON_SYSFS`, `DAMON_RECLAIM` and `PAGE_REPORTING` (a guest without one runs, and never gives memory
+back to its host), and `PTP_1588_CLOCK` with the `NET_PTP_CLASSIFY` it selects. The PTP classifier is the first BPF program every guest compiles,
 at boot, so it makes the JIT's 2 MiB pack before any startup snapshot; without it, each restored guest would make its own
 2 MiB pack at its first filter. `PTP_1588_CLOCK` also carries the host clock device a tenant's clock daemon may read.
 `INIT_STACK_ALL_ZERO` needs GCC 12 or later; an older compiler leaves it off and the check refuses the kernel. Each recipe has a digest of its inputs; a patch changes the digest of each recipe
@@ -415,7 +416,7 @@ kernel with `VMGENID` reseeds its generator as the guest resumes, before any fra
 no entropy for the kernel.** The agent reports at every handshake whether the kernel binds the device, and the node
 refuses a guest that reports none (any Firecracker guest; a Linux or Windows guest on Cloud Hypervisor). The driver emits
 no event a process can wait for, so **the machine ID is the host's**: a guest that drew one before its kernel reseeded
-would draw what its clones draw. A generator a process keeps in its own memory is not reseeded. Each cold boot writes a
+would draw what its clones draw. A generator a process keeps in its own memory is not reseeded: what a template's author does about it is in [contracts/api/templates.md](../contracts/api/templates.md#random-numbers-in-a-restored-guest). Each cold boot writes a
 machine ID from the kernel's random UUID before the first handshake.
 
 ## Agent disk

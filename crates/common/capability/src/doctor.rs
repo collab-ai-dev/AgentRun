@@ -33,15 +33,19 @@ pub struct DoctorRow {
     pub enabled: bool,
     /// Whether the host is refused for it.
     pub refused: bool,
+    /// Whether the proof that decides it did not run: nothing is known of it.
+    pub unproven: bool,
     /// What the process does without it.
     pub without: &'static str,
 }
 
 impl DoctorRow {
-    /// The row's state: `enabled`, `disabled` or `refused`.
+    /// The row's state: `enabled`, `disabled`, `refused` or `unproven`.
     pub fn state(&self) -> &'static str {
         if self.refused {
             "refused"
+        } else if self.unproven {
+            "unproven"
         } else if self.enabled {
             "enabled"
         } else {
@@ -146,12 +150,28 @@ pub struct HostLines {
 }
 
 impl DoctorReport {
-    /// Probes and decides each capability of `wanted` with its setting (`None` for the default).
-    pub fn run(prober: &dyn Prober, wanted: &[(HostCapability, Option<Setting>)]) -> Self {
-        let capabilities: Vec<DoctorRow> = wanted
+    /// Probes and decides each capability of `wanted`, what a start decides, with its setting
+    /// (`None` for the default), and looks at each of `beside`, which refuses no host: no start
+    /// asks for it.
+    pub fn run(
+        prober: &dyn Prober,
+        wanted: &[(HostCapability, Option<Setting>)],
+        beside: &[HostCapability],
+    ) -> Self {
+        let mut capabilities: Vec<DoctorRow> = wanted
             .iter()
             .map(|&(capability, setting)| row(prober, capability, setting))
             .collect();
+        capabilities.extend(beside.iter().map(|&capability| DoctorRow {
+            refused: false,
+            ..row(prober, capability, None)
+        }));
+        let place = |row: &DoctorRow| {
+            HostCapability::ALL
+                .iter()
+                .position(|c| *c == row.capability)
+        };
+        capabilities.sort_by_key(place);
         Self {
             passed: capabilities.iter().all(|row| !row.refused),
             capabilities,
@@ -172,18 +192,6 @@ impl DoctorReport {
     pub fn refuse(&mut self, why: Option<String>) {
         self.passed &= why.is_none();
         self.refusals.extend(why);
-    }
-
-    /// Probes and decides every capability, each with the setting `setting_of` names.
-    pub fn run_all(
-        prober: &dyn Prober,
-        setting_of: impl Fn(HostCapability) -> Option<Setting>,
-    ) -> Self {
-        let wanted: Vec<_> = HostCapability::ALL
-            .iter()
-            .map(|&capability| (capability, setting_of(capability)))
-            .collect();
-        Self::run(prober, &wanted)
     }
 
     /// Whether nothing refuses the host.
@@ -246,6 +254,7 @@ fn row(prober: &dyn Prober, capability: HostCapability, setting: Option<Setting>
             true,
         ),
     };
+    let unproven = !probe.present && prober.awaits_proof(capability);
     DoctorRow {
         capability,
         processes: spec.processes,
@@ -256,7 +265,8 @@ fn row(prober: &dyn Prober, capability: HostCapability, setting: Option<Setting>
         present: probe.present,
         found: probe.found,
         enabled,
-        refused,
+        refused: refused && !unproven,
+        unproven,
         without: spec.without,
     }
 }

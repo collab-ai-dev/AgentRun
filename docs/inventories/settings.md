@@ -44,6 +44,7 @@
 | `MOST_PICKS` (a constant) | 3 | `MAX_PICKS = 3` | design goal, not measured | take compare-and-swap | no_warm | [lifecycle/create.md](../lifecycle/create.md#take) |
 | `node.recovery.settle_deadline_secs` | 30 | `SETTLE_DEADLINE = 30 s` | design goal, not measured | settling phase | node serves; unanswered sandboxes stay gated | [node/restart-and-adoption.md](../node/restart-and-adoption.md#phases) |
 | `node.progress_stall_secs` | 300 (60 to 3,600) | None | design goal, not measured | start and recovery steps, asks of guests, backing keeper | `/livez` fails, the watchdog is not fed, the process restarts | [node/control-process.md](../node/control-process.md#health) |
+| `node.slow_start_ms` | 1,000 (10 to 3,600,000) | None | design goal, not measured | a start of a sandbox, from the receipt of its request | one line of its stages at `warn`, at most 20 a second | [operations/metrics.md](../operations/metrics.md) |
 | `node.store.live_shards` | 8 | `LIVE_SHARDS = 8` | design goal, not measured | node store shards | fixed at layout; change moves layout number | [node/store.md](../node/store.md#databases) |
 | `node.store.live_readers` | 2 | `LIVE_READERS = 2` | design goal, not measured | reader connections per shard | reads queue | [node/store.md](../node/store.md#write-path) |
 | `node.store.node_readers` | 8 | `READERS = 8` | design goal, not measured | reader connections of node database | reads queue | [node/store.md](../node/store.md#write-path) |

@@ -36,13 +36,17 @@ fn a_veth_pair_names_its_peer_inside_its_link_info() {
     let attrs = attributes(&message, 16);
     assert_eq!(attrs[0], (3, b"av1ab0000000000\0".to_vec()));
     assert_eq!(attrs[1].1, vec![2, 0x53, 0x42, 0, 0, 3]);
-    let info = crate::nft::netlink::attrs(&attrs[3].1).unwrap();
+    let one = 1u32.to_ne_bytes().to_vec();
+    assert_eq!(attrs[3..5], [(31, one.clone()), (32, one)]);
+    let info = crate::nft::netlink::attrs(&attrs[5].1).unwrap();
     assert_eq!(info[0].str(), Some("veth"));
     let data = crate::nft::netlink::attrs(info[1].value).unwrap();
     let peer = data[0].value;
     let peer_attrs = crate::nft::netlink::attrs(&peer[16..]).unwrap();
     assert_eq!(peer_attrs[0].str(), Some("hup"));
-    assert_eq!(peer_attrs[3].ne32(), Some(7));
+    assert_eq!(peer_attrs[3].ne32(), Some(1));
+    assert_eq!(peer_attrs[4].ne32(), Some(1));
+    assert_eq!(peer_attrs[5].ne32(), Some(7));
 }
 
 #[test]

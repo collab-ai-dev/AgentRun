@@ -895,7 +895,7 @@ pub fn present_runs(
     Ok(present)
 }
 
-/// What a pass of [`evict_oldest`] did.
+/// What a pass of [`evict_oldest`] or [`evict_over`] did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvictionReport {
     /// The entries removed, tombstones an interrupted eviction left among them.
@@ -914,15 +914,51 @@ pub struct EvictionReport {
 /// open or a close stamped on each entry's lock) until `wanted` bytes on disk are freed. An entry
 /// a reader holds is left however old it is; tombstones an interrupted eviction left go first. One
 /// that cannot be removed is counted, and the pass goes on: a bad directory fills no disk.
-/// Callable from any process: it reads only the directory and coordinates through the locks.
-pub fn evict_oldest(root: &Path, wanted: u64) -> io::Result<EvictionReport> {
+/// The entries that `last` names go after all others. Callable from any process: it reads only the
+/// directory and coordinates through the locks.
+pub fn evict_oldest(
+    root: &Path,
+    wanted: u64,
+    last: &dyn Fn(&str) -> bool,
+) -> io::Result<EvictionReport> {
     let mut report = EvictionReport::default();
+    let (after, first): (Vec<_>, Vec<_>) =
+        (entries_by_use(root, &mut report)?.into_iter()).partition(|(_, name)| last(name));
+    evict_each(root, first.into_iter().chain(after), wanted, &mut report);
+    Ok(report)
+}
+
+/// Evicts as [`evict_oldest`] does until the entries of the sparse cache at `root` occupy at most
+/// `most` bytes on disk; those that `apart` names count nothing and stay.
+pub fn evict_over(
+    root: &Path,
+    most: u64,
+    apart: &dyn Fn(&str) -> bool,
+) -> io::Result<EvictionReport> {
+    let mut report = EvictionReport::default();
+    let mut entries = entries_by_use(root, &mut report)?;
+    entries.retain(|(_, name)| !apart(name));
+    let sizes = entries
+        .iter()
+        .map(|(_, name)| allocated_bytes(&root.join(name)));
+    let over = sizes.fold(0, u64::saturating_add).saturating_sub(most);
+    let wanted = report.evicted_bytes.saturating_add(over);
+    evict_each(root, entries.into_iter(), wanted, &mut report);
+    Ok(report)
+}
+
+/// The entries of the sparse cache at `root`, least recently used first. The tombstones that an
+/// interrupted eviction left are removed on the way.
+fn entries_by_use(
+    root: &Path,
+    report: &mut EvictionReport,
+) -> io::Result<Vec<(SystemTime, String)>> {
     let listing = match fs::read_dir(root) {
         Ok(listing) => listing,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(report),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
-    let mut candidates = Vec::new();
+    let mut entries = Vec::new();
     for entry in listing.flatten() {
         if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
@@ -939,11 +975,20 @@ pub fn evict_oldest(root: &Path, wanted: u64) -> io::Result<EvictionReport> {
         let used = fs::metadata(entry.path().join("lock"))
             .and_then(|meta| meta.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        candidates.push((used, name));
+        entries.push((used, name));
     }
-    // Least recently stamped first.
-    candidates.sort();
-    for (_, name) in candidates {
+    entries.sort();
+    Ok(entries)
+}
+
+/// Evicts `entries` in their order until `report` counts `wanted` bytes.
+fn evict_each(
+    root: &Path,
+    entries: impl Iterator<Item = (SystemTime, String)>,
+    wanted: u64,
+    report: &mut EvictionReport,
+) {
+    for (_, name) in entries {
         if report.evicted_bytes >= wanted {
             break;
         }
@@ -965,7 +1010,6 @@ pub fn evict_oldest(root: &Path, wanted: u64) -> io::Result<EvictionReport> {
             }
         }
     }
-    Ok(report)
 }
 
 impl ChunkStore for SparseCache {

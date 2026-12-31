@@ -326,7 +326,7 @@ fn ingress_bounds_are_checked() {
 #[test]
 fn each_pools_low_watermark_is_at_most_its_high() {
     type Set = fn(&mut PoolSettings, bool);
-    let cases: [(&str, Set); 7] = [
+    let cases: [(&str, Set); 8] = [
         ("pool.ublk.disk.low_watermark", |p, bad| {
             p.ublk.disk.low_watermark = p.ublk.high_watermark + u32::from(bad)
         }),
@@ -343,7 +343,10 @@ fn each_pools_low_watermark_is_at_most_its_high() {
             p.process.resizable_percent = 100 + u32::from(bad)
         }),
         ("pool.slot.refill_workers", |p, bad| {
-            p.slot.refill_workers = 256 + u32::from(bad)
+            p.slot.refill_workers = 64 + u32::from(bad)
+        }),
+        ("pool.slot.inline_builds", |p, bad| {
+            p.slot.inline_builds = 64 + u32::from(bad)
         }),
         ("pool.refill_concurrency", |p, bad| {
             p.refill_concurrency = 256 + u32::from(bad)

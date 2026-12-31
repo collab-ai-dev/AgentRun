@@ -253,6 +253,7 @@ image_read_ahead_kib = 4096
 
 [remote_block]
 sparse_cache_dir = "/var/lib/agentrun/sparse-chunks"
+sparse_cache_max_bytes = 0
 playback_budget_mib = 0
 playback = "on"
 realizations = ["served", "assembled"]

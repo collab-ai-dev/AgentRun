@@ -56,8 +56,8 @@ pub use listener::{
 pub use log::{LogFormat, LogGuard, LogStyle, LogWriter, init, start_log_writer};
 pub use lossy::{LOG_EVENTS_DROPPED, LOSSY_QUEUE_EVENTS, LossyLine, LossyWriter};
 pub use phase::{
-    OPERATION_DURATION_SECONDS, OPERATION_UNATTRIBUTED_SECONDS, PHASE_DURATION_SECONDS,
-    PHASE_EDGES, PHASE_SHARDS, PhaseMetrics, PhaseStart, PhaseTimer,
+    OPERATION_DURATION_SECONDS, OPERATION_FAILED_SECONDS, OPERATION_UNATTRIBUTED_SECONDS,
+    PHASE_DURATION_SECONDS, PHASE_EDGES, PHASE_SHARDS, PhaseMetrics, PhaseStart, PhaseTimer, Timed,
 };
 pub use request::{
     HTTP_EDGES, HTTP_REQUEST_DURATION_SECONDS, HTTP_REQUESTS_TOTAL, HTTP_SHARDS, InboundId,

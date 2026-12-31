@@ -258,7 +258,7 @@ one guest file; the public API is [contracts/api/sandboxes.md](../contracts/api/
 | Bounds | 128 entries; names at most 256 bytes; values at most 32,768 bytes; at most 131,072 bytes in all |
 | Publication | Present even when empty; atomic rename in the same directory, no sync. One update at a time, from the map it starts from to the map it leaves, so none undoes another; a request that changes nothing answers the held map and writes no file |
 | Permissions | Root-owned directory 0700, file 0600; a configured reader group gets 0750 and 0640 |
-| Restore | Memory keeps the map and revision; a reseed republishes under a new epoch; a disk-only boot applies the boot record again |
+| Restore | Memory keeps the map, its revision and its epoch; a disk-only boot applies the boot record again |
 
 The file holds user defaults only: per-command overrides and host-only credentials are excluded; `AGENTRUN_INTERNAL_*` names
 and the SDK daemon's reserved names are refused. The agent publishes its file before it acknowledges its in-memory map; a live

@@ -191,6 +191,8 @@ struct HostState {
     returned_slots: Vec<u64>,
     /// The processes a start gave back.
     given_back: Vec<BackendId>,
+    /// The processes a start claimed for its VM.
+    started_in: Vec<BackendId>,
     /// The TAP queues each running VMM holds, which a restarted node takes back.
     tap_queues: usize,
     /// The restore format the driver of the next start writes; none, the simulated one.
@@ -974,8 +976,17 @@ impl Driver for FakeDriver {
         Some(backend_id)
     }
 
-    fn give_back_process(&self, _op: OperationId, backend_id: BackendId) {
-        self.host.state.lock().given_back.push(backend_id);
+    fn give_back_process(
+        &self,
+        _op: OperationId,
+        backend_id: BackendId,
+    ) -> agentrun_vmm_driver::GivenBack {
+        let mut state = self.host.state.lock();
+        if state.started_in.contains(&backend_id) {
+            return agentrun_vmm_driver::GivenBack::Claimed;
+        }
+        state.given_back.push(backend_id);
+        agentrun_vmm_driver::GivenBack::Ended
     }
 
     fn restore_format_key(&self) -> RestoreFormatKey {
@@ -1078,6 +1089,7 @@ impl Driver for FakeDriver {
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("create");
         self.host.note_start();
+        (self.host.state.lock().started_in).extend(request.start.process);
         self.host.state.lock().boot_lines.push(request.boot_line);
         if request.start.description.spec().cpu_template != self.templates.lock().pinned {
             return Err(DriverError::unsupported("create", "another CPU template"));
@@ -1115,6 +1127,7 @@ impl Driver for FakeDriver {
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("restore");
         self.host.note_start();
+        (self.host.state.lock().started_in).extend(request.start.process);
         if matches!(
             request.memory,
             agentrun_vmm_driver::MemorySource::Device { .. }
@@ -3599,8 +3612,9 @@ pub struct FakeNetwork {
     pub held_runs: Mutex<Vec<(&'static str, SandboxId)>>,
     /// Whether each run holds a slot, which its admission's record then names.
     pub lends_slots: std::sync::atomic::AtomicBool,
-    /// Whether every slot of an earlier process was lost with it.
-    pub lost_slots: std::sync::atomic::AtomicBool,
+    /// The last generation whose slot is gone; 0 where none is. The runs up to it are admitted
+    /// no more.
+    pub lost_slots: AtomicU64,
     /// The starts told of: begun and ended.
     pub starts: Mutex<(u64, u64)>,
     /// The NIC the node gives its guests; none for a node with no native network.
@@ -3662,8 +3676,8 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
             .then(|| fake_slot(generation))
     }
 
-    fn lost_slot(&self, _sandbox: SandboxId, _generation: u64) -> bool {
-        self.lost_slots.load(Ordering::SeqCst)
+    fn lost_slot(&self, _sandbox: SandboxId, generation: u64) -> bool {
+        generation <= self.lost_slots.load(Ordering::SeqCst)
     }
 
     fn hold_run(&self, sandbox: SandboxId) {
@@ -3820,6 +3834,11 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         if self.refuse_admit.load(Ordering::SeqCst) {
             return Err(BoxError::new(crate::error::EngineError::invalid(
                 "the kernel refused the binding",
+            )));
+        }
+        if self.lost_slot(admission.sandbox, admission.generation) {
+            return Err(BoxError::new(crate::error::EngineError::invalid(
+                "the run holds no slot",
             )));
         }
         self.journal.push("network: admit");
@@ -6759,6 +6778,13 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
 /// What a perf line's subscriber writes, read back by the test.
 #[derive(Clone, Debug, Default)]
 pub struct PerfCapture(Arc<Mutex<Vec<u8>>>);
+
+impl PerfCapture {
+    /// What was logged so far.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock()).into_owned()
+    }
+}
 
 /// One write of a [`PerfCapture`].
 pub struct PerfWrite(Arc<Mutex<Vec<u8>>>);

@@ -22,8 +22,9 @@ use agentrun_vmm_driver::Driver;
 
 use crate::engine::{
     Access, AttemptGuard, Core, Engine, ErrorRecord, Intent, LiveVm, OperationRequest, StartGuard,
-    advance, applied, begin, failed, next_generation, replay, section,
+    advance, applied, begin, failed, next_generation, replay, section, timing,
 };
+use crate::entry::admit::close_admission;
 use crate::entry::memory_start::MemoryStart;
 use crate::entry::resume_mounts::{self, Resumed};
 use crate::entry::{
@@ -32,6 +33,7 @@ use crate::entry::{
 };
 use crate::error::{EngineError, Result};
 use crate::kp;
+use crate::metrics::{OperationLabel, PhaseLabel, Timeline};
 use crate::restore::{RestoreFailure, RestoreInput, describe, end_after_failure, restore_vm};
 use crate::subsystems::GuestTarget;
 
@@ -225,14 +227,31 @@ impl<D: Driver + 'static> Engine<D> {
         authority: Option<&agentrun_internal_api::models::NodeNetworkAuthority>,
     ) -> Result<SandboxView> {
         let core = &self.core;
+        core.check_alive()?;
+        let mut timeline = timing::timeline(OperationLabel::Resume);
+        let resumed = self.resume_timed(sandbox, request, asked, authority, &mut timeline);
+        let begun = PhaseLabel::CreatingCommit;
+        timing::ended(core, timeline, Some(sandbox), "", begun, &resumed);
+        resumed
+    }
+
+    fn resume_timed(
+        &self,
+        sandbox: SandboxId,
+        request: ResumeRequest,
+        asked: Asked,
+        authority: Option<&agentrun_internal_api::models::NodeNetworkAuthority>,
+        timeline: &mut Timeline<'_>,
+    ) -> Result<SandboxView> {
+        let core = &self.core;
         let ResumeRequest {
             mutation,
             vcpus,
             mem_mib,
             restart_application,
         } = request;
-        core.check_alive()?;
         let _lock = core.lock(sandbox, Access::Mutate)?;
+        timeline.lap(PhaseLabel::LockWait);
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
             if entry.record.digest != Some(mutation.digest) {
                 return Err(EngineError::IdempotencyConflict {
@@ -316,16 +335,23 @@ impl<D: Driver + 'static> Engine<D> {
                     .flatten()
             });
         // The plan of the checkpoint's memory: a flat image of its whole chain where the node
-        // holds one, leased before the admission.
-        let flat = core
-            .plan_flat_in(&directory, chain)
-            // A held chain over a part whose base was a device: an image of the generations
-            // below the part in the device's place.
-            .or_else(|| core.plan_under_part(&directory));
+        // holds one, leased at once. A cold boot maps none.
+        let cold = crate::entry::disk_pause::is_cold(&entry);
+        let plan = || {
+            core.plan_flat_in(&directory, chain)
+                // A held chain over a part whose base was a device: an image of the generations
+                // below the part in the device's place.
+                .or_else(|| core.plan_under_part(&directory))
+        };
+        let flat = if cold {
+            None
+        } else {
+            core.plan_and_lease(&plan)?
+        };
         // A diff over rounds with no image of its chain would answer zeros for every page it
         // does not hold: the resume is refused before anything is admitted, and retryably, as
         // the build makes the image its chain is wanted for.
-        if over_rounds && flat.is_none() {
+        if over_rounds && flat.is_none() && !cold {
             if let Some(chain) = chain {
                 core.flat_builds
                     .note_whole(chain, sandbox.tenant(), &directory);
@@ -350,7 +376,6 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(EngineError::conflict(sandbox, entry.state, "resume"));
         };
         // A cold boot checks its size and its boot before anything is written.
-        let cold = crate::entry::disk_pause::is_cold(&entry);
         let (size, boot_shape) = if cold {
             crate::entry::disk_pause::cold_size(&entry, vcpus, mem_mib)?
                 .unwrap_or((entry.record.size, entry.record.boot_shape))
@@ -397,15 +422,12 @@ impl<D: Driver + 'static> Engine<D> {
         };
         // What its previous VMM still holds is counted beside what this resume takes: near the
         // node's limits both do not fit.
+        let waits = timeline.begin(PhaseLabel::ReleaseWait);
         wait_release(core, sandbox, core.settings.resume_release_wait);
+        timeline.end_nested(waits);
         let mut guard = StartGuard::new(core);
-        if let Some(offer) = flat.as_ref().filter(|_| !cold) {
-            match core.lease_flat(offer) {
-                Ok((lease, image)) => guard.hold_flat(lease, image),
-                Err(error) => {
-                    return Err(error);
-                }
-            }
+        if let Some(leased) = flat {
+            guard.hold_flat(leased.lease, leased.image);
         }
         let planned = core
             .plan_launch_of(start, size.mem_mib(), entry.record.network.is_some())
@@ -433,6 +455,7 @@ impl<D: Driver + 'static> Engine<D> {
         resuming.record.size = size;
         resuming.record.boot_shape = boot_shape;
         let restoring = advance(&operation, OperationPhase::Restoring);
+        timeline.lap(PhaseLabel::Preflight);
         let resuming = match core.commit_admitted(
             &mutation.operation_id,
             WriterUse::Step,
@@ -449,6 +472,7 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         };
+        timeline.lap(PhaseLabel::CreatingCommit);
         kp::kp_rs2(&mutation.operation_id);
         let restore = OwnRestore {
             row: &resuming,
@@ -458,7 +482,7 @@ impl<D: Driver + 'static> Engine<D> {
             restarts,
             attempt: &attempt,
         };
-        let running = restore_own(core, &restore, guard)?;
+        let running = restore_own(core, &restore, guard, timeline)?;
         Ok(self.view(running))
     }
 }
@@ -540,11 +564,13 @@ pub(crate) fn held_chains(
     snapshot.disk_chain.as_ref().map(|section| section.value())
 }
 
-/// Restores the row's checkpoint into its new run and commits `running`; settles a failure.
+/// Restores the row's checkpoint into its new run and commits `running`; settles a failure. Its
+/// stages are laps of `timeline`.
 pub(crate) fn restore_own<D: Driver + 'static>(
     core: &Arc<Core<D>>,
     restore: &OwnRestore<'_>,
     guard: StartGuard<'_, D>,
+    timeline: &mut Timeline<'_>,
 ) -> Result<Arc<SandboxEntry>> {
     let row = restore.row;
     let sandbox = row.sandbox_id;
@@ -582,7 +608,8 @@ pub(crate) fn restore_own<D: Driver + 'static>(
             Ok(booted) => booted,
             Err(failure) => return Err(settle_own(core, row, restore.operation, failure)?),
         };
-        return commit_running(
+        timeline.lap(PhaseLabel::Boot);
+        let committed = commit_running(
             core,
             row,
             restore.operation,
@@ -592,7 +619,15 @@ pub(crate) fn restore_own<D: Driver + 'static>(
             Some(MemoryStart::boot()),
             booted.envd,
         );
+        timeline.lap(PhaseLabel::RunningCommit);
+        return committed;
     }
+    let generation = row.record.execution_generation;
+    let connected = std::cell::OnceCell::new();
+    let connect = || {
+        let resumed = Resumed::Restored(None);
+        resume_mounts::connect(core, row, operation_id, generation, resumed)
+    };
     let input = RestoreInput {
         sandbox,
         tenant: sandbox.tenant(),
@@ -610,9 +645,9 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         limits: row.record.class.map(|_| row.record.limits()),
         part: None,
         idle_reclaim: row.record.idle_reclaim,
+        admit: &|| connect().map(|given| drop(connected.set(given))),
     };
-    let mut timeline = crate::metrics::timeline(crate::metrics::OperationLabel::SandboxRestore);
-    let live = match restore_vm(core, &input, guard, &mut timeline) {
+    let live = match restore_vm(core, &input, guard, timeline) {
         Ok(live) => live,
         Err(failure) => return Err(settle_own(core, row, restore.operation, failure)?),
     };
@@ -623,15 +658,12 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         live.backend_id,
         live.generation,
     );
-    if let Err(error) = resume_mounts::set_up(
-        core,
-        row,
-        &operation_id,
-        &target,
-        &live.vm,
-        Resumed::Restored(live.hooks),
-        restore.attempt.patience(),
-    ) {
+    let given = connected.into_inner().map_or_else(connect, Ok);
+    let given = given.and_then(|given| {
+        let (hooks, patience) = (Resumed::Restored(live.hooks), restore.attempt.patience());
+        given.give(core, &target, &live.vm, hooks, patience)
+    });
+    if let Err(error) = given {
         let failure = end_after_failure(core, operation_id, live, error);
         return Err(settle_own(core, row, restore.operation, failure)?);
     }
@@ -641,7 +673,7 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         let failure = end_after_failure(core, operation_id, live, error);
         return Err(settle_own(core, row, restore.operation, failure)?);
     }
-    timeline.lap(crate::metrics::PhaseLabel::CreateGuestSetup);
+    timeline.lap(PhaseLabel::CreateGuestSetup);
     let committed = commit_restored(
         core,
         row,
@@ -650,7 +682,7 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         live,
         restore.attempt,
     );
-    timeline.lap(crate::metrics::PhaseLabel::RunningCommit);
+    timeline.lap(PhaseLabel::RunningCommit);
     committed
 }
 
@@ -680,7 +712,7 @@ pub(crate) fn replace_application<D: Driver + 'static>(
     let cancel = attempt.cancel_flag();
     let (guest, asked) = (Arc::clone(&core.guest), target.clone());
     let replaced = crate::engine::haste::unless(&sandbox, &|| cancel.is_set(), move || {
-        // A restored guest may hold its map under a new epoch: the replacement reads it.
+        // The replacement reads the map that the guest holds, and the epoch it holds it under.
         crate::entry::environment::replace_at_start(
             guest.as_ref(),
             &asked,
@@ -825,8 +857,8 @@ fn commit_running<D: Driver + 'static>(
     live.note_hooks(&mut running.record);
     running.record.deadline_ms = running_deadline(core, row.record.lifecycle.ttl_secs, now);
     running.record.end_reason = None;
-    // A restored guest holds its environment under its own epoch, which a reseed renews: the
-    // next read asks the guest. A boot holds the revision it was delivered.
+    // A restored guest holds the environment of its capture, under the epoch it had there: the next
+    // read asks the guest. A boot holds the revision it was delivered.
     running.record.environment = match environment {
         Some(view) => section(&view)?,
         None => None,
@@ -877,6 +909,12 @@ pub(crate) fn settle_failed_restore<D: Driver + 'static>(
 ) -> Result<EngineError> {
     let sandbox = row.sandbox_id;
     let now = core.now_ms();
+    // Before the row says that the run is gone, or in doubt: whoever watches the rows gives the
+    // slot of a paused one back at that commit, and a guest that nobody controls keeps no
+    // network.
+    if let Err(error) = close_admission(core, &operation.operation_id, sandbox) {
+        tracing::warn!(%sandbox, %error, "the admission of a failed restore was not closed");
+    }
     match failure {
         RestoreFailure::NotStarted(error) => {
             let mut paused = row.to_draft();

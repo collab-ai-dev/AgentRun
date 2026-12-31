@@ -54,6 +54,9 @@ pub struct NodeSettings {
     /// How long a start step, a settling check or the backing keeper may stand before the process
     /// counts as hung, in seconds: `/livez` fails, and the service manager restarts it.
     pub progress_stall_secs: u64,
+    /// A start of a sandbox that takes this long, in milliseconds, is told in the log with its
+    /// stages.
+    pub slow_start_ms: u64,
     /// API server replicas that may stream facts at once.
     pub consumer_replicas: u64,
     /// A Landlock ruleset for the network and remote processes and egress workers.
@@ -90,6 +93,7 @@ impl Default for NodeSettings {
             stop_drain_secs: 10,
             heartbeat_interval_secs: agentrun_domain::NODE_BEAT.as_secs(),
             progress_stall_secs: 300,
+            slow_start_ms: 1_000,
             consumer_replicas: 3,
             landlock: Choice::Off,
             control_request_timeout_secs: 5,
@@ -154,6 +158,7 @@ impl NodeSettings {
             60,
             3_600,
         );
+        check.range("node.slow_start_ms", self.slow_start_ms, 10, 3_600_000);
         check.range("node.consumer_replicas", self.consumer_replicas, 1, 64);
         check.range(
             "node.control_request_timeout_secs",

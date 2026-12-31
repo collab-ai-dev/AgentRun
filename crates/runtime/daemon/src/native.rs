@@ -18,10 +18,10 @@
 //!   admission is queued on its group's feed and its gates open, the hub's then the host's.
 //! - **A close** shuts the gates, the hub's then the host's, and queues the `Retire`; the slot
 //!   goes back to the stock at the run's release (or when its row ends, is removed or pauses),
-//!   ready once the worker confirmed the retirement.
-//! - **Threads**: the refill workers, the sweep (a pass when it is due, a failed one again a
-//!   second later), and the maintenance pass that dials each group's feed again and releases
-//!   the slots of runs that no longer have a row.
+//!   ready once the worker confirmed the retirement. The release asks nothing of the kernel: what
+//!   the hub still holds of the run goes with the slot's recycle or destruction.
+//! - **Threads**: the refill workers, the sweep (a pass when it is due), and the maintenance pass
+//!   that dials each group's feed again and releases the slots of runs that no longer have a row.
 
 pub mod feed;
 pub mod flows;
@@ -31,8 +31,8 @@ pub mod slots;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -42,7 +42,8 @@ use agentrun_net::nft::model::{TableRef, Transaction};
 use agentrun_net::{
     AdmissionMark, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, Halved, HostNames, HubLimits,
     HubPlan, HubSettings, HubTables, Ipam, IpamSettings, LiveBinding, MarkRange, PolicyTable,
-    PolicyTableSettings, Refusal, SlotGeneration, StockSettings, SweepPass, host_gate, in_halves,
+    PolicyTableSettings, Refusal, Retired, SlotGeneration, StockSettings, SweepPass, host_gate,
+    in_halves, seal_host_gates,
 };
 use agentrun_network_policy::{CanonicalPolicy, Cidr, PolicyDigest};
 use agentrun_node::egress::{EgressSupervisor, ExecutionKey};
@@ -77,8 +78,9 @@ pub const REUSE_DELAY: Duration = Duration::from_secs(30);
 /// where none goes through.
 const ELEMENT_FAILURES: usize = 25;
 
-/// How often the purge at start is tried before the start is refused.
-const PURGE_TRIES: u32 = 3;
+/// The pauses after which a purge at start that failed is tried again, before the start is
+/// refused.
+const PURGE_AGAIN: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(500)];
 
 /// The period of the maintenance pass.
 pub const MAINTAIN_EVERY: Duration = Duration::from_secs(1);
@@ -86,16 +88,9 @@ pub const MAINTAIN_EVERY: Duration = Duration::from_secs(1);
 /// How often the maintenance pass looks for slots of runs that have no row.
 pub const ORPHANS_EVERY: Duration = Duration::from_secs(5);
 
-/// The longest a refill worker sleeps between steps.
-const WORKER_NAP: Duration = Duration::from_millis(100);
-
 /// How long a worker's acknowledgement is waited for at least once a live update is committed or
 /// given up, whatever its caller's budget left: the other way out of a commit is a closed network.
 const SETTLING_WAIT: Duration = Duration::from_secs(1);
-
-/// The threads that release the slots of ended runs. Each waits for the kernel most of its
-/// time, so the transactions of runs that end together join into fewer.
-const RELEASE_WORKERS: usize = 4;
 
 /// A policy the node can enforce: the composition an admission's digest names, its effective
 /// digest (which a live update's evidence names) and what its worker judges with.
@@ -255,16 +250,12 @@ impl NativeSettings {
         let pools: Vec<Cidr> = ipv4_pool.into_iter().chain(ipv6_pool).collect();
         let marks = MarkRange::new(marks.0, marks.1)
             .map_err(|error| invalid("network.native.marks", error))?;
-        let pool = &configuration.pool;
         let ipam = IpamSettings {
             ipv4_pool,
             ipv6_pool,
             max_network_slots: u32::try_from(configuration.admission.max_network_slots)
                 .unwrap_or(u32::MAX),
-            pooled_jails: pool
-                .process
-                .high_watermark
-                .saturating_add(pool.slot.high_watermark),
+            pooled_jails: configuration.pooled_slots(),
             reuse_delay: REUSE_DELAY,
         };
         let uplink = Ipam::new(&ipam)
@@ -305,6 +296,7 @@ impl NativeSettings {
                 ..HubLimits::default()
             },
         };
+        let pool = &configuration.pool;
         let stock = StockSettings {
             low_watermark: pool.slot.low_watermark as usize,
             high_watermark: pool.slot.high_watermark as usize,
@@ -483,27 +475,15 @@ fn claim_on_host(_settings: NativeSettings) -> Result<NativeHost> {
 #[cfg(target_os = "linux")]
 fn claim_on_host(settings: NativeSettings) -> Result<NativeHost> {
     use agentrun_net::{Claim, ClaimDecision, claim_install};
-    use std::os::fd::AsFd as _;
 
     let dir = &settings.claim_directory;
     std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
-    let lock_path = dir.join("startup.lock");
-    // Opened create, read-write, never truncated and never removed: a recreated file is
-    // another lock.
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|error| DaemonError::io("open the claim lock", &lock_path, error))?;
-    rustix::fs::flock(lock.as_fd(), rustix::fs::FlockOperation::LockExclusive)
-        .map_err(|errno| DaemonError::io("take the claim lock", &lock_path, errno.into()))?;
-    let tables = list_tables()?;
+    let lock = claim_lock(&dir.join("startup.lock"), CLAIM_WAIT)?;
+    let tables = agentrun_net::sys::host_tables().map_err(boxed_net("list the host's tables"))?;
     let names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
     if let Some(table) = settings.names.tag_conflict(names.iter().copied()) {
         return Err(DaemonError::refused(format!(
-            "the policy table {table} of another node derives this node's hub tag"
+            "the table {table} of another node derives this node's hub tag"
         )));
     }
     let claim = Claim {
@@ -518,19 +498,59 @@ fn claim_on_host(settings: NativeSettings) -> Result<NativeHost> {
                 .map(|(name, comment)| (name.as_str(), comment.as_deref())),
         )
         .map_err(boxed_net("claim the node's marks"))?;
+    // Before anything is made: guests that ran on keep their network, whatever the host's routes
+    // became meanwhile.
+    let recovered = decision == ClaimDecision::Recover;
+    let beside = routes_beside(&settings, recovered)?;
     let tables = HubTables::new(settings.hub.clone());
     let kernel = kernel::LinuxHub::ensure(&settings.plan, &tables)
         .map_err(|error| DaemonError::component("make or ensure the hub", error))?;
     kernel
         .root(&claim_install(&settings.names, &claim), "the claim table")
         .map_err(|error| DaemonError::component("install the claim table", error))?;
+    if !beside.stale.is_empty() {
+        agentrun_net::sys::remove_routes(&beside.stale)
+            .map_err(boxed_net("remove the routes of an earlier transit pool"))?;
+        tracing::info!(
+            routes = beside.stale.len(),
+            "the routes of an earlier transit pool are removed"
+        );
+    }
+    // The host's own setup does not wait for the claim lock: a route it added since shows now.
+    routes_beside(&settings, recovered)?;
     drop(lock);
     tracing::info!(
-        recovered = decision == ClaimDecision::Recover,
+        recovered,
         hub = %settings.names.hub(),
         "the node's marks are claimed and its hub is ensured"
     );
     NativeHost::over(settings, Arc::new(kernel))
+}
+
+/// The host's routes beside the node's transit pools. A route of another's that overlaps one
+/// refuses the start; one that comes to a node whose guests may run is only named.
+#[cfg(target_os = "linux")]
+fn routes_beside(settings: &NativeSettings, recovered: bool) -> Result<agentrun_net::RoutesBeside> {
+    let beside = agentrun_net::sys::routes_beside(&settings.plan)
+        .map_err(boxed_net("read the host's routes"))?;
+    if !beside.conflicts.is_empty() {
+        let mut refusal = format!(
+            "network.native: routes of this host overlap the transit pools ({}): give this node \
+             another ipv4_cidr or ipv6_cidr",
+            beside.conflicts.join(", ")
+        );
+        for hub in &beside.hubs {
+            refusal.push_str(&format!(
+                "; {hub} is the hub of another node, and `ip netns delete {hub}` removes it with \
+                 its routes where that node is gone for good"
+            ));
+        }
+        if !recovered {
+            return Err(DaemonError::refused(refusal));
+        }
+        tracing::error!("{refusal}");
+    }
+    Ok(beside)
 }
 
 #[cfg(target_os = "linux")]
@@ -538,45 +558,85 @@ fn boxed_net(what: &'static str) -> impl FnOnce(agentrun_net::NetError) -> Daemo
     move |error| DaemonError::component(what, BoxError::new(error))
 }
 
-/// Every `inet` table on the host with its comment, as `nft -j list tables` lists them.
+/// How long a start waits for the claim lock, which another node's start holds while it makes its
+/// hub: a kernel whose links' lock is wanted by many takes long for that.
 #[cfg(target_os = "linux")]
-fn list_tables() -> Result<Vec<(String, Option<String>)>> {
-    let mut command = std::process::Command::new("nft");
-    command.args(["-j", "list", "tables"]);
-    let output = crate::systemd::without_inherited(&mut command)
-        .output()
-        .map_err(|error| DaemonError::io("run", "nft", error))?;
-    if !output.status.success() {
-        return Err(DaemonError::refused(format!(
-            "nft -j list tables answered {}",
-            output.status
-        )));
+const CLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The claim lock: held until it is dropped. A file that was removed while this start waited is
+/// another lock by now, and the start waits for the new one.
+#[cfg(target_os = "linux")]
+fn claim_lock(path: &std::path::Path, wait: std::time::Duration) -> Result<std::fs::File> {
+    use std::os::fd::AsFd as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let began = std::time::Instant::now();
+    let mut told = false;
+    loop {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|error| DaemonError::io("open the claim lock", path, error))?;
+        match rustix::fs::flock(
+            lock.as_fd(),
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        ) {
+            Ok(()) => {
+                let of = |file: std::fs::Metadata| (file.dev(), file.ino());
+                let named = std::fs::metadata(path).ok().map(of);
+                let held = lock
+                    .metadata()
+                    .map_err(|error| DaemonError::io("look at the claim lock", path, error))?;
+                if named == Some(of(held)) {
+                    return Ok(lock);
+                }
+            }
+            Err(rustix::io::Errno::WOULDBLOCK) => {}
+            Err(errno) => return Err(DaemonError::io("take the claim lock", path, errno.into())),
+        }
+        let waited = began.elapsed();
+        if waited >= wait {
+            return Err(DaemonError::refused(format!(
+                "another node's start holds the claim lock {} for {} s and longer",
+                path.display(),
+                wait.as_secs()
+            )));
+        }
+        if !told && waited >= std::time::Duration::from_secs(1) {
+            told = true;
+            tracing::warn!(lock = %path.display(), "waiting for the start of another node of this host");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    parse_tables(&output.stdout)
 }
 
-/// The `inet` tables of an `nft -j list tables` listing, with their comments.
-pub fn parse_tables(json: &[u8]) -> Result<Vec<(String, Option<String>)>> {
-    let listing: serde_json::Value = serde_json::from_slice(json)
-        .map_err(|error| DaemonError::refused(format!("the nft listing: {error}")))?;
-    let entries = listing
-        .get("nftables")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    Ok(entries
-        .iter()
-        .filter_map(|entry| entry.get("table"))
-        .filter(|table| table.get("family").and_then(serde_json::Value::as_str) == Some("inet"))
-        .filter_map(|table| {
-            let name = table.get("name")?.as_str()?.to_owned();
-            let comment = table
-                .get("comment")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned);
-            Some((name, comment))
-        })
-        .collect())
+/// What of the host's own rules ends a guest's direct traffic, a line for each, for the node of
+/// `names`: a packet passes every chain of the forward hook, not only the node's.
+#[cfg(target_os = "linux")]
+pub fn dropped_forwards(names: &HostNames) -> Vec<String> {
+    let uplink = names.uplink_root();
+    let chains = match agentrun_net::sys::dropping_chains(uplink.as_str()) {
+        Ok(chains) => chains,
+        Err(error) => return vec![format!("the host's forward chains were not read: {error}")],
+    };
+    let line = |chain: &agentrun_net::DroppingChain| {
+        format!(
+            "{chain} drops what it does not know and no rule of its table names {uplink}: a \
+             guest's traffic without a proxy ends there (beside Docker: iptables -I DOCKER-USER -i \
+             {uplink} -j ACCEPT and iptables -I DOCKER-USER -o {uplink} -j ACCEPT, and ip6tables \
+             the same)"
+        )
+    };
+    chains.iter().map(line).collect()
+}
+
+/// Off Linux nothing is forwarded.
+#[cfg(not(target_os = "linux"))]
+pub fn dropped_forwards(_names: &HostNames) -> Vec<String> {
+    Vec::new()
 }
 
 /// The policy a run's slot is bound to.
@@ -586,27 +646,23 @@ struct Bound {
     run: u64,
     generation: SlotGeneration,
     digest: String,
-}
-
-/// A run whose row says its VM is gone: the slot of that run goes back, and of none after it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct EndedRun {
-    sandbox: SandboxId,
-    /// The run, by its generation.
-    run: u64,
+    /// The profile its interception element stands for.
+    inspected: bool,
 }
 
 /// A run bound again at the start: what the seals write for it.
 struct LiveRun {
     sandbox: SandboxId,
+    /// Its admission's mark, whose gates stay open.
+    mark: AdmissionMark,
     bound: Bound,
-    inspected: bool,
     new_flows_per_sec: Option<u32>,
 }
 
 /// The runs of `standing` whose slot is held again and whose policy resolves now.
 fn live_bindings(
     slots: &SlotBook,
+    marks: MarkRange,
     policies: &dyn PolicySource,
     standing: &[StandingBinding],
 ) -> Vec<LiveRun> {
@@ -619,14 +675,18 @@ fn live_bindings(
             tracing::warn!(%sandbox, %digest, "a live run's policy resolves to nothing at the start: it stays denied until its admission is told again");
             return None;
         };
+        let mark = AdmissionMark::new(marks, run.mark)
+            .inspect_err(|error| tracing::warn!(%sandbox, %error, "a live run's mark is not of the node's range: it stays denied until its admission is told again"))
+            .ok()?;
         Some(LiveRun {
             sandbox,
+            mark,
             bound: Bound {
                 run: run.generation,
                 generation: claimed.generation,
                 digest: digest.clone(),
+                inspected: policy.inspected,
             },
-            inspected: policy.inspected,
             new_flows_per_sec: run.new_flows_per_sec,
         })
     });
@@ -638,19 +698,21 @@ fn zones_of(refused: &[Refusal]) -> BTreeSet<u16> {
     refused.iter().map(|refusal| refusal.zone).collect()
 }
 
-/// The purge at start: the conntrack entries no slot taken over accounts for go before a
-/// generation is given out, whose zone they would meet. An entry the kernel does not delete
-/// holds back its zone alone. A purge that cannot tell what is left
+/// The purge at start: the hub's listeners and the conntrack entries no slot taken over accounts
+/// for go before a generation is given out, whose port and zone they would meet: a worker that
+/// outlived the control process would serve the next guest of the port as the one before. What
+/// the kernel does not delete holds back its zone alone. A purge that cannot tell what is left
 /// is tried again a few times; then the start is refused, as where a table is not sealed.
 fn purge_stale(slots: &SlotBook, kernel: &dyn HubKernel) -> Result<()> {
     let purge = slots.purge();
-    let mut tries = 1;
+    let mut pauses = PURGE_AGAIN.iter();
     loop {
         match kernel.purge(&purge) {
             Ok(purged) => {
                 tracing::info!(
-                    purged = purged.deleted,
-                    "the conntrack entries no slot accounts for are purged"
+                    entries = purged.deleted,
+                    sockets = purged.sockets,
+                    "the conntrack entries and the listeners no slot accounts for are purged"
                 );
                 if let Some(first) = purged.refused.first() {
                     let held_back = slots.hold_back(&purged.refused);
@@ -658,20 +720,20 @@ fn purge_stale(slots: &SlotBook, kernel: &dyn HubKernel) -> Result<()> {
                         entries = purged.refused.len(),
                         ?first,
                         held_back,
-                        "the kernel did not delete every stale conntrack entry: the zones of the rest are not given out until a later sweep removes them"
+                        "the kernel did not delete all that no slot accounts for: the zones of the rest are not given out until a later sweep removes them"
                     );
                 }
                 return Ok(());
             }
-            Err(error) if tries < PURGE_TRIES => {
-                tracing::warn!(%error, tries, "the purge at start failed: it is tried again");
-                tries += 1;
-            }
             Err(error) => {
-                return Err(DaemonError::component(
-                    "purge the stale conntrack entries",
-                    error,
-                ));
+                let Some(pause) = pauses.next() else {
+                    return Err(DaemonError::component(
+                        "purge the stale conntrack entries",
+                        error,
+                    ));
+                };
+                tracing::warn!(%error, ?pause, "the purge at start failed: it is tried again");
+                std::thread::sleep(*pause);
             }
         }
     }
@@ -691,9 +753,6 @@ pub struct NativeNetwork {
     slots: Arc<SlotBook>,
     feeds: Arc<EgressFeeds>,
     bound: Mutex<AHashMap<SandboxId, Bound>>,
-    /// Slots whose run's row ended, went or paused with no VM held: released off the commit path.
-    releases: Mutex<Option<mpsc::Sender<EndedRun>>>,
-    released: Mutex<Option<mpsc::Receiver<EndedRun>>>,
     stopping: Arc<AtomicBool>,
     threads: Mutex<Vec<JoinHandle<()>>>,
     refill_workers: usize,
@@ -777,27 +836,40 @@ impl NativeNetwork {
             )
             .map_err(|error| DaemonError::component("build the slot stock", error))?,
         );
-        let taken = slots.take_over(standing_slots);
+        let taken = slots.take_over(standing_slots).map_err(|error| {
+            DaemonError::component("take over the slots an earlier process left", error)
+        })?;
         tracing::info!(
             stocked = taken.stocked,
             held = taken.held,
+            released = taken.released,
             doomed = taken.doomed,
             refused = taken.refused,
             strays = taken.strays,
             "the slots an earlier process left are taken over"
         );
-        let live = live_bindings(&slots, &*policies, standing);
+        let live = live_bindings(&slots, settings.marks, &*policies, standing);
         let marks: Vec<_> = live
             .iter()
             .map(|run| LiveBinding {
+                admission: run.mark,
                 generation: run.bound.generation.mark(),
-                inspected: run.inspected,
+                inspected: run.bound.inspected,
                 new_flows_per_sec: run.new_flows_per_sec,
             })
             .collect();
         kernel
             .hub(&tables.seal(&taken.elements, &marks), "the hub's seal")
             .map_err(|error| DaemonError::component("seal the hub", error))?;
+        // A run that ended while no control process ran left its marks open, and what still runs
+        // for it goes out by them.
+        let open: Vec<_> = live.iter().map(|run| run.mark).collect();
+        kernel
+            .root(
+                &seal_host_gates(&settings.names, &open),
+                "the host gates' seal",
+            )
+            .map_err(|error| DaemonError::component("seal the host gates", error))?;
         purge_stale(&slots, &*kernel)?;
         if !standing.is_empty() {
             tracing::info!(
@@ -837,7 +909,6 @@ impl NativeNetwork {
                 "the slots the runs hold again are stated to the plane"
             );
         }
-        let (releases, released) = mpsc::channel();
         Ok(Arc::new(NativeNetwork {
             claim: TableRef::inet(settings.names.claim_table()),
             names: settings.names,
@@ -850,8 +921,6 @@ impl NativeNetwork {
             slots,
             feeds,
             bound: Mutex::new(bound.collect()),
-            releases: Mutex::new(Some(releases)),
-            released: Mutex::new(Some(released)),
             stopping: Arc::new(AtomicBool::new(false)),
             threads: Mutex::new(Vec::new()),
             refill_workers,
@@ -888,63 +957,23 @@ impl NativeNetwork {
         };
         for _ in 0..self.refill_workers.max(1) {
             let slots = Arc::clone(&self.slots);
-            let stopping = Arc::clone(&self.stopping);
-            threads.push(spawn(
-                "slot-refill",
-                Box::new(move || {
-                    while !stopping.load(Ordering::Acquire) {
-                        let wait = slots.work_once();
-                        if !wait.is_zero() {
-                            std::thread::sleep(wait.min(WORKER_NAP));
-                        }
-                    }
-                }),
-            )?);
+            threads.push(spawn("slot-refill", Box::new(move || slots.work()))?);
         }
         let network = Arc::clone(self);
         threads.push(spawn(
             "slot-sweep",
             Box::new(move || {
-                while !network.stopping.load(Ordering::Acquire) {
+                while network.slots.await_sweep() {
                     network.sweep_once();
-                    std::thread::sleep(agentrun_net::SWEEP_RETRY.min(Duration::from_millis(250)));
                 }
             }),
         )?);
-        if let Some(released) = self.released.lock().take() {
-            let released = Arc::new(Mutex::new(released));
-            for _ in 0..RELEASE_WORKERS {
-                let network = Arc::clone(self);
-                let released = Arc::clone(&released);
-                threads.push(spawn(
-                    "slot-release",
-                    Box::new(move || network.release_loop(&released)),
-                )?);
-            }
-        }
         let network = Arc::clone(self);
         threads.push(spawn(
             "native-maintain",
             Box::new(move || network.maintain_loop()),
         )?);
         Ok(())
-    }
-
-    /// Releases the slots of ended runs, beside its like: the passes of the maintenance never
-    /// wait for one.
-    fn release_loop(&self, released: &Mutex<mpsc::Receiver<EndedRun>>) {
-        while !self.stopping.load(Ordering::Acquire) {
-            // One of them waits at the queue, and the rest for their turn to.
-            let next = released.lock().recv_timeout(WORKER_NAP);
-            match next {
-                Ok(EndedRun { sandbox, run }) => {
-                    self.release_slot(sandbox, run);
-                    agentrun_net::NET_METRICS.slot_release(false);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-        }
     }
 
     fn maintain_loop(self: Arc<Self>) {
@@ -964,6 +993,7 @@ impl NativeNetwork {
             }
             if now >= next_look {
                 self.flows.look(&self.kernel, &self.slots);
+                agentrun_net::NET_METRICS.uplink(self.uplink_up());
                 next_look = now + flows::LOOK_EVERY;
             }
             if now >= next_orphans {
@@ -973,6 +1003,14 @@ impl NativeNetwork {
         }
     }
 
+    /// Whether the root end of the uplink is there with a carrier: without one nothing of a guest
+    /// leaves the node, while each guest looks well.
+    fn uplink_up(&self) -> bool {
+        let uplink = self.names.uplink_root();
+        let carrier = format!("/sys/class/net/{uplink}/carrier");
+        std::fs::read_to_string(carrier).is_ok_and(|carrier| carrier.trim() == "1")
+    }
+
     /// One sweep step: a pass over the retired generations where one is due, then one over what
     /// was set apart where that is. Answers whether a pass ran and whether all of it is given
     /// out again.
@@ -980,8 +1018,8 @@ impl NativeNetwork {
         let retired = self
             .slots
             .sweep_due()
-            .filter(|generations| !generations.is_empty())
-            .map(|generations| self.sweep_retired(generations));
+            .filter(|retired| !retired.is_empty())
+            .map(|retired| self.sweep_retired(retired));
         let apart = self.slots.apart_pass().map(|pass| self.sweep_apart(&pass));
         match (retired, apart) {
             (None, None) => None,
@@ -989,78 +1027,80 @@ impl NativeNetwork {
         }
     }
 
-    /// A pass over `generations`: an object the kernel does not delete keeps its own generation
-    /// alone. Where nothing goes through, the host failed and no generation did.
-    fn sweep_retired(&self, generations: Vec<SlotGeneration>) -> bool {
-        let pass = SweepPass::new(generations);
-        let ended = match self.kernel.sweep(&pass) {
+    /// A pass over the `retired` generations. What a failed step or a live update left of one
+    /// goes first: an element that stands would let a late packet make what the pass deletes. An
+    /// object the kernel does not delete keeps its own generation alone; where nothing goes
+    /// through, the host failed and no generation did.
+    fn sweep_retired(&self, retired: Vec<Retired>) -> bool {
+        let begun = std::time::Instant::now();
+        let as_retired = |generations: Vec<SlotGeneration>, dirty| {
+            let retired = generations.into_iter();
+            retired.map(move |generation| Retired { generation, dirty })
+        };
+        let (dirty, clean): (Vec<_>, Vec<_>) = retired.into_iter().partition(|r| r.dirty);
+        let dirty: Vec<_> = dirty.iter().map(|retired| retired.generation).collect();
+        let removed = self.retire_all(&dirty);
+        let mut ended = Halved {
+            done: Vec::new(),
+            alone: as_retired(removed.alone, true).collect(),
+            again: as_retired(removed.again, true).collect(),
+        };
+        let clean = clean.iter().map(|retired| retired.generation);
+        let pass = SweepPass::new(clean.chain(removed.done).collect());
+        let generations = pass.generations().to_vec();
+        let refused = if pass.is_empty() {
+            Ok(Vec::new())
+        } else {
+            self.kernel.sweep(&pass)
+        };
+        match refused {
             Ok(refused) => {
                 let kept = zones_of(&refused);
-                let (alone, clear): (Vec<_>, Vec<_>) = pass
-                    .generations()
-                    .iter()
-                    .copied()
+                let (alone, done): (Vec<_>, Vec<_>) = generations
+                    .into_iter()
                     .partition(|generation| kept.contains(&generation.zone.get()));
-                let mut ended = self.retire_all(&clear);
-                if ended.done.is_empty() {
-                    ended.again.extend(alone);
-                } else {
-                    ended.alone.extend(alone);
-                }
-                if !refused.is_empty() {
+                ended.done.extend(as_retired(done, false));
+                ended.alone.extend(as_retired(alone, false));
+                if let Some(first) = refused.first() {
                     tracing::warn!(
                         objects = refused.len(),
-                        first = ?refused[0],
+                        ?first,
                         "the kernel did not delete all that retired slots left"
                     );
                 }
-                ended
             }
             Err(error) => {
                 tracing::warn!(%error, "a sweep pass failed: its generations wait for the next");
-                Halved {
-                    done: Vec::new(),
-                    alone: Vec::new(),
-                    again: pass.generations().to_vec(),
-                }
+                ended.again.extend(as_retired(generations, false));
             }
-        };
+        }
+        if ended.done.is_empty() {
+            ended.again.append(&mut ended.alone);
+        }
         if !ended.alone.is_empty() {
             tracing::warn!(
-                zones = ?ended.alone.iter().map(|g| g.zone.get()).collect::<Vec<_>>(),
+                zones = ?ended.alone.iter().map(|r| r.generation.zone.get()).collect::<Vec<_>>(),
                 "generations are set apart: their addresses are not given out until a later sweep removes what they left"
             );
         }
         self.slots.pass_ended(&ended);
+        agentrun_net::NET_METRICS.swept(begun.elapsed());
         ended.alone.is_empty() && ended.again.is_empty()
     }
 
-    /// The pass over everything set apart: what goes through is given out again.
+    /// The pass over everything set apart, in the same order: what goes through is given out
+    /// again.
     fn sweep_apart(&self, pass: &SweepPass) -> bool {
-        let kept = match self.kernel.sweep(pass) {
-            Ok(refused) => {
-                let mut kept = zones_of(&refused);
-                let clear: Vec<SlotGeneration> = pass
-                    .generations()
-                    .iter()
-                    .copied()
-                    .filter(|generation| !kept.contains(&generation.zone.get()))
-                    .collect();
-                let ended = self.retire_all(&clear);
-                kept.extend(
-                    ended
-                        .alone
-                        .iter()
-                        .chain(&ended.again)
-                        .map(|generation| generation.zone.get()),
-                );
-                kept
-            }
+        let removed = self.retire_all(pass.generations());
+        let stands = removed.alone.iter().chain(&removed.again);
+        let mut kept: BTreeSet<u16> = stands.map(|generation| generation.zone.get()).collect();
+        match self.kernel.sweep(pass) {
+            Ok(refused) => kept.extend(zones_of(&refused)),
             Err(error) => {
                 tracing::warn!(%error, "the sweep of what is set apart failed");
-                pass.zones().collect()
+                kept.extend(pass.zones());
             }
-        };
+        }
         let freed = self.slots.apart_ended(&kept);
         if freed > 0 {
             tracing::info!(freed, "what was set apart is given out again");
@@ -1107,15 +1147,19 @@ impl NativeNetwork {
         Arc::new(PooledSlots(Arc::clone(&self.slots)))
     }
 
-    /// Stops the threads and records every slot the process holds for the next one.
-    pub fn stop(&self) {
+    /// Gives out no slot any more and ends the threads. The slots of pooled processes that end
+    /// after this still come back for the record.
+    pub fn close(&self) {
         self.stopping.store(true, Ordering::Release);
-        self.releases.lock().take();
-        self.slots.wake();
+        self.slots.close();
         let threads: Vec<JoinHandle<()>> = self.threads.lock().drain(..).collect();
         for thread in threads {
             let _ = thread.join();
         }
+    }
+
+    /// Records every slot the closed network holds for the next process.
+    pub fn record(&self) {
         match self.slots.record() {
             Ok(recorded) => {
                 tracing::info!(recorded, "the slot stock is recorded for the next process")
@@ -1124,90 +1168,79 @@ impl NativeNetwork {
         }
     }
 
-    /// Gives run `run` of `sandbox` its slot: its facts go to the plane once the slot is new to
-    /// the run, and its policy is bound where it is not yet.
-    fn claim_and_bind(
+    /// Gives run `run` of `sandbox` its slot before its VM starts: its facts go to the plane once
+    /// the slot is new to the run.
+    fn claim(
         &self,
         sandbox: SandboxId,
         run: u64,
-        digest: Option<&str>,
-        deadline: Instant,
-    ) -> std::result::Result<Claimed, BoxError> {
+        until: Instant,
+    ) -> std::result::Result<(), BoxError> {
         let known = self.slots.claimed(&sandbox);
-        let claimed = self.slots.claim(sandbox, run, deadline)?;
+        let until = until.min(Instant::now() + LEND_BOUND);
+        let claimed = self.slots.claim(sandbox, run, until)?;
         if known.as_ref().map(|(held_run, held)| (*held_run, held)) != Some((run, &claimed)) {
             state_slot(&self.topology, sandbox, &claimed);
         }
-        if let Some(digest) = digest {
-            self.bind(sandbox, run, &claimed, digest)?;
-        }
-        Ok(claimed)
+        Ok(())
     }
 
-    /// Binds the run's slot generation to `digest`: what the guest sends goes to its worker, as
-    /// the policy's profile says. A digest no source resolves, or a kernel that refuses the
-    /// binding, fails the bind and leaves the slot denied.
-    fn bind(
+    /// What binds the generation of the slot run `run` holds to `digest`, and the change of the
+    /// hub that does it: what the guest sends goes to its worker, as the policy's profile says.
+    /// None where the run is bound to it. A digest no source resolves leaves the slot denied.
+    fn binding_of(
         &self,
         sandbox: SandboxId,
         run: u64,
-        claimed: &Claimed,
+        generation: SlotGeneration,
         digest: &str,
-    ) -> std::result::Result<(), BoxError> {
-        let wanted = Bound {
-            run,
-            generation: claimed.generation,
-            digest: digest.to_owned(),
-        };
-        if self.bound.lock().get(&sandbox) == Some(&wanted) {
-            return Ok(());
+    ) -> std::result::Result<Option<(Bound, Transaction)>, BoxError> {
+        // The binding of an earlier run went, or goes, with that run's slot.
+        let bound = self.bound_on(&sandbox, generation);
+        if bound
+            .as_ref()
+            .is_some_and(|bound| bound.run == run && bound.digest == digest)
+        {
+            return Ok(None);
         }
-        self.unbind(sandbox, run);
         let Some(policy) = self.policies.resolve(digest) else {
             return Err(BoxError::new(DaemonError::refused(format!(
                 "no content resolves the policy {digest}: the slot stays denied"
             ))));
         };
-        // Recorded before the interception, so that a refused one is released too.
-        self.bound.lock().insert(sandbox, wanted);
-        if let Err(error) = self.kernel.hub(
-            &self
-                .tables
-                .bind(claimed.generation.mark(), policy.inspected),
-            "a binding's interception",
-        ) {
-            self.unbind(sandbox, run);
-            return Err(component("intercept a binding")(error));
-        }
-        Ok(())
+        let mark = generation.mark();
+        let interception = match bound {
+            Some(bound) => self.tables.rebind(mark, bound.inspected, policy.inspected),
+            None => self.tables.bind(mark, policy.inspected),
+        };
+        let wanted = Bound {
+            run,
+            generation,
+            digest: digest.to_owned(),
+            inspected: policy.inspected,
+        };
+        Ok(Some((wanted, interception)))
     }
 
-    /// Removes the binding of run `run` of `sandbox`, or of an earlier one. A later run's binding
-    /// stands.
-    fn unbind(&self, sandbox: SandboxId, run: u64) {
-        let bound = {
-            let mut bound = self.bound.lock();
-            if bound.get(&sandbox).is_none_or(|held| held.run > run) {
-                return;
-            }
-            bound.remove(&sandbox)
-        };
-        let Some(bound) = bound else {
-            return;
-        };
-        if let Err(error) = self.kernel.hub(
-            &self.tables.unbind(bound.generation.mark()),
-            "a binding's interception release",
-        ) {
-            tracing::warn!(%sandbox, %error, "a binding's interception was not removed");
-        }
+    /// What the slot `generation` that `sandbox` holds is bound to.
+    fn bound_on(&self, sandbox: &SandboxId, generation: SlotGeneration) -> Option<Bound> {
+        let bound = self.bound.lock();
+        bound
+            .get(sandbox)
+            .filter(|bound| bound.generation == generation)
+            .cloned()
     }
 
-    /// Releases the slot of run `run` of `sandbox`, whose VMM exited: its binding goes, and the
-    /// slot goes back to the stock. A release that comes after the sandbox's next run took a
-    /// slot changes nothing of that run.
+    /// Releases the slot of run `run` of `sandbox`, whose VMM exited or is exiting: its binding is
+    /// forgotten, and the slot goes back to the stock, whose next step on it removes what the hub
+    /// holds of it. A release that comes after the sandbox's next run took a slot changes nothing
+    /// of that run.
     fn release_slot(&self, sandbox: SandboxId, run: u64) {
-        self.unbind(sandbox, run);
+        let mut bound = self.bound.lock();
+        if bound.get(&sandbox).is_some_and(|bound| bound.run <= run) {
+            bound.remove(&sandbox);
+        }
+        drop(bound);
         if self.slots.release(&sandbox, run).is_some() {
             tracing::debug!(%sandbox, run, "a run's slot went back to the stock");
         }
@@ -1239,45 +1272,44 @@ impl NativeNetwork {
         orphans.len()
     }
 
-    /// Opens an admission's gates: the hub's (its mark in `open`, its generation's in
-    /// `guest_open`, with the guest's own rate of new flows), then the host's.
+    /// Opens an admission's gates: the host's, through which nothing comes yet, and then in one
+    /// transaction of the hub the `interception` of a run that is not bound, its mark in `open`,
+    /// and its generation's in `guest_open` with the guest's own rate of new flows. The guest's
+    /// first packet finds all of it: a connection its worker dialled before the host's gate stood
+    /// open would lose its first packet, and wait a second for the next.
     fn open_gates(
         &self,
         admission: &EgressAdmission,
         generation: SlotGeneration,
+        interception: Transaction,
     ) -> std::result::Result<(), BoxError> {
         let mark = AdmissionMark::new(self.marks, admission.mark).map_err(BoxError::new)?;
         let rate = admission.flows.and_then(|flows| flows.new_per_sec());
-        let hub = self.tables.open(mark, generation.mark(), rate);
-        self.gates(mark, &hub, true)
+        self.kernel.root(
+            &host_gate(&self.names, mark, true),
+            "an admission's host gate",
+        )?;
+        let mut hub = interception;
+        hub.append(self.tables.open(mark, generation.mark(), rate));
+        self.kernel.gate(&hub, "an admission's hub gates")
     }
 
-    /// Closes an admission's gates, the hub's first.
+    /// Closes an admission's gates, the hub's first, so that the guest is silent before its
+    /// connections end: the slot's of `generation` with them, where the admission is on one. The
+    /// host's is cut whatever the hub answered: either stops the guest's traffic to the outside.
     fn close_gates(
         &self,
         mark: u32,
-        generation: SlotGeneration,
+        generation: Option<SlotGeneration>,
     ) -> std::result::Result<(), BoxError> {
         let mark = AdmissionMark::new(self.marks, mark).map_err(BoxError::new)?;
-        let hub = self.tables.close(mark, generation.mark());
-        self.gates(mark, &hub, false)
-    }
-
-    fn gates(
-        &self,
-        mark: AdmissionMark,
-        hub: &Transaction,
-        open: bool,
-    ) -> std::result::Result<(), BoxError> {
-        let guest = self.kernel.hub(hub, "an admission's hub gates");
-        // A close cuts the host's gate whatever the hub answered: either stops the guest's
-        // traffic to the outside. The hub's goes first, so that the guest is silent before its
-        // connections end.
-        if open && guest.is_err() {
-            return guest;
-        }
+        let hub = match generation {
+            Some(generation) => self.tables.close(mark, generation.mark()),
+            None => self.tables.close_mark(mark),
+        };
+        let guest = self.kernel.gate(&hub, "an admission's hub gates");
         let host = self.kernel.root(
-            &host_gate(&self.names, mark, open),
+            &host_gate(&self.names, mark, false),
             "an admission's host gate",
         );
         guest.and(host)
@@ -1383,6 +1415,8 @@ impl NativeNetwork {
                     policy.effective,
                     EvidencePhase::Staged,
                 )?;
+                // Nothing but the sweep removes the evidence once the slot is recycled.
+                self.slots.mark_dirty(&sandbox);
                 let stage = agentrun_net::write_evidence(&self.claim, generation.mark(), &evidence);
                 self.kernel.root(&stage, "a live update's stage")
             }
@@ -1399,7 +1433,7 @@ impl NativeNetwork {
                     policy.effective,
                     EvidencePhase::Committed,
                 )?;
-                self.kernel.hub(
+                self.kernel.gate(
                     &self.tables.transfer(previous_mark, next_mark),
                     "a live update's hub gate",
                 )?;
@@ -1418,21 +1452,30 @@ impl NativeNetwork {
                         _ => return Err(error),
                     }
                 }
+                // The interception follows the new profile.
+                let inspected = self
+                    .bound_on(&sandbox, generation)
+                    .map_or(!policy.inspected, |bound| bound.inspected);
+                let interception =
+                    self.tables
+                        .rebind(generation.mark(), inspected, policy.inspected);
+                let moved = self.kernel.gate(&interception, "an update's interception");
+                if let Err(error) = &moved {
+                    tracing::warn!(%sandbox, %error, "an update's interception element was refused");
+                }
                 self.bound.lock().insert(
                     sandbox,
                     Bound {
                         run,
                         generation,
                         digest: transfer.next.policy_digest.clone(),
+                        inspected: if moved.is_ok() {
+                            policy.inspected
+                        } else {
+                            inspected
+                        },
                     },
                 );
-                // The interception follows the new profile: both elements go and the profile's
-                // comes back, in one batch.
-                let mut interception = self.tables.unbind(generation.mark());
-                interception.append(self.tables.bind(generation.mark(), policy.inspected));
-                if let Err(error) = self.kernel.hub(&interception, "an update's interception") {
-                    tracing::warn!(%sandbox, %error, "an update's interception element was refused");
-                }
                 self.slots
                     .opened(&sandbox, (transfer.next.epoch, transfer.next.mark));
                 self.net.transferred(
@@ -1459,7 +1502,7 @@ impl NativeNetwork {
                         .restate((transfer.previous.epoch, transfer.previous.mark));
                 }
                 // The hub gate goes back to the admission that stands where a commit moved it.
-                let guest = self.kernel.hub(
+                let guest = self.kernel.gate(
                     &self.tables.transfer(next_mark, previous_mark),
                     "a live update's hub gate",
                 );
@@ -1520,9 +1563,8 @@ impl NativeNetwork {
                 }
                 let mut hub = self.tables.close(previous_mark, generation.mark());
                 hub.append(self.tables.close(next_mark, generation.mark()));
-                let guest = self.kernel.hub(&hub, "a live update's close");
+                let guest = self.kernel.gate(&hub, "a live update's close");
                 for admission in [&transfer.previous, &transfer.next] {
-                    self.slots.retiring((admission.epoch, admission.mark));
                     if let Err(error) = self.net.retire(sandbox, admission.epoch, admission.mark) {
                         tracing::warn!(%sandbox, %error, "a closed transfer's retirement was not queued");
                     }
@@ -1781,6 +1823,7 @@ impl NetworkPlane for NativeNetwork {
         sandbox: SandboxId,
         generation: u64,
         queues: usize,
+        until: Instant,
     ) -> std::result::Result<Option<LentNetwork>, BoxError> {
         if queues != 1 {
             return Err(BoxError::new(
@@ -1790,7 +1833,7 @@ impl NetworkPlane for NativeNetwork {
                 .build(),
             ));
         }
-        self.claim_and_bind(sandbox, generation, None, Instant::now() + LEND_BOUND)?;
+        self.claim(sandbox, generation, until)?;
         let queue = self.slots.lend(&sandbox).ok_or_else(|| {
             BoxError::new(DaemonError::refused("the run's slot went meanwhile"))
         })??;
@@ -1813,32 +1856,43 @@ impl NetworkPlane for NativeNetwork {
         generation: u64,
         policy_digest: &str,
     ) -> std::result::Result<(), BoxError> {
-        self.claim_and_bind(
-            sandbox,
-            generation,
-            Some(policy_digest),
-            Instant::now() + LEND_BOUND,
-        )
-        .map(|_| ())
-        .map_err(component("bind a run with no admission"))
+        let bind = || {
+            let held = self.slots.held_claim(&sandbox, generation)?;
+            let binding = self.binding_of(sandbox, generation, held.generation, policy_digest)?;
+            if let Some((bound, interception)) = binding {
+                self.kernel
+                    .gate(&interception, "a binding's interception")?;
+                self.bound.lock().insert(sandbox, bound);
+            }
+            Ok(())
+        };
+        bind().map_err(component("bind a run with no admission"))
     }
 
     fn admit(&self, admission: &EgressAdmission) -> std::result::Result<(), BoxError> {
-        let sandbox = admission.sandbox;
-        let claimed = self
-            .claim_and_bind(
-                sandbox,
-                admission.generation,
-                Some(&admission.policy_digest),
-                Instant::now() + LEND_BOUND,
-            )
-            .map_err(component("claim an admission's slot"))?;
+        let (sandbox, run) = (admission.sandbox, admission.generation);
+        let held = self
+            .slots
+            .held_claim(&sandbox, run)
+            .map_err(component("find an admission's slot"))?;
+        let binding = self
+            .binding_of(sandbox, run, held.generation, &admission.policy_digest)
+            .map_err(component("bind an admission's slot"))?;
+        // The slot waits for the admission's retirement from here: the worker may confirm it as
+        // soon as the admission is queued.
+        let key = (admission.epoch, admission.mark);
+        self.slots.opened(&sandbox, key);
         // Queued for its worker: only a start whose guest mounts through it waits for the answer.
-        self.net.admit(admission)?;
-        self.slots
-            .opened(&sandbox, (admission.epoch, admission.mark));
-        self.open_gates(admission, claimed.generation)
-            .map_err(component("open an admission's gates"))
+        self.net
+            .admit(admission)
+            .inspect_err(|_| self.slots.retired(key))?;
+        let (bound, interception) = binding.unzip();
+        self.open_gates(admission, held.generation, interception.unwrap_or_default())
+            .map_err(component("open an admission's gates"))?;
+        if let Some(bound) = bound {
+            self.bound.lock().insert(sandbox, bound);
+        }
+        Ok(())
     }
 
     fn retire(
@@ -1847,12 +1901,9 @@ impl NetworkPlane for NativeNetwork {
         epoch: u64,
         mark: u32,
     ) -> std::result::Result<(), BoxError> {
-        let closed = match self.slots.claimed(&sandbox) {
-            Some((_, claimed)) => self.close_gates(mark, claimed.generation),
-            // A close whose elements are absent cuts nothing and still queues the `Retire`.
-            None => Ok(()),
-        };
-        self.slots.retiring((epoch, mark));
+        let generation = self.slots.generation_of(&sandbox, (epoch, mark));
+        // A refused cut still queues the `Retire`.
+        let closed = self.close_gates(mark, generation);
         self.net.retire(sandbox, epoch, mark)?;
         closed.map_err(component("close an admission's gates"))
     }
@@ -1868,12 +1919,8 @@ impl RowObserver for NativeNetwork {
         };
         if let Some(run) = run_of(&change.before).max(run_of(&change.after))
             && self.gives_back(&change.sandbox_id, state)
-            && let Some(releases) = self.releases.lock().as_ref()
         {
-            let sandbox = change.sandbox_id;
-            if releases.send(EndedRun { sandbox, run }).is_ok() {
-                agentrun_net::NET_METRICS.slot_release(true);
-            }
+            self.release_slot(change.sandbox_id, run);
         }
     }
 }

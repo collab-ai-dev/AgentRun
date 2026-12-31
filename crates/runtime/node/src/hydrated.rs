@@ -16,7 +16,7 @@
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use agentrun_artifact_format::ObjectName;
@@ -189,6 +189,19 @@ pub fn budget(dirs: &[PathBuf], max_bytes: u64, meter: &dyn DiskMeter) -> Option
         }
     }
     quarter.map(|bytes| bytes.min(BUDGET_CAP))
+}
+
+/// The most that the sparse chunk cache holds where nothing else is said: 32 GiB.
+const SPARSE_CAP: u64 = 32 << 30;
+
+/// The budget of the sparse chunk cache in `dir`: `max_bytes` where set, else a tenth of its
+/// filesystem, at most 32 GiB; none where the filesystem is not measured.
+pub fn sparse_budget(dir: &Path, max_bytes: u64, meter: &dyn DiskMeter) -> Option<u64> {
+    if max_bytes > 0 {
+        return Some(max_bytes);
+    }
+    let reading = meter.measure(dir)?;
+    Some((reading.size / 10).min(SPARSE_CAP))
 }
 
 /// Gives up the objects of `objects` that stand as `standing` on `device` (on any where none),

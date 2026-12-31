@@ -5,8 +5,8 @@ use super::*;
 #[test]
 fn the_phase_families_render_with_their_names() {
     static REGISTRY: Registry = Registry::new();
-    assert_eq!(REGISTRY.register_collection(&PHASES), 3);
-    let mut timeline = timeline(OperationLabel::VmmKill);
+    assert_eq!(REGISTRY.register_collection(&PHASES), 4);
+    let mut timeline = PHASES.start(OperationLabel::Kill);
     timeline.lap(PhaseLabel::KillJournal);
     drop(timeline);
     let text = TextEncoder::encode_to_string(&REGISTRY);
@@ -20,7 +20,7 @@ fn the_phase_families_render_with_their_names() {
         "{text}"
     );
     assert!(text.contains("phase=\"kill_journal\""), "{text}");
-    assert!(text.contains("operation=\"vmm_kill\""), "{text}");
+    assert!(text.contains("operation=\"kill\""), "{text}");
 }
 
 #[test]
@@ -31,7 +31,7 @@ fn a_driver_s_steps_are_nested_in_its_lap() {
     let before_prepare = PHASES.phase_count(PhaseLabel::VmmPrepare);
     let before_load = PHASES.phase_count(PhaseLabel::VmmLoad);
     let before_stage = PHASES.phase_count(PhaseLabel::VmmStage);
-    let mut timeline = timeline(OperationLabel::VmmRestore);
+    let mut timeline = PHASES.start(OperationLabel::Resume);
     record_steps(&mut timeline, &steps);
     assert_eq!(timeline.attributed(), Duration::ZERO);
     assert_eq!(
@@ -53,7 +53,7 @@ fn a_binding_splits_into_the_wait_for_its_port_and_its_answer() {
     let connect = PHASES.phase_nanos(PhaseLabel::ServiceConnect);
     let answer = PHASES.phase_nanos(PhaseLabel::ServiceAnswer);
     let binding = PHASES.phase_count(PhaseLabel::ServiceBind);
-    let mut timeline = timeline(OperationLabel::SandboxRestore);
+    let mut timeline = PHASES.start(OperationLabel::Resume);
     record_bound(&mut timeline, None);
     record_bound(&mut timeline, Some(&bound));
     // Other tests time the same phases at once: each sum grows by at least this binding's part.
@@ -75,7 +75,7 @@ fn readiness_splits_into_connect_handshake_and_marks() {
     let handshake = PHASES.phase_nanos(PhaseLabel::AgentHandshake);
     let hello = PHASES.phase_count(PhaseLabel::AgentMarkHello);
     let ready = PHASES.phase_count(PhaseLabel::AgentMarkReady);
-    let mut timeline = timeline(OperationLabel::SandboxRestore);
+    let mut timeline = PHASES.start(OperationLabel::Resume);
     record_ready(&mut timeline, Duration::from_millis(1), &parts);
     assert_eq!(timeline.attributed(), Duration::ZERO);
     // Other tests time the same phases at once: each sum grows by at least this wait's part.
@@ -94,7 +94,7 @@ fn parts_of_no_attempt_record_nothing() {
         agent_ready: None,
         hooks: None,
     };
-    let mut timeline = timeline(OperationLabel::ClosureSettle);
+    let mut timeline = PHASES.start(OperationLabel::Resume);
     let connect = PHASES.phase_nanos(PhaseLabel::AgentHandshake);
     record_ready(&mut timeline, Duration::from_millis(9), &parts);
     // No other test records a 5 ms handshake alone.

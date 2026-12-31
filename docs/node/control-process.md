@@ -274,14 +274,18 @@ whose guest had written a few GiB on a node with room to spare): the ceiling is 
 `capacity.disk.evict_above`, and a job fits where used bytes plus `held` stay under it and the available bytes cover `held`,
 `held` being what every running job holds, counted whole since it may not be written yet, plus the job's new bytes.
 
-A **foreground** job (a seal, a publication's cut) waits for room until its deadline, and while one waits no background job
+A **foreground** job (a seal, a publication's cut, what a start brings from an origin) waits for room until its deadline, and while one waits no background job
 is admitted, so the room a running job gives back goes to the caller; with no job and no capture running it is answered at once, since
 nothing could give room back. A **capture** (a pause) holds its bytes in the same ledger before it stops its guest, on every
 filesystem it writes to or on none, and against `capacity.disk.refuse_above`: a capture frees a guest's memory and cannot
 wait for a job to end ([node/disks/roots.md](disks/roots.md#the-pause-reservation)). A **background** job is admitted only where there is room now and no foreground job waits;
 otherwise it is refused as capacity and its owner tries again, woken by a release. The encode of a publication holds what it is
 about to write (the written bytes of the memory image and of the disk's deltas) and is admitted wherever the filesystem can hold
-it beside what the others hold, also above both marks: only a publication lets the node drop its own copies. The ledger bounds bytes outstanding only: it
+it beside what the others hold, also above both marks: only a publication lets the node drop its own copies. **What comes from an
+origin** (a template's image, a file of its pool, the layers of a disk that a restore lays out here) has its room before its first
+byte: the encoded objects that are not here yet as staging and at most what the layers decode to as output. A start waits for that
+room, and a pull that no start waits for is refused at once; both refusals are retryable, so the start finds another node rather
+than fill this one's disk. The ledger bounds bytes outstanding only: it
 isolates no CPU, disk queue or network bandwidth, which is a qualification measurement, not a property of a counter.
 
 ## Health
@@ -394,6 +398,7 @@ and the address pool could hand out a recovering sandbox's address.
 
 The control process serves its own `/metrics` on the control listener. It never forwards or merges
 another process's metrics. Each lane reports its bound, the calls that run and the calls that wait for room, and how
-long each call waited; a start's own timings begin once it has room, so a burst past the lane's bound shows only in the
-wait. Each create writes one `perf=debug` line of its stages, whatever entry brought it. The families are in
+long each call waited; a start's own time begins at the receipt of its request, and what it waited for until its first line
+ran are its first stages. A start that took as long as `node.slow_start_ms` (1,000), or failed on its way, is told in one line
+with every stage. The families are in
 [operations/metrics.md](../operations/metrics.md#control-process).

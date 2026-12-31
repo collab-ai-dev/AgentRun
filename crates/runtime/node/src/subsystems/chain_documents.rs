@@ -26,8 +26,11 @@ use agentrun_artifact_format::{BootstrapExtent, DiskChainDocument, Frozen};
 use agentrun_chains::names::temporary_name;
 use agentrun_identity::{CopyId, ObjectDigest};
 use agentrun_publication::{ChainBase, GrantedCopy};
+use ahash::AHashMap;
+use parking_lot::Mutex;
 
 use crate::error::{EngineError, Result};
+use crate::subsystems::ServedChain;
 
 /// The directory of the map under a data directory.
 pub const CHAIN_DOCUMENTS: &str = "chain-documents";
@@ -109,11 +112,34 @@ pub fn tell_or_warn(data_dir: &Path, bytes: &[u8], held: HeldAt<'_>) {
     }
 }
 
-/// Records the chain document `bytes` alone, as [`tell`] does; a failure is a warning only: a
-/// capture over the chain then refuses a served root.
-pub fn record_or_warn(data_dir: &Path, bytes: &[u8]) {
-    if let Err(error) = record_document(data_dir, bytes) {
-        tracing::warn!(%error, "a chain document the node was told is not recorded");
+/// The most documents that [`Recorded`] remembers.
+const REMEMBERED: usize = 4_096;
+
+/// The documents that this process recorded, by their digests, each with its entry of the map: the
+/// starts over one served disk after the first find it there and decode nothing.
+#[derive(Debug, Default)]
+pub struct Recorded(Mutex<AHashMap<ObjectDigest, PathBuf>>);
+
+impl Recorded {
+    /// Records the document of `chain` alone in the map of `data_dir`, as [`tell`] does; a failure
+    /// is a warning only: a capture over the chain then refuses a served root.
+    pub fn record_or_warn(&self, data_dir: &Path, chain: &ServedChain) {
+        let entry = self.0.lock().get(&chain.document).cloned();
+        if entry.is_some_and(|entry| fs::symlink_metadata(entry).is_ok()) {
+            return;
+        }
+        match record_document(data_dir, chain.manifest.as_bytes()) {
+            Ok((assembly, _)) => {
+                let mut recorded = self.0.lock();
+                if recorded.len() >= REMEMBERED {
+                    recorded.clear();
+                }
+                recorded.insert(chain.document, entry_path(data_dir, &assembly));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "a chain document the node was told is not recorded");
+            }
+        }
     }
 }
 

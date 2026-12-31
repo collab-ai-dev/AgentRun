@@ -10,8 +10,8 @@ use agentrun_artifact_format::{
 use agentrun_identity::{CopyId, ObjectDigest};
 
 use super::{
-    HeldAt, LayerCopies, assembly_text, decoded_assembly, decoded_image, entry_path, layer_copies,
-    record, shared_base, tell, tell_base, template_base, told,
+    HeldAt, LayerCopies, Recorded, ServedChain, assembly_text, decoded_assembly, decoded_image,
+    entry_path, layer_copies, record, shared_base, tell, tell_base, template_base, told,
 };
 use agentrun_publication::ChainBase;
 
@@ -278,4 +278,28 @@ fn a_template_known_from_a_longer_chain_makes_way_for_its_own_document() {
     tell_base(dir.path(), &chain, &base, held);
     record(dir.path(), &document(b"template", "agentrun 3")).unwrap();
     assert_eq!(text(), template);
+}
+
+#[test]
+fn a_served_disk_s_document_is_decoded_once_and_recorded_again_where_its_entry_went() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = document(b"a layer", "one");
+    let chain = ServedChain {
+        manifest: String::from_utf8(bytes.clone()).unwrap(),
+        document: ObjectDigest::of_bytes(&bytes),
+    };
+    let recorded = Recorded::default();
+    recorded.record_or_warn(dir.path(), &chain);
+    let entry = entry_path(dir.path(), &assembly_of(&bytes));
+    assert_eq!(fs::read(&entry).unwrap(), bytes);
+    // The next start reads no text: one that does not decode is not even looked at.
+    let unread = ServedChain {
+        manifest: "no document".to_owned(),
+        document: chain.document,
+    };
+    recorded.record_or_warn(dir.path(), &unread);
+    assert_eq!(fs::read(&entry).unwrap(), bytes);
+    fs::remove_file(&entry).unwrap();
+    recorded.record_or_warn(dir.path(), &chain);
+    assert_eq!(fs::read(&entry).unwrap(), bytes);
 }

@@ -29,7 +29,7 @@ use snafu::{IntoError, ResultExt};
 
 use crate::engine::{
     Access, Core, Engine, ErrorRecord, OperationRequest, Pick, RestorePlace, StartGuard,
-    StockClaim, advance, applied, begin, decode, failed, next_generation, replay, section,
+    StockClaim, advance, applied, begin, decode, failed, next_generation, replay, section, timing,
 };
 use crate::entry::admit::{
     admission_of, await_served, close_admission, network_section, open_admission,
@@ -456,7 +456,21 @@ impl<D: Driver + 'static> Engine<D> {
             attempts = tracing::field::Empty
         );
         let _span = span.enter();
-        let mut timeline = crate::metrics::timeline(OperationLabel::WarmTake);
+        let mut timeline = timing::timeline(OperationLabel::WarmTake);
+        let taken = self.take_timed(&request, options, &mut timeline);
+        let sandbox = (taken.as_ref().ok()).map(|taken| taken.sandbox.sandbox_id());
+        let (from, begun) = (request.key.as_str(), PhaseLabel::TakePick);
+        timing::ended(core, timeline, sandbox, from, begun, &taken);
+        taken
+    }
+
+    fn take_timed(
+        &self,
+        request: &TakeRequest,
+        options: StartOptions,
+        timeline: &mut Timeline<'_>,
+    ) -> Result<CreateOutcome> {
+        let core = &self.core;
         // Stock has no disk that keeps versions.
         crate::entry::versioned::check_restore(&options)?;
         // Step 1: the incarnation.
@@ -582,8 +596,8 @@ impl<D: Driver + 'static> Engine<D> {
         let sandbox = entry.sandbox_id;
         let admitted = self.admit_take_mounts(sandbox, &request.lifecycle, &options);
         let handed = admitted.and_then(|()| match is_frozen_stock(&entry) {
-            true => self.thaw_stock(&entry, &request, &options, deadline, &mut timeline),
-            false => self.hand_over_stock(&entry, &request, &options, deadline, &mut timeline),
+            true => self.thaw_stock(&entry, request, &options, deadline, timeline),
+            false => self.hand_over_stock(&entry, request, &options, deadline, timeline),
         });
         match handed {
             Ok(outcome) => {
@@ -659,7 +673,7 @@ impl<D: Driver + 'static> Engine<D> {
         operation: OperationId,
         options: &StartOptions,
         generation: agentrun_identity::ExecutionGeneration,
-    ) -> std::result::Result<MountedLive, TakeFailure> {
+    ) -> Result<MountedLive> {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
         if options.mounts.is_empty() {
@@ -668,26 +682,62 @@ impl<D: Driver + 'static> Engine<D> {
         core.mounts
             .set_up_live(sandbox, operation, entry.record.tenancy, generation)
             .map_err(|error| {
-                TakeFailure::Destroy(Core::<D>::subsystem(
-                    "mount plane",
-                    "set up a take's live mounts",
-                    error,
-                ))
+                Core::<D>::subsystem("mount plane", "set up a take's live mounts", error)
             })
     }
 
-    /// Steps 5 and 6 under the sandbox's lock, the VM running: the admission kept or opened
-    /// anew, egress opened, the guest's live mounts, its memory guard, and then what this take
-    /// alone may see, whose intent is recorded first: the caller's environment, the owed
-    /// `after_restore` hook, and a restart of the application where the take asks for one.
-    #[allow(clippy::too_many_arguments)]
+    /// Step 5 for the network: the admission of the stock kept, where it is open under the
+    /// take's own digest with no live mount and no toolkit; otherwise it is closed, and the
+    /// take's network opens another.
+    fn admit_take(
+        &self,
+        sandbox: SandboxId,
+        operation: &OperationId,
+        options: &StartOptions,
+        mounted: &MountedLive,
+        generation: agentrun_identity::ExecutionGeneration,
+    ) -> Result<()> {
+        let core = &self.core;
+        let kept = admission_of(core, &sandbox)?
+            .filter(|(phase, _, _, run)| {
+                *phase == agentrun_net::AdmissionPhase::Open && *run == generation.0
+            })
+            .map(|(_, _, digest, _)| digest);
+        let wanted = options.network.as_ref();
+        let keep = mounted.forwards.is_empty()
+            && options.toolkits.is_empty()
+            && kept.is_some()
+            && kept.as_deref() == wanted.map(|binding| binding.policy_digest.as_str());
+        if keep {
+            return Ok(());
+        }
+        // A cut refused leaves it closing: the open below refuses over it.
+        close_admission(core, operation, sandbox)?;
+        let Some(binding) = wanted else {
+            return Ok(());
+        };
+        open_admission(
+            core,
+            operation,
+            sandbox,
+            generation.0,
+            binding,
+            &mounted.forwards,
+            options.toolkits.table().as_deref(),
+        )
+        .map(drop)
+    }
+
+    /// Steps 5 and 6 under the sandbox's lock, the VM running and its network admitted: egress
+    /// opened, the guest's live mounts, its memory guard, and then what this take alone may
+    /// see, whose intent is recorded first: the caller's environment, the owed `after_restore`
+    /// hook, and a restart of the application where the take asks for one.
     fn bind_take(
         &self,
         entry: &Arc<SandboxEntry>,
         request: &TakeRequest,
         options: &StartOptions,
         mounted: &MountedLive,
-        generation: agentrun_identity::ExecutionGeneration,
         deadline: Instant,
         how: TakenStock,
     ) -> std::result::Result<Arc<SandboxEntry>, TakeFailure> {
@@ -695,38 +745,6 @@ impl<D: Driver + 'static> Engine<D> {
         let sandbox = entry.sandbox_id;
         let operation = request.operation_id;
         let destroy = TakeFailure::Destroy;
-        // The stock's open admission is kept only under its own digest with no live mount;
-        // otherwise it is closed, and the take's network opens another.
-        let kept = admission_of(core, &sandbox)
-            .map_err(destroy)?
-            .filter(|(phase, _, _, run)| {
-                *phase == agentrun_net::AdmissionPhase::Open && *run == generation.0
-            })
-            .map(|(_, _, digest, _)| digest);
-        let keep = mounted.forwards.is_empty()
-            && options.toolkits.is_empty()
-            && kept.is_some()
-            && kept.as_deref()
-                == options
-                    .network
-                    .as_ref()
-                    .map(|binding| binding.policy_digest.as_str());
-        if !keep {
-            // A cut refused leaves it closing: the open below refuses over it.
-            close_admission(core, &operation, sandbox).map_err(destroy)?;
-            if let Some(binding) = &options.network {
-                open_admission(
-                    core,
-                    &operation,
-                    sandbox,
-                    generation.0,
-                    binding,
-                    &mounted.forwards,
-                    options.toolkits.table().as_deref(),
-                )
-                .map_err(destroy)?;
-            }
-        }
         core.network.open_egress(sandbox).map_err(|error| {
             TakeFailure::Destroy(Core::<D>::subsystem(
                 "network",
@@ -1054,10 +1072,15 @@ impl<D: Driver + 'static> Engine<D> {
         timeline: &mut Timeline<'_>,
     ) -> std::result::Result<CreateOutcome, TakeFailure> {
         let generation = entry.record.execution_generation;
-        let mounted = self.take_mounts(entry, request.operation_id, options, generation)?;
+        let (sandbox, operation) = (entry.sandbox_id, request.operation_id);
+        let mounted = self
+            .take_mounts(entry, operation, options, generation)
+            .map_err(TakeFailure::Destroy)?;
+        self.admit_take(sandbox, &operation, options, &mounted, generation)
+            .map_err(TakeFailure::Destroy)?;
         timeline.lap(PhaseLabel::Mount);
         let ran = TakenStock::Ran;
-        let bound = self.bind_take(entry, request, options, &mounted, generation, deadline, ran)?;
+        let bound = self.bind_take(entry, request, options, &mounted, deadline, ran)?;
         timeline.lap(PhaseLabel::CreateGuestSetup);
         let committed = self.commit_take(&bound, request, options, None, deadline);
         timeline.lap(PhaseLabel::RunningCommit);
@@ -1144,6 +1167,7 @@ impl<D: Driver + 'static> Engine<D> {
             .template_version
             .clone()
             .unwrap_or_default();
+        let taken = std::cell::OnceCell::new();
         let input = RestoreInput {
             sandbox,
             tenant: sandbox.tenant(),
@@ -1163,6 +1187,12 @@ impl<D: Driver + 'static> Engine<D> {
             part: None,
             // The take's own: what the restore says needs no second connection.
             idle_reclaim: options.idle_reclaim,
+            admit: &|| {
+                let mounted = self.take_mounts(&resuming, operation, options, generation)?;
+                self.admit_take(sandbox, &operation, options, &mounted, generation)?;
+                let _ = taken.set(mounted);
+                Ok(())
+            },
         };
         let live = match restore_vm(core, &input, guard, timeline) {
             Ok(live) => live,
@@ -1180,12 +1210,9 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let backend = live.backend_id;
         core.file(sandbox, live);
-        let mounted = self.take_mounts(&resuming, operation, options, generation)?;
-        timeline.lap(PhaseLabel::Mount);
+        let mounted = taken.into_inner().unwrap_or_default();
         let restored = TakenStock::Restored;
-        let bound = self.bind_take(
-            &resuming, request, options, &mounted, generation, deadline, restored,
-        )?;
+        let bound = self.bind_take(&resuming, request, options, &mounted, deadline, restored)?;
         timeline.lap(PhaseLabel::CreateGuestSetup);
         let committed = self.commit_take(
             &bound,

@@ -102,19 +102,6 @@ fn the_cpu_catalog_is_read_from_its_files_and_a_bad_one_is_named() {
 }
 
 #[test]
-fn the_doctor_reports_one_line_per_feature() {
-    let (text, _passed) = super::doctor(None, false);
-    assert!(text.lines().count() > 3, "{text}");
-    let (json, _) = super::doctor(None, true);
-    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert!(
-        value["capabilities"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty())
-    );
-}
-
-#[test]
 fn the_incarnation_is_kept_for_the_host_s_boot() {
     let dir = tempfile::tempdir().unwrap();
     let first = host_boot(dir.path(), None).unwrap();

@@ -7,7 +7,7 @@
 //! [`KernelSocket`] opens only on Linux and answers a typed `unsupported` elsewhere, and a fake
 //! stands in for it in tests on any system.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod error;
 mod message;

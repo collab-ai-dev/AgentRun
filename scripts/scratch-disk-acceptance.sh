@@ -501,7 +501,7 @@ fi
 
 acc_note "timings: $(tr '\n' ';' < "${report_dir}/timings.txt" 2>/dev/null)"
 acc_log_plain "${report_dir}/node.log" \
-  | grep -E 'perf.*(vmm_checkpoint|sandbox_restore|vmm_create|scratch_mount|scratch_unmount)' \
+  | grep -E 'perf.*(template_create|startup_create|checkpoint_create|resume|scratch_mount|scratch_unmount)' \
   > "${report_dir}/perf.log"
 # The create phase create_scratch_mount times the scratch mount on the create path alone; a capture
 # and a restore time the guest's unmounts and mounts as phases of their own.

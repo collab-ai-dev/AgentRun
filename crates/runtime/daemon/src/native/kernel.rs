@@ -8,6 +8,7 @@
 
 use std::fmt::Debug;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 use agentrun_error::BoxError;
 use agentrun_net::nft::model::{DumpedElement, TableRef, Transaction};
@@ -16,16 +17,21 @@ use agentrun_net::{
     TapSettings, Trimmed,
 };
 
-/// A slot's TAP queue: the descriptor that made the TAP, held for the slot's whole life.
+/// A slot's TAP queue: the descriptor that made the TAP, held for the slot's whole life. The TAP
+/// of a slot taken over at a restart has none attached at first: a VMM that outlived the restart
+/// may still hold its one queue. It is attached at its first need, by which that VMM is gone.
 pub trait SlotQueue: Send + Sync + Debug {
     /// The TAP's index in the hub.
     fn index(&self) -> u32;
-    /// A copy of the queue to lend one VMM.
+    /// Attaches the queue where the slot holds none. Answers `false` where another process holds
+    /// it.
+    fn attach(&self) -> Result<bool, BoxError>;
+    /// A copy of the queue to lend one VMM, with nothing waiting on it.
     fn lend(&self) -> Result<OwnedFd, BoxError>;
     /// A recycle: drops what waits on the queue and sets its header size and offloads again.
     fn reset(&self) -> Result<(), BoxError>;
-    /// Removes the TAP, then closes the queue.
-    fn destroy(self: Box<Self>) -> Result<(), BoxError>;
+    /// Removes the TAP. The queue closes with the last use of it.
+    fn destroy(&self) -> Result<(), BoxError>;
     /// Holds `queue`, a copy taken back from the VMM the queue was lent to, where this slot
     /// holds none yet; answers whether it was kept. A slot that holds its queue drops the copy.
     fn take_back(&self, queue: OwnedFd) -> Result<bool, BoxError> {
@@ -41,20 +47,21 @@ pub trait HubKernel: Send + Sync + Debug {
         &self,
         name: &IfName,
         settings: TapSettings,
-    ) -> Result<Box<dyn SlotQueue>, BoxError>;
-    /// Attaches to the TAP of a slot taken over at a restart.
-    fn attach_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError>;
-    /// Finds the TAP of a held slot taken over at a restart by its name, attaching nothing: a
-    /// VMM that outlived the restart may still hold its one queue. The queue attaches at its
-    /// first need (the run's next lend, or the slot's recycle, once that VMM is gone); with none
-    /// attached the TAP is destroyed by its index.
-    fn find_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError>;
-    /// Applies one transaction to the hub's tables.
+    ) -> Result<Arc<dyn SlotQueue>, BoxError>;
+    /// The TAP `name` of `index`, as [`HubKernel::links`] lists it: a slot's taken over at a
+    /// restart, with no queue attached. Asks the kernel nothing.
+    fn found_tap(&self, name: &IfName, index: u32) -> Arc<dyn SlotQueue>;
+    /// Removes the TAP `name`, which no slot accounts for, where it is there.
+    fn remove_tap(&self, name: &IfName) -> Result<(), BoxError>;
+    /// Applies one transaction of the slots' own work to the hub's tables: a build, a recycle, a
+    /// destruction, a sweep, the seal.
     fn hub(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError>;
+    /// The same of a run's binding and gates, which a start and an end wait for.
+    fn gate(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError>;
     /// Applies one transaction to the root namespace's tables (the policy and claim tables).
     fn root(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError>;
-    /// The names of the hub's links.
-    fn links(&self) -> Result<Vec<IfName>, BoxError>;
+    /// The hub's links with their indexes.
+    fn links(&self) -> Result<Vec<(IfName, u32)>, BoxError>;
     /// Deletes the conntrack entries `purge` names. Answers how many went.
     fn purge(&self, purge: &Purge) -> Result<Purged, BoxError>;
     /// Deletes what a sweep pass's generations left: the hub's sockets and conntrack entries.
@@ -98,22 +105,31 @@ mod linux {
     use agentrun_net::sys::{HubThreads, NetNamespace, NetlinkQuery, NfSocket, TapQueue};
     use agentrun_net::{
         HubLook, HubPlan, HubTables, IfName, JoinedSocket, LinkCounters, LinkView, Purge, Purged,
-        Refusal, SweepPass, TapSettings, Trimmed,
+        Refusal, SweepPass, TableSocket, TapSettings, Trimmed,
     };
 
     use super::{HubKernel, SlotQueue};
+
+    /// `EBUSY`: another process holds a TAP's queue.
+    const EBUSY: i32 = 16;
+
+    /// The most messages one batch of the slots' work carries: what a start waits for behind one.
+    const SLOT_BATCH_MESSAGES: usize = 256;
 
     fn boxed(error: agentrun_net::NetError) -> BoxError {
         BoxError::new(error)
     }
 
-    /// The host's hub: its namespace, the kept threads that work in it, and a netfilter socket
-    /// for each of the hub and the root namespace. Each socket joins the transactions waiting for
-    /// it: they go to the kernel as one batch, not each alone under the socket's lock.
+    /// The host's hub: its namespace, the kept threads that work in it, and its netfilter
+    /// sockets: one of the root namespace, and two of the hub, so that what a start and an end wait
+    /// for stands behind one batch of the slots' own work and not behind all of it. Each socket
+    /// joins the transactions waiting for it: they go to the kernel as one batch, not each alone
+    /// under the socket's lock.
     pub struct LinuxHub {
         hub: Arc<NetNamespace>,
         threads: Arc<HubThreads>,
-        hub_tables: JoinedSocket<NfSocket>,
+        slot_tables: JoinedSocket<NfSocket>,
+        gate_tables: JoinedSocket<NfSocket>,
         root_tables: JoinedSocket<NfSocket>,
         /// The hub's links, taken at the first read of a TAP's counters.
         links: parking_lot::Mutex<Option<Arc<LinkView>>>,
@@ -158,11 +174,16 @@ mod linux {
             }
             Ok(LinuxHub {
                 threads,
-                hub_tables: JoinedSocket::new(
+                slot_tables: JoinedSocket::new(
+                    NfSocket::hub(path.clone(), hub.identity()),
+                    TableSocket::HubSlots,
+                )
+                .with_batches_of(SLOT_BATCH_MESSAGES),
+                gate_tables: JoinedSocket::new(
                     NfSocket::hub(path, hub.identity()),
-                    "the hub's tables",
+                    TableSocket::HubGates,
                 ),
-                root_tables: JoinedSocket::new(NfSocket::root(), "the root namespace's tables"),
+                root_tables: JoinedSocket::new(NfSocket::root(), TableSocket::Root),
                 links: parking_lot::Mutex::new(None),
                 looks: parking_lot::Mutex::new(None),
                 root_looks: parking_lot::Mutex::new(None),
@@ -219,85 +240,55 @@ mod linux {
         })
     }
 
-    /// A TAP queue whose removal runs in the hub.
+    /// A TAP of the hub: its queue is the one that made it, a copy taken back from an adopted VMM,
+    /// or attached at the first need.
     #[derive(Debug)]
     struct HubTap {
-        queue: TapQueue,
-        threads: Arc<HubThreads>,
-    }
-
-    impl SlotQueue for HubTap {
-        fn index(&self) -> u32 {
-            self.queue.index()
-        }
-
-        fn lend(&self) -> Result<OwnedFd, BoxError> {
-            self.queue.lend().map_err(boxed)
-        }
-
-        fn reset(&self) -> Result<(), BoxError> {
-            self.queue.drain().map_err(boxed)?;
-            self.queue.reset().map_err(boxed)
-        }
-
-        fn destroy(self: Box<Self>) -> Result<(), BoxError> {
-            let HubTap { queue, threads } = *self;
-            threads
-                .run(move || queue.destroy())
-                .map_err(boxed)?
-                .map_err(boxed)
-        }
-    }
-
-    /// A held slot's TAP found by its name at a restart: its queue is a copy taken back from the
-    /// adopted VMM, or attached at the first need.
-    #[derive(Debug)]
-    struct HeldTap {
         name: IfName,
         index: u32,
         queue: parking_lot::Mutex<Option<TapQueue>>,
         threads: Arc<HubThreads>,
     }
 
-    impl HeldTap {
-        /// Runs `work` on the queue, attaching it first where no queue is attached yet.
+    impl HubTap {
+        /// Runs `work` on the queue, attaching it first where none is attached yet.
         fn with_queue<T>(
             &self,
-            work: impl FnOnce(&TapQueue) -> Result<T, BoxError>,
-        ) -> Result<T, BoxError> {
+            work: impl FnOnce(&TapQueue) -> Result<T, agentrun_net::NetError>,
+        ) -> Result<T, agentrun_net::NetError> {
             let mut queue = self.queue.lock();
-            if queue.is_none() {
-                let name = self.name.clone();
-                let attached = self
-                    .threads
-                    .run(move || TapQueue::attach(&name))
-                    .map_err(boxed)?
-                    .map_err(boxed)?;
-                *queue = Some(attached);
-            }
-            match queue.as_ref() {
-                Some(queue) => work(queue),
-                None => Err(BoxError::new(crate::DaemonError::refused(
-                    "a held slot's queue is not attached".to_owned(),
-                ))),
-            }
+            let attached = match queue.take() {
+                Some(attached) => attached,
+                None => {
+                    let name = self.name.clone();
+                    self.threads.run(move || TapQueue::attach(&name))??
+                }
+            };
+            work(queue.insert(attached))
         }
     }
 
-    impl SlotQueue for HeldTap {
+    impl SlotQueue for HubTap {
         fn index(&self) -> u32 {
             self.index
         }
 
+        fn attach(&self) -> Result<bool, BoxError> {
+            match self.with_queue(|_| Ok(())) {
+                Ok(()) => Ok(true),
+                Err(error) if error.os_error() == Some(EBUSY) => Ok(false),
+                Err(error) => Err(boxed(error)),
+            }
+        }
+
         fn lend(&self) -> Result<OwnedFd, BoxError> {
-            self.with_queue(|queue| queue.lend().map_err(boxed))
+            self.with_queue(|queue| queue.drain().and_then(|_| queue.lend()))
+                .map_err(boxed)
         }
 
         fn reset(&self) -> Result<(), BoxError> {
-            self.with_queue(|queue| {
-                queue.drain().map_err(boxed)?;
-                queue.reset().map_err(boxed)
-            })
+            self.with_queue(|queue| queue.drain().and_then(|_| queue.reset()))
+                .map_err(boxed)
         }
 
         fn take_back(&self, taken: OwnedFd) -> Result<bool, BoxError> {
@@ -312,19 +303,10 @@ mod linux {
             Ok(true)
         }
 
-        fn destroy(self: Box<Self>) -> Result<(), BoxError> {
-            let HeldTap {
-                index,
-                queue,
-                threads,
-                ..
-            } = *self;
-            let queue = queue.into_inner();
-            threads
-                .run(move || match queue {
-                    Some(queue) => queue.destroy(),
-                    None => TapQueue::destroy_index(index),
-                })
+        fn destroy(&self) -> Result<(), BoxError> {
+            let index = self.index;
+            self.threads
+                .run(move || TapQueue::destroy_index(index))
                 .map_err(boxed)?
                 .map_err(boxed)
         }
@@ -358,49 +340,45 @@ mod linux {
             &self,
             name: &IfName,
             settings: TapSettings,
-        ) -> Result<Box<dyn SlotQueue>, BoxError> {
-            let name = name.clone();
+        ) -> Result<Arc<dyn SlotQueue>, BoxError> {
+            let made = name.clone();
             let queue = self
                 .threads
-                .run(move || TapQueue::create(&name, settings))
+                .run(move || TapQueue::create(&made, settings))
                 .map_err(boxed)?
                 .map_err(boxed)?;
-            Ok(Box::new(HubTap {
-                queue,
+            Ok(Arc::new(HubTap {
+                name: name.clone(),
+                index: queue.index(),
+                queue: parking_lot::Mutex::new(Some(queue)),
                 threads: Arc::clone(&self.threads),
             }))
         }
 
-        fn attach_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError> {
-            let name = name.clone();
-            let queue = self
-                .threads
-                .run(move || TapQueue::attach(&name))
-                .map_err(boxed)?
-                .map_err(boxed)?;
-            Ok(Box::new(HubTap {
-                queue,
-                threads: Arc::clone(&self.threads),
-            }))
-        }
-
-        fn find_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError> {
-            let found = name.clone();
-            let index = self
-                .threads
-                .run(move || TapQueue::find(&found))
-                .map_err(boxed)?
-                .map_err(boxed)?;
-            Ok(Box::new(HeldTap {
+        fn found_tap(&self, name: &IfName, index: u32) -> Arc<dyn SlotQueue> {
+            Arc::new(HubTap {
                 name: name.clone(),
                 index,
                 queue: parking_lot::Mutex::new(None),
                 threads: Arc::clone(&self.threads),
-            }))
+            })
+        }
+
+        fn remove_tap(&self, name: &IfName) -> Result<(), BoxError> {
+            let gone = name.clone();
+            self.threads
+                .run(move || TapQueue::destroy_named(&gone))
+                .map_err(boxed)?
+                .map_err(boxed)
+        }
+
+        fn gate(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
+            let done = self.gate_tables.apply_as(transaction, what);
+            told(agentrun_net::ConnectionTable::Hub, done)
         }
 
         fn hub(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
-            let done = self.hub_tables.apply_as(transaction, what);
+            let done = self.slot_tables.apply_as(transaction, what);
             told(agentrun_net::ConnectionTable::Hub, done)
         }
 
@@ -409,8 +387,8 @@ mod linux {
             told(agentrun_net::ConnectionTable::Root, done)
         }
 
-        fn links(&self) -> Result<Vec<IfName>, BoxError> {
-            self.link_view()?.names().map_err(boxed)
+        fn links(&self) -> Result<Vec<(IfName, u32)>, BoxError> {
+            self.link_view()?.links().map_err(boxed)
         }
 
         fn purge(&self, purge: &Purge) -> Result<Purged, BoxError> {

@@ -4,7 +4,6 @@
 // The Linux probes are the only callers outside the tests.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 use crate::capability::HostCapability;
@@ -460,14 +459,14 @@ pub(crate) struct NeighbourJudgement {
 }
 
 /// One family's neighbour table: its hard limit (`gc_thresh3`) holds the host's own 1,024
-/// entries and the stock; below the soft limit (`gc_thresh2`) only warns.
+/// entries; below the soft limit (`gc_thresh2`) only warns. A slot adds none, however many the
+/// node keeps: the hub's few entries are permanent, which the limits leave out.
 pub(crate) fn judge_neighbour(
     family: &str,
     soft: Option<i64>,
     hard: Option<i64>,
-    stock: u64,
 ) -> NeighbourJudgement {
-    let needed = NEIGHBOUR_HOST_ENTRIES.saturating_add(stock);
+    let needed = NEIGHBOUR_HOST_ENTRIES;
     let as_count = |value: Option<i64>| value.and_then(|value| u64::try_from(value).ok());
     let Some(hard) = as_count(hard) else {
         return NeighbourJudgement {
@@ -478,13 +477,13 @@ pub(crate) fn judge_neighbour(
     };
     let warning = match as_count(soft) {
         Some(soft) if soft < needed => Some(format!(
-            "{family} gc_thresh2 is {soft}, below the {needed} entries the node needs"
+            "{family} gc_thresh2 is {soft}, below the {needed} entries a host with a node needs"
         )),
         _ => None,
     };
     NeighbourJudgement {
         holds: hard >= needed,
-        found: format!("{family} gc_thresh3 is {hard}; the node needs {needed}"),
+        found: format!("{family} gc_thresh3 is {hard}; {needed} are needed"),
         warning,
     }
 }
@@ -563,28 +562,6 @@ pub(crate) fn access_allowed(
     (!want.read || bits & 0o4 != 0)
         && (!want.write || bits & 0o2 != 0)
         && (!want.execute || bits & 0o1 != 0)
-}
-
-/// The first executable file named `name` in the directories of `search_path`.
-pub(crate) fn find_in_path(name: &str, search_path: &OsStr) -> Option<PathBuf> {
-    std::env::split_paths(search_path)
-        .map(|directory| directory.join(name))
-        .find(|candidate| is_executable(candidate))
-}
-
-fn is_executable(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        metadata.is_file()
-    }
 }
 
 fn first_line(text: &str) -> &str {

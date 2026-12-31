@@ -5,15 +5,22 @@ use std::net::IpAddr;
 
 use snafu::ensure;
 
-use crate::error::{Error, InvalidSnafu, KernelSnafu, ReplySnafu};
+use crate::error::{Error, InvalidSnafu, ReplySnafu};
 
 const NLMSG_HEADER: usize = 16;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
+/// The answer to a refused request repeats no more of it than its header.
+const NLM_F_CAPPED: u16 = 0x100;
+/// The answer to a refused request carries attributes after what it repeats.
+const NLM_F_ACK_TLVS: u16 = 0x200;
+/// The kernel's sentence on a refusal.
+const NLMSGERR_ATTR_MSG: u16 = 1;
 
 const NLM_F_REQUEST: u16 = 0x1;
 const NLM_F_ACK: u16 = 0x4;
 const NLM_F_REPLACE: u16 = 0x100;
+const NLM_F_EXCL: u16 = 0x200;
 const NLM_F_CREATE: u16 = 0x400;
 
 const RTM_NEWLINK: u16 = 16;
@@ -145,7 +152,7 @@ impl RouteOrigin {
     }
 }
 
-/// Adds or replaces a route in the main table via a gateway (`RTM_NEWROUTE`).
+/// Adds a route in the main table via a gateway (`RTM_NEWROUTE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteRequest {
     /// The output link's index.
@@ -156,6 +163,9 @@ pub struct RouteRequest {
     pub destination: Option<(IpAddr, u8)>,
     /// Who it says it comes from.
     pub origin: RouteOrigin,
+    /// Whether it takes the place of a route to the same destination: else the kernel answers
+    /// `EEXIST` and keeps that one.
+    pub replaces: bool,
 }
 
 /// Asks for a link by name (`RTM_GETLINK`); the reply's index is [`Reply::Link`].
@@ -166,12 +176,21 @@ pub struct LinkQuery {
 }
 
 /// One message of the kernel's reply.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reply {
     /// The acknowledgement of the request with this sequence number.
     Ack {
         /// The request's sequence number.
         sequence: u32,
+    },
+    /// The kernel refused the request of `sequence`.
+    Refused {
+        /// The request's sequence number.
+        sequence: u32,
+        /// The kernel's errno.
+        errno: i32,
+        /// What the kernel says of it, where it does.
+        reason: Option<String>,
     },
     /// A link's description, for a query: its index.
     Link {
@@ -395,11 +414,12 @@ impl Request for RouteRequest {
             }
             None => (None, 0),
         };
-        let mut message = Message::new(
-            RTM_NEWROUTE,
-            NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE,
-            sequence,
-        );
+        let over = if self.replaces {
+            NLM_F_REPLACE
+        } else {
+            NLM_F_EXCL
+        };
+        let mut message = Message::new(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | over, sequence);
         // struct rtmsg: family, dst_len, src_len, tos, table, protocol, scope, type, flags.
         message.put(&[
             family(self.gateway),
@@ -443,9 +463,35 @@ impl LinkQuery {
     }
 }
 
-/// Parses the messages of one datagram of the kernel's reply. An error message for the request
-/// `request` fails with the kernel's errno.
-pub fn parse_reply(mut datagram: &[u8], request: &'static str) -> Result<Vec<Reply>, Error> {
+/// What the kernel says of a refusal in `body`, the answer after its header: an attribute after
+/// the request it repeats, whole or its header alone, as `flags` tells.
+fn refusal_text(flags: u16, body: &[u8]) -> Option<String> {
+    if flags & NLM_F_ACK_TLVS == 0 {
+        return None;
+    }
+    // The error, then the request.
+    let request = body.get(4..)?;
+    let repeated = if flags & NLM_F_CAPPED != 0 {
+        NLMSG_HEADER
+    } else {
+        u32_at(request.get(..4)?, 0) as usize
+    };
+    let mut attributes = request.get(repeated.checked_add(3)? & !3..)?;
+    while let Some(header) = attributes.get(..4) {
+        let length = usize::from(u16_at(header, 0));
+        let value = attributes.get(4..length)?;
+        if u16_at(header, 2) == NLMSGERR_ATTR_MSG {
+            let end = value.iter().position(|byte| *byte == 0);
+            let text = &value[..end.unwrap_or(value.len())];
+            return Some(String::from_utf8_lossy(text).into_owned());
+        }
+        attributes = attributes.get((length + 3) & !3..)?;
+    }
+    None
+}
+
+/// Parses the messages of one datagram of the kernel's reply.
+pub fn parse_reply(mut datagram: &[u8]) -> Result<Vec<Reply>, Error> {
     let mut replies = Vec::new();
     while !datagram.is_empty() {
         let header = datagram.get(..NLMSG_HEADER).ok_or_else(|| {
@@ -462,6 +508,7 @@ pub fn parse_reply(mut datagram: &[u8], request: &'static str) -> Result<Vec<Rep
             }
         );
         let kind = u16_at(header, 4);
+        let flags = u16_at(header, 6);
         let sequence = u32_at(header, 8);
         let body = &datagram[NLMSG_HEADER..length];
         replies.push(match kind {
@@ -471,13 +518,11 @@ pub fn parse_reply(mut datagram: &[u8], request: &'static str) -> Result<Vec<Rep
                     .map(|code| i32::from_ne_bytes([code[0], code[1], code[2], code[3]]));
                 match errno {
                     Some(0) => Reply::Ack { sequence },
-                    Some(code) => {
-                        return KernelSnafu {
-                            request,
-                            errno: code.saturating_neg(),
-                        }
-                        .fail();
-                    }
+                    Some(code) => Reply::Refused {
+                        sequence,
+                        errno: code.saturating_neg(),
+                        reason: refusal_text(flags, body),
+                    },
                     None => {
                         return ReplySnafu {
                             reason: "an error message with no code",

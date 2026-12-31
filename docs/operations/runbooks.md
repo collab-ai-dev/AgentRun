@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
-| Scope | Step-by-step operator procedures: drain a node, warm up a node, enable collection on an origin, replace a lost host, make a PVM host, restore the control store, rotate a credential or the forwarded metadata key, stage and activate a tools release |
+| Scope | Step-by-step operator procedures: drain a node, warm up a node, enable collection on an origin, replace a lost host, make a PVM host, restore the control store, rotate a credential or the forwarded metadata key, find why starts are slow or a guest has no network, stage and activate a tools release |
 | Owner area | operations |
 | Depends on | [operations/README.md](README.md), [lifecycle/migration.md](../lifecycle/migration.md), [artifacts/collection.md](../artifacts/collection.md) |
 
@@ -216,6 +216,26 @@ Four conditions cover most of what a user of the E2B SDK sees. The numbers are w
 | Daemons end often | `sum by (instance) (increase(agentrun_envd_routes_closed_total[1h])) / sum by (instance) (agentrun_sandboxes{state="running"}) > 0.01` | The label `reason`: `oom_killed` is a guest whose memory is too small, `gone` a guest under load whose daemon did not answer its check, `exited` the daemon's own end, whose last words the log has |
 | Creates fail | `sum(rate(agentrun_api_requests_total{route=~"e2b_createSandbox.*",code=~"internal\|.*ambiguous\|.*unavailable"}[5m])) / sum(rate(agentrun_api_requests_total{route=~"e2b_createSandbox.*"}[5m])) > 0.01` | The label `code`, then the same create through `/v1` |
 | Calls that nothing serves | `sum(rate(agentrun_api_requests_total{route="unknown"}[1h])) / sum(rate(agentrun_e2b_sdk_requests_total[1h])) > 0.01` | The log line "does not serve": the method, the path and the SDK. A release that is newer than the qualified one is run as a candidate first ([contracts/e2b-facade.md](../contracts/e2b-facade.md#qualification)) |
+
+## Starts are slow, or a guest has no network
+
+The network of a node has its own metrics ([metrics.md](metrics.md#control-process)). Read before anything is changed:
+**no `conntrack -F`**, which cuts every guest's connections, and no link, route, table or namespace of the node removed by hand
+while it runs. A restart of the control process keeps guests and connections, and takes the whole stock over again: it repairs
+no slow stock.
+
+| Condition | Where it shows | First look |
+|---|---|---|
+| Starts wait for a slot | `agentrun_native_slots_supplied_total`: `waited`, `built` or `refused` grow; `agentrun_native_slot_waits` above 0 | `agentrun_native_slots{place="ready"}` that climbs again: the burst was larger than the stock, and `pool.slot.low_watermark` is to hold a burst. One that stays at 0: the log's line of the last build that failed, and the next row. More `pool.slot.refill_workers` than 8 make it slower |
+| The kernel's lock for links is taken by others | `agentrun_native_slot_step_seconds{step="build"}` far above what it is on this host at rest | What else makes or lists links here: a container runtime's network plugin, a monitoring agent that lists links each second, a second node that fills its stock, a network manager that takes the node's links for its own (`agentrund --doctor` names the missing files). The node itself has nothing to change |
+| Addresses are not given out again | `agentrun_native_sweep_waiting_seconds` past 11, `agentrun_native_network_ipam_slots{state="free"}` falling | The log's line of the sweep that failed. It is tried again each second; running guests keep their network. A table that is nearly full makes its dump slow: `agentrun_native_conntrack_entries` beside `agentrun_native_conntrack_maximum`. Drain the node before the pool ends |
+| The pool of addresses ends | `free` at 0 with the sweep in time; `agentrun_native_early_reuse_total` grows | More runs end than the pool holds for the 40 s that each address rests: a wider `network.native.ipv4_cidr` or `ipv6_cidr` on a node that is empty, or fewer slots kept |
+| Nothing of any guest leaves the node | `agentrun_native_uplink_up` is 0 | The uplink's root end (`av<tag>0000000000`): something else on the host manages it, or took it down |
+| Guests have no direct traffic, and all else works | The start's warning about a chain that drops what is forwarded | The other program's table (a container runtime's): it has to let the uplink through, both ways |
+| Single guests have no network | `agentrun_native_runs_without_network`, `agentrun_native_admissions_unserved` | The log names each with its reason, and the node tries again. `agentrun_network_slots_lost_total` above 0: something outside the node removes its links or its namespace |
+| A node does not start: "routes of this host overlap the transit pools" | The refusal names each route and its link | A site's route: another `network.native.ipv4_cidr` or `ipv6_cidr`. The uplink of another node (`av<tag>0000000000`): two nodes of one host have pools of their own. Where that node is gone for good, its network stays until it is removed: `ip netns delete arhub-<tag>` (the refusal names it) and `ariso-<tag>`, then `nft delete table inet` for its `ar_policy_<node ID>` and `ar_marks_<node ID>` |
+| Admissions run out | `agentrun_native_marks_remaining` at 0 | A restart of the control process at a quiet moment begins the next epoch: every guest's open connections through its worker end |
+| The mark ledger's record is gone or does not read | Every networked start is refused with that text | Drain the node, and start it on a new store: with guests still running, no mark is safe to give out |
 
 ## Stage and activate a tools release
 

@@ -167,6 +167,19 @@ impl NetError {
             _ => None,
         }
     }
+
+    /// The errno of whatever call failed: of a request the kernel refused, or of the system.
+    pub fn os_error(&self) -> Option<i32> {
+        match self {
+            NetError::Kernel { errno, .. } => Some(*errno),
+            NetError::System { error, .. } => error.raw_os_error(),
+            NetError::Rtnl {
+                source: agentrun_rtnl::Error::Kernel { errno, .. },
+                ..
+            } => Some(*errno),
+            _ => None,
+        }
+    }
 }
 
 impl ErrorExt for NetError {

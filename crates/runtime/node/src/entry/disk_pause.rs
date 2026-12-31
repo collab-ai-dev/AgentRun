@@ -685,6 +685,7 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
         sandbox,
         generation.0,
         saved.spec(),
+        boot.patience.until,
     )
     .map_err(not_started)?;
     let network = match lent
@@ -704,8 +705,9 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
     let process = match claimed {
         Some(process) => process,
         None => crate::entry::admit::TakenProcess::take(
-            &core.driver,
+            core,
             boot.operation,
+            (sandbox, generation.0),
             saved.spec(),
             &network,
             boot.patience.until,
@@ -771,6 +773,7 @@ pub(crate) fn boot_disks<D: Driver + 'static>(
                 location: snafu::location!(),
             };
             return Err(if disposition.may_release() {
+                process.left_no_vm();
                 unwind(error)
             } else {
                 RestoreFailure::InDoubt { vm: None, error }

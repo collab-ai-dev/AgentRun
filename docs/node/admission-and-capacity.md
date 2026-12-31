@@ -27,6 +27,10 @@ sellable disk      = (guest volume x disk.refuse_above - host reserve - node res
 
 ```
 
+`memory.reserved_mib` also holds what the kernel keeps for the node's stocks and no sandbox is charged for: at about 116 KB a
+network slot, a full stock of 2,048 and the 2,048 of the pooled VMM processes take some 460 MiB. A node with larger stocks
+reserves more. The slot of a running sandbox is in its overhead.
+
 The **guest volume** is the sum of the filesystems of the data directories (`node.data_dirs`), where guests' disks,
 uppers and paused checkpoints live. `capacity.disk.volumes` names each mounted disk's role: `internal` (OS and node data,
 sold nothing), `sellable` (all below `refuse_above` less the node reserve), `mixed` (the same less its own `reserve_mib`).
@@ -171,7 +175,8 @@ rejections** over the root mode ([node/disks/README.md](disks/README.md#root-mod
 
 Admission offers the [launch ledger](#the-launch-ledger) **the top-ranked candidate only**, with the capacity ledger and the host:
 it never falls through to a second candidate. A local root ranks before a remote one. A plan input that has gone since planning
-(a decoded image, the remote disk plane) is a retryable node fault, never a fall-through to the served plan; a candidate whose
+(a decoded image, the remote disk plane) is a retryable node fault, never a fall-through to the served plan (a flat memory
+image is leased as it is planned, and one that is gone by then is planned again); a candidate whose
 bindings drifted gives no feasible plan; recovery's rebuild also admits one re-planned candidate. A rejection names its reason
 (a mode not qualified for a restore, a backend not qualified, no device room). A start with no plan is refused `infeasible`
 ("no launch plan for this request", with every rejection summarized) and carries a subject only in one case: every device and

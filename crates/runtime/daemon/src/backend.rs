@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use agentrun_capability::{
     Access, CapabilityKind, HostCapabilities, HostCapability, HostProber, PathAccess, ProbeContext,
-    ProbeSource, Prober, Process, Setting,
+    ProbeOutcome, ProbeSource, Prober, Process, Setting,
 };
 use agentrun_node::flat::{DiskMeter, DiskReading};
 use agentrun_node_config::{
@@ -121,7 +121,6 @@ pub fn probe_context(configuration: Option<&NodeConfiguration>) -> ProbeContext 
     let profile = configuration.network.native.guest_profile;
     context.ipv4 = profile != GuestProfile::Ipv6Only;
     context.ipv6 = profile != GuestProfile::Ipv4Only;
-    context.neighbour_stock = u64::from(configuration.pool.slot.high_watermark);
     let read = Access {
         read: true,
         write: false,
@@ -250,7 +249,8 @@ fn configured_setting(configuration: &NodeConfiguration, key: &str) -> Option<Se
     Some(setting(choice))
 }
 
-fn belongs_to(capability: HostCapability, kind: BackendKind) -> bool {
+/// Whether a node of backend `kind` can use `capability` at all.
+pub fn belongs_to(capability: HostCapability, kind: BackendKind) -> bool {
     let name = capability.as_str();
     match kind {
         BackendKind::Firecracker => !name.starts_with("cloud_hypervisor"),
@@ -259,8 +259,18 @@ fn belongs_to(capability: HostCapability, kind: BackendKind) -> bool {
     }
 }
 
+/// What a control process proves of its host itself, before anything of the node is made on it
+/// ([`node_proof_answers`]).
+pub const NODE_PROOFS: [HostCapability; 4] = [
+    HostCapability::CgroupV2,
+    HostCapability::CloneIntoCgroup,
+    HostCapability::NfTablesDestroy,
+    HostCapability::NativeNetwork,
+];
+
 /// What a process decides of its host at its start: every capability it uses that the
-/// capability crate probes whole (a kernel or a binary probe), and each one the backend's driver
+/// capability crate probes whole (a kernel or a binary probe), each one the node proves itself
+/// ([`NODE_PROOFS`]), and each one the backend's driver
 /// crate proves before the driver is composed (Firecracker's [`START_PROOFS`], Cloud
 /// Hypervisor's pmem proof), of the backend it runs, with the node file's setting where it has one. Any other capability whose proof needs a
 /// VMM booted is not decided here, and the path it would open stays closed. Required
@@ -275,6 +285,7 @@ pub fn decided_capabilities(
         .filter(|capability| {
             let spec = capability.spec();
             let probed_whole = matches!(spec.source, ProbeSource::Kernel | ProbeSource::Binary)
+                || (NODE_PROOFS.contains(capability) && kind != Some(BackendKind::Simulated))
                 || (kind == Some(BackendKind::Firecracker) && START_PROOFS.contains(capability))
                 || (kind == Some(BackendKind::CloudHypervisor)
                     && agentrun_vmm_cloud_hypervisor::pmem_proof::START_PROOFS
@@ -311,8 +322,9 @@ const QUALIFIES_BEFORE_PROOFS: [HostCapability; 3] = [
     HostCapability::FirecrackerThreadsAhead,
 ];
 
-/// Hands `prober` the answer of each proof of the backend `kind` the decision of `wanted` asks
-/// before the driver is composed: Firecracker's ([`start_proof_answers`]) or Cloud
+/// Hands `prober` the answer of each proof the decision of `wanted` asks before the driver is
+/// composed: the node's own ([`node_proof_answers`]), and beside them those of the backend `kind`,
+/// Firecracker's ([`start_proof_answers`]) or Cloud
 /// Hypervisor's ([`cloud_hypervisor_proof_answers`]). Only the node's own backend proves: a
 /// Cloud Hypervisor node whose node file also names a Firecracker binary runs none of
 /// Firecracker's proofs, which would answer `lower_dax` for the wrong VMM.
@@ -322,16 +334,91 @@ pub fn prove_at_start(
     wanted: &[(HostCapability, Option<Setting>)],
     configuration: &NodeConfiguration,
 ) {
-    let answers = match kind {
-        BackendKind::Firecracker => start_proof_answers(prober, wanted, configuration),
-        BackendKind::CloudHypervisor => {
-            cloud_hypervisor_proof_answers(prober, wanted, configuration)
-        }
-        BackendKind::Simulated => Vec::new(),
-    };
+    let host = &*prober;
+    let answers = std::thread::scope(|scope| {
+        let own = scope.spawn(|| node_proof_answers(wanted, configuration));
+        let mut answers = match kind {
+            BackendKind::Firecracker => start_proof_answers(host, wanted, configuration),
+            BackendKind::CloudHypervisor => {
+                cloud_hypervisor_proof_answers(host, wanted, configuration)
+            }
+            BackendKind::Simulated => Vec::new(),
+        };
+        answers.extend(own.join().unwrap_or_default());
+        answers
+    });
     for (capability, outcome) in answers {
         prober.add_proof(capability, outcome);
     }
+}
+
+/// Runs the node's own proofs that the decision of `wanted` asks, and answers what each found:
+/// the cgroup tree and a process born in a leaf of it, in a group of the proof alone; and the
+/// whole of the native network, in a network namespace of the proof alone. They start no VMM.
+#[cfg(target_os = "linux")]
+pub fn node_proof_answers(
+    wanted: &[(HostCapability, Option<Setting>)],
+    configuration: &NodeConfiguration,
+) -> Vec<(HostCapability, ProbeOutcome)> {
+    use HostCapability as C;
+
+    let asks = |of: [C; 2]| wanted.iter().any(|(capability, _)| of.contains(capability));
+    fn answer<E: std::error::Error>(
+        proof: std::result::Result<(), E>,
+        holds: &str,
+    ) -> ProbeOutcome {
+        match proof {
+            Ok(()) => ProbeOutcome::present(holds),
+            Err(error) => ProbeOutcome::absent(crate::guest_firmware::with_causes(&error)),
+        }
+    }
+    let mut answers = Vec::new();
+    if asks([C::CgroupV2, C::CloneIntoCgroup]) {
+        let (tree, born) = CgroupTree::prove(Path::new(CGROUP_MOUNT));
+        let holds = "a tree with cpu and memory was made and removed";
+        answers.push((C::CgroupV2, answer(tree, holds)));
+        let holds = "a process was made in a leaf of it";
+        answers.push((C::CloneIntoCgroup, answer(born, holds)));
+    }
+    if asks([C::NfTablesDestroy, C::NativeNetwork]) {
+        match network_proof(configuration) {
+            Ok(proof) => {
+                let holds = "a set gave up an element it held and one it did not";
+                answers.push((C::NfTablesDestroy, answer(proof.destroys, holds)));
+                let holds = "a hub, a slot and a sweep of it were made in a namespace and removed";
+                answers.push((C::NativeNetwork, answer(proof.builds, holds)));
+            }
+            Err(why) => answers.extend(
+                [C::NfTablesDestroy, C::NativeNetwork]
+                    .map(|capability| (capability, ProbeOutcome::absent(why.clone()))),
+            ),
+        }
+    }
+    answers
+}
+
+#[cfg(target_os = "linux")]
+fn network_proof(
+    configuration: &NodeConfiguration,
+) -> std::result::Result<agentrun_net::NetworkProof, String> {
+    let text = crate::guest_firmware::with_causes;
+    // Of no node: whatever the node's name and marks are, the kernel is asked for the same.
+    let node = agentrun_identity::NodeId::parse("proof").map_err(|error| text(&error))?;
+    let marks = agentrun_net::MarkRange::DEFAULT;
+    let settings =
+        crate::native::NativeSettings::of(configuration, node, (marks.prefix(), marks.mask()))
+            .map_err(|error| text(&error))?;
+    let tables = agentrun_net::HubTables::new(settings.hub);
+    agentrun_net::prove_network(&settings.plan, &tables).map_err(|error| text(&error))
+}
+
+/// Off Linux there is no host to prove.
+#[cfg(not(target_os = "linux"))]
+pub fn node_proof_answers(
+    _wanted: &[(HostCapability, Option<Setting>)],
+    _configuration: &NodeConfiguration,
+) -> Vec<(HostCapability, ProbeOutcome)> {
+    Vec::new()
 }
 
 /// The Cloud Hypervisor proofs the decision of `wanted` asks before the driver is composed: the
@@ -343,7 +430,7 @@ pub fn cloud_hypervisor_proof_answers(
     prober: &(dyn Prober + Sync),
     wanted: &[(HostCapability, Option<Setting>)],
     configuration: &NodeConfiguration,
-) -> Vec<(HostCapability, agentrun_capability::ProbeOutcome)> {
+) -> Vec<(HostCapability, ProbeOutcome)> {
     if !start_proofs::asks_proof(wanted, HostCapability::LowerDax) {
         return Vec::new();
     }
@@ -382,7 +469,7 @@ pub fn start_proof_answers(
     prober: &(dyn Prober + Sync),
     wanted: &[(HostCapability, Option<Setting>)],
     configuration: &NodeConfiguration,
-) -> Vec<(HostCapability, agentrun_capability::ProbeOutcome)> {
+) -> Vec<(HostCapability, ProbeOutcome)> {
     let settings = &configuration.vmm.firecracker;
     let Some(binary) = settings.binary.as_deref() else {
         return Vec::new();
@@ -608,23 +695,6 @@ impl BackendInputs<'_> {
                     tracing::warn!(controller, %error, "the VMMs' cgroups go without a controller");
                 }
             }
-            // A host that makes no process in a leaf runs no VMM: said now, not at the first create.
-            let proof = tree.vms().join("proof");
-            let made = match std::fs::create_dir(&proof) {
-                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => Err(error),
-                _ => agentrun_vmm_driver::jail::spawn::prove_leaf(&proof),
-            };
-            let _ = std::fs::remove_dir(&proof);
-            made.map_err(|error| {
-                DaemonError::io(
-                    format!(
-                        "prove {}: make a process in",
-                        HostCapability::CloneIntoCgroup.as_str()
-                    ),
-                    &proof,
-                    error,
-                )
-            })?;
             let data_dir = self.first_data_dir();
             let mib = crate::control::schedulable_memory_mib(self.configuration, kind, &data_dir)?;
             tree.write_vms_memory_max(mib.saturating_mul(1 << 20))

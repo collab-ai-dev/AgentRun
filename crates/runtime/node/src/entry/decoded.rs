@@ -9,6 +9,7 @@
 use std::fs;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
@@ -28,6 +29,37 @@ use crate::subsystems::chain_documents;
 
 /// The bytes a decode reads at once.
 const CHUNK: u64 = 1 << 20;
+
+/// The threads that one image is decoded by at most.
+const DECODERS: usize = 8;
+
+/// The threads that decode beside their callers' own, for all images of the node together: a quarter
+/// of its CPUs. The guests have the rest.
+static HELPERS: LazyLock<AtomicUsize> = LazyLock::new(|| {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    AtomicUsize::new(cpus / 4)
+});
+
+/// A place among [`HELPERS`].
+struct Helper;
+
+impl Helper {
+    /// A place, where one is free: nobody waits for one.
+    fn take() -> Option<Helper> {
+        HELPERS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| {
+                free.checked_sub(1)
+            })
+            .ok()
+            .map(|_| Helper)
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        HELPERS.fetch_add(1, Ordering::AcqRel);
+    }
+}
 
 /// The unit in which a decode leaves out what holds only zeros.
 const HOLE: usize = 64 << 10;
@@ -159,51 +191,126 @@ pub(crate) fn decode_chain(
 ) -> Result<()> {
     let name = into.file_name().unwrap_or_default().to_string_lossy();
     let staged = into.with_file_name(temporary_name(&name, "decode"));
+    let began = Instant::now();
     let decoded = decode_into(document, layers, &staged);
     if let Err(error) = decoded {
         let _ = fs::remove_file(&staged);
         return Err(error);
     }
     METRICS.images_decoded_total.inc();
+    METRICS
+        .image_decode_seconds
+        .observe_duration(began.elapsed());
     place(&staged, into, document.virtual_size)
 }
 
-/// Writes what `document` reads as to the new file `staged`.
+/// The pieces of the disk that hold data, in the disk's order, each of at most [`CHUNK`] bytes, in
+/// batches of about [`CHUNK`]: pieces that lie side by side are one thread's, since the blocks they lie
+/// in are often the same.
+fn batches(data: impl Iterator<Item = std::ops::Range<u64>>) -> Vec<Vec<std::ops::Range<u64>>> {
+    let mut batches: Vec<Vec<std::ops::Range<u64>>> = Vec::new();
+    let mut bytes = CHUNK;
+    for run in data {
+        let mut at = run.start;
+        while at < run.end {
+            let end = run.end.min(at + CHUNK);
+            if bytes >= CHUNK {
+                batches.push(Vec::new());
+                bytes = 0;
+            }
+            bytes += end - at;
+            if let Some(batch) = batches.last_mut() {
+                batch.push(at..end);
+            }
+            at = end;
+        }
+    }
+    batches
+}
+
+/// Has `work` done for each of `batches`, each by one thread: the caller's, and as many helpers as
+/// there are places for, up to [`DECODERS`] in all. The first failure ends the others after the batch
+/// they are at.
+fn share_out<T: Sync>(
+    batches: &[T],
+    threads: usize,
+    work: impl Fn(&mut dyn Iterator<Item = &T>) -> Result<()> + Sync,
+) -> Result<()> {
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let run = || {
+        let mut own = std::iter::from_fn(|| {
+            if failed.load(Ordering::Acquire) {
+                return None;
+            }
+            batches.get(next.fetch_add(1, Ordering::AcqRel))
+        });
+        work(&mut own).inspect_err(|_| failed.store(true, Ordering::Release))
+    };
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..threads)
+            .map_while(|_| Helper::take())
+            .map_while(|place| {
+                let help = || {
+                    let _place = place;
+                    run()
+                };
+                // One that does not start leaves its share to the others.
+                std::thread::Builder::new()
+                    .name("image-decode".to_owned())
+                    .spawn_scoped(scope, help)
+                    .ok()
+            })
+            .collect();
+        let mut ended = run();
+        for helper in helpers {
+            let helped = helper.join().unwrap_or_else(|_| {
+                Err(EngineError::Io {
+                    what: "decode an image",
+                    path: PathBuf::new(),
+                    error: std::io::Error::other("a decoding thread panicked"),
+                    location: snafu::location!(),
+                })
+            });
+            ended = ended.and(helped);
+        }
+        ended
+    })
+}
+
+/// Writes what `document` reads as to the new file `staged`. Its parts are decoded by several threads
+/// where the image has several and the node has places for them.
 fn decode_into(document: &DiskChainDocument, layers: &[PathBuf], staged: &Path) -> Result<()> {
     let sources = layers
         .iter()
         .map(|path| FileSource::open(path).map_err(BoxError::new))
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(unread("open a layer"))?;
-    let reader = ChainReader::open_kept(document, sources, PassBlocks::for_a_pass())
+    let reader = ChainReader::open_kept(document, sources, PassBlocks::for_a_pass_of(DECODERS))
         .map_err(|error| unread("open a chain")(BoxError::new(error)))?;
     let file = fs::File::create_new(staged).map_err(io("stage a decoded image", staged))?;
     file.set_len(document.virtual_size)
         .map_err(io("size a decoded image", staged))?;
-    let mut scratch = ReadScratch::new();
-    let mut buffer = vec![0u8; usize::try_from(CHUNK).unwrap_or(1 << 20)];
-    for mapping in reader.view() {
-        if mapping.zeroed() {
-            continue;
-        }
-        let end = mapping
-            .end()
-            .saturating_mul(SECTOR)
-            .min(document.virtual_size);
-        let mut at = mapping.offset().saturating_mul(SECTOR);
-        while at < end {
-            let step = (end - at).min(CHUNK);
-            let piece = buffer
-                .get_mut(..usize::try_from(step).unwrap_or(0))
-                .unwrap_or_default();
+    let data = (reader.view().iter())
+        .filter(|mapping| !mapping.zeroed())
+        .map(|mapping| {
+            let end = mapping.end().saturating_mul(SECTOR);
+            mapping.offset().saturating_mul(SECTOR)..end.min(document.virtual_size)
+        });
+    let batches = batches(data);
+    share_out(&batches, DECODERS.min(batches.len()), |own| {
+        let mut scratch = ReadScratch::new();
+        let mut buffer = vec![0u8; usize::try_from(CHUNK).unwrap_or(1 << 20)];
+        for piece in own.flatten() {
+            let length = usize::try_from(piece.end - piece.start).unwrap_or(0);
+            let bytes = buffer.get_mut(..length).unwrap_or_default();
             reader
-                .read(at, piece, &mut scratch)
+                .read(piece.start, bytes, &mut scratch)
                 .map_err(|error| unread("read a layer")(BoxError::new(error)))?;
-            write_data(&file, piece, at).map_err(io("write a decoded image", staged))?;
-            at += step;
+            write_data(&file, bytes, piece.start).map_err(io("write a decoded image", staged))?;
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Writes `piece` at `at` in the new file `file`, but for its parts that hold only zeros.

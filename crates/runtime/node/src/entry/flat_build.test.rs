@@ -295,7 +295,7 @@ fn a_restore_of_an_image_has_the_driver_read_its_first_reads_ahead() {
     let node = FakeNode::new();
     let engine = node.engine();
     let (artifact, chain) = paused_with_chain(&node);
-    let (_, document) = engine.core.chain_document(chain).unwrap();
+    let document = engine.core.chain_document(chain).unwrap().document.clone();
     let root = engine.core.flat.roots()[0].clone();
     let (id, staged) = engine.core.flat.stage().unwrap();
     let image = staged.join(IMAGE_FILE);
@@ -698,7 +698,7 @@ fn a_part_whose_chunks_are_all_in_the_sparse_cache_is_made_a_file() {
     core.flat_builds.note(base, tenant());
     assert_eq!(engine.build_flat(&|| false).built, 1);
     let chain = seed_generations(&node, true, &[7, 9]);
-    let (_, document) = core.chain_document(chain).unwrap();
+    let document = core.chain_document(chain).unwrap().document.clone();
     let data = |generation: usize| match &document.generations[generation].data {
         GenerationData::Raw { object } => object.name,
         other => panic!("raw data, not {other:?}"),
@@ -761,12 +761,25 @@ fn a_chain_over_an_image_of_its_older_generations_gets_a_filled_part_and_maps_bo
         use std::os::unix::fs::MetadataExt;
         fs::metadata(&core.parts.roots()[0]).unwrap().dev()
     };
-    let (lease, mapped) = core.lease_flat(&offer).unwrap();
+    let (lease, mapped) = core.lease_flat(&offer).unwrap().unwrap();
     assert_eq!(mapped.part, Some(part.clone()));
     assert_eq!(core.parts.evict(device, u64::MAX).parts, 0);
     drop(lease);
-    assert_eq!(core.parts.evict(device, u64::MAX).parts, 1);
+    // The part goes after the first plan: the restore is planned again with what is left.
+    let plans = std::cell::Cell::new(0);
+    let leased = core.plan_and_lease(&|| {
+        let offer = core.plan_flat(Some(chain));
+        if plans.replace(plans.get() + 1) == 0 {
+            assert_eq!(core.parts.evict(device, u64::MAX).parts, 1);
+        }
+        offer
+    });
+    assert!(leased.unwrap().is_none());
+    assert_eq!(plans.get(), 2);
     assert!(core.plan_flat(Some(chain)).is_none());
+    // One whose every offer is gone is refused rather than planned for ever.
+    let refused = core.plan_and_lease(&|| Some(offer.clone())).unwrap_err();
+    assert!(refused.to_string().contains("went before"), "{refused}");
 }
 
 /// The checkpoint of a paused sandbox that started from the startup checkpoint of `template`.

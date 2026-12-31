@@ -32,6 +32,7 @@ pub mod claims;
 pub mod command;
 pub mod control;
 pub mod dev;
+pub mod doctor;
 pub mod egress;
 pub mod error;
 pub mod guest_firmware;

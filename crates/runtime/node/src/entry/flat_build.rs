@@ -189,10 +189,11 @@ fn build_one<D: Driver + 'static>(
     wanted: &Wanted,
     stop: &dyn Fn() -> bool,
 ) -> Step {
-    let Some((manifest, document)) = core.chain_document(wanted.chain) else {
+    let Some(held) = core.chain_document(wanted.chain) else {
         return Step::Waiting;
     };
-    let generations = GenerationNames::of_chain(&document);
+    let (manifest, document) = (&held.manifest, &held.document);
+    let generations = GenerationNames::of_chain(document);
     // The image is made in the data directory of the checkpoint it realizes, the first where
     // none is named: a restore maps only an image of its own checkpoint's.
     let root = match wanted.beside.as_deref() {
@@ -214,7 +215,7 @@ fn build_one<D: Driver + 'static>(
     let first = offer.as_ref().map_or(0, |offer| offer.generations);
     let first = if core.assembly.lays_parts() { first } else { 0 };
     let chunks = core.settings.sparse_cache_dir.as_deref();
-    if !held_here(&dirs, chunks, &document, first) {
+    if !held_here(&dirs, chunks, document, first) {
         return Step::Waiting;
     }
     if offer.is_none() {
@@ -222,7 +223,7 @@ fn build_one<D: Driver + 'static>(
             Below::Whole => {}
             Below::Device => return Step::Alone,
             Below::Base(base) => {
-                match build_base(core, wanted, &document, base, &root, stop) {
+                match build_base(core, wanted, document, base, &root, stop) {
                     Step::Installed | Step::Offered => {}
                     ended => return ended,
                 }
@@ -256,7 +257,7 @@ fn build_one<D: Driver + 'static>(
             },
             None => {
                 let part = (first, last, parts);
-                build_part(core, wanted, manifest, &document, part, dirs, stop)
+                build_part(core, wanted, manifest.clone(), document, part, dirs, stop)
             }
         };
     }
@@ -264,7 +265,7 @@ fn build_one<D: Driver + 'static>(
         core,
         wanted,
         wanted.chain,
-        (manifest, &document),
+        (manifest.clone(), document),
         &root,
         stop,
     )
@@ -572,10 +573,11 @@ pub(crate) fn link_image<D: Driver + 'static>(
     if !core.flat.reconciled() {
         return skipped("the catalog is not reconciled");
     }
-    let Some((_, document)) = core.chain_document(chain) else {
+    let Some(held) = core.chain_document(chain) else {
         return skipped("the chain's document is not held");
     };
-    let generations = GenerationNames::of_chain(&document);
+    let document = &held.document;
+    let generations = GenerationNames::of_chain(document);
     let root = core.flat.root_for(image);
     let offered = match root {
         Some(root) => core.flat.offer_in(&generations, root),

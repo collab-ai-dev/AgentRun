@@ -238,12 +238,16 @@ launch, hold the decoded image, resolve the memory source and admit in the launc
 
 9. Start the memory source and the root backing the checkpoint needs ([node/memory/layers.md](../node/memory/layers.md)).
 
-10. Call the VMM driver's restore, reconnect I/O, give the SDK daemon its credential, and resume the
-guest.
+10. Set up the network slot and open its admission (step 11 of a boot), with the forwards of the live mounts, whose servers run
+by then. **A restored guest runs on from its first instruction**, with the connections it had open or was about to make, so its
+gates are open before its VM exists: a packet that a closed gate drops is sent again a second later at the earliest. A refusal
+ends the restore before a VM is paid for. Then call the VMM driver's restore, reconnect I/O, give the SDK daemon its
+credential, and resume the guest. A guest that boots over a checkpoint's disks is admitted once its agent answers, before
+anything of its own runs.
 
 11. Wait for the guest; its hello carries the restore's seed (new randomness for the guest's RNG).
 
-12. Once the network is admitted and the guest has its mounts (steps 15 and 17 of a boot), run the guest's `after_restore` hook where
+12. Once the egress worker serves the admission and the guest has its mounts (step 17 of a boot), run the guest's `after_restore` hook where
 the checkpoint names one ([guest/linux-agent.md](../guest/linux-agent.md#hooks)), so the hook finds what the application uses. A warm
 build restored from a checkpoint, and every restore of a warm row (a frozen thaw included), does not run it: it records the
 hook **owed** (`after_restore_owed`), and the take that hands the sandbox out runs it (step 6 of a take). A cold-booted

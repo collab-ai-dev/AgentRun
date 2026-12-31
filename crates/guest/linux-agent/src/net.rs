@@ -321,6 +321,7 @@ pub fn run_over<T: agentrun_rtnl::Datagrams>(
                             NetStep::AdvertisedDefaultRoute(_) => RouteOrigin::RouterAdvertisement,
                             _ => RouteOrigin::Boot,
                         },
+                        replaces: true,
                     })
                     .context(NetworkSnafu {
                         step: format!("the default route via {gateway}"),

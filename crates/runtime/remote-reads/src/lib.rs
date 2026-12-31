@@ -57,7 +57,7 @@ pub use budget::{ByteRoom, RoomGuard};
 pub use byte_source::BrokerObject;
 pub use cache::{
     ABSENT_MEMORY, CacheCounters, ChunkStore, EvictionReport, Forgotten, SparseCache, WRITE_PIECE,
-    WholeCopy, evict_oldest, present_runs, run_records,
+    WholeCopy, evict_oldest, evict_over, present_runs, run_records,
 };
 pub use delivered::Delivered;
 pub use discovery::{

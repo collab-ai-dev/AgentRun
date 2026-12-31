@@ -16,7 +16,7 @@ use snafu::ResultExt;
 
 use crate::engine::{
     Access, Cancels, Core, Engine, ErrorRecord, LiveVm, OperationRequest, UnrecordedKill, applied,
-    begin, failed, replay,
+    begin, failed, replay, timing,
 };
 use crate::entry::ended::state_end;
 use crate::entry::{Mutation, SandboxView, check_run, ended_draft};
@@ -101,7 +101,20 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<KillOutcome> {
         let core = &self.core;
         core.check_alive()?;
-        let mut timeline = crate::metrics::timeline(OperationLabel::VmmKill);
+        let mut timeline = timing::timeline(OperationLabel::Kill);
+        let killed = self.kill_timed(sandbox, mutation, cause, &mut timeline);
+        timing::recorded(timeline, PhaseLabel::KillJournal, &killed);
+        killed
+    }
+
+    fn kill_timed(
+        &self,
+        sandbox: SandboxId,
+        mutation: Mutation,
+        cause: KillCause,
+        timeline: &mut Timeline<'_>,
+    ) -> Result<KillOutcome> {
+        let core = &self.core;
         // A run the caller does not mean is neither hurried nor cancelled: the kill is refused
         // once it holds the lock. The hurry comes first: a start that enters after the cancel
         // sees it.
@@ -185,7 +198,7 @@ impl<D: Driver + 'static> Engine<D> {
             Some(&operation),
             (cause == KillCause::Superseded).then_some(SUPERSEDED),
             unfiled,
-            Some(&mut timeline),
+            Some(timeline),
         ) {
             Ok(ended) => {
                 // A pause's encode ends with the paused state: a later encode writes nothing.

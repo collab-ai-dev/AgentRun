@@ -690,7 +690,7 @@ fn every_start_but_a_build_of_stock_is_told_to_both_refills_until_it_ends() {
 #[test]
 fn a_boot_logs_its_phases_in_order() {
     let node = FakeNode::new();
-    let line = crate::testing::perf_line("vmm_create", || {
+    let line = crate::testing::perf_line("template_create", || {
         node.engine().create(node.boot_request(sandbox())).unwrap();
     });
     assert_eq!(
@@ -739,7 +739,7 @@ fn a_restore_logs_its_phases_in_order_and_a_failed_one_its_operation() {
         };
         request
     };
-    let line = crate::testing::perf_line("sandbox_restore", || {
+    let line = crate::testing::perf_line("checkpoint_create", || {
         node.engine().create(restore(sandbox())).unwrap();
     });
     let parts = crate::testing::perf_parts(&line);
@@ -771,7 +771,7 @@ fn a_restore_logs_its_phases_in_order_and_a_failed_one_its_operation() {
     // A restore the driver refuses still reports its operation.
     node.host
         .inject(FakeFault::RestoreFails(Disposition::NotApplied));
-    let failed = crate::testing::perf_line("sandbox_restore", || {
+    let failed = crate::testing::perf_line("checkpoint_create", || {
         let _ = node.engine().create(restore(sandbox()));
     });
     assert!(
@@ -785,7 +785,7 @@ fn a_kill_logs_its_phases_in_order() {
     let node = FakeNode::new();
     let id = sandbox();
     node.engine().create(node.boot_request(id)).unwrap();
-    let line = crate::testing::perf_line("vmm_kill", || {
+    let line = crate::testing::perf_line("kill", || {
         let _ = node.engine().kill(id, mutation());
     });
     assert_eq!(
@@ -1113,7 +1113,7 @@ fn the_guest_setup_times_its_hook_mounts_and_environment_within_it() {
     );
     // A boot with a live mount and an environment: the mounts, then the environment, both
     // within the guest's setup.
-    let line = crate::testing::perf_line("vmm_create", || {
+    let line = crate::testing::perf_line("template_create", || {
         let mut options = mounted(vec![live_mount("data", "/data", "vol-a")]);
         options.environment.insert("A".to_owned(), "1".to_owned());
         node.engine()
@@ -1162,7 +1162,7 @@ fn the_guest_setup_times_its_hook_mounts_and_environment_within_it() {
         )
         .unwrap()
         .artifact_id;
-    let line = crate::testing::perf_line("sandbox_restore", || {
+    let line = crate::testing::perf_line("checkpoint_create", || {
         let mut request = node.boot_request(sandbox());
         request.source = crate::StartSource::Checkpoint {
             artifact_id: artifact,

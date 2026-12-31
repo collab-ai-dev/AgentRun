@@ -402,8 +402,8 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         drop(lent);
         apply_alone(
             &mut hub_tables,
-            &tables.unbind(generation.mark()),
-            "an unbind",
+            &tables.rebind(generation.mark(), false, true),
+            "another profile",
         )
         .unwrap();
         apply_alone(&mut hub_tables, &tables.destroy_slot(&slot), "a destroy").unwrap();

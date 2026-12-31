@@ -24,22 +24,29 @@ archives and guests' disks.
 
 ## Host setup
 
-`agentrund --setup-host`, run once as root, makes the host fit the configuration and never lowers a limit. The node's start
-and `agentrund --doctor --config FILE` name each setting below that the host does not meet; the start changes none of them and
-goes on.
+`agentrund --setup-host`, run as root, makes the host fit the configuration and never lowers a limit. It reads each value back,
+goes on past a change that fails and names all that failed at its end, with a failed exit; run again on a host that has it all, it
+changes nothing and says so. `--dry-run` prints what it would change. A setting that this kernel does not have (IPv6's, on a
+kernel booted without it) is left out. The node's start and `agentrund --doctor --config FILE` name each setting below that the
+host does not meet; the start changes none of them and goes on.
 
 | Change | Why |
 |---|---|
-| Raise `vm.max_map_count` (1,048,576) and the neighbour table limits to at least the profile's need: `gc_thresh1..3` 4,096, 16,384 and 32,768 for IPv4, 4,096, 65,536 and 131,072 for IPv6 ([node/network/topology.md](../node/network/topology.md)) | Memory layers map many runs; the hub keeps one neighbour entry per guest address |
+| Raise `vm.max_map_count` (1,048,576) and the neighbour table limits to at least the profile's need: `gc_thresh1..3` 4,096, 16,384 and 32,768 for IPv4, 4,096, 65,536 and 131,072 for IPv6 ([node/network/topology.md](../node/network/topology.md)) | Memory layers map many runs. The neighbour tables are the whole host's, whatever namespaces and links others make on it, and a full one fails every new address of the host; a slot adds no entry |
 | Raise `net.core.somaxconn` (4,096) and `net.core.rmem_max` (4,194,304) | Every listener asks for a backlog of 4,096; a connection to an origin asks for a receive buffer of 4 MiB, which the kernel cuts to its limit without an error ([artifacts/remote-reads.md](../artifacts/remote-reads.md#the-origins-http-client)) |
 | Raise `net.netfilter.nf_conntrack_max` to 512 for each of `admission.max_network_slots`, at most 2,097,152 (the default's 4,096 slots); 0, no limit, is kept | Past it the kernel drops new connections of every guest, those with few included. An entry takes 256 bytes, only while it exists. All namespaces share the 262,144 hash buckets: with more than 2,097,152 entries in both the hub's and the root's tables the kernel drops connections for the length of a bucket, so more slots need more buckets first, and a measurement |
 | Set `net.ipv4.tcp_tw_reuse` to 1, exactly | A new connection may take the port of one closed at least a second ago whose other end closed too. With the kernel's 2 (loopback only) all guests of a host together open about 470 connections a second to one address and port |
 | Set `net.ipv4.ping_group_range` to every group (`0 2147483647`, as systemd does), where it names none | An egress worker sends a guest's pings from ping sockets, which only the groups in this range may open. On a host with another range the group of `agentrun-net` has to be in it; without it only the guests' pings stay without an answer ([node/network/enforcement.md](../node/network/enforcement.md)) |
 | Install the sysctl file for the next boot, and a modules file that loads `nf_conntrack` before it is applied (where `/etc/modules-load.d` exists) | The same values after a reboot |
-| Install the modprobe file `options ublk_drv ublks_max=8192` | The ublk device limit ([node/README.md](../node/README.md)); takes effect the next time the module loads |
-| Install a networkd file that leaves the uplink's root end alone (where networkd is installed) | networkd would configure it |
+| Install the modprobe file `options ublk_drv ublks_max=8192` | The ublk device limit ([node/README.md](../node/README.md)): the driver's own is 64. A module that is loaded is set at once |
+| Install `05-agentrun-uplink.network`, which leaves the uplink's root end alone, and have networkd read it (where networkd is installed) | networkd would configure the link, or take the node's addresses and routes from it, by any file of the host's that matches every link: the first by name wins. A link it manages already it keeps until `networkctl reconfigure LINK`, which the setup and the start name and do not run |
 | Install the udev rule, reload udev, apply it to `/dev/userfaultfd` (the VMMs' group) | For the uplink's root end and each ublk disk, make udev's program list final (no device unit, no NetworkManager), and keep each ublk disk from the storage rules' content probe and from the watch that starts it again at each close of a writer. The file sorts before the stock rules that it overrides; `scripts/doctor.sh` warns where the installed file is not this release's |
 | Set KVM's `nx_huge_pages=never` as a module option, **only where the CPU reports that iTLB multihit cannot occur** | Stops KVM building a recovery thread for each VM; on a CPU the erratum reaches it would let a guest take the host down, so it is never shipped as a file. The loaded KVM is set at once; the kernel refuses that while a VM runs, and the setup then says that the value waits for the next load. A KVM built into the kernel reads no module file, so the setup names the word for the kernel's command line. **On a CPU that the erratum reaches, or that does not say, the setup removes the file that an earlier setup installed** (a disk moved to another host), and says so where the loaded KVM took it already; a file with other content stays |
+
+**Forwarding is the operator's.** A node with native networking does not start without `net.ipv4.ip_forward` and
+`net.ipv6.conf.all.forwarding` (of the families of its profile), and the setup turns neither on: it ends with the lines that do.
+Where the host has its IPv6 default route from a router's advertisement, `accept_ra=2` on that link comes first: a host that
+forwards takes no advertisement otherwise, and the route ends with its lifetime.
 
 **Clocks.** The hosts of a cell, nodes and control plane, keep their clocks within 1 s of each other (any NTP client does): a create's deadline is an instant, and `placement.clock_skew_allowance_ms` allows that
 much between the clock that set it and the one that reads it. Of a node whose clock runs further ahead every create is refused; the scheduler then places elsewhere, trips the node and counts it

@@ -318,7 +318,7 @@ fn the_oldest_entries_no_reader_holds_are_evicted_until_enough_is_freed() {
         .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000))
         .unwrap();
     std::fs::create_dir_all(dir.path().join(".evicting-left-1")).unwrap();
-    let report = evict_oldest(dir.path(), 1).unwrap();
+    let report = evict_oldest(dir.path(), 1, &|_| false).unwrap();
     assert_eq!(report.in_use, 1);
     // The tombstone, then the oldest entry no reader holds.
     assert_eq!(report.evicted, 2);
@@ -326,11 +326,11 @@ fn the_oldest_entries_no_reader_holds_are_evicted_until_enough_is_freed() {
     assert!(cache.entry_dir(&objects[0].name).exists());
     assert!(!cache.entry_dir(&objects[1].name).exists());
     assert!(cache.entry_dir(&objects[2].name).exists());
-    let report = evict_oldest(dir.path(), u64::MAX).unwrap();
+    let report = evict_oldest(dir.path(), u64::MAX, &|_| false).unwrap();
     assert_eq!((report.evicted, report.in_use), (2, 1));
     assert!(cache.entry_dir(&objects[0].name).exists());
     assert_eq!(
-        evict_oldest(&dir.path().join("absent"), 1).unwrap(),
+        evict_oldest(&dir.path().join("absent"), 1, &|_| false).unwrap(),
         EvictionReport::default()
     );
 }
@@ -537,7 +537,7 @@ fn an_entry_without_a_lock_goes_once_it_is_old() {
         .unwrap()
         .set_modified(stamp)
         .unwrap();
-    let report = evict_oldest(dir.path(), u64::MAX).unwrap();
+    let report = evict_oldest(dir.path(), u64::MAX, &|_| false).unwrap();
     assert_eq!((report.evicted, report.in_use, report.failed), (1, 1, 0));
     assert!(!dir.path().join("sha256:old").exists());
     assert!(dir.path().join("sha256:new").exists());
@@ -557,7 +557,7 @@ fn an_entry_that_cannot_be_evicted_stops_no_pass() {
     let bad = dir.path().join("sha256:bad");
     std::fs::create_dir(&bad).unwrap();
     std::os::unix::fs::symlink("lock", bad.join("lock")).unwrap();
-    let report = evict_oldest(dir.path(), u64::MAX).unwrap();
+    let report = evict_oldest(dir.path(), u64::MAX, &|_| false).unwrap();
     assert_eq!((report.evicted, report.failed), (1, 1));
     assert!(bad.exists() && !cache.entry_dir(&o.name).exists());
 }
@@ -679,4 +679,41 @@ fn what_an_entry_holds_is_read_from_its_records_beside_the_readers_that_hold_it(
     cache.clear(&object, 3..5).unwrap();
     let held = present_runs(dir.path(), &object, &spans).unwrap();
     assert_eq!(held, [2..3, 5..6, 20..22, 40..41]);
+}
+
+#[test]
+fn a_cache_over_its_budget_gives_up_its_oldest_entries_and_none_of_those_apart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = SparseCache::new(dir.path());
+    let objects: Vec<ObjectRef> = (1..=4).map(|seed| object_of(seed, CHUNK)).collect();
+    for (age, o) in objects.iter().enumerate() {
+        cache
+            .write_run(o, 0, &[Bytes::from(pattern(CHUNK as usize))])
+            .unwrap();
+        cache.close(&o.name);
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + age as u64);
+        std::fs::File::open(cache.entry_dir(&o.name).join("lock"))
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    }
+    let here = |i: usize| cache.entry_dir(&objects[i].name).exists();
+    let oldest = objects[0].name.to_string();
+    let apart = |name: &str| name == oldest;
+    // The three that count take one entry's bytes each; the budget has room for two and a half.
+    let one = allocated_bytes(&cache.entry_dir(&objects[1].name));
+    let report = evict_over(dir.path(), 5 * one / 2, &apart).unwrap();
+    assert_eq!((report.evicted, report.in_use), (1, 0));
+    assert_eq!(
+        [here(0), here(1), here(2), here(3)],
+        [true, false, true, true]
+    );
+    let again = evict_over(dir.path(), 5 * one / 2, &apart).unwrap();
+    assert_eq!(again, EvictionReport::default());
+    // Under pressure the one apart goes too, after the others.
+    let report = evict_oldest(dir.path(), 2 * one, &apart).unwrap();
+    assert_eq!(report.evicted, 2);
+    assert!(here(0));
+    assert_eq!(evict_oldest(dir.path(), 1, &apart).unwrap().evicted, 1);
+    assert!(!here(0));
 }

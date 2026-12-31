@@ -19,8 +19,23 @@ Each feature a process uses of its host, its kernel, a driver or a binary is dec
 
 A feature is judged by a **probe of the running kernel**, never by its release number: two builds of
 one release can differ in configuration. Each process probes once at its start, logs one line per
-feature, and exports `agentrun_capability_enabled{process, capability, choice}`. `agentrund --doctor`
-runs every probe and prints a JSON report.
+feature, and exports `agentrun_capability_enabled{process, capability, choice}`.
+
+What a probe cannot tell, a **proof** does, before the node makes anything on the host. The control process proves itself:
+
+| Proof | What it makes, and removes with it |
+|---|---|
+| `cgroup_v2`, `clone_into_cgroup` | A tree with `cpu` and `memory` in a group of the proof's own, and a process born in a leaf of it |
+| `nf_tables_destroy` | A set, in a network namespace of the proof's own, that gives up an element it held and one it did not |
+| `native_network` | In the same namespace, with the node's own requests and limits: the hub's settings and tables, a TAP, a slot's elements, its gate opened and shut, the slot's end and a pass of the sweep |
+
+The VMM's own proofs run beside these, each once for one binary and one host.
+
+`agentrund --doctor` judges the host as a start of the node file would, with the same probes and proofs: one line per feature,
+or with `--json` a report. It needs root for the proofs; without it, or with `--no-proofs`, a feature that only a proof decides
+is `unproven`, which refuses nothing. A feature that no start of this node asks for is shown and refuses nothing either.
+Without a node file it judges what every node needs: `kvm`, `landlock`, `cgroup_v2` and `clone_into_cgroup`. It keeps no answer
+in the node's directory unless the node keeps its own there already.
 
 ## Supported hosts
 
@@ -54,7 +69,7 @@ unimplemented when a template names it.
 | `firecracker_memory_runs` | control | required | A VMM asked to load a missing state file with `mem_runs: []` refuses the file and not the field | Refused |
 | `cgroup_v2`, `clone_into_cgroup` | control | required | The tree is established and a process is made in a leaf | Refused |
 | `erofs_utils` | control | required | `mkfs.erofs` from erofs-utils 1.9.4 or later | Refused (outside the simulated backend) |
-| `network_tools`, `nf_tables_destroy`, `conntrack`, `ip_forwarding`, `neighbour_limits`, `tun`, `native_network` | control | required with native networking | [node/network/topology.md](../node/network/topology.md#host-requirements) | Refused |
+| `nf_tables_destroy`, `conntrack`, `ip_forwarding`, `neighbour_limits`, `tun`, `native_network` | control | required with native networking | [node/network/topology.md](../node/network/topology.md#host-requirements) | Refused |
 | `local_bind_detection` | network | required | [node/network/egress-workers.md](../node/network/egress-workers.md) | Refused |
 | `ublk` | remote | required where the node serves a device | The ublk control device and its feature word | Refused |
 | `firecracker_io_uring` | control | optional (no setting) | A kernel newer than 5.10.51 | Drives run synchronously |
@@ -81,13 +96,8 @@ unimplemented when a template names it.
 | `cachestat` | remote | optional (`pool.ublk.cachestat`, `auto`) | The `cachestat` system call | No disk device is kept started |
 
 The host probe also reads `/sys/devices/system/cpu/vulnerabilities/meltdown` and reports it in the
-node's CPU label; no check judges it. `--setup-host` turns off KVM's per-VM NX huge page recovery
-thread only on a CPU that reports `itlb_multihit` as `Not affected`, and raises (never lowers) the
-kernel limits the configuration needs: `vm.max_map_count` (1,048,576), the neighbour tables,
-`net.core.somaxconn`, `net.core.rmem_max`, `net.netfilter.nf_conntrack_max` and the `ublk_drv` device
-limit (8192); `net.ipv4.tcp_tw_reuse` it sets to 1, and `net.ipv4.ping_group_range` to every group where it
-names none. The start warns of each that is not met. Thread and descriptor limits it leaves alone: a node that
-needs more refuses to start and names the limit.
+node's CPU label; no check judges it. The kernel limits and files a host needs, and what `--setup-host` does of them, are in
+[operations/units-and-manifests.md](../operations/units-and-manifests.md#host-setup); the start warns of each that is not met.
 
 ## KVM
 

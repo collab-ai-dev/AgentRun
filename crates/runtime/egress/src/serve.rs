@@ -280,6 +280,14 @@ async fn accept_loop(listener: tokio::net::TcpListener, shared: Shared) {
         };
         let stream = match accepted {
             Ok((stream, _)) => stream,
+            // The kernel says so of a listener that was destroyed: it accepts nothing again, and
+            // its port is another admission's from here.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                tracing::warn!(
+                    "a listener was destroyed under its admission, whose new flows end here"
+                );
+                return;
+            }
             Err(error) => {
                 tracing::warn!(%error, "an accept failed");
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;

@@ -40,6 +40,16 @@ pub enum LaneLabel {
     Versions,
 }
 
+/// Whether the log tells a slow start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "line")]
+pub enum SlowStartLine {
+    /// One line tells it with its stages.
+    Told,
+    /// Too many were slow at once.
+    LeftOut,
+}
+
 /// What the disk guard evicted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "kind")]
@@ -547,6 +557,58 @@ pub enum ArchiveWake {
     Missed,
 }
 
+/// What a restore maps as its guest's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "form")]
+pub enum RestoredMemory {
+    /// A flat image with the filled part of the chain's newer generations over it.
+    ImagePart,
+    /// A flat image with a device of the newer generations over it.
+    ImagePartDevice,
+    /// A flat image alone.
+    Image,
+    /// A device of a part alone.
+    PartDevice,
+    /// The checkpoint's layers over the device of its chain.
+    LayersDevice,
+    /// The device of its chain.
+    Device,
+    /// The checkpoint's layers over their base.
+    Layers,
+    /// The checkpoint's own memory file.
+    File,
+}
+
+impl RestoredMemory {
+    /// The form as a start's line names it.
+    pub const fn text(self) -> &'static str {
+        match self {
+            RestoredMemory::ImagePart => "image+part",
+            RestoredMemory::ImagePartDevice => "image+part-device",
+            RestoredMemory::Image => "image",
+            RestoredMemory::PartDevice => "part-device",
+            RestoredMemory::LayersDevice => "layers+device",
+            RestoredMemory::Device => "device",
+            RestoredMemory::Layers => "layers",
+            RestoredMemory::File => "file",
+        }
+    }
+}
+
+/// What a writable disk of a restore stands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "form")]
+pub enum RestoredDisk {
+    /// The device of its chain.
+    Device,
+    /// The layers that the node holds, over the device of the chain below them.
+    LayersDevice,
+    /// The layers that the node holds, over an image.
+    Layers,
+    /// One flat image.
+    Image,
+}
+
 /// How a delta ended that the rounds of a handoff filled at its target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "end")]
@@ -913,6 +975,9 @@ pub const ENVD_PHASE_EDGES: [f64; 12] = [
 pub const VERSION_IMPORT_EDGES: [f64; 10] =
     [0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 180.0, 600.0];
 
+/// 10 edges from 10 ms to two minutes.
+pub const IMAGE_DECODE_EDGES: [f64; 10] = [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0, 30.0, 120.0];
+
 /// 12 edges from 250 µs to a minute.
 pub const VERSION_TAKE_EDGES: [f64; 12] = [
     0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.1, 0.5, 2.5, 10.0, 60.0,
@@ -1078,8 +1143,15 @@ pub struct EngineMetrics {
     pub envd_routes_closed: Gauge,
     /// How long the longest of them has been closed, as this process saw it.
     pub envd_route_closed_oldest_seconds: Gauge,
+    /// The memory that each restore mapped, by its form.
+    pub restore_memory_total: Counter<RestoredMemory, { RestoredMemory::CARDINALITY }>,
+    /// The writable disks that restores laid out, by what each stands on.
+    pub restore_disks_total: Counter<RestoredDisk, { RestoredDisk::CARDINALITY }>,
     /// Flat images made of a template's layers: one for each image, however many starts wait.
     pub images_decoded_total: Counter,
+    /// How long each took to decode, without the fetch of its layers.
+    #[metric(buckets = IMAGE_DECODE_EDGES)]
+    pub image_decode_seconds: Histogram<10>,
     /// Decoded images that nothing wanted, taken by the disk guard.
     pub decoded_images_evicted_total: Counter,
     /// How long the deletion of objects that nothing names has been due and could not run, by
@@ -1317,6 +1389,10 @@ pub struct EngineMetrics {
     pub warm_creating: Gauge,
     /// The tenants' keys the node holds warm stock of.
     pub warm_keys: Gauge,
+    /// Starts that took as long as `node.slow_start_ms` or failed, by whether a line told them.
+    pub slow_starts_total: Counter<SlowStartLine, { SlowStartLine::CARDINALITY }>,
+    /// Runs whose network slot was gone: each was paused and resumed over another.
+    pub network_slots_lost_total: Counter,
     /// Takes that handed warm stock over.
     pub warm_takes_total: Counter,
     /// Takes that failed once they picked their stock: the stock destroyed or settled.
@@ -1410,8 +1486,6 @@ pub enum PhaseLabel {
     Readiness,
     /// A capture (a frozen warm build's last phase).
     Capture,
-    /// A seal.
-    Seal,
     /// The start's mounts.
     Mount,
     /// The network lent to the start.
@@ -1420,9 +1494,21 @@ pub enum PhaseLabel {
     NetworkAdmit,
     /// The wait until the run's egress worker serves it, before its guest mounts through it.
     NetworkServed,
+    /// What a start waited for before it was put to its lane: a placement worker.
+    QueueWait,
+    /// What a start waited for while the node fetched what it lacked.
+    FetchWait,
+    /// A start's wait for a place of its lane.
+    LaneWait,
+    /// A fork child's wait for a place of the restore gate.
+    GateWait,
+    /// The wait of a resume or a rollback for its sandbox's lock.
+    LockWait,
+    /// A resume's wait until its previous VMM gave its room back, within `preflight`.
+    ReleaseWait,
     /// The checks before anything is written.
     Preflight,
-    /// The row's `creating` commit.
+    /// The commit of the row before a VM starts: `creating`, `resuming`, `rolling_back`.
     CreatingCommit,
     /// The restore's description checked.
     Validate,
@@ -1432,8 +1518,6 @@ pub enum PhaseLabel {
     RunningCommit,
     /// The resume of a restored guest, after the driver's.
     CreateResume,
-    /// The memory fence of a resume.
-    CreateMemoryFence,
     /// The network handed to the started VM.
     CreateNetworkActivate,
     /// The restored guest's I/O reconnected.
@@ -1500,9 +1584,9 @@ pub enum PhaseLabel {
     TakePick,
     /// A kill's `killing` write.
     KillJournal,
-    /// A kill's end of the VMM.
+    /// The end of the VMM of a kill or a rollback.
     KillVmm,
-    /// A kill's network and mounts released.
+    /// The release of the network and mounts of a kill or a rollback.
     NetworkRelease,
     /// A kill's `ended` commit.
     EndedCommit,
@@ -1512,8 +1596,6 @@ pub enum PhaseLabel {
     ApiCreateRequest,
     /// A route's create from its lane's return to its answer.
     ApiCreateAnswer,
-    /// A placed create from its receipt to its start's first line, in its worker and lane place.
-    PlacedCreateDispatch,
     /// A placed create from its start's return to the channel writer taking its frame.
     PlacedCreateSettle,
     /// A turn of the placement actor that took a millisecond or more.
@@ -1526,32 +1608,35 @@ pub enum PhaseLabel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "operation")]
 pub enum OperationLabel {
-    /// A create from a template, end to end.
-    VmmCreate,
-    /// A driver restore.
-    VmmRestore,
-    /// A kill.
-    VmmKill,
-    /// A checkpoint.
-    VmmCheckpoint,
-    /// A volume refill.
-    VolumeRefill,
-    /// A native network attach.
-    NativeNetworkAttach,
-    /// A native network release.
-    NativeNetworkRelease,
-    /// A root disk cut.
-    RootfsCut,
-    /// A checkpoint resolved.
-    CheckpointResolve,
-    /// A closure settled.
-    ClosureSettle,
-    /// A create from a checkpoint, a resume, end to end.
-    SandboxRestore,
-    /// A publication's encode.
-    PublicationEncode,
+    /// A create that boots its template.
+    TemplateCreate,
+    /// A create that restores the startup checkpoint of its template.
+    StartupCreate,
+    /// A create that restores a checkpoint.
+    CheckpointCreate,
+    /// A fork child.
+    ForkChild,
+    /// A resume of an archived sandbox.
+    ArchivedResume,
+    /// A resume of a paused sandbox.
+    Resume,
+    /// A rollback to a checkpoint.
+    Rollback,
+    /// A resume or a rollback that a restart interrupted, run again.
+    Recovery,
     /// A take of warm stock.
     WarmTake,
+    /// A build of warm stock.
+    WarmBuild,
+    /// A kill.
+    Kill,
+}
+
+impl OperationLabel {
+    /// The operation's text.
+    pub fn as_str(self) -> &'static str {
+        <Self as LabelSet>::value(self.index(), 0)
+    }
 }
 
 /// The node's phase and operation families.
@@ -1573,11 +1658,6 @@ pub type Timeline<'m> = PhaseTimer<
 
 /// The process's phase families.
 pub static PHASES: NodePhases = NodePhases::new();
-
-/// Starts the timeline of one `operation`.
-pub fn timeline(operation: OperationLabel) -> Timeline<'static> {
-    PHASES.start(operation)
-}
 
 /// The phase a driver's step is recorded as.
 const fn step_phase(step: StartStep) -> PhaseLabel {

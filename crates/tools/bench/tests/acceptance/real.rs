@@ -532,19 +532,7 @@ pub fn make_accounts(slots: &[u32], dir: &Path) -> Result<(), String> {
 
 /// Every `inet` table on the host with its comment, as a node's start reads them.
 pub fn host_tables() -> Result<Vec<(String, Option<String>)>, String> {
-    let out = Command::new("nft")
-        .args(["-j", "list", "tables"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("run nft: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "nft -j list tables answered {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    agentrun_daemon::native::parse_tables(&out.stdout).map_err(|e| e.to_string())
+    agentrun_net::sys::host_tables().map_err(|e| format!("list the host's tables: {e}"))
 }
 
 /// The claim node `node` makes at its start: its plane's range and its account (an account the
@@ -587,10 +575,10 @@ pub fn slot_refusal(slot: u32, tables: &[(String, Option<String>)]) -> Option<St
         {
             return Some(format!("{}'s hub tag is {}'s", node.node(), other.node()));
         }
-        let policies = tables.iter().map(|(name, _)| name.as_str());
-        if let Some(table) = node.tag_conflict(policies) {
+        let names = tables.iter().map(|(name, _)| name.as_str());
+        if let Some(table) = node.tag_conflict(names) {
             return Some(format!(
-                "the policy table {table} of another node derives {}'s hub tag",
+                "the table {table} of another node derives {}'s hub tag",
                 node.node()
             ));
         }

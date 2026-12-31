@@ -377,8 +377,11 @@ check_config() {
                 ;;
         esac
     done < <(cat ${fragment_files[@]+"${fragment_files[@]}"})
+    # The last five give a guest's unused memory back to its host: without one of them a guest boots
+    # and runs, and keeps every page it ever read.
     for option in CONFIG_VMGENID CONFIG_CGROUP_BPF CONFIG_PTP_1588_CLOCK CONFIG_NET_PTP_CLASSIFY \
-        CONFIG_VSOCKETS CONFIG_VIRTIO_VSOCKETS; do
+        CONFIG_VSOCKETS CONFIG_VIRTIO_VSOCKETS CONFIG_DAMON CONFIG_DAMON_PADDR \
+        CONFIG_DAMON_SYSFS CONFIG_DAMON_RECLAIM CONFIG_PAGE_REPORTING; do
         grep -qx "$option=y" "$config" || check_failures+=("$option is not built in")
     done
     # With either, a process of the guest reaches the agent's port without the host.

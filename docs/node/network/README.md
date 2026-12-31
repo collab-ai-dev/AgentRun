@@ -138,7 +138,7 @@ the whole table. The ones that shape every page:
 |---|---|---|
 | `network.native.enabled` | `false` | Required with Firecracker (a node that runs Firecracker without it refuses to start); optional with Cloud Hypervisor and simulated |
 | `network.native.guest_profile` | `dual-stack` | `dual-stack`, `ipv4-only`, `ipv6-only` |
-| `network.native.ipv4_cidr`, `ipv6_cidr` | `10.240.0.0/16`, `fd42:7362:6e61::/48` | Transit pools; they never leave the host, so every node may use the same |
+| `network.native.ipv4_cidr`, `ipv6_cidr` | `10.240.0.0/16`, `fd42:7362:6e61::/48` | Transit pools; they never leave the host, so nodes of different hosts may use the same; two nodes of one host may not ([topology.md](topology.md#host-requirements)) |
 | `network.native.guest_ipv4_cidr`, `guest_ipv6_cidr` | `169.254.0.20/30`, `fd42:7362:6e62:ffff::/126` | The fixed guest link, part of the snapshot ABI. Android guests without IPv4 need a `/126` of the operator's own global addresses: Android does not take a unique local address as global, and the node file is refused |
 | `network.native.dns_resolver` | `1.1.1.1:53` | The upstream resolver of a network that names no DNS servers. IPv6 for Android guests without IPv4, which learn it from a router's advertisement alone; the node file is refused otherwise |
 | `network.native.net_uid`, `control_uid`, `marks`, `claim_directory` | — | Accounts, mark range, host lock directory; two nodes on one host need distinct accounts and ranges |

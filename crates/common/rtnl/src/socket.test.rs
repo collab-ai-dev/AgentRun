@@ -132,6 +132,7 @@ fn a_refusal_answers_the_kernels_errno() {
         gateway: "10.0.0.1".parse().unwrap(),
         destination: None,
         origin: crate::RouteOrigin::Boot,
+        replaces: true,
     };
     match socket.execute(&request) {
         Err(Error::Kernel { errno, request, .. }) => {
@@ -140,6 +141,68 @@ fn a_refusal_answers_the_kernels_errno() {
         }
         other => panic!("expected the kernel's refusal, got {other:?}"),
     }
+}
+
+/// A refusal with the kernel's words: `repeated` of the request, all of it or its header alone.
+fn refusal(sequence: u32, code: i32, repeated: &[u8], capped: bool, words: &str) -> Vec<u8> {
+    let mut body = code.to_ne_bytes().to_vec();
+    body.extend_from_slice(repeated);
+    // The attribute of another kind (the offset of the wrong field) comes first.
+    body.extend_from_slice(&[8, 0, 2, 0, 20, 0, 0, 0]);
+    body.extend_from_slice(&((words.len() + 5) as u16).to_ne_bytes());
+    body.extend_from_slice(&1u16.to_ne_bytes());
+    body.extend_from_slice(words.as_bytes());
+    body.push(0);
+    message(2, 0x200 | if capped { 0x100 } else { 0 }, sequence, &body)
+}
+
+#[test]
+fn a_refusal_says_what_the_kernel_says_of_it() {
+    for capped in [true, false] {
+        let kernel = FakeKernel::new(move |sequence| {
+            let request = link_up(7).encode(sequence).unwrap();
+            let repeated = if capped { &request[..16] } else { &request[..] };
+            let words = "Device does not allow that MTU";
+            vec![Ok(refusal(sequence, -22, repeated, capped, words))]
+        });
+        let refused = NetlinkSocket::over(kernel)
+            .execute(&link_up(7))
+            .unwrap_err();
+        let said = refused.to_string();
+        let ends = "with errno 22 (Device does not allow that MTU)";
+        assert!(said.ends_with(ends), "{said}");
+    }
+    // Words cut short are none, and the errno stands.
+    let kernel = FakeKernel::new(|sequence| {
+        let mut body = (-22i32).to_ne_bytes().to_vec();
+        body.extend_from_slice(&[0u8; 16]);
+        body.extend_from_slice(&[40, 0, 1, 0]);
+        vec![Ok(message(2, 0x300, sequence, &body))]
+    });
+    let refused = NetlinkSocket::over(kernel).execute(&link_up(7));
+    assert!(matches!(
+        refused,
+        Err(Error::Kernel {
+            errno: 22,
+            reason: None,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn what_the_kernel_says_late_of_one_request_is_not_the_next_ones() {
+    // The first has no answer in time; its refusal comes before the second's acknowledgement.
+    let kernel = FakeKernel::new(|sequence| match sequence {
+        1 => Vec::new(),
+        _ => vec![Ok(error(1, -16)), Ok(error(sequence, 0))],
+    });
+    let mut socket = NetlinkSocket::over(kernel);
+    assert!(matches!(
+        socket.execute(&link_up(7)),
+        Err(Error::Unanswered { .. })
+    ));
+    socket.execute(&link_up(8)).unwrap();
 }
 
 #[test]
@@ -151,8 +214,10 @@ fn a_socket_that_takes_part_of_a_request_or_fails_is_a_typed_error() {
         socket.execute(&link_up(1)),
         Err(Error::Reply { .. })
     ));
-    // No answer comes: the socket's error (a receive timeout) is the request's.
-    let mut socket = NetlinkSocket::over(FakeKernel::new(|_| Vec::new()));
+    // The socket fails: its error is the request's.
+    let mut socket = NetlinkSocket::over(FakeKernel::new(|_| {
+        vec![Err(io::Error::from(io::ErrorKind::OutOfMemory))]
+    }));
     assert!(matches!(
         socket.execute(&link_up(1)),
         Err(Error::Socket { .. })
@@ -238,6 +303,8 @@ fn the_socket_finds_loopback() {
     let mut socket = NetlinkSocket::open().unwrap();
     let index = socket.link_index("lo").unwrap();
     assert!(index >= 1);
+    assert_eq!(socket.index_of("lo").unwrap(), index);
+    assert!(socket.index_of("no-such-link0").is_err());
     assert!(socket.link_index("no-such-link0").is_err());
 }
 

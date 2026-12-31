@@ -55,6 +55,18 @@ what each option gives the guest: [sentry/integration.md](../../sentry/integrati
 `start` with the same refusals.
 A mount slot: `name`, `provider`, `access`, `guest_path?`, `volume?`, `required?` (default `true`).
 
+### Random numbers in a restored guest
+
+Every sandbox restored from one startup checkpoint starts from the same memory. The kernel's generator gets new randomness
+at each restore, so what a process reads from the kernel afterwards (`getrandom`, `/dev/urandom`) differs between two sandboxes.
+A generator that a process seeded for itself before the capture does not: the default generators of a language's runtime or of a
+numeric library, a session key that a server made at its start, a library that keeps random bytes ahead. Two sandboxes then draw
+the same numbers, and a test with one sandbox never shows it. The template's author keeps three rules:
+
+1. Draw no key, token or identifier before the capture that has to differ between sandboxes.
+2. Seed such a generator again in the `after_restore` hook, from the kernel.
+3. Where the process cannot be told, start it after the restore: the hook starts it anew.
+
 ## Warm profiles
 
 | Route | Body | Answer |

@@ -1,10 +1,11 @@
 //! The native network's families as the control process reports them.
 
-use agentrun_metrics::{Collection, Counter, Gauge, LabelSet};
+use std::time::Duration;
+
+use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
 
 use crate::conntrack::TableFill;
 use crate::ipam::IpamCounts;
-use crate::stock::SlotStock;
 
 /// An address family of the IPAM's subnets.
 #[derive(Clone, Copy, Debug, LabelSet)]
@@ -120,6 +121,184 @@ pub enum RefusedFlow {
     Datagrams,
 }
 
+/// Why a slot is destroyed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "reason")]
+pub enum Doom {
+    /// The stock had no use of it for a long quiet time.
+    Surplus,
+    /// It was released, and its VMM's exit or its admission's end was not told in time.
+    Late,
+    /// Too many released slots waited for either.
+    TooMany,
+    /// It came back to a full stock.
+    NoRoom,
+    /// Its queue was not lent.
+    NotLent,
+    /// Its queue was not attached again after a restart.
+    NotAttached,
+    /// Its recycle failed, or there was no generation for it.
+    NotRecycled,
+    /// Its build failed after its link was made.
+    NotBuilt,
+    /// It was built by other settings.
+    OtherBuild,
+}
+
+/// How a start came to its slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
+pub enum Supplied {
+    /// A ready one at once.
+    Ready,
+    /// One that was stocked while it waited.
+    Waited,
+    /// One it built itself.
+    Built,
+    /// None by its deadline.
+    Refused,
+}
+
+/// A step of a slot's life that works on the kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "step")]
+pub enum SlotStep {
+    /// A refill's build.
+    Build,
+    /// A start's own build.
+    OwnBuild,
+    /// The attach of an earlier process's slot.
+    Attach,
+    /// A recycle.
+    Recycle,
+    /// A destruction.
+    Destroy,
+    /// The removal of a link no slot accounts for.
+    Remove,
+}
+
+/// How a step of a slot's life ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
+pub enum StepEnd {
+    /// Done.
+    Done,
+    /// Not begun: the pools had no generation to give, and one comes back.
+    Waits,
+    /// It failed.
+    Failed,
+    /// It panicked.
+    Panicked,
+}
+
+/// The labels of the steps.
+#[derive(Clone, Copy, Debug, LabelSet)]
+pub struct EndedStep {
+    /// The step.
+    pub step: SlotStep,
+    /// Its end.
+    pub outcome: StepEnd,
+}
+
+/// Where a slot is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "place")]
+pub enum SlotPlace {
+    /// Ready in the stock.
+    Ready,
+    /// An earlier process's, its queue to be attached.
+    Attaching,
+    /// With a pooled VMM process.
+    Pooled,
+    /// A run's.
+    Held,
+    /// Released, and not yet recycled.
+    Released,
+    /// Waiting to be destroyed.
+    Doomed,
+    /// A link no slot accounts for, waiting to be removed.
+    Stray,
+}
+
+/// How many slots are in each place, for [`NetMetrics::stock`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlotCounts {
+    /// Ready in the stock.
+    pub ready: usize,
+    /// Earlier processes', their queues to be attached.
+    pub attaching: usize,
+    /// With pooled VMM processes.
+    pub pooled: usize,
+    /// Runs'.
+    pub held: usize,
+    /// Released, and not yet recycled.
+    pub released: usize,
+    /// Waiting to be destroyed.
+    pub doomed: usize,
+    /// Links no slot accounts for.
+    pub strays: usize,
+    /// The ready slots the refill builds up to.
+    pub target: usize,
+    /// Starts that wait for a slot.
+    pub waiting: usize,
+}
+
+/// A netfilter socket whose waiting transactions join.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "socket")]
+pub enum TableSocket {
+    /// The hub's for what slots are made, recycled and swept with.
+    HubSlots,
+    /// The hub's for what a start and an end wait for: bindings and gates.
+    HubGates,
+    /// The root namespace's.
+    Root,
+}
+
+impl TableSocket {
+    /// Its ruleset, for errors.
+    pub const fn what(self) -> &'static str {
+        match self {
+            TableSocket::HubSlots | TableSocket::HubGates => "the hub's tables",
+            TableSocket::Root => "the root namespace's tables",
+        }
+    }
+}
+
+/// How a transaction ended for its caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
+pub enum TransactionEnd {
+    /// Applied.
+    Applied,
+    /// Refused: nothing of it applied.
+    Refused,
+    /// The kernel did not say, or the socket failed.
+    Unknown,
+}
+
+/// The labels of the transactions.
+#[derive(Clone, Copy, Debug, LabelSet)]
+pub struct EndedTransaction {
+    /// Its socket.
+    pub socket: TableSocket,
+    /// Its end.
+    pub outcome: TransactionEnd,
+}
+
+/// 12 edges from 20 µs to the 2 s a batch waits for its answers, and past it.
+pub const TRANSACTION_EDGES: [f64; 12] = [
+    0.000_02, 0.000_05, 0.000_1, 0.000_25, 0.001, 0.002_5, 0.005, 0.015, 0.05, 0.25, 1.0, 2.5,
+];
+
+/// 11 edges from the 100 µs of a request nothing holds up to a kernel that is not coming back.
+pub const STEP_EDGES: [f64; 11] = [
+    0.000_1, 0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.015, 0.05, 0.25, 1.0, 5.0,
+];
+
+/// 8 edges from a transaction alone.
+pub const BATCH_EDGES: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 256.0];
+
 /// The native network's families.
 #[derive(Debug, Collection)]
 #[metrics(prefix = "agentrun_")]
@@ -150,16 +329,33 @@ pub struct NetMetrics {
     native_network_ipam_slots: Gauge<IpamSlot, { IpamSlot::CARDINALITY }>,
     /// The serving end's answers to admissions.
     native_admission_answers_total: Counter<AdmissionOutcome, { AdmissionOutcome::CARDINALITY }>,
-    /// Ready slots of the slot stock.
-    native_slot_stock_ready: Gauge,
+    /// The node's slots, by where they are.
+    native_slots: Gauge<SlotPlace, { SlotPlace::CARDINALITY }>,
     /// The slot stock's target.
     native_slot_stock_target: Gauge,
-    /// Slots waiting to be destroyed.
-    native_slot_stock_doomed: Gauge,
+    /// Starts that wait for a slot.
+    native_slot_waits: Gauge,
+    /// Starts, by how they came to their slot.
+    native_slots_supplied_total: Counter<Supplied, { Supplied::CARDINALITY }>,
+    /// Slots queued for destruction, by why.
+    native_slots_doomed_total: Counter<Doom, { Doom::CARDINALITY }>,
+    /// Steps on slots, by their end.
+    native_slot_steps_total: Counter<EndedStep, { EndedStep::CARDINALITY }>,
+    /// How long a step on a slot took. A build asks the kernel for a link, whose lock is one for
+    /// the whole host: what else holds it shows here.
+    #[metric(buckets = STEP_EDGES)]
+    native_slot_step_seconds: Histogram<11, SlotStep, { SlotStep::CARDINALITY }>,
+    /// Addresses given out before the pools' reuse delay was over, since there was no other.
+    native_early_reuse_total: Counter,
     /// Retired generations waiting for the sweep.
     native_sweep_waiting: Gauge,
-    /// Slots of ended runs that wait for a thread that releases them.
-    native_slot_releases_waiting: Gauge,
+    /// How long the oldest of them waits, in seconds.
+    native_sweep_waiting_seconds: Gauge,
+    /// How long a sweep pass took.
+    #[metric(buckets = STEP_EDGES)]
+    native_sweep_seconds: Histogram<11>,
+    /// 1 while the root end of the node's uplink has a carrier.
+    native_uplink_up: Gauge,
     /// Generations, zones and subnets with an object in the kernel that no sweep deleted.
     native_sweep_apart: Gauge,
     /// Entries of the connection tracking tables.
@@ -176,6 +372,19 @@ pub struct NetMetrics {
     /// Changes of the nf_tables rules that did not take: a refused one waits for the kernel under
     /// the lock every other change of the namespace needs.
     native_refused_transactions_total: Counter<ConnectionTable, { ConnectionTable::CARDINALITY }>,
+    /// Transactions of the network's tables, by their end.
+    nft_transactions_total: Counter<EndedTransaction, { EndedTransaction::CARDINALITY }>,
+    /// How long a transaction waited until its batch was sent.
+    #[metric(buckets = TRANSACTION_EDGES)]
+    nft_wait_seconds: Histogram<12, TableSocket, { TableSocket::CARDINALITY }>,
+    /// How long a batch took, from its send to the last answer.
+    #[metric(buckets = TRANSACTION_EDGES)]
+    nft_send_seconds: Histogram<12, TableSocket, { TableSocket::CARDINALITY }>,
+    /// The transactions of a batch.
+    #[metric(buckets = BATCH_EDGES)]
+    nft_batch_transactions: Histogram<8, TableSocket, { TableSocket::CARDINALITY }>,
+    /// Callers that panicked while they sent for others.
+    nft_leader_panics_total: Counter,
 }
 
 /// The process's native network families.
@@ -212,15 +421,6 @@ impl NetMetrics {
         self.native_revocations_waiting.set(gauge(waiting as u64));
     }
 
-    /// Counts one ended run whose slot is to be released, or that one has been.
-    pub fn slot_release(&self, waits: bool) {
-        if waits {
-            self.native_slot_releases_waiting.inc();
-        } else {
-            self.native_slot_releases_waiting.dec();
-        }
-    }
-
     /// Records the IPAM's counts; both families track the same subnets.
     pub fn ipam(&self, counts: IpamCounts, families: (bool, bool)) {
         for (family, carried) in [
@@ -241,6 +441,22 @@ impl NetMetrics {
         }
         self.native_sweep_waiting.set(gauge(counts.sweeping));
         self.native_sweep_apart.set(gauge(counts.apart));
+    }
+
+    /// Records how long the oldest retired generation waits for the sweep; none waits: 0.
+    pub fn sweep_waits(&self, waits: Option<Duration>) {
+        self.native_sweep_waiting_seconds
+            .set(gauge(waits.map_or(0, |waits| waits.as_secs())));
+    }
+
+    /// Records one sweep pass.
+    pub fn swept(&self, took: Duration) {
+        self.native_sweep_seconds.observe_duration(took);
+    }
+
+    /// Records whether the uplink has a carrier.
+    pub fn uplink(&self, up: bool) {
+        self.native_uplink_up.set(i64::from(up));
     }
 
     /// Records how full the connection tracking tables are.
@@ -282,6 +498,31 @@ impl NetMetrics {
         self.native_refused_transactions_total.with(table).inc();
     }
 
+    /// Records how long one transaction waited for its send.
+    pub fn transaction_waited(&self, socket: TableSocket, wait: Duration) {
+        self.nft_wait_seconds.with(socket).observe_duration(wait);
+    }
+
+    /// Records one batch of `transactions` that took `took`.
+    pub fn batch_sent(&self, socket: TableSocket, transactions: usize, took: Duration) {
+        self.nft_send_seconds.with(socket).observe_duration(took);
+        self.nft_batch_transactions
+            .with(socket)
+            .observe(transactions as u64);
+    }
+
+    /// Counts one transaction by its end.
+    pub fn transaction_ended(&self, socket: TableSocket, outcome: TransactionEnd) {
+        self.nft_transactions_total
+            .with(EndedTransaction { socket, outcome })
+            .inc();
+    }
+
+    /// Counts a caller that panicked while it sent for others.
+    pub fn leader_panicked(&self) {
+        self.nft_leader_panics_total.inc();
+    }
+
     /// Counts an answer of the serving end.
     pub fn answer(&self, outcome: AdmissionOutcome) {
         self.native_admission_answers_total.with(outcome).inc();
@@ -315,14 +556,49 @@ impl NetMetrics {
         self.native_admissions_unserved.set(gauge(counts.unserved));
     }
 
-    /// Records the slot stock.
-    pub fn stock<T>(&self, stock: &SlotStock<T>) {
-        self.native_slot_stock_ready
-            .set(gauge(stock.ready() as u64));
+    /// Records where the slots are.
+    pub fn slots(&self, counts: &SlotCounts) {
+        for (place, slots) in [
+            (SlotPlace::Ready, counts.ready),
+            (SlotPlace::Attaching, counts.attaching),
+            (SlotPlace::Pooled, counts.pooled),
+            (SlotPlace::Held, counts.held),
+            (SlotPlace::Released, counts.released),
+            (SlotPlace::Doomed, counts.doomed),
+            (SlotPlace::Stray, counts.strays),
+        ] {
+            self.native_slots.with(place).set(gauge(slots as u64));
+        }
         self.native_slot_stock_target
-            .set(gauge(stock.target() as u64));
-        self.native_slot_stock_doomed
-            .set(gauge(stock.doomed() as u64));
+            .set(gauge(counts.target as u64));
+        self.native_slot_waits.set(gauge(counts.waiting as u64));
+    }
+
+    /// Counts one start by how it came to its slot.
+    pub fn slot_supplied(&self, how: Supplied) {
+        self.native_slots_supplied_total.with(how).inc();
+    }
+
+    /// Counts one slot queued for destruction.
+    pub fn slot_doomed(&self, why: Doom) {
+        self.native_slots_doomed_total.with(why).inc();
+    }
+
+    /// Records one step on a slot, which took `took`.
+    pub fn slot_step(&self, step: SlotStep, outcome: StepEnd, took: Duration) {
+        if outcome != StepEnd::Waits {
+            self.native_slot_step_seconds
+                .with(step)
+                .observe_duration(took);
+        }
+        self.native_slot_steps_total
+            .with(EndedStep { step, outcome })
+            .inc();
+    }
+
+    /// Counts addresses given out before their delay was over.
+    pub fn early_reuse(&self, addresses: u64) {
+        self.native_early_reuse_total.add(addresses);
     }
 }
 

@@ -19,6 +19,18 @@ fn every_name_carries_the_tag_and_fits_an_interface() {
     assert_eq!(names.isolated_namespace(), format!("ariso-{tag}"));
     assert_eq!(names.uplink_root().as_str(), format!("av{tag}0000000000"));
     assert_eq!(names.uplink_root().as_str().len(), IFNAME_MAX);
+    assert_eq!(
+        hub_of_uplink(names.uplink_root().as_str()),
+        Some(names.hub())
+    );
+    for other in [
+        "eth0",
+        "av1c0000000000",
+        "avA1c0000000000",
+        "at1c00000000000",
+    ] {
+        assert_eq!(hub_of_uplink(other), None, "{other}");
+    }
     assert_eq!(names.policy_table(), "ar_policy_node-a");
     assert_eq!(names.claim_table(), "ar_marks_node-a");
 }
@@ -74,8 +86,11 @@ fn another_nodes_table_of_the_same_tag_conflicts() {
         .map(|i| format!("twin-{i}"))
         .find(|id| HubTag::of(&NodeId::parse(id).unwrap()) == ours.tag())
         .unwrap();
-    let twin_table = format!("ar_policy_{twin}");
-    let tables = ["ar_policy_node-a", "unrelated", twin_table.as_str()];
-    assert_eq!(ours.tag_conflict(tables), Some(twin_table.as_str()));
-    assert_eq!(ours.tag_conflict(["ar_policy_node-a", "ar_marks_x"]), None);
+    for prefix in [POLICY_TABLE_PREFIX, CLAIM_TABLE_PREFIX] {
+        let twin_table = format!("{prefix}{twin}");
+        let tables = ["ar_policy_node-a", "unrelated", twin_table.as_str()];
+        assert_eq!(ours.tag_conflict(tables), Some(twin_table.as_str()));
+    }
+    let tables = ["ar_policy_node-a", "ar_marks_node-a", "ar_marks_x"];
+    assert_eq!(ours.tag_conflict(tables), None);
 }

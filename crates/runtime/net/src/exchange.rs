@@ -4,7 +4,6 @@
 //! Linux ([`crate::sys`]), where the sweeps and the hub's steps run; a fake stands under them in
 //! tests on any system.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use agentrun_network_policy::Family;
@@ -25,7 +24,7 @@ use crate::nft::model::{
 };
 use crate::nft::netlink::{
     NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NLM_F_MULTI, NLMSG_DONE, NLMSG_ERROR,
-    batch_delimiter, error_code, set_sequence, split,
+    batch_delimiter, error_code, set_acknowledged, set_sequence, split,
 };
 use crate::plan::{PlannedAddress, PlannedRoute, RouteTarget};
 use crate::sweep::{Purge, Purged, Refusal, SweepPass};
@@ -39,6 +38,18 @@ const EPERM: i32 = 1;
 /// `EOPNOTSUPP`: the kernel does not do this to any object; for a socket's destroy, it was built
 /// without `CONFIG_INET_DIAG_DESTROY`.
 pub const EOPNOTSUPP: i32 = 95;
+
+/// The kernel's mark on an answer of a dump whose table changed meanwhile: what it said before may
+/// miss an object, or have it twice.
+const NLM_F_DUMP_INTR: u16 = 0x10;
+
+/// Why a dump is no answer whose table never stood still.
+const CHANGED: ReplySnafu<&str> = ReplySnafu {
+    reason: "the kernel's table changed each time it was read out",
+};
+
+/// How often a dump is begun again that the kernel says is not consistent.
+const DUMPS_AGAIN: usize = 5;
 
 /// `ENOBUFS`: the socket's queue overflowed and acknowledgements were dropped.
 pub const ENOBUFS: i32 = 105;
@@ -98,17 +109,25 @@ impl NfSocket {
         }
         let begin = self.next();
         let mut batch = batch_delimiter(NFNL_MSG_BATCH_BEGIN, begin);
+        // The last message alone asks for an acknowledgement, one datagram to read for them all:
+        // the kernel answers once it has committed or given up the batch, in the messages' order,
+        // and tells of a refusal unasked.
+        let count: usize = transactions.iter().map(|messages| messages.len()).sum();
         // Each message's sequence number and the transaction it belongs to.
-        let mut owners: Vec<(u32, usize)> = Vec::new();
+        let mut owners: Vec<(u32, usize)> = Vec::with_capacity(count);
         for (index, messages) in transactions.iter().enumerate() {
             for message in messages.iter() {
                 let sequence = self.next();
                 let mut message = message.clone();
                 set_sequence(&mut message, sequence);
+                set_acknowledged(&mut message, owners.len() + 1 == count);
                 batch.extend_from_slice(&message);
                 owners.push((sequence, index));
             }
         }
+        let Some(&(last, _)) = owners.last() else {
+            return Ok(());
+        };
         let end = self.next();
         batch.extend_from_slice(&batch_delimiter(NFNL_MSG_BATCH_END, end));
         let NfSocket { socket, buffer, .. } = self;
@@ -120,9 +139,7 @@ impl NfSocket {
             Ok(_) => return Err(BatchError::Socket("the kernel took part of a batch".into())),
             Err(error) => return Err(BatchError::Socket(error.to_string())),
         }
-        let mut pending: HashMap<u32, usize> = owners.into_iter().collect();
-        let mut refused: Option<(usize, i32)> = None;
-        while !pending.is_empty() {
+        loop {
             let read = match socket.receive(&mut buffer[..]) {
                 Ok(read) => read,
                 Err(error) if error.raw_os_error() == Some(ENOBUFS) => {
@@ -140,25 +157,26 @@ impl NfSocket {
                 if message.kind != NLMSG_ERROR {
                     continue;
                 }
-                let Some(owner) = pending.remove(&message.sequence) else {
-                    continue;
-                };
                 let errno = error_code(message.payload).unwrap_or(0);
-                if errno != 0 && refused.is_none() {
-                    refused = Some((owner, errno));
+                if errno == 0 {
+                    if message.sequence == last {
+                        return Ok(());
+                    }
+                    continue;
                 }
+                let owner = owners
+                    .iter()
+                    .find(|(sequence, _)| *sequence == message.sequence);
+                let transaction = owner.map(|(_, transaction)| *transaction);
+                if transaction.is_none() && ![begin, end].contains(&message.sequence) {
+                    let reason = format!("errno {errno} for a message nobody sent");
+                    return Err(BatchError::Socket(reason));
+                }
+                // What is wrong before the kernel reads the first message (a right this process
+                // has not, a kernel with no such tables) and what fails the commit is said of
+                // the batch's begin. The batch did not apply; the rest is not awaited.
+                return Err(BatchError::Refused { transaction, errno });
             }
-            if refused.is_some() {
-                // The kernel aborted the batch; the rest of its answers are not awaited.
-                break;
-            }
-        }
-        match refused {
-            None => Ok(()),
-            Some((transaction, errno)) => Err(BatchError::Refused {
-                transaction: Some(transaction),
-                errno,
-            }),
         }
     }
 }
@@ -172,6 +190,12 @@ impl BatchSender for NfSocket {
             close_aside(socket);
         }
         outcome
+    }
+
+    fn reset(&mut self) {
+        if let Some(socket) = self.socket.take() {
+            close_aside(socket);
+        }
     }
 }
 
@@ -236,18 +260,24 @@ impl NetlinkQuery {
         self.sequence
     }
 
-    /// Sends a dump request built for its sequence number and parses each answer.
+    /// Sends a dump request built for its sequence number and parses each answer. A table that
+    /// changed while the kernel read it out is read again.
     pub fn dump<T>(
         &mut self,
-        request: impl FnOnce(u32) -> Vec<u8>,
+        request: impl Fn(u32) -> Vec<u8>,
         parse: impl Fn(&[u8]) -> Option<T>,
     ) -> Result<Vec<T>> {
-        let mut out = Vec::new();
-        self.dump_each(request, parse, |entry| {
-            out.push(entry);
-            Ok(())
-        })?;
-        Ok(out)
+        for _ in 0..=DUMPS_AGAIN {
+            let mut out = Vec::new();
+            let whole = self.dump_once(&request, &parse, |entry| {
+                out.push(entry);
+                Ok(())
+            })?;
+            if whole {
+                return Ok(out);
+            }
+        }
+        CHANGED.fail()
     }
 
     /// As [`NetlinkQuery::dump`], each answer handed to `each` as it comes: a table of millions
@@ -257,8 +287,24 @@ impl NetlinkQuery {
         &mut self,
         request: impl FnOnce(u32) -> Vec<u8>,
         parse: impl Fn(&[u8]) -> Option<T>,
-        mut each: impl FnMut(T) -> Result<()>,
+        each: impl FnMut(T) -> Result<()>,
     ) -> Result<()> {
+        if self.dump_once(request, parse, each)? {
+            Ok(())
+        } else {
+            CHANGED.fail()
+        }
+    }
+
+    /// One dump; whether the table stood still while the kernel read it out. A dump that the
+    /// kernel ends with an error is no answer: what it did not say would be taken for absent.
+    fn dump_once<T>(
+        &mut self,
+        request: impl FnOnce(u32) -> Vec<u8>,
+        parse: impl Fn(&[u8]) -> Option<T>,
+        mut each: impl FnMut(T) -> Result<()>,
+    ) -> Result<bool> {
+        let mut stood = true;
         let sequence = self.next();
         let message = request(sequence);
         self.socket.send(&message).context(SystemSnafu {
@@ -281,12 +327,12 @@ impl NetlinkQuery {
                 if message.sequence != sequence {
                     continue;
                 }
+                stood &= message.flags & NLM_F_DUMP_INTR == 0;
                 match message.kind {
-                    NLMSG_DONE => return Ok(()),
-                    NLMSG_ERROR => {
+                    NLMSG_DONE | NLMSG_ERROR => {
                         let errno = error_code(message.payload).unwrap_or(0);
                         if errno == 0 {
-                            return Ok(());
+                            return Ok(stood);
                         }
                         return KernelSnafu {
                             what: "a dump",
@@ -299,7 +345,7 @@ impl NetlinkQuery {
                             each(entry)?;
                         }
                         if message.flags & NLM_F_MULTI == 0 {
-                            return Ok(());
+                            return Ok(stood);
                         }
                     }
                 }
@@ -576,13 +622,34 @@ pub fn sweep_hub_conntrack(conntrack: &mut NetlinkQuery, pass: &SweepPass) -> Re
     Ok(refusals(refused).collect())
 }
 
-/// The purge at start: the hub's conntrack entries of every zone no held generation accounts for.
+/// The first half of the purge at start: the hub's TCP sockets on the listeners' addresses at the
+/// port of no held generation, which a worker that outlived the control process serves still.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn purge_hub_sockets(diag: &mut NetlinkQuery, purge: &Purge) -> Result<Purged> {
+    let mut purged = Purged::default();
+    for family in [Family::V4, Family::V6] {
+        let mut sockets = diag.tcp_sockets(family)?;
+        sockets.retain(|socket| purge.is_stale_socket(socket));
+        let refused = diag.delete_all(&sockets, sock_destroy_request, "a socket's destroy")?;
+        purged.sockets += sockets.len() - refused.len();
+        let refusals = refused.into_iter().map(|(index, errno)| Refusal {
+            zone: sockets[index].local_port,
+            errno,
+        });
+        purged.refused.extend(refusals);
+    }
+    Ok(purged)
+}
+
+/// The second half of the purge at start: the hub's conntrack entries of every zone no held
+/// generation accounts for.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn purge_hub_conntrack(conntrack: &mut NetlinkQuery, purge: &Purge) -> Result<Purged> {
     let entries = conntrack.conntrack_owned(|entry| purge.stale_zone(entry))?;
     let refused = conntrack.conntrack_delete(&entries)?;
     Ok(Purged {
         deleted: entries.len() - refused.len(),
+        sockets: 0,
         refused: refusals(refused).collect(),
     })
 }
@@ -594,6 +661,17 @@ pub fn ignore_exists(result: std::result::Result<(), agentrun_rtnl::Error>) -> R
         Err(error) if exists(&error) => Ok(()),
         other => other.context(RtnlSnafu),
     }
+}
+
+/// The index of the link named `name`, which the step before made or found.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn link_made<T: Datagrams>(rtnl: &mut NetlinkSocket<T>, name: &str) -> Result<u32> {
+    link_named(rtnl, name)?.ok_or_else(|| {
+        ChannelSnafu {
+            reason: format!("the link {name} is missing"),
+        }
+        .build()
+    })
 }
 
 /// The index of the link named `name`; none where no link has it.
@@ -614,12 +692,7 @@ pub fn add_addresses<T: Datagrams>(
     addresses: &[PlannedAddress],
 ) -> Result<()> {
     for planned in addresses {
-        let Some(index) = link_named(rtnl, &planned.link)? else {
-            return ChannelSnafu {
-                reason: format!("the link {} is missing", planned.link),
-            }
-            .fail();
-        };
+        let index = link_made(rtnl, &planned.link)?;
         ignore_exists(rtnl.execute(&AddressRequest {
             index,
             address: planned.address,
@@ -631,25 +704,23 @@ pub fn add_addresses<T: Datagrams>(
 }
 
 /// Adds each planned route on its link: through a gateway, to the device, or a local route in
-/// a table; a route there already is kept, a missing link refused.
+/// a table. A route there already is replaced where `replaces` says so and kept otherwise; a
+/// missing link is refused.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn add_routes<T: Datagrams>(
     rtnl: &mut NetlinkSocket<T>,
     routes: &[PlannedRoute],
+    replaces: bool,
 ) -> Result<()> {
     for route in routes {
-        let Some(index) = link_named(rtnl, &route.link)? else {
-            return ChannelSnafu {
-                reason: format!("the link {} is missing", route.link),
-            }
-            .fail();
-        };
+        let index = link_made(rtnl, &route.link)?;
         let result = match route.target {
             RouteTarget::Gateway(gateway) => rtnl.execute(&RouteRequest {
                 index,
                 gateway,
                 destination: route.destination,
                 origin: RouteOrigin::Boot,
+                replaces,
             }),
             RouteTarget::Device => match route.destination {
                 Some(destination) => rtnl.execute(&DeviceRoute {

@@ -35,6 +35,10 @@ use crate::vmm::{Backend, VmmSettings};
 /// The node file's default path.
 pub const DEFAULT_PATH: &str = "/etc/agentrun/config.toml";
 
+/// The conntrack zones the kernel tells apart, the uplink's included: each slot generation has
+/// one of its own.
+const CONNTRACK_ZONES: u128 = 1 << 16;
+
 /// The `sun_path` limit of a Unix socket path, its terminating NUL included.
 pub const SUN_PATH_MAX: usize = 108;
 
@@ -389,15 +393,17 @@ impl NodeConfiguration {
         if native.enabled {
             check.at_least("admission.max_network_slots", slots, 1);
             if let Some(capacity) = native.transit_capacity() {
-                // The native slots, the pooled jails and the uplink share the transit pools.
-                let needed = u128::from(slots) + u128::from(self.pool.process.high_watermark) + 1;
-                if needed > capacity {
+                // The native slots, the pooled processes', the stocked ones and the uplink share
+                // the transit pools and the conntrack zones.
+                let pooled = u64::from(self.pooled_slots());
+                let needed = u128::from(slots) + u128::from(pooled) + 1;
+                if needed > capacity.min(CONNTRACK_ZONES) {
                     check.fail(
                         "admission.max_network_slots",
                         format!(
-                            "{slots} slots, {} pooled jails and the uplink need {needed} \
-                             transit generations; the pools hold {capacity}",
-                            self.pool.process.high_watermark
+                            "{slots} slots, {pooled} pooled ones and the uplink need {needed} \
+                             transit generations; the pools hold {capacity}, and the kernel \
+                             tells {CONNTRACK_ZONES} apart",
                         ),
                     );
                 }
@@ -561,6 +567,14 @@ impl NodeConfiguration {
     pub fn guests_solicit(&self) -> bool {
         let native = &self.network.native;
         self.vmm.boots_android() && native.enabled && !native.guest_profile.ipv4()
+    }
+
+    /// The slots a full stock and a full process pool hold beside those of the sandboxes.
+    pub fn pooled_slots(&self) -> u32 {
+        let pool = &self.pool;
+        pool.process
+            .high_watermark
+            .saturating_add(pool.slot.high_watermark)
     }
 
     /// The size of the node's guests, in MiB, where the node file tells it: a guest of another

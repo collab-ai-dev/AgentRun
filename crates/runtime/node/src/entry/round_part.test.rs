@@ -21,8 +21,8 @@ fn imaged() -> FakeNode {
 /// Places the round whose chain is `chain` as the prefetch does, on this thread.
 fn round(node: &FakeNode, artifact: ArtifactId, chain: ChainIdentity) {
     let core = &node.engine().core;
-    let (manifest, document) = core.chain_document(chain).unwrap();
-    place_round(core, artifact, chain, &manifest, &document);
+    let held = core.chain_document(chain).unwrap();
+    place_round(core, artifact, chain, &held.manifest, &held.document);
 }
 
 fn last_job(node: &FakeNode) -> FlattenJob {
@@ -119,7 +119,7 @@ fn a_failed_placement_removes_the_layer_and_a_later_round_starts_again() {
     let artifact = ArtifactId::new_v7(false, tenant());
     let first = memory_chain(&node, true, &[7, 9]);
     // A bitmap the decode reads is gone: the flatten fails.
-    let (_, document) = core.chain_document(first).unwrap();
+    let document = core.chain_document(first).unwrap().document.clone();
     let state = node
         .settings
         .data_dir

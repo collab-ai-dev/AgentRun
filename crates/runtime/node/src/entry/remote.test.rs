@@ -441,7 +441,7 @@ fn a_served_closure_whose_chain_is_decoded_here_maps_the_image_and_opens_no_memo
     assert_eq!(engine.build_flat(&|| false).built, 1);
     let offer = engine.core.plan_flat(Some(chain)).unwrap();
     let (mut remote, disk, _) = published_served(&node);
-    let manifest = engine.core.chain_document(chain).unwrap().0;
+    let manifest = engine.core.chain_document(chain).unwrap().manifest.clone();
     if let Some(served) = remote.served.as_mut() {
         served.memory = Some(ServedChain {
             document: agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
@@ -502,7 +502,7 @@ fn served_over_a_prefix_image(
         node.remote.objects.lock().insert(name, entry.path());
     }
     let (mut remote, disk, _) = published_served(node);
-    let manifest = engine.core.chain_document(chain).unwrap().0;
+    let manifest = engine.core.chain_document(chain).unwrap().manifest.clone();
     if let Some(served) = remote.served.as_mut() {
         served.memory = Some(ServedChain {
             document: agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
@@ -656,7 +656,12 @@ fn a_served_closure_over_an_image_of_its_older_generations_maps_the_newer_from_a
         })
         .unwrap_or_else(|| panic!("a sealed memory plan: {steps:#?}"));
     let published = agentrun_identity::ChainIdentity::parse(&sealed_chain).unwrap();
-    let (_, document) = engine.core.chain_document(published).unwrap();
+    let document = engine
+        .core
+        .chain_document(published)
+        .unwrap()
+        .document
+        .clone();
     assert_eq!(document.generations.len(), 3);
     assert_eq!(document.generations[2].owned_pages, 4);
 
@@ -862,7 +867,7 @@ fn a_checkpoint_captured_over_a_served_closure_is_not_planned_as_the_closure_s_c
         .note(chain, crate::testing::tenant());
     assert_eq!(engine.build_flat(&|| false).built, 1);
     let (mut remote, disk, _) = published_served(&node);
-    let manifest = engine.core.chain_document(chain).unwrap().0;
+    let manifest = engine.core.chain_document(chain).unwrap().manifest.clone();
     if let Some(served) = remote.served.as_mut() {
         served.memory = Some(ServedChain {
             document: agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
@@ -1976,7 +1981,7 @@ fn a_held_served_closure_that_opens_no_backing_restores_while_backings_are_withd
         .note(chain, crate::testing::tenant());
     assert_eq!(engine.build_flat(&|| false).built, 1);
     let (mut remote, disk, _) = published_served(&node);
-    let manifest = engine.core.chain_document(chain).unwrap().0;
+    let manifest = engine.core.chain_document(chain).unwrap().manifest.clone();
     if let Some(served) = remote.served.as_mut() {
         served.memory = Some(ServedChain {
             document: agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),

@@ -289,18 +289,18 @@ fn sysctls_judge_forwarding_and_nonlocal_binds() {
 }
 
 #[test]
-fn neighbour_limits_hold_the_host_and_the_stock() {
-    let fine = judge_neighbour("IPv4", Some(16_384), Some(32_768), 4_096);
+fn neighbour_limits_hold_the_host_s_own_entries() {
+    let fine = judge_neighbour("IPv4", Some(1_024), Some(1_024));
     assert!(fine.holds);
     assert_eq!(fine.warning, None);
-    assert!(fine.found.contains("the node needs 5120"));
-    let soft = judge_neighbour("IPv6", Some(2_048), Some(32_768), 4_096);
+    assert!(fine.found.contains("1024 are needed"));
+    let soft = judge_neighbour("IPv6", Some(512), Some(1_024));
     assert!(soft.holds);
-    assert!(soft.warning.unwrap().contains("gc_thresh2 is 2048"));
-    let hard = judge_neighbour("IPv4", Some(512), Some(1_024), 1);
+    assert!(soft.warning.unwrap().contains("gc_thresh2 is 512"));
+    let hard = judge_neighbour("IPv4", Some(512), Some(1_023));
     assert!(!hard.holds);
-    assert!(!judge_neighbour("IPv4", None, None, 0).holds);
-    assert!(!judge_neighbour("IPv4", Some(1), Some(-1), 0).holds);
+    assert!(!judge_neighbour("IPv4", None, None).holds);
+    assert!(!judge_neighbour("IPv4", Some(1), Some(-1)).holds);
 }
 
 #[test]
@@ -359,22 +359,4 @@ fn a_vmm_account_is_judged_by_permission_bits() {
     let root = VmmAccount::default();
     assert!(access_allowed(0o000, 5, 5, &root, read_write));
     assert!(!access_allowed(0o600, 5, 5, &root, execute));
-}
-
-#[cfg(unix)]
-#[test]
-fn tools_are_found_on_the_search_path() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
-    let tool = second.path().join("nft");
-    std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
-    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let plain = first.path().join("ss");
-    std::fs::write(&plain, b"not executable").unwrap();
-    let search = std::env::join_paths([first.path(), second.path()]).unwrap();
-    assert_eq!(find_in_path("nft", &search), Some(tool));
-    assert_eq!(find_in_path("ss", &search), None);
-    assert_eq!(find_in_path("missing", &search), None);
 }

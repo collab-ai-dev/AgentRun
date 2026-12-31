@@ -219,7 +219,7 @@ fn a_closure_over_a_template_pushed_here_asks_a_part_device_of_its_newer_generat
         engine.core.template_part(chain)
     );
     // Generations that own nothing but zeros give a device no page: the whole chain's serves.
-    let (_, mut document) = engine.core.chain_document(chain).unwrap();
+    let mut document = engine.core.chain_document(chain).unwrap().document.clone();
     document.generations[1].zero_pages = document.generations[1].owned_pages;
     assert!(!crate::engine::holds_data(&document, (1, 1)));
     assert!(crate::engine::holds_data(&document, (0, 1)));
@@ -229,7 +229,7 @@ fn a_closure_over_a_template_pushed_here_asks_a_part_device_of_its_newer_generat
 
     let mut served = pushed.served.clone();
     served.memory = Some(ServedChain {
-        manifest: engine.core.chain_document(chain).unwrap().0,
+        manifest: engine.core.chain_document(chain).unwrap().manifest.clone(),
         document: ObjectDigest::from_bytes(*chain.as_bytes()),
     });
     let mut remote = node.publish_remote();
@@ -302,7 +302,8 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
         && job.tenant_id == crate::entry::startup::node_tenant().unwrap()));
     // The head job names each generation's bitmaps, the newest first; the whole job then its
     // data, the newest first, and never the VMM state.
-    let document = engine.core.chain_document(pushed.chain).unwrap().1;
+    let held = engine.core.chain_document(pushed.chain).unwrap();
+    let document = &held.document;
     let name = |object: &agentrun_artifact_format::ChainObject| object.name.to_string();
     let data = |index: usize| match &document.generations[index].data {
         GenerationData::Raw { object } => name(object),
@@ -2199,4 +2200,46 @@ fn a_control_process_that_starts_over_goes_on_with_the_hot_entries_of_the_last_o
     forget();
     engine.hydrate();
     assert!(engine.core.hydration.state.lock().hot.entries().is_empty());
+}
+
+#[test]
+fn the_sparse_cache_comes_down_to_its_budget_without_pressure_once_a_minute() {
+    let (node, _) = hydrating_with(&BTreeMap::new(), |settings| {
+        settings.sparse_cache_dir = Some(settings.data_dir.join("sparse-chunks"));
+        settings.sparse_cache_max_bytes = 100 << 10;
+    });
+    let engine = node.engine();
+    let root = engine.core.settings.sparse_cache_dir.clone().unwrap();
+    let entry = |name: &str, used: u64| {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("data"), vec![7u8; 64 << 10]).unwrap();
+        let lock = fs::File::create(dir.join("lock")).unwrap();
+        lock.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(used))
+            .unwrap();
+        dir
+    };
+    let (new, old) = (entry("sha256:new", 2_000), entry("sha256:old", 1_000));
+    let report = engine.guard_disk();
+    assert_eq!(report.sparse_evicted, 1, "{report:?}");
+    assert!(new.exists() && !old.exists());
+    // The next sweep is a minute away.
+    let more = entry("sha256:more", 1_000);
+    assert_eq!(engine.guard_disk().sparse_evicted, 0);
+    assert!(more.exists());
+    engine.core.hydration.state.lock().sparse_swept = None;
+    assert_eq!(engine.guard_disk().sparse_evicted, 1);
+    assert!(new.exists() && !more.exists());
+}
+
+#[test]
+fn the_sparse_cache_s_budget_is_a_tenth_of_its_filesystem_up_to_32_gib() {
+    let node = FakeNode::local();
+    let dir = node.dir.path();
+    let meter = node.disk.as_ref();
+    let of = |max| crate::hydrated::sparse_budget(dir, max, meter);
+    node.disk.set(100 << 30, 1 << 30);
+    assert_eq!((of(0), of(7)), (Some(10 << 30), Some(7)));
+    node.disk.set(1 << 40, 1 << 30);
+    assert_eq!(of(0), Some(32 << 30));
 }

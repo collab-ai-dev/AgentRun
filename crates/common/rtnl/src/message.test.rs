@@ -193,6 +193,7 @@ fn a_default_route_names_its_gateway_and_link() {
         gateway: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         destination: None,
         origin: RouteOrigin::Boot,
+        replaces: true,
     };
     let got = request.encode(6).unwrap();
     let want = Bytes::default()
@@ -210,6 +211,13 @@ fn a_default_route_names_its_gateway_and_link() {
     let mut want = want.0;
     want[16 + 5] = 9;
     assert_eq!(advertised.encode(6).unwrap(), want);
+    // One that replaces none asks for `NLM_F_EXCL` in the place of `NLM_F_REPLACE`.
+    let exclusive = RouteRequest {
+        replaces: false,
+        ..advertised
+    };
+    want[6..8].copy_from_slice(&0x605u16.to_ne_bytes());
+    assert_eq!(exclusive.encode(6).unwrap(), want);
 }
 
 #[test]
@@ -221,6 +229,7 @@ fn a_route_to_a_prefix_carries_its_destination() {
         gateway: IpAddr::V6(gateway),
         destination: Some((IpAddr::V6(destination), 48)),
         origin: RouteOrigin::Boot,
+        replaces: true,
     };
     let got = request.encode(9).unwrap();
     let want = Bytes::default()
@@ -276,21 +285,19 @@ fn error_message(sequence: u32, errno: i32) -> Vec<u8> {
 
 #[test]
 fn an_acknowledgement_is_an_error_message_of_zero() {
-    let replies = parse_reply(&error_message(4, 0), "an address").unwrap();
+    let replies = parse_reply(&error_message(4, 0)).unwrap();
     assert_eq!(replies, vec![Reply::Ack { sequence: 4 }]);
 }
 
 #[test]
 fn a_refusal_answers_the_kernels_errno() {
-    let error = parse_reply(&error_message(4, -17), "an address").unwrap_err();
-    assert!(matches!(
-        error,
-        Error::Kernel {
-            errno: 17,
-            request: "an address",
-            ..
-        }
-    ));
+    let replies = parse_reply(&error_message(4, -17)).unwrap();
+    let refused = Reply::Refused {
+        sequence: 4,
+        errno: 17,
+        reason: None,
+    };
+    assert_eq!(replies, vec![refused]);
 }
 
 #[test]
@@ -305,7 +312,7 @@ fn a_datagram_of_several_messages_is_split() {
         .0;
     datagram.extend(Bytes::default().header(20, 3, 0x2, 8).u32(0).0);
     datagram.extend(Bytes::default().header(16, 99, 0, 8).0);
-    let replies = parse_reply(&datagram, "a link query").unwrap();
+    let replies = parse_reply(&datagram).unwrap();
     assert_eq!(
         replies,
         vec![
@@ -321,20 +328,11 @@ fn a_datagram_of_several_messages_is_split() {
 
 #[test]
 fn a_malformed_reply_is_refused() {
-    assert!(matches!(
-        parse_reply(&[1, 2, 3], "x"),
-        Err(Error::Reply { .. })
-    ));
+    assert!(matches!(parse_reply(&[1, 2, 3]), Err(Error::Reply { .. })));
     let too_long = Bytes::default().header(64, 2, 0, 1).0;
-    assert!(matches!(
-        parse_reply(&too_long, "x"),
-        Err(Error::Reply { .. })
-    ));
+    assert!(matches!(parse_reply(&too_long), Err(Error::Reply { .. })));
     let no_code = Bytes::default().header(16, 2, 0, 1).0;
-    assert!(matches!(
-        parse_reply(&no_code, "x"),
-        Err(Error::Reply { .. })
-    ));
+    assert!(matches!(parse_reply(&no_code), Err(Error::Reply { .. })));
     let negative_index = Bytes::default()
         .header(32, 16, 0, 1)
         .raw(&[0, 0])
@@ -344,8 +342,8 @@ fn a_malformed_reply_is_refused() {
         .u32(0)
         .0;
     assert!(matches!(
-        parse_reply(&negative_index, "x"),
+        parse_reply(&negative_index),
         Err(Error::Reply { .. })
     ));
-    assert_eq!(parse_reply(&[], "x").unwrap(), vec![]);
+    assert_eq!(parse_reply(&[]).unwrap(), vec![]);
 }

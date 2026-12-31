@@ -67,10 +67,10 @@ pub use engine::{
     Cancels, CheckpointRecord, DrainProgress, Engine, EngineBook, EngineParts, Entered,
     ErrorRecord, Exit, FenceReason, GateState, HandoffRecord, HeldStock, HostStanding, Intent,
     Lane, LaneError, LaneKind, Lanes, Moves, NodeIdentity, OWNER_KEY_FILE, OperationRequest,
-    OwnPauseRetry, Phase, PlacedCreate, ProbeState, RecoveryGate, RestorePlace, RoomStanding,
-    RootfsSection, RowTally, SNAPSHOT_KIND, SandboxGuard, SandboxLocks, StartGuard, Starts,
-    StockClaim, StockCount, StockView, TimingSection, UnrecordedKill, UnrecordedKills, WarmStock,
-    load_or_create_owner_key, random_bytes, scratch_mib_of,
+    OwnPauseRetry, Phase, PlacedCreate, ProbeState, Received, RecoveryGate, RestorePlace,
+    RoomStanding, RootfsSection, RowTally, SNAPSHOT_KIND, SandboxGuard, SandboxLocks, StartGuard,
+    Starts, StockClaim, StockCount, StockView, TimingSection, UnrecordedKill, UnrecordedKills,
+    WarmStock, load_or_create_owner_key, random_bytes, scratch_mib_of,
 };
 pub use entry::claims;
 pub use entry::disk_versions::{
@@ -126,8 +126,8 @@ pub use kp::{Crash, Point};
 pub use metrics::{
     BackingEnd, CreateRefusal, EngineMetrics, EnvdClosed, EnvdPart, EnvdStart, EnvdTimed,
     FactPlane, METRICS, NodePhases, OperationLabel, PHASES, PhaseLabel, PolicyReadSource,
-    ReplicaOutcome, ReportKind, RosterWrite, RowState, StartupFillState, TemplateTargetState,
-    Timeline, VersionDropLabel, timeline,
+    ReplicaOutcome, ReportKind, RosterWrite, RowState, SlowStartLine, StartupFillState,
+    TemplateTargetState, Timeline, VersionDropLabel,
 };
 pub use placement::TicketRequest;
 pub use recovery::finish::FinishReport;

@@ -377,14 +377,23 @@ fn native_slots_pooled_jails_and_the_uplink_fit_the_transit_pool() {
     c.network.native.control_uid = Some(0);
     c.network.native.marks = Some("100-200".into());
     c.network.native.claim_directory = Some("/run/agentrun-host".into());
-    // A /20 holds 2,048 /31s: 1,023 slots + 1,024 jails + the uplink fit exactly.
+    // A /20 holds 2,048 /31s: 767 slots + 1,024 processes' + 256 stocked ones + the uplink fit
+    // exactly.
     c.network.native.ipv4_cidr = "10.240.0.0/20".into();
     c.network.native.guest_profile = crate::network::GuestProfile::Ipv4Only;
     c.pool.process.high_watermark = 1_024;
     c.pool.process.low_watermark = 1_024;
-    c.admission.max_network_slots = 1_023;
+    c.pool.slot.high_watermark = 256;
+    c.pool.slot.low_watermark = 256;
+    c.admission.max_network_slots = 767;
     assert!(violations(&c).is_empty(), "{:?}", violations(&c));
-    c.admission.max_network_slots = 1_024;
+    c.admission.max_network_slots = 768;
+    assert_eq!(violations(&c), ["admission.max_network_slots"]);
+    // However large the pools are, the kernel tells 65,536 zones apart, the uplink's included.
+    c.network.native.ipv4_cidr = "10.0.0.0/8".into();
+    c.admission.max_network_slots = 65_535 - 1_280;
+    assert!(violations(&c).is_empty(), "{:?}", violations(&c));
+    c.admission.max_network_slots += 1;
     assert_eq!(violations(&c), ["admission.max_network_slots"]);
     c.admission.max_network_slots = 0;
     assert_eq!(violations(&c), ["admission.max_network_slots"]);

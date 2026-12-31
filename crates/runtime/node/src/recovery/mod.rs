@@ -39,7 +39,7 @@ use snafu::ResultExt;
 use crate::clock::after_secs;
 use crate::engine::{
     AttemptGuard, Core, Engine, ErrorRecord, FenceReason, GateState, LiveVm, OperationRequest,
-    Phase, StartGuard, advance, applied, failed, next_generation,
+    Phase, StartGuard, advance, applied, failed, next_generation, timing,
 };
 use crate::entry::capture::{Captured, remove_checkpoint, sealed_on_disk, unmake_checkpoint};
 use crate::entry::pause::{
@@ -49,6 +49,7 @@ use crate::entry::resume::{OwnRestore, restore_own};
 use crate::entry::snapshot::{SnapshotRun, run_snapshot, seal_snapshot, snapshot_running};
 use crate::entry::{end_run, ended_draft};
 use crate::error::{EngineError, Result, StoreSnafu};
+use crate::metrics::{OperationLabel, PhaseLabel};
 use crate::progress::RECOVERY;
 use crate::recovery::finish::Unfinished;
 use crate::recovery::unheld::{Evidence, in_doubt};
@@ -1462,6 +1463,7 @@ impl<D: Driver + 'static> Engine<D> {
             )?;
             return Ok(());
         }
+        let mut timeline = timing::timeline(OperationLabel::Recovery);
         let generation = next_generation(row.record.execution_generation)?;
         let mut again = row.to_draft();
         again.record.execution_generation = generation;
@@ -1476,6 +1478,7 @@ impl<D: Driver + 'static> Engine<D> {
                 None,
             )?
             .ok_or_else(|| EngineError::invalid("a restore's commit wrote no row"))?;
+        timeline.lap(PhaseLabel::CreatingCommit);
         // The refills make way for it, as for the resume or the rollback it finishes.
         let _hot = crate::entry::HotWork::begin(core);
         let mut guard = StartGuard::new(core);
@@ -1490,7 +1493,10 @@ impl<D: Driver + 'static> Engine<D> {
             restarts: crate::entry::resume::restarts(operation),
             attempt,
         };
-        restore_own(&self.core, &restore, guard).map(|_| ())
+        let restored = restore_own(&self.core, &restore, guard, &mut timeline);
+        let begun = PhaseLabel::CreatingCommit;
+        timing::ended(core, timeline, Some(sandbox), "", begun, &restored);
+        restored.map(|_| ())
     }
 }
 

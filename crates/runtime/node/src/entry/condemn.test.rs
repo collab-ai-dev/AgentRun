@@ -485,7 +485,13 @@ fn a_guest_whose_checkpoint_was_released_keeps_every_object_of_its_chains() {
     let mut node = FakeNode::served();
     let (mut remote, disk, _, _) = served(&node);
     let memory = crate::testing::memory_chain(&node, true, &[7]);
-    let manifest = node.engine().core.chain_document(memory).unwrap().0;
+    let manifest = node
+        .engine()
+        .core
+        .chain_document(memory)
+        .unwrap()
+        .manifest
+        .clone();
     let document = agentrun_artifact_format::MemoryChainDocument::decode(manifest.as_bytes());
     let state = document.unwrap().state.name.to_string();
     remote

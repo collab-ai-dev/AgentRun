@@ -897,3 +897,23 @@ fn a_pull_that_panics_gives_its_place_back_and_the_next_start_pulls() {
     // The one place of the origin is free, and nobody waits for the pull that is gone.
     start().unwrap();
 }
+
+#[test]
+fn a_pull_that_would_fill_the_disk_is_refused_before_a_byte_is_fetched() {
+    let node = FakeNode::local();
+    let (disk, _) = node.publish_chain(1 << 30, 1, false);
+    let start = |node: &FakeNode| {
+        let document = disk.document.clone();
+        let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Chain { document });
+        let request = node.template_request(sandbox(), PULLED);
+        node.engine().create_pulling(request, pull)
+    };
+    // The disk has less left under its mark than the layers take.
+    node.disk.set(1 << 40, 1 << 10);
+    let error = start(&node).unwrap_err();
+    assert_eq!(refusal(&error).0, RefusalCode::NodeBusy, "{error}");
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+    node.disk.set(1 << 40, 1 << 39);
+    start(&node).unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+}

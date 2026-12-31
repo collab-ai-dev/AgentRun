@@ -59,7 +59,7 @@ of a checkpoint's portable state.
 | Store | Holds | Named by |
 |---|---|---|
 | Image pool (`<artifact_root>/tools`) | The tools drives and other content-addressed flat images | SHA-256 of the bytes, checked at import |
-| Decoded store (`decoded/` of each data directory) | Flat files decoded from disk chains the node holds whole, for one host incarnation. Every image of a template is decoded in the template's home ([Data directories](#data-directories)). The node holds one decode of an assembly, in one shard: a decode that finds another shard published the assembly first takes that file and removes its own | The chain's assembly digest ([artifacts/formats.md](../../artifacts/formats.md#assembly-digest)) |
+| Decoded store (`decoded/` of each data directory) | Flat files decoded from disk chains the node holds whole, for one host incarnation. An image is decoded by at most 8 threads: its caller's, and helpers from a quarter of the host's CPUs that all decodes share. Every image of a template is decoded in the template's home ([Data directories](#data-directories)). The node holds one decode of an assembly, in one shard: a decode that finds another shard published the assembly first takes that file and removes its own | The chain's assembly digest ([artifacts/formats.md](../../artifacts/formats.md#assembly-digest)) |
 | Assembled images (`materialized/bases/` of each data directory) | Images assembled from the durable origin, for one host boot | Their digest |
 
 At start the node removes, on a thread of its own, the decoded disks that an artifact root still holds
@@ -87,21 +87,19 @@ inode locks. No start copies a file.
 
 A disk is **laid out** when its checkpoint directory holds its chain and its base on this node. The
 node judges a captured chain from the files' own record (the chain the headers name and the base they end
-on), never from a mark of this process or this boot. A **published** disk laid out here is judged by boot marks, extended
-attributes of the closure directory each holding the host's boot ID (read once):
+on), never from a mark of this process. No file of a closure that an earlier boot of the host wrote is ever judged: the
+published store is claimed for each boot and discarded whole by the first start of another ([the claim](#data-directories)).
 
-1. `user.agentrun.laid_out_boot`: the closure was laid out or verified in this boot. A closure without it is verified by its
-manifest digest when reused; failing to set it only costs that verification.
-
-2. `user.agentrun.disk_laid_out_boot`: set only once the disk's image link and imported delta are complete.
-
-3. `user.agentrun.disk_held_boot`: set with mark 2 where the layout made a hold of the layers above the image; removed when a
-later layout makes none.
-
-The disk is laid out only where mark 2 is this boot's, the closure's disk file is a regular file, and either mark 3 is absent
-or the closure's hold still yields a chain. A held disk whose hold is gone (a delta root removed from the configuration, its
+A **published** disk is laid out here where the name of its image (`drive-<i>.img`) stands for the image and not for the file of
+holes that holds its place while the disk is served: a file with blocks, or a link of the image or of the shard's shared image of
+holes. The closure's hold must also yield the chain that ends on it. A held disk whose hold is gone (a delta root removed from the configuration, its
 filesystem made again) is laid out again, and a restore refuses it rather than start the guest on the image alone, which would
 show it its base without the layers above.
+
+**The disk guard may take a layout back while a start reads it.** The guard writes the served record first, so that it names the
+disk again, then lets the delta go, and puts the file of holes under the image's name last. A start that finds no delta reads the
+record once more: where the record names the disk by now, the start is refused as `artifact_unavailable` and opens the device
+when it is tried again. It never takes the file of holes for a disk with no layers.
 
 A layout of a published disk (by a restore, or by the settle of a served disk once its layers are held) takes the steps
 image, imported delta, hold, index, name. A hold that has the delta but no index naming it, or a disk file that is still the
@@ -164,8 +162,7 @@ no layer wrote, so it is never an ownership record. The seal requires an empty m
 directory, which owns the hold ([chains.md](chains.md#holds)), and removes the staged files. A hold names complete
 deltas only.
 
-5. **The name.** Last, the closure's `drive-<i>.img` becomes a link of the image, and the disk's boot mark is set. A layout
-whose mark cannot be set fails.
+5. **The name.** Last, the closure's `drive-<i>.img` becomes a link of the image.
 
 A restore and a boot from the laid-out disk lay out the chain with the guest's writer over it, as they lay out a chain a
 capture sealed. A template publication over a device base imports the device chain above the version the same way.
@@ -174,7 +171,8 @@ capture sealed. A template publication over a device base imports the device cha
 the node holds every layer of that disk, a background pass lays it out with `assembled` alone allowed, under the disk
 output's own lock and the maintenance ledger, and the next restore opens it. A pushed startup snapshot's disk is laid out the
 same way, first where its distribution asks for a flat disk. Disk pressure evicts closures laid out at a distribution's
-request after everything else, and the loop lays them out again once there is room.
+request after everything else, and the loop lays them out again once there is room. A closure stays noted while the node
+holds it, laid out or not; one that left is forgotten by a look every 10 minutes.
 
 ### Handoff assembly
 
@@ -571,5 +569,6 @@ warning at each pass while a data directory is above its high mark. The sample i
 
 The sparse cache and the hydration store are swept to their budgets every 60 s, least recently used
 first: unset, the sparse cache's budget is a tenth of its filesystem up to 32 GiB, the hydration
-store's a quarter up to 1 TiB. A sweep skips what a reader holds; the hydration store never gives up
-an object a running guest or a decode reads.
+store's a quarter up to 1 TiB (`remote_block.sparse_cache_max_bytes`, `hydration.max_bytes`). A sweep skips what a reader
+holds; the hydration store never gives up an object a running guest or a decode reads. The hot entries count nothing toward
+the sparse cache's budget, as they have one of their own; under disk pressure they go after its other entries.

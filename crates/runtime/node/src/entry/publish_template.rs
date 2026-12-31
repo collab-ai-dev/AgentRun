@@ -420,9 +420,8 @@ impl<D: Driver + 'static> Engine<D> {
         // A sandbox restored over served images may run on a node that holds none of them. They
         // are read while its guest runs, before anything is cut.
         let data_dir = &core.settings.data_dir;
-        let remote = core.remote.as_ref();
         let shards = core.settings.shard_dirs();
-        pull::hold_registered_images(remote, data_dir, &shards, &order.source, order.deadline)?;
+        pull::hold_registered_images(core, &shards, &order.source, order.deadline)?;
         let source = source_root(&shards, &order.source)?;
         let compression = ObjectCompression::parse(&order.compression.to_string(), ZFILE_BLOCK_KIB)
             .map_err(builder("read the object compression"))?;

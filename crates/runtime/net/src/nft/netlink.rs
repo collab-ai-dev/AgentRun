@@ -202,6 +202,21 @@ pub fn set_sequence(message: &mut [u8], sequence: u32) {
     }
 }
 
+/// Asks for the acknowledgement of `message`, or for none: the kernel tells of a message that it
+/// refuses either way.
+pub fn set_acknowledged(message: &mut [u8], asks: bool) {
+    let flags = message.get(6..8).and_then(|field| field.try_into().ok());
+    let Some(flags) = flags.map(u16::from_ne_bytes) else {
+        return;
+    };
+    let flags = if asks {
+        flags | NLM_F_ACK
+    } else {
+        flags & !NLM_F_ACK
+    };
+    message[6..8].copy_from_slice(&flags.to_ne_bytes());
+}
+
 /// A batch delimiter: `NFNL_MSG_BATCH_BEGIN` or `NFNL_MSG_BATCH_END` for nf_tables.
 pub fn batch_delimiter(kind: u16, sequence: u32) -> Vec<u8> {
     let length = NLMSG_HEADER + NFGEN_HEADER;

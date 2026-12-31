@@ -32,10 +32,16 @@ fn pause() {
 }
 
 #[test]
-fn the_edges_run_from_100_us_to_10_s() {
-    assert_eq!(PHASE_EDGES.len(), 15);
+fn the_edges_run_from_100_us_to_30_s_and_none_is_far_from_the_next() {
     assert_eq!(PHASE_EDGES[0], 0.000_1);
-    assert_eq!(PHASE_EDGES[14], 10.0);
+    assert_eq!(PHASE_EDGES[PHASE_EDGES.len() - 1], 30.0);
+    // Between 10 ms and 1 s, where the starts of a burst end, two edges are a factor of two apart
+    // at the most: a quantile read between them is off by less than that.
+    let burst = PHASE_EDGES
+        .windows(2)
+        .filter(|pair| pair[0] >= 0.01 && pair[1] <= 1.0);
+    assert!(burst.clone().count() > 8);
+    assert!(burst.clone().all(|pair| pair[1] <= pair[0] * 2.0));
     assert!(PHASE_EDGES.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
@@ -54,7 +60,7 @@ fn laps_and_phases_add_up_to_the_operation() {
     let readiness = timer.end(start);
     pause();
     assert_eq!(timer.attributed(), boot + restore + readiness);
-    let total = timer.finish();
+    let total = timer.finish().total;
 
     assert!(boot >= Duration::from_millis(2));
     assert!(nested <= readiness);
@@ -80,7 +86,7 @@ fn laps_and_phases_add_up_to_the_operation() {
 }
 
 #[test]
-fn a_dropped_timer_reports_a_failed_operation_once() {
+fn a_failed_operation_is_counted_apart_from_those_that_succeeded() {
     static METRICS: Metrics = Metrics::new();
     {
         let mut timer = METRICS.start(Operation::VmmCreate);
@@ -89,13 +95,52 @@ fn a_dropped_timer_reports_a_failed_operation_once() {
         assert_eq!(timer.attributed(), Duration::from_millis(3));
         // The operation fails here: the timer drops without finishing.
     }
-    assert_eq!(METRICS.operation_count(Operation::VmmCreate), 1);
+    assert_eq!(METRICS.failed_count(Operation::VmmCreate), 1);
+    assert_eq!(METRICS.operation_count(Operation::VmmCreate), 0);
+    assert_eq!(METRICS.unattributed_nanos(Operation::VmmCreate), 0);
     assert_eq!(METRICS.phase_nanos(Phase::Boot), 3_000_000);
     assert_eq!(METRICS.phase_nanos(Phase::MemoryFence), 1_000_000);
 
     let timer = METRICS.start(Operation::VmmCreate);
     timer.finish();
-    assert_eq!(METRICS.operation_count(Operation::VmmCreate), 2);
+    assert_eq!(METRICS.operation_count(Operation::VmmCreate), 1);
+    METRICS.start(Operation::VmmCreate).fail();
+    assert_eq!(METRICS.failed_count(Operation::VmmCreate), 2);
+    assert_eq!(METRICS.operation_count(Operation::VmmCreate), 1);
+
+    // What was no operation counts as neither.
+    let mut timer = METRICS.start(Operation::VmmCreate);
+    timer.lap(Phase::Boot);
+    assert!(timer.reached(Phase::Boot));
+    assert!(!timer.reached(Phase::Restore));
+    assert_eq!(timer.discard().parts.len(), 1);
+    assert_eq!(METRICS.failed_count(Operation::VmmCreate), 2);
+    assert_eq!(METRICS.operation_count(Operation::VmmCreate), 1);
+}
+
+#[test]
+fn what_an_operation_waited_for_before_its_first_line_is_a_part_of_it() {
+    static METRICS: Metrics = Metrics::new();
+    let received = Instant::now();
+    pause();
+    let submitted = Instant::now();
+    pause();
+    let mut timer = METRICS.start_at(Operation::VmmRestore, received);
+    let queued = timer.lap_until(Phase::Boot, submitted);
+    assert_eq!(queued, submitted - received);
+    // An end before the last mark takes no time and leaves the mark where it is.
+    assert_eq!(timer.lap_until(Phase::Readiness, received), Duration::ZERO);
+    let waited = timer.lap(Phase::Restore);
+    timer.say("memory", "flat");
+    timer.say("process", "stocked");
+    let timed = timer.finish();
+    assert!(timed.total >= queued + waited);
+    assert!(timed.unattributed < Duration::from_millis(2), "{timed:?}");
+    assert_eq!(
+        timed.facts_text().to_string(),
+        "memory=flat process=stocked"
+    );
+    assert!(timed.parts_text().to_string().starts_with("boot="));
 }
 
 #[test]
@@ -133,7 +178,7 @@ async fn an_awaited_phase_is_measured() {
 fn the_families_render_with_their_labels() {
     static METRICS: Metrics = Metrics::new();
     static REGISTRY: Registry = Registry::new();
-    assert_eq!(REGISTRY.register_collection(&METRICS), 3);
+    assert_eq!(REGISTRY.register_collection(&METRICS), 4);
     METRICS.start(Operation::VmmRestore).finish();
     let text = TextEncoder::encode_to_string(&REGISTRY);
     assert!(text.contains("# TYPE agentrun_phase_duration_seconds histogram\n"));
@@ -195,7 +240,7 @@ fn perf_debug_logs_one_line_of_timed_parts() {
     assert!(lines[0].contains("boot=1500us restore=250us"), "{text}");
     assert!(lines[0].contains("vmm_restore"), "{text}");
 
-    // Without perf=debug nothing is kept or logged.
+    // Without perf=debug nothing is logged.
     let capture = Capture::default();
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter("info")

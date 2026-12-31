@@ -135,7 +135,7 @@ fn agent_disk(configuration: &NodeConfiguration) -> (GuestState, String) {
 }
 
 /// The text of `error` and of each cause under it: the outermost says only what was tried.
-fn with_causes(error: &dyn std::error::Error) -> String {
+pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut cause = error.source();
     while let Some(under) = cause {

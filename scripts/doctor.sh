@@ -70,10 +70,10 @@ if [ "${os}" = Linux ]; then
     major=${release%%.*}
     rest=${release#*.}
     minor=${rest%%.*}
-    if [[ "${major}" =~ ^[0-9]+$ ]] && [[ "${minor}" =~ ^[0-9]+$ ]] && { [ "${major}" -gt 6 ] || { [ "${major}" -eq 6 ] && [ "${minor}" -ge 1 ]; }; }; then
+    if [[ "${major}" =~ ^[0-9]+$ ]] && [[ "${minor}" =~ ^[0-9]+$ ]] && { [ "${major}" -gt 6 ] || { [ "${major}" -eq 6 ] && [ "${minor}" -ge 7 ]; }; }; then
         record PASS kernel "${release}"
     else
-        record FAIL kernel "${release}: ublk, io_uring and the memory paths need 6.1 or later"
+        record FAIL kernel "${release}: ublk, io_uring and the memory paths and Landlock's network rules need 6.7 or later"
     fi
     virt=$(systemd-detect-virt 2>/dev/null || true)
     if [ -n "${virt}" ] && [ "${virt}" != none ]; then
@@ -102,7 +102,7 @@ if [ "${os}" = Linux ]; then
     elif [ "$(cat /proc/sys/vm/unprivileged_userfaultfd 2>/dev/null || echo 0)" = 1 ]; then
         record WARN userfaultfd "no /dev/userfaultfd; the syscall is open to every account"
     else
-        record FAIL userfaultfd "no /dev/userfaultfd and the syscall is closed to unprivileged accounts (agentrund --setup-host grants it)"
+        record WARN userfaultfd "no /dev/userfaultfd and the syscall is closed to unprivileged accounts: remote_memory.userfaultfd stays off"
     fi
     if [ "$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo 0)" = 0 ]; then
         record PASS io_uring "enabled"
@@ -112,13 +112,19 @@ if [ "${os}" = Linux ]; then
     if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
         controllers=$(cat /sys/fs/cgroup/cgroup.controllers)
         missing=
-        for c in cpu memory io pids cpuset; do
+        fewer=
+        for c in cpu memory; do
             [[ " ${controllers} " == *" ${c} "* ]] || missing="${missing} ${c}"
         done
-        if [ -z "${missing}" ]; then
-            record PASS cgroup2 "${controllers}"
-        else
+        for c in io pids cpuset; do
+            [[ " ${controllers} " == *" ${c} "* ]] || fewer="${fewer} ${c}"
+        done
+        if [ -n "${missing}" ]; then
             record FAIL cgroup2 "the unified hierarchy lacks:${missing}"
+        elif [ -n "${fewer}" ]; then
+            record WARN cgroup2 "the unified hierarchy lacks:${fewer}, which a node does without"
+        else
+            record PASS cgroup2 "${controllers}"
         fi
     else
         record FAIL cgroup2 "/sys/fs/cgroup is not the unified (v2) hierarchy"
@@ -359,7 +365,7 @@ if [ "${os}" = Linux ]; then
     ublks_max=$(cat /sys/module/ublk_drv/parameters/ublks_max 2>/dev/null || true)
     if [[ "${ublks_max}" =~ ^[0-9]+$ ]]; then
         if [ "${ublks_max}" -lt "${recommended_ublks}" ]; then
-            record WARN ublks-max "ublk_drv's ublks_max is ${ublks_max}, below ${recommended_ublks}: a burst of restores meets device refusals (agentrund --setup-host installs ublks_max=${recommended_ublks} for the next load of ublk_drv)"
+            record WARN ublks-max "ublk_drv's ublks_max is ${ublks_max}, below ${recommended_ublks}: a burst of restores meets device refusals (agentrund --setup-host sets it to ${recommended_ublks}, now and for the next load of ublk_drv)"
         else
             record PASS ublks-max "${ublks_max}"
         fi
@@ -371,10 +377,10 @@ if [ "${os}" = Linux ]; then
 
     # The files that keep networkd and udev's programs off the node's links and disks.
     if [ -x /usr/lib/systemd/systemd-networkd ] || [ -x /lib/systemd/systemd-networkd ]; then
-        if [ -f /etc/systemd/network/10-agentrun-uplink.network ]; then
+        if cmp -s /etc/systemd/network/05-agentrun-uplink.network "${root}/deploy/systemd/05-agentrun-uplink.network"; then
             record PASS networkd "the uplink is unmanaged"
         else
-            record WARN networkd "networkd is installed and no /etc/systemd/network/10-agentrun-uplink.network leaves the uplink alone (agentrund --setup-host)"
+            record WARN networkd "networkd is installed and /etc/systemd/network/05-agentrun-uplink.network is not there as this release's: networkd may manage the uplink (agentrund --setup-host)"
         fi
     else
         record PASS networkd "networkd is not installed"
@@ -478,6 +484,8 @@ for row in report.get("capabilities", []):
     detail = f'{row.get("kind")} {row.get("choice")}: {row.get("found")}'
     if row.get("refused"):
         print(f"FAIL\t{name}\t{detail}; without it: {row.get('without')}")
+    elif row.get("unproven"):
+        print(f"WARN\t{name}\t{detail} (unproven)")
     elif row.get("kind") == "required" or row.get("enabled"):
         print(f"PASS\t{name}\t{detail}")
     else:

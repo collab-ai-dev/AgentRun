@@ -177,7 +177,7 @@ fn device_plane(
         agentrun_remote::driver::stocked::StockedPlane<agentrun_remote::driver::ublk::UblkPlane>,
     >,
 > {
-    use agentrun_capability::{CapabilityFamily, HostCapabilities, HostProber, Process};
+    use agentrun_capability::{CAPABILITY_ENABLED, HostCapabilities, HostProber, Process};
     use agentrun_remote::driver::ahead::{AheadPlane, AheadSettings, StartedAhead};
     use agentrun_remote::driver::stock::{PlaneStock, StockSettings};
     use agentrun_remote::driver::stocked::StockedPlane;
@@ -186,9 +186,8 @@ fn device_plane(
     };
     let wanted = crate::backend::decided_capabilities(Process::Remote, None, configuration);
     let prober = HostProber::new(probes);
-    let host =
-        HostCapabilities::decide(Process::Remote, &wanted, &prober, &CapabilityFamily::new())
-            .map_err(boxed("qualify the host"))?;
+    let host = HostCapabilities::decide(Process::Remote, &wanted, &prober, &CAPABILITY_ENABLED)
+        .map_err(boxed("qualify the host"))?;
     let workers = configuration.remote.device_control_workers;
     let plane = agentrun_remote::driver::ublk::UblkPlane::on_host(
         u32::try_from(settings.bounds.device_ring_threads).unwrap_or(u32::MAX),
@@ -401,6 +400,7 @@ async fn serve_metrics(
     for collection in agentrun_remote::metrics::collections() {
         REGISTRY.register_collection(*collection);
     }
+    REGISTRY.register(&agentrun_capability::CAPABILITY_ENABLED);
     agentrun_tls::register_metrics(&REGISTRY);
     let listener = agentrun_telemetry::MetricsListener::bind(
         agentrun_telemetry::MetricsAddress::Tcp(listen),

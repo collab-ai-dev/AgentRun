@@ -13,6 +13,7 @@ use snafu::{Location, Snafu};
 use tokio::sync::Semaphore;
 
 use super::shares::Shares;
+use super::timing::{Received, Waited, having_waited};
 use crate::metrics::{LaneLabel, METRICS};
 use crate::settings::LaneBounds;
 
@@ -179,6 +180,15 @@ impl Lane {
         R: Send + 'static,
         F: FnOnce() -> R + Send + 'static,
     {
+        self.run_since(Received::now(), call).await
+    }
+
+    /// [`Lane::run`] of a call whose request was `received` before: a start's time begins there.
+    pub async fn run_since<R, F>(&self, received: Received, call: F) -> Result<R, LaneError>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
         let label = self.kind.label();
         let lane = self.kind.as_str();
         let waited = Instant::now();
@@ -196,7 +206,14 @@ impl Lane {
         let ran = tokio::task::spawn_blocking(move || {
             let _place = place;
             let _running = running;
-            call()
+            let submitted = waited;
+            having_waited(
+                Waited {
+                    received,
+                    submitted,
+                },
+                call,
+            )
         })
         .await;
         ran.map_err(|_| PanickedSnafu { lane }.build())
@@ -272,6 +289,20 @@ impl Lanes {
         F: FnOnce() -> R + Send + 'static,
     {
         self.lane(kind).run(call).await
+    }
+
+    /// Runs `call`, whose request was `received` before, in the lane of `kind`.
+    pub async fn run_since<R, F>(
+        &self,
+        kind: LaneKind,
+        received: Received,
+        call: F,
+    ) -> Result<R, LaneError>
+    where
+        R: Send + 'static,
+        F: FnOnce() -> R + Send + 'static,
+    {
+        self.lane(kind).run_since(received, call).await
     }
 
     /// Runs the take of a disk version of `tenant`. One tenant has half of the lane at the most,

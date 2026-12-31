@@ -217,7 +217,6 @@ dependencies = [
  "serde",
  "serde_json",
  "snafu",
- "tempfile",
  "tracing",
 ]
 
@@ -1214,6 +1213,7 @@ dependencies = [
  "snafu",
  "socket2",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -1610,6 +1610,7 @@ name = "agentrun-rtnl"
 version = "0.1.0"
 dependencies = [
  "agentrun-error",
+ "libc",
  "rustix",
  "snafu",
 ]

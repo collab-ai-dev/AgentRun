@@ -28,6 +28,8 @@ const IFLA_IFNAME: u16 = 3;
 const IFLA_MTU: u16 = 4;
 const IFLA_LINKINFO: u16 = 18;
 const IFLA_NET_NS_FD: u16 = 28;
+const IFLA_NUM_TX_QUEUES: u16 = 31;
+const IFLA_NUM_RX_QUEUES: u16 = 32;
 const IFLA_INFO_KIND: u16 = 1;
 const IFLA_INFO_DATA: u16 = 2;
 const VETH_INFO_PEER: u16 = 1;
@@ -151,7 +153,9 @@ pub struct VethPeer<'a> {
     pub namespace_fd: Option<i32>,
 }
 
-/// Makes a veth pair with one queue each (`RTM_NEWLINK`, kind `veth`), both ends down.
+/// Makes a veth pair with one queue each (`RTM_NEWLINK`, kind `veth`), both ends down: a kernel
+/// that is not told makes one for each possible CPU. A veth takes no lock to send, so one serves
+/// every CPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NewVeth<'a> {
     /// The first end's name.
@@ -177,6 +181,8 @@ impl Request for NewVeth<'_> {
         m.strz(IFLA_IFNAME, self.name.as_str())
             .attr(IFLA_ADDRESS, &self.mac)
             .u32(IFLA_MTU, self.mtu)
+            .u32(IFLA_NUM_TX_QUEUES, 1)
+            .u32(IFLA_NUM_RX_QUEUES, 1)
             .begin(IFLA_LINKINFO)
             .strz(IFLA_INFO_KIND, "veth")
             .begin(IFLA_INFO_DATA)
@@ -184,7 +190,9 @@ impl Request for NewVeth<'_> {
             .raw(&ifinfo(0, 0, 0))
             .strz(IFLA_IFNAME, self.peer.name.as_str())
             .attr(IFLA_ADDRESS, &self.peer.mac)
-            .u32(IFLA_MTU, self.mtu);
+            .u32(IFLA_MTU, self.mtu)
+            .u32(IFLA_NUM_TX_QUEUES, 1)
+            .u32(IFLA_NUM_RX_QUEUES, 1);
         if let Some(fd) = self.peer.namespace_fd {
             // A descriptor number is not negative.
             m.u32(IFLA_NET_NS_FD, fd as u32);

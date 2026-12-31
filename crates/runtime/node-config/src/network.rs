@@ -804,9 +804,9 @@ pub struct SlotPoolSettings {
     pub low_watermark: u32,
     /// The most the stock grows to.
     pub high_watermark: u32,
-    /// Workers that build, recycle and destroy slots; at most 256.
+    /// Workers that build, attach, recycle and destroy slots; 1 to 64.
     pub refill_workers: u32,
-    /// Creates that may build their own slot at once.
+    /// Creates that may build their own slot at once; 1 to 64.
     pub inline_builds: u32,
 }
 
@@ -888,7 +888,8 @@ impl PoolSettings {
             self.process.resizable_percent,
             100,
         );
-        check.range("pool.slot.refill_workers", self.slot.refill_workers, 1, 256);
+        check.range("pool.slot.refill_workers", self.slot.refill_workers, 1, 64);
+        check.range("pool.slot.inline_builds", self.slot.inline_builds, 1, 64);
     }
 }
 

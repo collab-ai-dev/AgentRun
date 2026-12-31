@@ -78,7 +78,6 @@ pub(super) fn probe(prober: &HostProber, capability: C) -> ProbeOutcome {
                 Err(error) => ProbeOutcome::absent(error),
             }
         }
-        C::NetworkTools => network_tools(prober),
         C::Conntrack => match read_sysctl("/proc/sys/net/netfilter/nf_conntrack_max") {
             Some(max) => ProbeOutcome::present(format!("nf_conntrack_max is {max}")),
             None => {
@@ -320,24 +319,6 @@ fn controllers(prober: &HostProber, wanted: &[&str]) -> ProbeOutcome {
     }
 }
 
-fn network_tools(prober: &HostProber) -> ProbeOutcome {
-    let search_path = prober
-        .context
-        .search_path
-        .clone()
-        .or_else(|| std::env::var_os("PATH"))
-        .unwrap_or_default();
-    let missing: Vec<&str> = ["nft", "ss"]
-        .into_iter()
-        .filter(|tool| judge::find_in_path(tool, &search_path).is_none())
-        .collect();
-    if missing.is_empty() {
-        ProbeOutcome::present("nft and ss are installed")
-    } else {
-        ProbeOutcome::absent(format!("{} not found", missing.join(" and ")))
-    }
-}
-
 /// The neighbour limits of the profile's families, and the warnings below their soft limits.
 fn neighbour_limits(prober: &HostProber) -> (ProbeOutcome, Vec<String>) {
     let context = &prober.context;
@@ -355,7 +336,6 @@ fn neighbour_limits(prober: &HostProber) -> (ProbeOutcome, Vec<String>) {
             family,
             read_sysctl(&format!("{directory}/gc_thresh2")),
             read_sysctl(&format!("{directory}/gc_thresh3")),
-            context.neighbour_stock,
         );
         holds &= judgement.holds;
         found.push(judgement.found);

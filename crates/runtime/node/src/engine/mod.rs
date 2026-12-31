@@ -12,6 +12,7 @@ mod guards;
 pub(crate) mod haste;
 mod identity;
 pub(crate) mod journal;
+mod kept_chains;
 mod lanes;
 mod live;
 mod locks;
@@ -21,6 +22,7 @@ mod revisions;
 mod shares;
 mod stock;
 mod tasks;
+pub(crate) mod timing;
 mod unrecorded;
 mod wake;
 
@@ -70,6 +72,7 @@ pub use moves::Moves;
 pub(crate) use origin_reads::{AdmittedReads, ObjectRead, OriginRead, OriginReads, Untrusted};
 pub(crate) use stock::{BuildGuard, Pick};
 pub use stock::{StockClaim, StockCount, StockView, WarmStock};
+pub use timing::Received;
 pub use unrecorded::{UnrecordedKill, UnrecordedKills};
 
 pub use book::scratch_mib_of;
@@ -393,8 +396,12 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) checkpoint_chains: crate::flat::CheckpointChains,
     /// The chains the flat memory build wants.
     pub(crate) flat_builds: crate::flat::Builds,
+    /// The memory chains' documents read last.
+    kept_chains: kept_chains::KeptChains,
     /// The pushed startup checkpoints laid out here, and the fills of their jobs.
     pub(crate) hydration: crate::entry::hydration::Hydration,
+    /// Holds the lines of slow starts to a few a second.
+    pub(crate) slow_starts: agentrun_telemetry::LogRate,
     /// The settling of served disks: the closures' locks and what was laid out.
     pub(crate) disk_settling: crate::entry::disk_settle::DiskSettling,
     /// The manifests the node holds, and where telling the remote process them stands.
@@ -627,7 +634,9 @@ impl<D: Driver + 'static> Engine<D> {
             flat,
             checkpoint_chains: crate::flat::CheckpointChains::default(),
             flat_builds: crate::flat::Builds::default(),
+            kept_chains: kept_chains::KeptChains::default(),
             hydration: crate::entry::hydration::Hydration::default(),
+            slow_starts: agentrun_telemetry::LogRate::new(timing::SLOW_START_GAP),
             disk_settling: crate::entry::disk_settle::DiskSettling::default(),
             held: crate::entry::held::HeldLedger::new(u64::try_from(started_ms).unwrap_or(1)),
             parts,
@@ -2016,11 +2025,11 @@ impl<D: Driver + 'static> Core<D> {
     ) -> Option<crate::flat::Offer> {
         let chain = chain?;
         let root = directory.and_then(|directory| self.flat.root_for(directory));
-        let offer = self.chain_document(chain).and_then(|(_, document)| {
-            self.empty_base(chain, &document, root);
+        let offer = self.chain_document(chain).and_then(|held| {
+            self.empty_base(chain, &held.document, root);
             self.flat
                 .offers_any()
-                .then(|| self.offer_of(chain, &document, part_device, root))
+                .then(|| self.offer_of(chain, &held.document, part_device, root))
                 .flatten()
         });
         if offer.is_none() {
@@ -2055,21 +2064,8 @@ impl<D: Driver + 'static> Core<D> {
     pub(crate) fn chain_document(
         &self,
         chain: agentrun_identity::ChainIdentity,
-    ) -> Option<(String, agentrun_artifact_format::MemoryChainDocument)> {
-        let name = agentrun_artifact_format::ObjectName::Content(
-            agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
-        )
-        .to_string();
-        let bytes = self
-            .chain_object_dirs()
-            .iter()
-            .find_map(|dir| std::fs::read(dir.join(&name)).ok())?;
-        let frozen = agentrun_artifact_format::MemoryChainDocument::decode(&bytes).ok()?;
-        if frozen.identity() != chain {
-            return None;
-        }
-        let (document, _) = frozen.into_parts();
-        Some((String::from_utf8(bytes).ok()?, document))
+    ) -> Option<Arc<kept_chains::ChainDocument>> {
+        self.kept_chains.read(&self.chain_object_dirs(), chain)
     }
 
     /// Installs the empty base of the length of `chain`, whose document is `document`, where the
@@ -2156,8 +2152,8 @@ impl<D: Driver + 'static> Core<D> {
         checkpoint: &std::path::Path,
     ) -> Option<crate::flat::Offer> {
         let part = self.assembly.held_part_over_device(checkpoint)?;
-        let (_, document) = self.chain_document(part.chain)?;
-        let generations = crate::flat::GenerationNames::of_chain(&document);
+        let held = self.chain_document(part.chain)?;
+        let generations = crate::flat::GenerationNames::of_chain(&held.document);
         let below = generations.get(..usize::try_from(part.first).ok()?)?;
         let offer = match self.flat.root_for(checkpoint) {
             Some(root) => self.flat.offer_in(below, root),
@@ -2184,18 +2180,18 @@ impl<D: Driver + 'static> Core<D> {
         if !self.assembly.lays_parts() {
             return None;
         }
-        let (_, document) = self.chain_document(chain)?;
-        let generations = crate::flat::GenerationNames::of_chain(&document);
+        let of_chain = self.chain_document(chain)?;
+        let generations = crate::flat::GenerationNames::of_chain(&of_chain.document);
         let held = self
             .hydration
             .pushed_chains()
             .into_iter()
             .filter(|pushed| *pushed != chain)
             .filter_map(|pushed| {
-                let (_, template) = self.chain_document(pushed)?;
-                let below = crate::flat::GenerationNames::of_chain(&template);
-                (template.regions == document.regions && generations.starts_with(&below))
-                    .then_some(below.len())
+                let template = self.chain_document(pushed)?;
+                let below = crate::flat::GenerationNames::of_chain(&template.document);
+                let is_alike = template.document.regions == of_chain.document.regions;
+                (is_alike && generations.starts_with(&below)).then_some(below.len())
             })
             .max()?;
         let (first, last) = part_after(held, generations.len())?;
@@ -2208,8 +2204,8 @@ impl<D: Driver + 'static> Core<D> {
         chain: agentrun_identity::ChainIdentity,
     ) -> Option<crate::flat::RemotePart> {
         let part = self.template_part(chain)?;
-        let (_, document) = self.chain_document(chain)?;
-        holds_data(&document, (part.first, part.last)).then_some(part)
+        let held = self.chain_document(chain)?;
+        holds_data(&held.document, (part.first, part.last)).then_some(part)
     }
 
     /// The filled part `part` where a run in the data directory of `beside` can link it: itself, or
@@ -2243,37 +2239,67 @@ impl<D: Driver + 'static> Core<D> {
         })
     }
 
-    /// Takes the lease of the image a restore's plan chose, before the start's admission. An
-    /// image gone since the plan fails the start, retryable, and the start tries no other source.
-    /// A filled part on another filesystem than the image is copied beside the image first.
+    /// The image that `plan` offers a restore, under its lease, before the start's admission. An
+    /// image, or its filled part, that went between the two is not offered again: `plan` is asked
+    /// anew, and the restore maps what else the node holds. One that finds each of its offers gone
+    /// fails, retryable.
+    pub(crate) fn plan_and_lease(
+        &self,
+        plan: &dyn Fn() -> Option<crate::flat::Offer>,
+    ) -> Result<Option<LeasedImage>> {
+        const TRIES: usize = 3;
+        let mut gone = None;
+        for _ in 0..TRIES {
+            let Some(offer) = plan() else {
+                return Ok(None);
+            };
+            if let Some((lease, image)) = self.lease_flat(&offer)? {
+                return Ok(Some(LeasedImage {
+                    offer,
+                    lease,
+                    image,
+                }));
+            }
+            gone = Some(offer.id);
+        }
+        Err(EngineError::ArtifactUnavailable {
+            what: format!(
+                "each flat memory image that the restore chose went before it was held, {} last",
+                gone.map_or_else(String::new, |id| id.to_string())
+            ),
+            location: snafu::location!(),
+        })
+    }
+
+    /// Takes the lease of the image `offer`; none where the image or its filled part is gone. A
+    /// filled part on another filesystem than the image is copied beside the image first.
     pub(crate) fn lease_flat(
         &self,
         offer: &crate::flat::Offer,
-    ) -> Result<(crate::flat::FlatLease, crate::flat::MappedImage)> {
+    ) -> Result<Option<(crate::flat::FlatLease, crate::flat::MappedImage)>> {
         let mut mapped = crate::flat::MappedImage::of(offer);
-        if let Some(part) = &mut mapped.part {
-            *part = self.part_beside(part, &offer.image)?;
+        let mut leased = self.flat.lease(offer.id);
+        // Both are held where they lie before the part is looked at: an eviction took it whole.
+        let part = match (&leased, &mut mapped.part) {
+            (Some(_), Some(part)) => Some((self.parts.lease(part), part)),
+            _ => None,
+        };
+        if let Some((held, part)) = part {
+            leased = match held {
+                Some(_held) => {
+                    *part = self.part_beside(part, &offer.image)?;
+                    leased
+                        .zip(self.parts.lease(part))
+                        .map(|(lease, part)| lease.with_part(part))
+                }
+                None => None,
+            };
         }
-        let leased = self
-            .flat
-            .lease(offer.id)
-            .and_then(|lease| match &mapped.part {
-                Some(part) => self.parts.lease(part).map(|part| lease.with_part(part)),
-                None => Some(lease),
-            });
-        match leased {
-            Some(lease) => Ok((lease, mapped)),
-            None => {
-                METRICS.flat_memory_misses_total.inc();
-                Err(EngineError::ArtifactUnavailable {
-                    what: format!(
-                        "the flat memory image {} the restore chose, or its filled part, is gone",
-                        offer.id
-                    ),
-                    location: snafu::location!(),
-                })
-            }
+        if leased.is_none() {
+            METRICS.flat_memory_misses_total.inc();
+            tracing::debug!(image = %offer.id, "a flat memory image, or its filled part, went before a restore held it");
         }
+        Ok(leased.map(|lease| (lease, mapped)))
     }
 
     /// Holds the launch release of a VMM a capture ends until the guard drops, after the seal
@@ -2394,6 +2420,17 @@ impl<D: Driver + 'static> Core<D> {
         }
         SubsystemSnafu { subsystem, what }.into_error(error)
     }
+}
+
+/// A flat memory image that a restore holds from its plan on.
+#[derive(Debug)]
+pub(crate) struct LeasedImage {
+    /// What the plan offered.
+    pub(crate) offer: crate::flat::Offer,
+    /// The hold on it.
+    pub(crate) lease: crate::flat::FlatLease,
+    /// What the restore maps.
+    pub(crate) image: crate::flat::MappedImage,
 }
 
 /// A seal's hold on its VMM's launch release: the launch of a VMM that exited while it held is

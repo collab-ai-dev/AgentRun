@@ -82,6 +82,9 @@ use crate::subsystems::{FetchPurpose, ServedClosure, ServedDisk};
 /// The period of the hydration loop when nothing wakes it.
 pub const HYDRATION_TICK: Duration = Duration::from_secs(5);
 
+/// How often the sparse cache comes down to its budget.
+const SPARSE_SWEEP: Duration = Duration::from_secs(60);
+
 /// How long a job whose fill did not finish waits before it runs again.
 pub const FILL_RETRY: Duration = Duration::from_secs(30);
 
@@ -428,6 +431,8 @@ struct HydrationState {
     hot: HotLedger,
     /// When what the stores hold of them was last looked at.
     hot_looked: Option<Instant>,
+    /// When the sparse cache was last brought down to its budget.
+    sparse_swept: Option<Instant>,
     /// When their file was last written, or read by the first pass; none before that.
     hot_kept: Option<Instant>,
     /// What entries that are gone brought in and the remote process has not let go of yet.
@@ -1604,47 +1609,82 @@ impl<D: Driver + 'static> Engine<D> {
         )
     }
 
-    /// The disk guard's step for the sparse chunk cache: where its filesystem is above
-    /// `capacity.disk.evict_above`, the entries no reader holds go, least recently used first,
-    /// until it is back toward `capacity.disk.evict_to`. Answers the entries and bytes evicted.
+    /// The disk guard's step for the sparse chunk cache, which evicts the entries that no reader
+    /// holds, least recently used first. Every [`SPARSE_SWEEP`] the cache comes down to its budget
+    /// (`remote_block.sparse_cache_max_bytes`), beside the hot entries, which have one of their
+    /// own. Where its filesystem is above `capacity.disk.evict_above`, it gives up what brings that
+    /// back toward `capacity.disk.evict_to`, the hot entries last. Answers the entries and bytes
+    /// evicted.
     pub(crate) fn guard_sparse(&self) -> (u64, u64) {
         let core = &self.core;
         let Some(dir) = &core.settings.sparse_cache_dir else {
             return (0, 0);
         };
-        let Some(need) = core
+        let budget = self.sparse_sweep_due().then(|| {
+            let most = core.settings.sparse_cache_max_bytes;
+            crate::hydrated::sparse_budget(dir, most, core.disk.as_ref())
+        });
+        let need = core
             .disk
             .measure(dir)
-            .and_then(|reading| crate::flat::eviction_need(reading, core.settings.disk_watermarks))
-        else {
+            .and_then(|reading| crate::flat::eviction_need(reading, core.settings.disk_watermarks));
+        let budget = budget.flatten();
+        if budget.is_none() && need.is_none() {
             return (0, 0);
+        }
+        let hot: ahash::AHashSet<String> = {
+            let named = core.hydration.state.lock().hot.named();
+            named
+                .iter()
+                .map(|(range, _)| range.name.to_string())
+                .collect()
         };
-        match agentrun_remote_reads::evict_oldest(dir, need) {
-            Ok(report) => {
-                (METRICS.sparse_held_bytes)
-                    .set(i64::try_from(report.in_use_bytes).unwrap_or(i64::MAX));
-                if report.evicted > 0 || report.in_use > 0 || report.failed > 0 {
-                    tracing::info!(
-                        evicted = report.evicted,
-                        evicted_bytes = report.evicted_bytes,
-                        in_use = report.in_use,
-                        in_use_bytes = report.in_use_bytes,
-                        failed = report.failed,
-                        need,
-                        "the disk guard evicted sparse chunks"
+        let is_hot = |name: &str| hot.contains(name);
+        let swept = budget.map(|most| agentrun_remote_reads::evict_over(dir, most, &is_hot));
+        let relieved = need.map(|need| agentrun_remote_reads::evict_oldest(dir, need, &is_hot));
+        let mut evicted = (0, 0);
+        for report in [swept, relieved].into_iter().flatten() {
+            match report {
+                Ok(report) => {
+                    (METRICS.sparse_held_bytes)
+                        .set(i64::try_from(report.in_use_bytes).unwrap_or(i64::MAX));
+                    if report.evicted > 0 || report.in_use > 0 || report.failed > 0 {
+                        tracing::info!(
+                            evicted = report.evicted,
+                            evicted_bytes = report.evicted_bytes,
+                            in_use = report.in_use,
+                            in_use_bytes = report.in_use_bytes,
+                            failed = report.failed,
+                            budget,
+                            need,
+                            "the disk guard evicted sparse chunks"
+                        );
+                    }
+                    evicted.0 += report.evicted;
+                    evicted.1 += report.evicted_bytes;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        %error,
+                        "the sparse chunk cache was not evicted from"
                     );
                 }
-                (report.evicted, report.evicted_bytes)
-            }
-            Err(error) => {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    %error,
-                    "the sparse chunk cache was not evicted from"
-                );
-                (0, 0)
             }
         }
+        evicted
+    }
+
+    /// Whether the sparse cache's budget is due to be looked at, which it is once then.
+    fn sparse_sweep_due(&self) -> bool {
+        let now = Instant::now();
+        let mut state = self.core.hydration.state.lock();
+        let swept = |at: Instant| now.saturating_duration_since(at) < SPARSE_SWEEP;
+        let is_due = !state.sparse_swept.is_some_and(swept);
+        if is_due {
+            state.sparse_swept = Some(now);
+        }
+        is_due
     }
 
     /// Starts the pulls of the templates left to the loop, each once

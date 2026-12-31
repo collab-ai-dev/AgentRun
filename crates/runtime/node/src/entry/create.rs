@@ -32,11 +32,11 @@ use snafu::ResultExt;
 
 use crate::engine::{
     Access, AttemptGuard, CheckpointRecord, Core, Engine, Entered, LiveVm, Patience, RestorePlace,
-    RootfsSection, StartGuard, Starts, TimingSection, decode, section,
+    RootfsSection, StartGuard, Starts, TimingSection, decode, section, timing,
 };
 use crate::entry::admit::{
-    TakenProcess, await_served, claim_pooled, end_admission, lend_network, network_section,
-    open_admission,
+    TakenProcess, await_served, claim_pooled, close_admission, end_admission, lend_network,
+    network_section, open_admission,
 };
 use crate::entry::memory_start::MemoryStart;
 use crate::entry::warm::WarmSpec;
@@ -73,6 +73,8 @@ struct Admitted<'a> {
     environment: parking_lot::Mutex<Option<crate::entry::environment::EnvironmentView>>,
     /// What a boot over the run's disks starts again, which the running commit records.
     boot: parking_lot::Mutex<Option<crate::entry::disk_pause::BootRecord>>,
+    /// Why the run's network stays closed: it was restored under a policy revoked meanwhile.
+    closed: parking_lot::Mutex<Option<String>>,
     /// What the restored checkpoint says its guest was started with.
     carried: Option<crate::entry::disk_pause::BootRecord>,
     /// The SDK daemon the start brought up: the running commit records its run, and it is
@@ -153,8 +155,6 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<CreateOutcome> {
         let core = &self.core;
         core.check_alive()?;
-        // The timeline starts before every refusal: refusals, replays and failures are
-        // operations too.
         let span = tracing::debug_span!(
             target: "perf",
             "create",
@@ -162,12 +162,43 @@ impl<D: Driver + 'static> Engine<D> {
             attempts = tracing::field::Empty
         );
         let _span = span.enter();
-        let mut timeline = crate::metrics::timeline(match &request.source {
-            StartSource::Template { .. } => OperationLabel::VmmCreate,
-            StartSource::Checkpoint { .. } | StartSource::Startup { .. } => {
-                OperationLabel::SandboxRestore
+        let (operation, from) = match &request.source {
+            StartSource::Template { reference } => {
+                (OperationLabel::TemplateCreate, reference.clone())
             }
-        });
+            StartSource::Checkpoint { artifact_id } => {
+                let operation = match (options.fork_child, &options.archived) {
+                    (true, _) => OperationLabel::ForkChild,
+                    (false, Some(_)) => OperationLabel::ArchivedResume,
+                    (false, None) => OperationLabel::CheckpointCreate,
+                };
+                (operation, artifact_id.to_string())
+            }
+            StartSource::Startup { template } => (OperationLabel::StartupCreate, template.clone()),
+        };
+        let operation = warm.map_or(operation, |_| OperationLabel::WarmBuild);
+        let mut timeline = timing::timeline(operation);
+        let created = self.create_timed(request, warm, options, held, &mut timeline);
+        let begun = PhaseLabel::CreatingCommit;
+        if warm.is_some() {
+            // A build of stock keeps nobody waiting: how long it takes is no news.
+            timing::recorded(timeline, begun, &created);
+        } else {
+            let sandbox = Some(request.sandbox_id);
+            timing::ended(core, timeline, sandbox, &from, begun, &created);
+        }
+        created
+    }
+
+    fn create_timed(
+        &self,
+        request: &CreateRequest,
+        warm: Option<&WarmSpec>,
+        options: &StartOptions,
+        held: Option<&AttemptGuard>,
+        timeline: &mut Timeline<'_>,
+    ) -> Result<CreateOutcome> {
+        let core = &self.core;
         let received = Instant::now();
         if let Some(target) = request.target_instance
             && target != core.identity.instance()
@@ -241,14 +272,14 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let created = match &request.source {
             StartSource::Template { reference } => {
-                self.create_boot(request, reference, &started, &mut timeline)
+                self.create_boot(request, reference, &started, timeline)
             }
             StartSource::Checkpoint { artifact_id } => {
-                self.create_restore(request, *artifact_id, &started, &mut timeline)
+                self.create_restore(request, *artifact_id, &started, timeline)
             }
             StartSource::Startup { template } => {
                 self.startup_artifact(template).and_then(|artifact_id| {
-                    self.create_restore(request, artifact_id, &started, &mut timeline)
+                    self.create_restore(request, artifact_id, &started, timeline)
                 })
             }
         };
@@ -270,8 +301,8 @@ impl<D: Driver + 'static> Engine<D> {
                 .is_none_or(|entry: &Arc<SandboxEntry>| entry.state == NodeState::Ended)
         };
         if !options.is_empty() {
-            // A start that left no run gives back what it bound; a quarantined one keeps it
-            // until its kill.
+            // A start that left no run gives back what it bound; a quarantined one keeps its
+            // mounts until its kill.
             if left.as_ref().map_or(true, runs_none) {
                 let operation = request
                     .placement_operation_id
@@ -373,11 +404,100 @@ impl<D: Driver + 'static> Engine<D> {
             .map_err(|error| Core::<D>::subsystem("mount plane", "set up live mounts", error))
     }
 
-    /// Steps 15 and 17 beyond the handover: the run's egress admitted under its network (withheld
-    /// for stock that does not run under its own, which is bound to its policy all the same),
-    /// then the guest's live mounts, and last what the start runs: the environment, the hooks
-    /// and the application, of the template's start or of the boot record that came with a
-    /// checkpoint's disks.
+    /// Step 11, for the network: the run at `generation` admitted under its binding, with the
+    /// forwards of `mounted`. Stock that does not run under its network is bound to its policy
+    /// with no admission, so no gate opens and a take under that policy finds its chains
+    /// written; a slot the kernel leaves denied is no stock.
+    fn admit_network(
+        &self,
+        admitted: &Admitted<'_>,
+        generation: u64,
+        mounted: &MountedLive,
+        warm: Option<&WarmSpec>,
+    ) -> Result<()> {
+        let core = &self.core;
+        let options = admitted.options;
+        let sandbox = admitted.entry.sandbox_id;
+        let Some(binding) = &options.network else {
+            return Ok(());
+        };
+        if warm.is_some_and(|warm| !warm.network_open) {
+            let bound = core.bind_withheld(sandbox, generation, binding);
+            return bound.map_err(|error| EngineError::Recorded {
+                operation: admitted.operation,
+                code: agentrun_error::InternalCode::NetworkUnavailable,
+                message: format!("the stock {sandbox} was not bound to its policy: {error}"),
+                retryable: true,
+                location: snafu::location!(),
+            });
+        }
+        let opened = open_admission(
+            core,
+            &admitted.operation,
+            sandbox,
+            generation,
+            binding,
+            &mounted.forwards,
+            options.toolkits.table().as_deref(),
+        );
+        match opened {
+            // A restore brings a sandbox back that exists already: under a policy that was
+            // revoked meanwhile it comes back with its network closed.
+            Err(error @ EngineError::PolicyRevoked { .. })
+                if options.archived.is_some() && options.toolkits.guest_mounts().is_empty() =>
+            {
+                tracing::info!(%sandbox, %error, "a restored run goes on with its network closed");
+                *admitted.closed.lock() = Some(error.to_string());
+                Ok(())
+            }
+            opened => opened.map(drop),
+        }
+    }
+
+    /// The network of a guest that booted: nothing it runs asked for one before its agent
+    /// answered.
+    #[allow(clippy::result_large_err)]
+    fn admit_booted(
+        &self,
+        admitted: &Admitted<'_>,
+        live: LiveVm<D::Vm>,
+        mounted: &MountedLive,
+        warm: Option<&WarmSpec>,
+        timeline: &mut Timeline<'_>,
+    ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
+        let networked = admitted.options.network.is_some();
+        let admit = networked.then(|| timeline.begin(PhaseLabel::NetworkAdmit));
+        let given = self.admit_network(admitted, live.generation.0, mounted, warm);
+        if let Some(admit) = admit {
+            timeline.end_nested(admit);
+        }
+        match given {
+            Ok(()) => Ok(live),
+            Err(error) => Err(self.end_failed(admitted, live, error)),
+        }
+    }
+
+    /// Closes the admission of a start that failed, before its row says so: whoever watches the
+    /// rows gives the slot back at that commit. A cut the kernel refuses leaves the record
+    /// `closing`, which is no reason to keep the row.
+    fn close_network(&self, admitted: &Admitted<'_>, runs_none: bool) {
+        if admitted.options.network.is_none() {
+            return;
+        }
+        let (core, operation) = (&self.core, &admitted.operation);
+        let sandbox = admitted.entry.sandbox_id;
+        let closed = match runs_none {
+            true => end_admission(core, operation, sandbox),
+            false => close_admission(core, operation, sandbox),
+        };
+        if let Err(error) = closed {
+            tracing::warn!(%sandbox, %error, "a failed start's admission was not closed");
+        }
+    }
+
+    /// Step 17 beyond the readiness of a guest whose network is admitted: its live mounts, and
+    /// last what the start runs: the environment, the hooks and the application, of the
+    /// template's start or of the boot record that came with a checkpoint's disks.
     #[allow(clippy::result_large_err)]
     fn bind_start(
         &self,
@@ -392,49 +512,6 @@ impl<D: Driver + 'static> Engine<D> {
         let deadline = attempt.deadline();
         let sandbox = admitted.entry.sandbox_id;
         let options = admitted.options;
-        let table = options.toolkits.table();
-        // A restore brings a sandbox back that exists already: under a policy that was revoked
-        // meanwhile it comes back with its network closed.
-        let mut revoked = None;
-        if let Some(binding) = &options.network
-            && warm.is_none_or(|warm| warm.network_open)
-        {
-            let admit = timeline.begin(PhaseLabel::NetworkAdmit);
-            let opened = open_admission(
-                core,
-                &admitted.operation,
-                sandbox,
-                live.generation.0,
-                binding,
-                &mounted.forwards,
-                table.as_deref(),
-            );
-            timeline.end_nested(admit);
-            match opened {
-                Ok(_) => {}
-                Err(error @ EngineError::PolicyRevoked { .. })
-                    if options.archived.is_some() && options.toolkits.guest_mounts().is_empty() =>
-                {
-                    tracing::info!(%sandbox, %error, "a restored run goes on with its network closed");
-                    revoked = Some(error.to_string());
-                }
-                Err(error) => return Err(self.end_failed(admitted, live, error)),
-            }
-        } else if let Some(binding) = &options.network
-            && let Err(error) = core.bind_withheld(sandbox, live.generation.0, binding)
-        {
-            // Stock whose egress is withheld: its slot is bound to its create's policy with no
-            // admission, so no gate opens and a take under that policy finds its chains
-            // written. A slot the kernel leaves denied is no stock.
-            let error = EngineError::Recorded {
-                operation: admitted.operation,
-                code: agentrun_error::InternalCode::NetworkUnavailable,
-                message: format!("the stock {sandbox} was not bound to its policy: {error}"),
-                retryable: true,
-                location: snafu::location!(),
-            };
-            return Err(self.end_failed(admitted, live, error));
-        }
         // The live mounts straddle the scratch disks: they are timed in two pieces around them
         // and recorded once, so the scratch disks are not counted twice.
         let mounts_at = Instant::now();
@@ -508,6 +585,7 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         let toolkit_mounts = options.toolkits.guest_mounts();
+        let revoked = admitted.closed.lock().take();
         let closed = revoked.is_some();
         if let Some(reason) = revoked {
             let owed = crate::entry::network_mend::OwedMounts {
@@ -1193,7 +1271,8 @@ impl<D: Driver + 'static> Engine<D> {
         // process's chain directory.
         let claimed = claim_pooled(core, &operation, sandbox, generation.0, &spec);
         kp::kp_cr5(&operation);
-        let lent = match lend_network(core, &operation, sandbox, generation.0, &spec) {
+        let until = attempt.deadline();
+        let lent = match lend_network(core, &operation, sandbox, generation.0, &spec, until) {
             Ok(lent) => lent,
             Err(error) => {
                 self.unwind_unborn(&admitted)?;
@@ -1216,11 +1295,15 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         timeline.lap(PhaseLabel::Network);
+        if claimed.is_some() {
+            timeline.say("process", "stocked");
+        }
         let process = match claimed {
             Some(process) => process,
             None => match TakenProcess::take(
-                &core.driver,
+                core,
                 operation,
+                (sandbox, generation.0),
                 &spec,
                 &network,
                 attempt.deadline(),
@@ -1346,6 +1429,9 @@ impl<D: Driver + 'static> Engine<D> {
                     source: error,
                     location: snafu::location!(),
                 };
+                if disposition.may_release() {
+                    process.left_no_vm();
+                }
                 return Err(match disposition {
                     agentrun_error::Disposition::NotApplied => {
                         self.unwind_unborn(&admitted)?;
@@ -1431,6 +1517,9 @@ impl<D: Driver + 'static> Engine<D> {
         }
         .transpose()
         .map_err(EngineError::refused)?;
+        if options.fork_child && !options.place_held {
+            timeline.lap(PhaseLabel::GateWait);
+        }
         let checkpoint = load_checkpoint(core, &artifact_id)?;
         if options.created_at_ms.is_none() {
             check_flows(core, request)?;
@@ -1487,7 +1576,7 @@ impl<D: Driver + 'static> Engine<D> {
             && (self.pending_parent(artifact_id)?.is_some()
                 || crate::entry::rounds::is_diff_over_rounds(core, &directory));
         // The plan of the checkpoint's memory: a flat image of its whole chain where the node
-        // holds one, leased before the admission. A checkpoint creates restore from is a base:
+        // holds one, leased at once. A checkpoint creates restore from is a base:
         // one restored with no image is wanted by the build.
         let chain = checkpoint
             .memory_chain
@@ -1517,15 +1606,18 @@ impl<D: Driver + 'static> Engine<D> {
             && fetched == chain
             && core.assembly.lays_parts()
             && core.assembly.offers_remote();
-        let flat = core.plan_flat_over(chain, part_device, Some(&directory));
-        let template_part = match (&flat, chain) {
+        // Held from here on: what follows of the plan stands on it.
+        let mut leased =
+            core.plan_and_lease(&|| core.plan_flat_over(chain, part_device, Some(&directory)))?;
+        let flat = leased.as_ref().map(|leased| &leased.offer);
+        let template_part = match (flat, chain) {
             (None, Some(chain)) if part_device => core.template_part_device(chain),
             _ => None,
         };
         // A chain the restore maps from a device is wanted by the build: its image, or the
         // filled copy of its part over the image of its older generations.
         if let Some(chain) = chain
-            && flat.as_ref().is_none_or(|offer| offer.remote.is_some())
+            && flat.is_none_or(|offer| offer.remote.is_some())
         {
             let tenant = request.sandbox_id.tenant();
             if over_rounds {
@@ -1536,7 +1628,10 @@ impl<D: Driver + 'static> Engine<D> {
         }
         // A held chain over a part whose base was a device maps an image of the generations
         // below the part in the device's place, where one is offered.
-        let flat = flat.or_else(|| core.plan_under_part(&directory));
+        if leased.is_none() {
+            leased = core.plan_and_lease(&|| core.plan_under_part(&directory))?;
+        }
+        let flat = leased.as_ref().map(|leased| &leased.offer);
         // A diff over rounds with no image of its chain would answer zeros for every page it
         // does not hold: the restore is refused before anything is admitted or a VMM taken, and
         // retryably, as the build makes the image the chain is wanted for above.
@@ -1571,7 +1666,7 @@ impl<D: Driver + 'static> Engine<D> {
             && directory.join(crate::subsystems::SERVED_CLOSURE).exists()
             && let Some(reason) = core.assembly.remote_withdrawn()
         {
-            let mapped = flat.as_ref().map(crate::flat::MappedImage::of);
+            let mapped = flat.map(crate::flat::MappedImage::of);
             let planned = crate::flat::PlannedMemory {
                 image: mapped.as_ref(),
                 part: template_part.as_ref(),
@@ -1693,9 +1788,8 @@ impl<D: Driver + 'static> Engine<D> {
             core.admit_disk("a create")?;
         }
         let mut guard = StartGuard::new(core);
-        if let Some(offer) = &flat {
-            let (lease, image) = core.lease_flat(offer)?;
-            guard.hold_flat(lease, image);
+        if let Some(leased) = leased {
+            guard.hold_flat(leased.lease, leased.image);
         }
         guard.hold_lease(
             core.plan_launch_of(
@@ -1738,6 +1832,7 @@ impl<D: Driver + 'static> Engine<D> {
             .unwrap_or_else(ExecutionId::new_v7);
         let template = checkpoint.template.clone().unwrap_or_default();
         let vmm_at = Instant::now();
+        let generation = entry.record.execution_generation.0;
         let input = RestoreInput {
             sandbox,
             tenant: sandbox.tenant(),
@@ -1754,6 +1849,7 @@ impl<D: Driver + 'static> Engine<D> {
             limits: Some(request.limits),
             part: template_part,
             idle_reclaim: options.idle_reclaim,
+            admit: &|| self.admit_network(&admitted, generation, &mounted, warm),
         };
         let line = (core.guest).hold_line(sandbox, entry.record.execution_generation);
         let restored = match &disks {
@@ -1766,8 +1862,8 @@ impl<D: Driver + 'static> Engine<D> {
                     execution,
                     patience: attempt.patience(),
                 };
-                // The start binds the guest's network and mounts after this, then applies the
-                // boot record that came with the disks.
+                // The start admits the guest's network and mounts after this, then applies the
+                // boot record that came with the disks: nothing of the guest's own ran yet.
                 let booted = crate::entry::disk_pause::boot_disks(core, &boot, guard);
                 timeline.lap(PhaseLabel::Boot);
                 booted.map(|booted| {
@@ -1801,8 +1897,14 @@ impl<D: Driver + 'static> Engine<D> {
             entry.record.execution_generation.0,
         );
         let guest_at = Instant::now();
-        let bound = self.bind_start(&admitted, live, &mounted, warm, attempt, timeline);
-        let live = match bound {
+        let live = match &disks {
+            None => live,
+            Some(_) => match self.admit_booted(&admitted, live, &mounted, warm, timeline) {
+                Ok(live) => live,
+                Err(failure) => return Err(self.fail_start(&admitted, failure)?),
+            },
+        };
+        let live = match self.bind_start(&admitted, live, &mounted, warm, attempt, timeline) {
             Ok(live) => live,
             Err(failure) => return Err(self.fail_start(&admitted, failure)?),
         };
@@ -2020,6 +2122,7 @@ impl<D: Driver + 'static> Engine<D> {
                     options,
                     environment: parking_lot::Mutex::new(None),
                     boot: parking_lot::Mutex::new(None),
+                    closed: parking_lot::Mutex::new(None),
                     carried: None,
                     envd: parking_lot::Mutex::new(None),
                 })
@@ -2097,6 +2200,7 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         core.driver.guest_answered(&live.vm);
+        let live = self.admit_booted(admitted, live, mounted, warm, timeline)?;
         let live = self.bind_start(admitted, live, mounted, warm, attempt, timeline)?;
         let live = self.android_ready(admitted, live, attempt, timeline)?;
         let live = self.warm_ready(admitted, live, warm)?;
@@ -2225,6 +2329,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let reason = crate::engine::ErrorRecord::of(cause).code;
         let ended_here = admitted.options.archived.is_none();
+        self.close_network(admitted, true);
         let draft = ended_draft(&admitted.entry, Some(&reason), ended_here, core.now_ms())?;
         core.commit(
             &admitted.operation,
@@ -2246,6 +2351,9 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<()> {
         let core = &self.core;
         tracing::error!(sandbox = %admitted.entry.sandbox_id, ?backend, why, "quarantined");
+        // A guest that nobody controls keeps no network under a run that is reported failed. Its
+        // slot stays with the row, until a kill proves its VMM ended.
+        self.close_network(admitted, false);
         let mut draft = admitted.entry.to_draft();
         draft.state = NodeState::Quarantined;
         draft.updated_at_ms = core.now_ms();

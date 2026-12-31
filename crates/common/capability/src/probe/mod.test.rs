@@ -98,7 +98,7 @@ fn off_linux_every_probe_answers_not_linux() {
         );
     }
     assert!(prober.warnings().is_empty());
-    let report = crate::DoctorReport::run_all(&prober, |_| None);
+    let report = crate::DoctorReport::run(&prober, &[(C::Kvm, None)], &[]);
     assert!(!report.passed());
     assert!(report.row(C::Kvm).unwrap().refused);
     // No precondition holds off Linux, so no proof runs.

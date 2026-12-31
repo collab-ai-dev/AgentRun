@@ -75,6 +75,24 @@ impl<D: Driver + 'static> Shared<D> {
         self.engine.lanes().run(lane, move || call(&engine)).await?
     }
 
+    /// [`Shared::run`] of a call whose request was `received` before.
+    pub(crate) async fn run_since<R, F>(
+        &self,
+        lane: LaneKind,
+        received: agentrun_node::Received,
+        call: F,
+    ) -> Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Engine<D>) -> Result<R> + Send + 'static,
+    {
+        let engine = self.engine.clone();
+        self.engine
+            .lanes()
+            .run_since(lane, received, move || call(&engine))
+            .await?
+    }
+
     /// Runs a take of a version of `sandbox` in the lane of takes, within its tenant's share.
     pub(crate) async fn run_take<R, F>(&self, sandbox: &SandboxId, call: F) -> Result<R>
     where

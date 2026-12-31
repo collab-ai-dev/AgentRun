@@ -174,12 +174,12 @@ pub(crate) fn finish<D: Driver + 'static>(
         return;
     }
     let ended = match core.chain_document(chain) {
-        Some((manifest, document)) => {
+        Some(held) => {
             let restored = Chain {
                 artifact,
                 chain,
-                manifest: &manifest,
-                document: &document,
+                manifest: &held.manifest,
+                document: &held.document,
             };
             place(core, &restored, &mut staged, true).and_then(|()| {
                 let Some(sealed) = staged.take() else {

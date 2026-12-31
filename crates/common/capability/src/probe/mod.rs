@@ -6,7 +6,6 @@
 //! ([`HostProber::with_proof`]) after the kernel precondition this crate checks.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -45,6 +44,13 @@ pub trait Prober {
         let _ = capability;
         ProbeOutcome::present("no kernel precondition")
     }
+
+    /// Whether `capability` is absent only because the proof that decides it did not run: the
+    /// host may well have it.
+    fn awaits_proof(&self, capability: HostCapability) -> bool {
+        let _ = capability;
+        false
+    }
 }
 
 /// A path a VMM account must be able to use, and how.
@@ -73,15 +79,11 @@ pub struct ProbeContext {
     pub ipv4: bool,
     /// Whether the network profile uses IPv6.
     pub ipv6: bool,
-    /// The neighbour entries the network stock holds per family, beside the host's own.
-    pub neighbour_stock: u64,
     /// The VMM account, where the node runs its VMMs under one.
     pub vmm_account: Option<VmmAccount>,
     /// The paths the VMM account must be able to use: the binary, the kernel, `/dev/kvm` and
     /// each node directory.
     pub vmm_paths: Vec<PathAccess>,
-    /// The directories searched for `nft` and `ss`; the process's `PATH` where `None`.
-    pub search_path: Option<OsString>,
     /// The longest a binary's probe runs before it is killed.
     pub command_timeout: Duration,
 }
@@ -96,10 +98,8 @@ impl Default for ProbeContext {
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
             ipv4: true,
             ipv6: true,
-            neighbour_stock: 0,
             vmm_account: None,
             vmm_paths: Vec::new(),
-            search_path: None,
             command_timeout: Duration::from_secs(10),
         }
     }
@@ -188,6 +188,14 @@ impl Prober for HostProber {
             meltdown: crate::meltdown_line(),
             kvm_abi: None,
         }
+    }
+
+    fn awaits_proof(&self, capability: HostCapability) -> bool {
+        let proved = matches!(
+            capability.spec().source,
+            ProbeSource::Proof | ProbeSource::KernelAndProof
+        );
+        proved && !self.proofs.contains_key(&capability) && self.precondition(capability).present
     }
 
     /// The kernel part of a capability's probe alone, whatever proof the prober was handed:

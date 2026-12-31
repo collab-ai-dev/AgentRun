@@ -15,7 +15,7 @@ use agentrun_daemon::command::{self, Command};
 use agentrun_daemon::control;
 use agentrun_daemon::start::RunMode;
 use agentrun_daemon::systemd::Manager;
-use agentrun_daemon::{DaemonError, children, claims, egress, net, remote, setup, warmup};
+use agentrun_daemon::{DaemonError, children, claims, doctor, egress, net, remote, setup, warmup};
 use agentrun_node_config::{DevProfile, NodeConfiguration};
 use agentrun_vmm_cloud_hypervisor::CloudHypervisorDriver;
 use agentrun_vmm_firecracker::FirecrackerDriver;
@@ -70,9 +70,13 @@ fn manager(adopt: bool) -> Result<Arc<Manager>, DaemonError> {
 
 fn run(command: Command) -> Result<ExitCode, DaemonError> {
     match command {
-        Command::Doctor { config, json } => {
+        Command::Doctor {
+            config,
+            json,
+            proofs,
+        } => {
             let configuration = config.as_deref().map(control::load).transpose()?;
-            let (report, passed) = control::doctor(configuration.as_ref(), json);
+            let (report, passed) = doctor::doctor(configuration.as_ref(), json, proofs);
             println!("{report}");
             Ok(if passed {
                 ExitCode::SUCCESS
@@ -86,19 +90,20 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
             println!("{}: valid", config.display());
             Ok(ExitCode::SUCCESS)
         }
-        Command::SetupHost { config } => {
+        Command::SetupHost { config, dry } => {
             let configuration = match config {
                 Some(config) => control::load(&config)?,
                 None => NodeConfiguration::default(),
             };
-            let applied = setup::setup_host(&configuration)?;
-            for made in &applied.made {
-                println!("{made}");
+            let (plan, applied) = setup::setup_host(&configuration, dry)?;
+            let (lines, went_well) = setup::told(&plan, &applied, dry);
+            for line in lines {
+                println!("{line}");
             }
-            for left in &applied.left {
-                println!("left: {left}");
-            }
-            Ok(ExitCode::SUCCESS)
+            Ok(match went_well {
+                true => ExitCode::SUCCESS,
+                false => ExitCode::FAILURE,
+            })
         }
         Command::Dev { root, listen } => {
             let profile = DevProfile { root, listen };

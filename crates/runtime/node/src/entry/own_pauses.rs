@@ -470,6 +470,13 @@ impl<D: Driver + 'static> Engine<D> {
         (operation, attempt)
     }
 
+    /// Pauses the running sandbox of `entry`, whose network slot is gone, under the caller's lock;
+    /// whether it is paused.
+    pub(super) fn pause_without_network(&self, entry: &Arc<SandboxEntry>) -> bool {
+        let generation = i64::try_from(entry.record.execution_generation.0).unwrap_or(i64::MAX);
+        self.own_pause(entry, OwnPauseCause::NetworkLost, generation) == OwnPause::Paused
+    }
+
     /// Whether the journal holds `operation` as failed.
     fn has_failed(&self, sandbox: &SandboxId, operation: &OperationId) -> bool {
         (self.core.operation(sandbox, operation))
@@ -494,7 +501,7 @@ impl<D: Driver + 'static> Engine<D> {
                         == Some(crate::entry::disk_pause::FILESYSTEM_ONLY));
             let plan = crate::entry::archive::row_plan(core, entry);
             let capture = match cause {
-                OwnPauseCause::AutoPause => CaptureKind::IdlePause,
+                OwnPauseCause::AutoPause | OwnPauseCause::NetworkLost => CaptureKind::IdlePause,
                 _ => CaptureKind::ExpiryPause,
             };
             // A pause of the disks alone would lose a data disk that keeps versions, and a

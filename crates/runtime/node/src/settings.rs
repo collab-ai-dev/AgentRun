@@ -259,6 +259,8 @@ pub struct EngineSettings {
     /// `node.progress_stall_secs`: a start step, a settling check or the backing keeper that has
     /// not moved for this long fails `/livez` and the watchdog.
     pub progress_stall: Duration,
+    /// `node.slow_start_ms`: a start that took this long is told in the log with its stages.
+    pub slow_start: Duration,
     /// How long a resume waits for the release of its previous VMM's launch.
     pub resume_release_wait: Duration,
     /// Attempts of a seal's preparation.
@@ -404,6 +406,9 @@ pub struct EngineSettings {
     /// `remote_memory.sparse_cache_dir`, else `<system_dir>/sparse-chunks`), whose entries no
     /// reader holds the disk guard evicts under pressure; none on a node that keeps no cache.
     pub sparse_cache_dir: Option<PathBuf>,
+    /// `remote_block.sparse_cache_max_bytes`: what the sparse chunk cache may hold beside the hot
+    /// entries; 0 is a tenth of its filesystem, at most 32 GiB.
+    pub sparse_cache_max_bytes: u64,
 }
 
 /// The diagnostics store and its drain: what the store keeps, how often the guests that asked
@@ -481,6 +486,7 @@ impl EngineSettings {
             settle_deadline: Duration::from_secs(30),
             settle_concurrency: 16,
             progress_stall: Duration::from_secs(300),
+            slow_start: Duration::from_secs(1),
             resume_release_wait: Duration::from_millis(5_000),
             seal_attempts: 3,
             seal_retry_gap: Duration::from_millis(200),
@@ -545,6 +551,7 @@ impl EngineSettings {
             disk_pressure_ppm: (900_000, 950_000),
             data_dirs: Vec::new(),
             sparse_cache_dir: None,
+            sparse_cache_max_bytes: 0,
         }
     }
 
@@ -568,6 +575,7 @@ impl EngineSettings {
         }
         settings.trim_free_lists_secs = control.machine.trim_free_lists_secs;
         settings.progress_stall = Duration::from_secs(node.progress_stall_secs);
+        settings.slow_start = Duration::from_millis(node.slow_start_ms);
         if control.network.native.enabled {
             settings.max_network_slots = control.admission.max_network_slots;
         }

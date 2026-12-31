@@ -1329,7 +1329,8 @@ fn the_steps_of_a_take_with_a_live_mount_keep_their_order() {
     provider.journal.set(journal.clone()).unwrap();
     build(&node);
     build_frozen(&node);
-    for (key, volume, before, after) in [
+    // The network of restored stock is there before its VM: its guest runs on at once.
+    for (key, volume, restored, after) in [
         (KEY, "vol-a", &[][..], &[][..]),
         (
             FROZEN,
@@ -1346,14 +1347,10 @@ fn the_steps_of_a_take_with_a_live_mount_keep_their_order() {
         };
         journal.take();
         node.engine().take_with(request, options).unwrap();
-        let bound = [
-            "server: start",
-            "network: admit",
-            "network: open",
-            "network: served",
-            "guest: mount",
-        ];
-        assert_eq!(journal.take(), [before, &bound, after].concat(), "{key}");
+        let admitted = ["server: start", "network: admit"];
+        let bound = ["network: open", "network: served", "guest: mount"];
+        let steps = [&admitted[..], restored, &bound, after].concat();
+        assert_eq!(journal.take(), steps, "{key}");
     }
 }
 
@@ -1591,6 +1588,39 @@ fn a_take_of_frozen_stock_with_no_room_for_its_mounts_leaves_it_frozen() {
     assert!(adapter.holders().is_empty(), "{:?}", adapter.holders());
     let taken = node.engine().take_with(take(FROZEN), options).unwrap();
     assert_eq!(taken.sandbox.sandbox_id(), frozen);
+}
+
+/// The take's network is there before the stock's VM: one that is refused costs neither a VM nor
+/// the stock.
+#[test]
+fn a_frozen_take_whose_network_is_refused_starts_no_vm_and_gives_the_stock_back() {
+    use std::sync::atomic::Ordering;
+    const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::live_mounts(dir.path(), 2);
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    let frozen = build_frozen(&node);
+    let options = crate::StartOptions {
+        network: crate::testing::networked(DIGEST).network,
+        ..crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")])
+    };
+    node.network.refuse_admit.store(true, Ordering::SeqCst);
+    let error = node
+        .engine()
+        .take_with(take(FROZEN), options.clone())
+        .unwrap_err();
+    assert!(error.to_string().contains("was refused"), "{error}");
+    assert!(!node.host.calls().contains(&"restore"), "no VM was started");
+    assert_eq!(
+        node.engine().get(frozen).unwrap().state(),
+        NodeState::Paused
+    );
+    assert!(node.network.open_of(frozen).is_empty());
+    assert!(adapter.holders().is_empty(), "{:?}", adapter.holders());
+    node.network.refuse_admit.store(false, Ordering::SeqCst);
+    let taken = node.engine().take_with(take(FROZEN), options).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), frozen);
+    assert_eq!(node.network.open_of(frozen).len(), 1);
 }
 
 /// Its guest may hold the volume of whoever asked, and the next take is another's.

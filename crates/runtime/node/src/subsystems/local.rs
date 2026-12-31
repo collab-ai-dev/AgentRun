@@ -69,6 +69,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::entry::image_uses::uses;
 use crate::error::EngineError;
+use crate::metrics::{METRICS, RestoredDisk};
 use crate::subsystems::assembly::{
     BootVersions, ChainWrites, HeldTemplate, LaidOutRestore, LayeredMemory, PublishedDisk,
     RecordingImage, ResolvedTemplate, RestoreMemory, SERVED_CLOSURE, ServedChain, ServedClosure,
@@ -348,6 +349,8 @@ pub struct LocalAssembly {
     store_images: StoreImages,
     /// The names of the runs in a VMM process's own chain directory.
     run_names: RunNames,
+    /// The chain documents of served disks that this process recorded.
+    recorded: super::chain_documents::Recorded,
 }
 
 /// What a base's data were sought for: its length, its modification time (seconds and nanoseconds)
@@ -1078,6 +1081,27 @@ fn laid_image(named: &Path, disk: &PublishedDisk, shard: &Path) -> bool {
         || is_link_of(&holes_path(shard, disk.document.virtual_size))
 }
 
+/// Refuses the disk `drive` of a fetched closure that its served record names by now: the disk
+/// guard took its lay-out back after this start had read the record, and what stands under the
+/// disk's name is a file of holes. The guard writes the record before it removes the delta, so
+/// whoever finds no delta and reads the record then sees the disk named. The next start opens the
+/// device. A checkpoint captured here over a served disk has such a record for ever, beside its
+/// own chain, and is not asked.
+fn not_taken_back(checkpoint: &Path, drive: u32) -> Result<(), BoxError> {
+    if !crate::entry::remote::is_fetched_closure(checkpoint) {
+        return Ok(());
+    }
+    match ServedClosure::read(checkpoint)? {
+        Some(closure) if closure.disk(drive).is_some() => {
+            Err(boxed(EngineError::ArtifactUnavailable {
+                what: format!("disk {drive} was taken back for its room: it is served again"),
+                location: snafu::location!(),
+            }))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Stands a file of holes of `size` bytes of its own at `named`, by one rename.
 fn stand_hole(named: &Path, size: u64) -> Result<(), BoxError> {
     let staged = named.with_file_name(temporary_name("disk", "hole"));
@@ -1134,6 +1158,7 @@ impl LocalAssembly {
             heads: Mutex::new(None),
             store_images: StoreImages::default(),
             run_names: RunNames::default(),
+            recorded: super::chain_documents::Recorded::default(),
         })
     }
 
@@ -1891,11 +1916,13 @@ impl LocalAssembly {
             });
         }
         let own = checkpoint.join(&self.settings.memory_file);
-        // A closure fetched without a served record holds its whole memory in the file its chain
-        // stands for, which is the base's where the checkpoint was taken as layers. The base of
-        // any other checkpoint is not its memory without the layers its hold keeps.
+        // A closure fetched with its memory holds it whole in the file its chain stands for, which
+        // is the base's where the checkpoint was taken as layers. The base of any other checkpoint
+        // is not its memory without the layers its hold keeps. A served record may name the disks
+        // or the images of a template alone.
+        let is_whole = !records && (served.as_ref()).is_none_or(|closure| closure.memory.is_none());
         let base = checkpoint.join(MEMORY_BASE);
-        let image = if served.is_none()
+        let image = if is_whole
             && crate::entry::remote::is_fetched_closure(checkpoint)
             && !own.is_file()
             && base.is_file()
@@ -1960,7 +1987,7 @@ impl LocalAssembly {
             layered = Some(self.stand_on_device(vm, node, chain)?);
         }
         if layered.is_none()
-            && served.is_none()
+            && is_whole
             && self.settings.layered_memory
             && !shared
             && fs::metadata(&image).is_ok_and(|meta| meta.is_file())
@@ -2004,6 +2031,7 @@ impl LocalAssembly {
         let slots = saved_slots(saved);
         let hold = self.open_hold(&name).ok();
         let mut spec = saved.spec().clone();
+        let laid_as = |form| METRICS.restore_disks_total.with(form).inc();
         // One root backing serves an execution: the first served disk's carries the images.
         let mut images = images;
         let mut image_nodes = None;
@@ -2020,10 +2048,7 @@ impl LocalAssembly {
             {
                 // The node is told the chain the device serves: a capture over the device
                 // references its layers.
-                super::chain_documents::record_or_warn(
-                    self.data.path(),
-                    disk.chain.manifest.as_bytes(),
-                );
+                self.recorded.record_or_warn(self.data.path(), &disk.chain);
                 laps.lap("disk_record");
                 let (base, nodes) = self.served_runs()?.open_disk(
                     vm,
@@ -2042,10 +2067,15 @@ impl LocalAssembly {
                 // Only a chain a capture held over the device is laid out over it: one a settle laid
                 // out of the disk's layers stands on its image, and a start that read the served
                 // record before the settle rewrote it opens the device bare.
-                let writer = match hold.as_ref().filter(|hold| {
+                let held = hold.as_ref().filter(|hold| {
                     hold.chain(&head)
                         .is_ok_and(|chain| chain.base().0 == ParentKind::DeviceDescriptor)
-                }) {
+                });
+                laid_as(match held {
+                    Some(_) => RestoredDisk::LayersDevice,
+                    None => RestoredDisk::Device,
+                });
+                let writer = match held {
                     Some(hold) => lay_out(
                         hold,
                         &head,
@@ -2068,6 +2098,8 @@ impl LocalAssembly {
             });
             if held.is_none() && fs::metadata(&image).is_ok_and(|meta| meta.is_file()) {
                 // A flat closure: the disk is one image, which the run lays a writer over.
+                not_taken_back(checkpoint, slot.index)?;
+                laid_as(RestoredDisk::Image);
                 let base = self.base_of(vm, &image, slot.index)?;
                 let writer = drive_of(vm, slot.index)
                     .create(BaseSource::File(&base), size, self.settings.writer)
@@ -2088,16 +2120,22 @@ impl LocalAssembly {
                     location: snafu::location!(),
                 }));
             }
-            let base = self.base_of(vm, &checkpoint.join(image_name(slot.index)), slot.index)?;
-            let drive = drive_of(vm, slot.index);
-            let writer = lay_out(
-                hold,
-                &head,
-                &drive,
-                BaseSource::File(&base),
-                self.settings.writer,
-            )
-            .map_err(chain_error("lay out a held chain"))?;
+            laid_as(RestoredDisk::Layers);
+            let laid = self
+                .base_of(vm, &checkpoint.join(image_name(slot.index)), slot.index)
+                .and_then(|base| {
+                    let (drive, base) = (drive_of(vm, slot.index), BaseSource::File(&base));
+                    lay_out(hold, &head, &drive, base, self.settings.writer)
+                        .map_err(chain_error("lay out a held chain"))
+                });
+            let writer = match laid {
+                Ok(writer) => writer,
+                // A chain that went under the lay-out is told as what took it.
+                Err(error) => {
+                    not_taken_back(checkpoint, slot.index)?;
+                    return Err(error);
+                }
+            };
             name_writer(&mut spec, slot, &writer.path)?;
         }
         Ok((spec, image_nodes))

@@ -21,9 +21,19 @@ impl Prober for AllBut {
     }
 }
 
+/// Every capability, each with the setting `setting_of` names.
+fn every(
+    setting_of: impl Fn(HostCapability) -> Option<Setting>,
+) -> Vec<(HostCapability, Option<Setting>)> {
+    HostCapability::ALL
+        .iter()
+        .map(|&capability| (capability, setting_of(capability)))
+        .collect()
+}
+
 #[test]
 fn a_host_with_everything_passes_with_one_line_per_feature() {
-    let report = DoctorReport::run_all(&AllBut(BTreeSet::new()), |_| None);
+    let report = DoctorReport::run(&AllBut(BTreeSet::new()), &every(|_| None), &[]);
     assert!(report.passed());
     assert_eq!(report.capabilities.len(), HostCapability::ALL.len());
     assert_eq!(report.refused_rows().count(), 0);
@@ -48,7 +58,7 @@ fn what_the_guests_need_fails_the_report_only_where_the_node_does_not_start() {
         state,
         found: format!("{what} seen"),
     };
-    let mut report = DoctorReport::run_all(&AllBut(BTreeSet::new()), |_| None);
+    let mut report = DoctorReport::run(&AllBut(BTreeSet::new()), &every(|_| None), &[]);
     let bare = report.to_json().unwrap();
     assert!(!bare.contains("guests"), "{bare}");
     report.add_guests(vec![
@@ -74,9 +84,8 @@ fn a_missing_required_feature_fails_the_report_and_names_itself() {
     let missing: BTreeSet<_> = [C::Landlock, C::UblkUserCopy, C::FirecrackerDirectIo]
         .into_iter()
         .collect();
-    let report = DoctorReport::run_all(&AllBut(missing), |capability| {
-        (capability == C::UblkUserCopy).then_some(Setting::On)
-    });
+    let user_copy_on = |capability| (capability == C::UblkUserCopy).then_some(Setting::On);
+    let report = DoctorReport::run(&AllBut(missing), &every(user_copy_on), &[]);
     assert!(!report.passed());
     let refused: Vec<_> = report.refused_rows().map(|row| row.capability).collect();
     // Landlock is required; user copy is set on; direct I/O defaults to on.
@@ -102,6 +111,7 @@ fn the_report_is_json() {
             (C::Ublk, None),
             (C::Cachestat, Some(Setting::Off)),
         ],
+        &[],
     );
     let json: serde_json::Value = serde_json::from_str(&report.to_json().unwrap()).unwrap();
     assert_eq!(json["passed"], false);
@@ -121,7 +131,7 @@ fn the_report_is_json() {
 
 #[test]
 fn what_else_refuses_the_host_fails_the_report_and_is_printed() {
-    let mut report = DoctorReport::run_all(&AllBut(BTreeSet::new()), |_| None);
+    let mut report = DoctorReport::run(&AllBut(BTreeSet::new()), &every(|_| None), &[]);
     report.refuse(None);
     assert!(report.passed());
     report.refuse(Some("no guest kernel".to_owned()));
@@ -133,4 +143,35 @@ fn what_else_refuses_the_host_fails_the_report_and_is_printed() {
     assert_eq!(json["refusals"][0], "no guest kernel");
     assert_eq!(json["host"]["meltdown"], "Mitigation: PTI");
     assert_eq!(json["passed"], false);
+}
+
+#[test]
+fn what_no_proof_decided_is_unproven_and_what_no_start_asks_for_refuses_nothing() {
+    let mut host = crate::probe::HostProber::new(crate::probe::ProbeContext::default());
+    // The proof of one capability said no; no other proof ran.
+    host.add_proof(C::NativeNetwork, ProbeOutcome::absent("no tproxy"));
+    let wanted = [(C::NfTablesDestroy, None), (C::NativeNetwork, None)];
+    let report = DoctorReport::run(&host, &wanted, &[C::FirecrackerMemoryRuns]);
+    // Off Linux no probe finds anything, whatever proofs there are.
+    if cfg!(target_os = "linux") {
+        let states: Vec<_> = report
+            .capabilities
+            .iter()
+            .map(|row| (row.capability, row.state()))
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (C::FirecrackerMemoryRuns, "unproven"),
+                (C::NfTablesDestroy, "unproven"),
+                (C::NativeNetwork, "refused"),
+            ]
+        );
+        assert!(!report.passed());
+    }
+    let missing: BTreeSet<_> = [C::Landlock].into_iter().collect();
+    let beside = DoctorReport::run(&AllBut(missing), &[(C::Kvm, None)], &[C::Landlock]);
+    assert!(beside.passed());
+    let landlock = beside.row(C::Landlock).unwrap();
+    assert_eq!((landlock.state(), landlock.present), ("disabled", false));
 }

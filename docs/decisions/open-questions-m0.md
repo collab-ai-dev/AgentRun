@@ -420,8 +420,8 @@ the policy and opens the gates before the VMM is lent its queue; the engine reco
 answered ([lifecycle/create.md](../lifecycle/create.md) step 11 against the engine's order). **Meanwhile**: a start whose VM has a NIC
 claims its run's slot, tells the network plane its facts and binds its policy before the VMM starts, and is lent a copy of the queue and
 the hub; its admission is placed in an egress worker group (a refusal is a retryable `network_unavailable`), recorded `open`, queued and
-its gates opened after the guest answered. Until then the guest's packets meet the closed gates. A VM with no NIC gets its run's slot at
-its admission. No `prepared` journal is written: a crash before the admission is recorded leaves no record of the slot, whose TAP the
+its gates opened after the guest answered. Until then the guest's packets meet the closed gates. A VM with no NIC has no slot and no
+admission: a restore of such a guest under a network is refused. No `prepared` journal is written: a crash before the admission is recorded leaves no record of the slot, whose TAP the
 next start reclaims (see the next entry).
 
 ### Slots a crashed control process held

@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agentrun_capability::{CapabilityFamily, HostCapabilities, HostProber, Process};
+use agentrun_capability::{CAPABILITY_ENABLED, HostCapabilities, HostProber, Process};
 use agentrun_node_config::{Listen, NetSection, NodeConfiguration};
 use agentrun_owner_ingress::guest::VsockDial;
 use agentrun_owner_ingress::process::{BACKLOG, Listeners, NetworkProcess};
@@ -164,6 +164,7 @@ static REGISTRY: agentrun_metrics::Registry = agentrun_metrics::Registry::new();
 /// and request series, and the count of dropped log events every process exports.
 pub fn net_metrics() -> &'static agentrun_metrics::Registry {
     agentrun_owner_ingress::register_metrics(&REGISTRY);
+    REGISTRY.register(&CAPABILITY_ENABLED);
     &REGISTRY
 }
 
@@ -239,7 +240,7 @@ pub fn run(
         progress.enter("decide the host capabilities");
         let wanted = decided_capabilities(Process::Network, None, configuration);
         let prober = HostProber::new(probe_context(Some(configuration)));
-        HostCapabilities::decide(Process::Network, &wanted, &prober, &CapabilityFamily::new())
+        HostCapabilities::decide(Process::Network, &wanted, &prober, &CAPABILITY_ENABLED)
             .map_err(boxed("qualify the host"))?;
     }
     let settings = NetSettings::of(configuration, mode.qualify_host.then_some(0))?;

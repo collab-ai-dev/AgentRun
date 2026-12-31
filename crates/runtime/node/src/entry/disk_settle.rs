@@ -30,6 +30,7 @@
 //! A pushed checkpoint whose disks are all laid out is settled for its flat disk, and its disk
 //! chains make no hydration job.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -55,6 +56,9 @@ use crate::subsystems::{PublishedDisk, ServedClosure, chain_documents};
 /// take it for a manifest.
 pub(crate) const SETTLED_DISKS: &str = "served.settled";
 
+/// How often the closures that left the node are forgotten.
+const FORGET_EVERY: Duration = Duration::from_secs(600);
+
 /// How long a settle that failed waits before it is tried again.
 pub const SETTLE_RETRY: Duration = Duration::from_secs(30);
 
@@ -71,6 +75,55 @@ pub struct KnownClosure {
     pub disks: Vec<RemoteDisk>,
 }
 
+/// The closures that restores fetched with served disks. A closure stays while the node holds it,
+/// laid out or not: the disk guard may serve its disks again, and a settle then lays them out anew.
+#[derive(Debug, Default)]
+pub(crate) struct Noted {
+    /// In the order they were noted.
+    order: BTreeMap<u64, Arc<KnownClosure>>,
+    places: AHashMap<ArtifactId, u64>,
+    next: u64,
+}
+
+impl Noted {
+    /// Notes `known` as the newest, in the place of what was noted of its artifact.
+    fn note(&mut self, known: KnownClosure) {
+        let artifact = known.remote.artifact_id;
+        self.forget(artifact);
+        self.places.insert(artifact, self.next);
+        self.order.insert(self.next, Arc::new(known));
+        self.next += 1;
+    }
+
+    fn contains(&self, artifact: ArtifactId) -> bool {
+        self.places.contains_key(&artifact)
+    }
+
+    fn forget(&mut self, artifact: ArtifactId) {
+        if let Some(place) = self.places.remove(&artifact) {
+            self.order.remove(&place);
+        }
+    }
+
+    /// Forgets what was noted before `until` of the artifacts that are not `held`.
+    fn keep(&mut self, held: &AHashSet<ArtifactId>, until: u64) {
+        let gone = |(place, known): (&u64, &Arc<KnownClosure>)| {
+            let artifact = known.remote.artifact_id;
+            (*place < until && !held.contains(&artifact)).then_some(artifact)
+        };
+        let gone: Vec<ArtifactId> = self.order.iter().filter_map(gone).collect();
+        for artifact in gone {
+            self.forget(artifact);
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.order.clear();
+        self.places.clear();
+    }
+}
+
 /// The node's settling of served disks: the closures' locks, the noted closures, and what was
 /// laid out.
 #[derive(Debug, Default)]
@@ -78,8 +131,10 @@ pub(crate) struct DiskSettling {
     /// The closures whose fetch or lay-out runs, each with whether the node holds it by now.
     busy: Mutex<AHashMap<ArtifactId, bool>>,
     freed: Condvar,
-    /// The closures restores fetched with served disks, in the order they were noted.
-    noted: Mutex<Vec<Arc<KnownClosure>>>,
+    /// The closures restores fetched with served disks.
+    noted: Mutex<Noted>,
+    /// When the closures that left the node were forgotten last.
+    forgot: Mutex<Option<Instant>>,
     /// Each closure whose last settle failed, until when it waits.
     retry: Mutex<AHashMap<ArtifactId, Instant>>,
     /// The closures held here that serve no disk any more, or that a settle leaves alone (the
@@ -162,14 +217,11 @@ impl DiskSettling {
     /// Notes the closure `remote` describes, fetched with `disks` served: a settle lays them
     /// out once the node holds their layers.
     pub(crate) fn note(&self, remote: &RemoteCheckpoint, disks: &[RemoteDisk]) {
-        let artifact = remote.artifact_id;
-        let mut noted = self.noted.lock();
-        noted.retain(|known| known.remote.artifact_id != artifact);
-        noted.push(Arc::new(KnownClosure {
+        self.noted.lock().note(KnownClosure {
             remote: remote.clone(),
             disks: disks.to_vec(),
-        }));
-        self.laid.lock().remove(&artifact);
+        });
+        self.laid.lock().remove(&remote.artifact_id);
     }
 
     /// Notes the closure `remote` describes, held here and restored again with `disks`, where
@@ -181,16 +233,35 @@ impl DiskSettling {
             return;
         }
         let mut noted = self.noted.lock();
-        if noted
-            .iter()
-            .any(|known| known.remote.artifact_id == artifact)
-        {
+        if !noted.contains(artifact) {
+            noted.note(KnownClosure {
+                remote: remote.clone(),
+                disks: disks.to_vec(),
+            });
+        }
+    }
+
+    /// Forgets the closures that are no longer in `snapshots`, where the last look is
+    /// [`FORGET_EVERY`] old at `now`. A directory that does not list forgets nothing.
+    fn forget_gone(&self, snapshots: &Path, now: Instant) {
+        let mut forgot = self.forgot.lock();
+        if forgot.is_some_and(|last| now.saturating_duration_since(last) < FORGET_EVERY) {
             return;
         }
-        noted.push(Arc::new(KnownClosure {
-            remote: remote.clone(),
-            disks: disks.to_vec(),
-        }));
+        *forgot = Some(now);
+        drop(forgot);
+        // One noted while the directory is read stays, listed or not.
+        let until = self.noted.lock().next;
+        let Ok(entries) = std::fs::read_dir(snapshots) else {
+            return;
+        };
+        let held: AHashSet<ArtifactId> = (entries.flatten())
+            .filter_map(|entry| fetched_artifact(&entry.path()))
+            .collect();
+        self.noted.lock().keep(&held, until);
+        // One that is here and laid out is found so again by the next pass that looks at it.
+        self.laid.lock().retain(|artifact| held.contains(artifact));
+        self.retry.lock().retain(|_, until| *until > now);
     }
 
     /// Whether the closure of `artifact` held here serves no disk any more.
@@ -259,6 +330,7 @@ impl<D: Driver + 'static> Engine<D> {
             return report;
         }
         let now = Instant::now();
+        (core.disk_settling).forget_gone(&core.settings.snapshots_dir(), now);
         let mut laid_any = false;
         for candidate in self.settle_candidates() {
             if stopped() {
@@ -327,13 +399,12 @@ impl<D: Driver + 'static> Engine<D> {
                 pushed: true,
             })
             .collect();
-        for known in core.disk_settling.noted.lock().iter() {
+        let pushed: AHashSet<ArtifactId> = candidates.iter().map(|one| one.artifact).collect();
+        let noted = core.disk_settling.noted.lock();
+        let laid = core.disk_settling.laid.lock();
+        for known in noted.order.values() {
             let artifact = known.remote.artifact_id;
-            if !candidates
-                .iter()
-                .any(|candidate| candidate.artifact == artifact)
-                && !core.disk_settling.laid(artifact)
-            {
+            if !pushed.contains(&artifact) && !laid.contains(&artifact) {
                 candidates.push(Candidate {
                     artifact,
                     known: Arc::clone(known),
@@ -359,10 +430,7 @@ impl<D: Driver + 'static> Engine<D> {
         } else {
             if !candidate.pushed {
                 // A noted closure that went: nothing is left to settle.
-                core.disk_settling
-                    .noted
-                    .lock()
-                    .retain(|known| known.remote.artifact_id != artifact);
+                core.disk_settling.noted.lock().forget(artifact);
                 return Ok(Settled::Waiting);
             }
             let pushed = &candidate.known;
@@ -690,9 +758,10 @@ impl<D: Driver + 'static> Engine<D> {
             sizes.push((disk.drive, document.virtual_size));
         }
         rewrite_served(directory, &served)?;
-        // The hold lets the delta go before the image's name is a hole: a start that read the
-        // served record before it was rewritten and finds the hole finds no chain either, and
-        // fails rather than read zeros under the delta. A run keeps its own links to both.
+        // The record first, then the delta, and the hole last. A start that read the record before
+        // it was rewritten and finds no delta reads it again, and is refused rather than take the
+        // hole for a flat disk; one that finds the hole finds no delta to lay over it either. A
+        // run keeps its own links to both.
         let mut freed = 0u64;
         for (drive, size) in sizes {
             freed = freed.saturating_add(core.assembly.unlay_published(directory, drive).map_err(
@@ -768,7 +837,8 @@ fn output_bytes(disk: &HeldDisk) -> u64 {
 }
 
 /// Writes `served` as the closure's served record in `directory`, staged and renamed; a record
-/// that serves nothing any more is removed.
+/// that serves nothing any more is removed. One that names its template's images still serves
+/// those a start does not find decoded.
 fn rewrite_served(directory: &Path, served: &ServedClosure) -> Result<()> {
     write_record(directory, crate::subsystems::SERVED_CLOSURE, served)
 }
@@ -801,7 +871,7 @@ fn read_settled(directory: &Path) -> Result<Option<ServedClosure>> {
 /// record that names nothing any more is removed.
 fn write_record(directory: &Path, name: &str, record: &ServedClosure) -> Result<()> {
     let path = directory.join(name);
-    if record.memory.is_none() && record.disks.is_empty() {
+    if record.memory.is_none() && record.disks.is_empty() && record.images.is_empty() {
         return match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

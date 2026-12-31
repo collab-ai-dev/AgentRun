@@ -368,13 +368,14 @@ pub trait NetworkPlane: Send + Sync {
     }
 
     /// Lends a VM about to start for run `generation` of `sandbox` the network its NIC takes:
-    /// the slot's TAP queue (a copy for each of its `queues`) and the hub. None on a node
-    /// with no native network.
+    /// the slot's TAP queue (a copy for each of its `queues`) and the hub, waiting for a slot
+    /// no longer than `until`. None on a node with no native network.
     fn lend(
         &self,
         _sandbox: SandboxId,
         _generation: u64,
         _queues: usize,
+        _until: std::time::Instant,
     ) -> Result<Option<LentNetwork>, BoxError> {
         Ok(None)
     }

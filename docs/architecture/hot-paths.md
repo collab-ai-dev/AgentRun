@@ -237,6 +237,13 @@ and lost, so that nobody tries it again without new evidence.
 | A byte budget for a playback's fetch | Let 5 or 6 of 16 streams run; replaced by a bound on reads at once | M-345 |
 | Parts of a joined run handed to background work too | Read-back twice as slow | M-343 |
 | A census of a shape reused across placement passes | More passes, no gain in admission | M-350 |
+| An address of its own for each guest's TAP, instead of a generation | A recycle then changes a link's address, neighbour and route, which takes the kernel's one lock for links: 0.25 ms beside 256 slots and 1.77 ms beside 4,096, against one transaction of set elements | M-397 |
+| A stock sized by the rate of arrivals, instead of by its misses | Sandboxes arrive in bursts with silence between, and an average forgets that: 1,040 misses against 104 for 200 starts every 2 minutes, replayed over 1,200 s; better in one pattern of four | M-397 |
+| A smaller slot stock: 512 kept of at most 2,048, or 1,024 of 1,024 | A burst of 1,000 builds about half on its path, or nothing that a mass end frees can be kept | M-397 |
+| Link requests of several builds sent as one | The kernel takes and drops its lock for each message: 5.5 against 9.7 ms for a build with one worker, and no gain with 16. Transactions of nf_tables are joined, where one commit serves many | M-397 |
+| Pool threads and connections kept warm for a burst of creates | All of a burst reached the node at one moment and was answered later: 440 to 639 ms at the median against 204 to 228. A bound on the starts that work at once helped | M-397 |
+| A packet queue or a TUN device for each egress worker | The queue needs a right in the worker with which it could open its own gate; the device needs a routing rule each, which every packet of the hub walks | design |
+| A cgroup leaf used again | The page cache the last VMM read stays charged to it: the next tenant would start with it | design |
 | Mapping a template's recorded runs in bulk at restore | Withholding a vCPU while the runs map cost more than the faults it saved ([decisions/open-questions.md](../decisions/open-questions.md)) | goal |
 
 Every figure is in [provenance.md](../provenance.md#measurements); every value without one is a design goal, not measured, and [implementation/benchmarks.md](../implementation/benchmarks.md) names the run that decides it.

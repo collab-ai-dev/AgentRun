@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use agentrun_agent_link::LinkConfig;
 use agentrun_capability::{
-    CapabilityFamily, DoctorReport, HostCapabilities, HostCapability, HostProber, Prober, Process,
+    CAPABILITY_ENABLED, HostCapabilities, HostCapability, HostProber, Prober, Process,
 };
 use agentrun_error::BoxError;
 use agentrun_identity::{InstanceId, NodeId, Uuid};
@@ -124,44 +124,6 @@ pub fn cpu_catalog(configuration: &NodeConfiguration) -> Result<Option<CpuTempla
     CpuTemplateCatalog::read(&files)
         .map(Some)
         .map_err(boxed("read cpu.templates"))
-}
-
-/// `agentrund --doctor`: every probe run once, one line per feature (or JSON); answers the
-/// report's text and whether no feature refuses the host.
-pub fn doctor(configuration: Option<&NodeConfiguration>, json: bool) -> (String, bool) {
-    let prober = HostProber::new(probe_context(configuration));
-    let mut report = DoctorReport::run_all(&prober, |_| None);
-    let kvm = report
-        .row(HostCapability::Kvm)
-        .is_some_and(|row| row.present);
-    if let Some(release) = report.host.kernel.as_deref().filter(|_| kvm) {
-        report.host.kvm_abi = crate::backend::kvm_abi(release, crate::guest_kernel::is_pvm_host())
-            .ok()
-            .map(|class| class.to_string());
-    }
-    if let Some(configuration) = configuration.filter(|_| cfg!(target_os = "linux")) {
-        let host = crate::setup::HostState::of_this_host();
-        report
-            .warnings
-            .extend(crate::setup::unmet(configuration, &host));
-        let pvm = crate::guest_kernel::is_pvm_host();
-        let qualifies = |kind: BackendKind| {
-            let capability = kind.capability();
-            capability.is_some_and(|capability| prober.probe(capability).present)
-        };
-        if let Ok(kind) = crate::backend::choose(configuration, false, qualifies) {
-            report.refuse(crate::guest_kernel::refusal(kind, configuration, pvm));
-        }
-        report.add_guests(crate::guest_firmware::lines(configuration, &prober));
-    }
-    let text = if json {
-        report
-            .to_json()
-            .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
-    } else {
-        report.lines().join("\n")
-    };
-    (text, report.passed())
 }
 
 /// The node's incarnation and the host's boot: kept in the run directory, which a host reset
@@ -1020,6 +982,7 @@ fn control_metrics<B: Backend>() -> &'static Registry {
     REGISTRY.register_collection(&agentrun_node::METRICS);
     REGISTRY.register_collection(&agentrun_node::PHASES);
     REGISTRY.register_collection(&crate::preemption::METRICS);
+    REGISTRY.register(&CAPABILITY_ENABLED);
     for collection in B::metric_collections() {
         REGISTRY.register_collection(*collection);
     }
@@ -1215,8 +1178,11 @@ fn qualify(kind: BackendKind, configuration: &NodeConfiguration) -> Result<Quali
     // probes.
     prove_at_start(kind, &mut prober, &wanted, configuration);
     let capabilities =
-        HostCapabilities::decide(Process::Control, &wanted, &prober, &CapabilityFamily::new())
+        HostCapabilities::decide(Process::Control, &wanted, &prober, &CAPABILITY_ENABLED)
             .map_err(boxed("qualify the host"))?;
+    for warning in prober.warnings() {
+        tracing::warn!("{warning}");
+    }
     if kind == BackendKind::Simulated {
         return Ok(Qualified {
             capabilities,
@@ -1476,6 +1442,7 @@ impl<B: Backend> ControlProcess<B> {
             .map(|dir| dir.join(agentrun_remote::compose::IMPORTS_DIR));
         // The disk guard evicts from the sparse chunk cache the remote process reads and fills.
         settings.sparse_cache_dir = Some(crate::remote::sparse_cache_dir(&configuration));
+        settings.sparse_cache_max_bytes = configuration.remote_block.sparse_cache_max_bytes;
 
         progress.enter("raise the open-descriptor limit");
         let descriptors = descriptor_need(&configuration, &settings.lanes);
@@ -1589,16 +1556,27 @@ impl<B: Backend> ControlProcess<B> {
         let tickets = ticket_issuer(&configuration)?;
 
         progress.enter("claim the node's marks and install the native policy table");
-        let native_host =
-            crate::native::NativeHost::claim(&configuration, &node_id, settings.native_marks)?;
-        if native_host.is_some() {
-            // Said and not set: a host's settings are the setup's, and a node with few guests
-            // loses nothing by them.
-            let host = crate::setup::HostState::of_this_host();
-            for line in crate::setup::unmet(&configuration, &host) {
-                tracing::warn!("{line}");
-            }
-        }
+        let native_host = {
+            let (configuration, node_id) = (configuration.clone(), node_id.clone());
+            let marks = settings.native_marks;
+            // It waits for the start of another node of this host, and for the kernel.
+            tokio::task::spawn_blocking(move || {
+                let host = crate::native::NativeHost::claim(&configuration, &node_id, marks)?;
+                if let Some(host) = &host {
+                    // Said and not set: a host's settings are the setup's, and a node with few
+                    // guests loses nothing by them.
+                    let state = crate::setup::HostState::of_this_host();
+                    let unmet = crate::setup::unmet(&configuration, &state);
+                    let dropped = crate::native::dropped_forwards(host.names());
+                    for line in unmet.iter().chain(&dropped) {
+                        tracing::warn!("{line}");
+                    }
+                }
+                Ok::<_, DaemonError>(host)
+            })
+            .await
+            .map_err(|error| DaemonError::refused(format!("the claim ended: {error}")))??
+        };
 
         progress.enter("prepare the VMM driver");
         {
@@ -2188,13 +2166,6 @@ impl<B: Backend> ControlProcess<B> {
         if let Some(background) = self.background.take() {
             let _ = tokio::task::spawn_blocking(move || background.stop()).await;
         }
-        // The slots are recorded first, those of pooled processes as stocked; then the VMM
-        // stock ends, so the next start finds every recorded TAP free.
-        if let Some(native) = self.native.take() {
-            let _ = tokio::task::spawn_blocking(move || native.stop()).await;
-        }
-        let engine = self.engine.clone();
-        let _ = tokio::task::spawn_blocking(move || engine.end_process_stock()).await;
         // The starts still in flight are cancelled, and the stop waits, for what is left of
         // its drain and at least a second, until every lane's calls return: a call still
         // running when the runtime shuts down would find its timers gone.
@@ -2213,6 +2184,20 @@ impl<B: Backend> ControlProcess<B> {
                 self.engine.halt();
             }
         }
+        // No start runs now. The network gives out no slot any more, then the stocked VMM processes
+        // end and give theirs back, and what is left is recorded: the next start finds every
+        // recorded TAP free.
+        let (native, engine) = (self.native.take(), self.engine.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(native) = &native {
+                native.close();
+            }
+            engine.end_process_stock();
+            if let Some(native) = &native {
+                native.record();
+            }
+        })
+        .await;
         let exporter = self.exporter.take();
         let engine = self.engine.clone();
         let _ = tokio::task::spawn_blocking(move || {

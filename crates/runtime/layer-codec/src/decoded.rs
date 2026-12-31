@@ -89,15 +89,16 @@ impl KeptBlocks {
     }
 }
 
-/// What [`PassBlocks`] keeps at most.
+/// What [`PassBlocks`] keeps at most for each thread of the pass.
 const PASS_BYTES: usize = 1 << 20;
 
-/// The blocks that one pass over a whole chain decoded last, 1 MiB at most. A layer's data lies packed
-/// in the order it was written: one block holds parts of runs that lie apart on the disk, and
-/// without this a pass decodes it once for each of them.
-#[derive(Debug, Default)]
+/// The blocks that one pass over a whole chain decoded last, at most 1 MiB for each of its threads. A
+/// layer's data lies packed in the order it was written: one block holds parts of runs that lie apart
+/// on the disk, and without this a pass decodes it once for each of them.
+#[derive(Debug)]
 pub struct PassBlocks {
     last: parking_lot::Mutex<Last>,
+    most: usize,
 }
 
 #[derive(Debug, Default)]
@@ -107,9 +108,17 @@ struct Last {
 }
 
 impl PassBlocks {
-    /// An empty one, for one pass.
+    /// An empty one, for one pass of one thread.
     pub fn for_a_pass() -> Arc<dyn DecodedBlocks> {
-        Arc::new(PassBlocks::default())
+        Self::for_a_pass_of(1)
+    }
+
+    /// An empty one, for one pass that `threads` threads share.
+    pub fn for_a_pass_of(threads: usize) -> Arc<dyn DecodedBlocks> {
+        Arc::new(PassBlocks {
+            last: parking_lot::Mutex::default(),
+            most: PASS_BYTES.saturating_mul(threads.max(1)),
+        })
     }
 }
 
@@ -126,7 +135,7 @@ impl DecodedBlocks for PassBlocks {
         let mut last = self.last.lock();
         last.bytes = last.bytes.saturating_add(block.len());
         last.blocks.push_back((*key, Arc::clone(block)));
-        while last.bytes > PASS_BYTES
+        while last.bytes > self.most
             && let Some((_, gone)) = last.blocks.pop_front()
         {
             last.bytes = last.bytes.saturating_sub(gone.len());

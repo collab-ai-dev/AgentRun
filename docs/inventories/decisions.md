@@ -26,7 +26,8 @@ subject is a hot path has its mechanism and its parameters on that page.
 
 | Disposition | Records |
 |---|---|
-| Adopted | 468 |
+| Adopted | 467 |
+| Not applicable | 1 |
 | Reversed | 22 |
 | Total | 490 |
 
@@ -265,7 +266,7 @@ subject is a hot path has its mechanism and its parameters on that page.
 | DR-242 | security | accepted | Every internal hop is mutual TLS on kept connections. | Adopted | [security/keys-and-credentials.md](../security/keys-and-credentials.md) |
 | DR-260 | guest | amended | A process carries its identity and its confinement, and isolated execution is no operation of its own. Amended: a kill may ask first (issue 241, item 2). | Adopted | [guest/linux-agent.md](../guest/linux-agent.md) |
 | DR-265 | network | amended | A jail holds its TAP's queue for its life, and its VMM inherits a copy outside the jail. Amended: a Cloud Hypervisor restore takes its queue as its owner left it, as a Firecracker VMM takes the one it inherits. | Adopted | [node/network/topology.md#the-tap-queue](../node/network/topology.md#the-tap-queue) |
-| DR-266 | network | accepted | A recycled jail keeps its links, names and addresses, and a lookup of the policy table replaces the new names. | Adopted | [node/network/enforcement.md](../node/network/enforcement.md) |
+| DR-266 | network | accepted | A recycled jail keeps its links, names and addresses, and a lookup of the policy table replaces the new names. | Not applicable: since DR-365 a slot has no namespace of its own, and its recycle moves the elements of the hub to the new generation's keys | [node/network/topology.md](../node/network/topology.md) |
 | DR-270 | network | accepted | A checkpoint's closure carries the inline network policy its guest ran under. | Adopted | [node/network/enforcement.md](../node/network/enforcement.md) |
 | DR-271 | node | accepted | A sandbox's usage is read from its owner when asked, and nothing samples or keeps it. | Adopted | [node/control-process.md](../node/control-process.md) |
 | DR-275 | node | accepted | The node store decides admission under a ledger beside its writer, and no async worker takes the writer. | Adopted | [node/store.md](../node/store.md) |

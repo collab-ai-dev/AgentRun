@@ -32,8 +32,8 @@ The control process talks to each other process over one Unix socket in the run 
 
 Other command forms: `agentrund --dev` (the development profile and the simulated backend; its processes request no CPU, so
 it starts on a host of 2 CPUs),
-`agentrund --check` (validate the configuration), `agentrund --doctor` (qualify the host and print
-a JSON report), `agentrund --setup-host` (raise the host's kernel limits to what the configuration
+`agentrund --check` (validate the configuration), `agentrund --doctor` (qualify the host as the
+start would), `agentrund --setup-host` (raise the host's kernel limits to what the configuration
 needs, never lower them, and exit), `agentrund remote-ask --socket <path> serving|close-backings`,
 `agentrund claims --config <file> [--delete <table>/<key>]` (the rows whose claim on a checkpoint does not read).
 

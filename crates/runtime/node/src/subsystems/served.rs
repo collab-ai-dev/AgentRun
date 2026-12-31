@@ -197,6 +197,21 @@ pub(crate) fn images_to_serve(
         return Ok(None);
     }
     let decoded = data_dir.join("decoded");
+    let mut missing = Vec::new();
+    for (index, image) in overlay.images.iter().enumerate() {
+        let Some(name) = image.path.as_path().file_name() else {
+            continue;
+        };
+        let held = decoded.join(name);
+        crate::entry::image_uses::uses(&held);
+        if !held.is_file() {
+            missing.push((index, name));
+        }
+    }
+    // Once the template is decoded here, no restore of it reads the images' documents.
+    if missing.is_empty() {
+        return Ok(None);
+    }
     // Each served image by the name the decoded store holds it under.
     let named: Vec<(
         std::ffi::OsString,
@@ -215,15 +230,7 @@ pub(crate) fn images_to_serve(
         .collect();
     let mut places = Vec::new();
     let mut lowers = Vec::new();
-    for (index, image) in overlay.images.iter().enumerate() {
-        let Some(name) = image.path.as_path().file_name() else {
-            continue;
-        };
-        let held = decoded.join(name);
-        crate::entry::image_uses::uses(&held);
-        if held.is_file() {
-            continue;
-        }
+    for (index, name) in missing {
         let Some((_, served)) = named.iter().find(|(held, _)| held.as_os_str() == name) else {
             continue;
         };

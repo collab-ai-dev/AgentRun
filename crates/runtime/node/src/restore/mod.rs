@@ -27,7 +27,9 @@ use agentrun_vmm_ir::{RestoreFormatKey, VmDescription};
 use crate::engine::{Core, LiveVm, Patience, StartGuard, random_bytes};
 use crate::error::{EngineError, GuestNotReadySnafu};
 use crate::guest_settings::{GuestSettings, RunStart};
-use crate::metrics::{PhaseLabel, Timeline, record_bound, record_ready, record_steps};
+use crate::metrics::{
+    METRICS, PhaseLabel, RestoredMemory, Timeline, record_bound, record_ready, record_steps,
+};
 use crate::service_guest::{BindFor, is_service};
 use crate::settings::HOOK_ANSWER_MARGIN;
 use crate::subsystems::{
@@ -35,7 +37,6 @@ use crate::subsystems::{
 };
 
 /// What a restore starts.
-#[derive(Debug)]
 pub(crate) struct RestoreInput<'a> {
     pub sandbox: SandboxId,
     pub tenant: TenantId,
@@ -62,6 +63,13 @@ pub(crate) struct RestoreInput<'a> {
     pub part: Option<crate::flat::RemotePart>,
     /// When the sandbox has its guest give back its caches; none is never.
     pub idle_reclaim: Option<agentrun_domain::IdleReclaimAsk>,
+    /// Gives the run its network, which holds its slot by then: its admission, with the servers
+    /// of the live mounts that it forwards to. The restored guest runs on from its first
+    /// instruction with what it had open, so it is asked before the VM exists: what the guest
+    /// sent before its gates opened would be lost, and be sent again a second later. A refusal
+    /// is the restore's, and costs no VM. The caller closes the admission of a restore that
+    /// fails later, before the row says so.
+    pub admit: &'a dyn Fn() -> Result<(), EngineError>,
 }
 
 /// A restore that failed.
@@ -126,13 +134,17 @@ fn seed<D: Driver + 'static>(core: &Core<D>) -> Result<RestoreSeed, EngineError>
         EngineError::invalid(format!("no randomness for a restore's seed: {error}"))
     })?;
     let machine_id = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    let nanos = u64::try_from(core.now_ms())
-        .unwrap_or(0)
-        .saturating_mul(1_000_000);
     Ok(RestoreSeed {
         machine_id,
-        wall_clock_unix_nanos: nanos,
+        wall_clock_unix_nanos: wall_clock(core),
     })
+}
+
+/// The wall clock, in nanoseconds since the Unix epoch.
+fn wall_clock<D: Driver + 'static>(core: &Core<D>) -> u64 {
+    u64::try_from(core.now_ms())
+        .unwrap_or(0)
+        .saturating_mul(1_000_000)
 }
 
 /// Restores the checkpoint into a VM and waits for its guest. A failure carries the handle of a
@@ -156,7 +168,11 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             location: snafu::location!(),
         })
     })?;
-    crate::entry::admit::check_link(core.network.as_ref(), saved.spec()).map_err(not_started)?;
+    let networked = core
+        .row(&input.sandbox)
+        .is_some_and(|row| crate::entry::admit::binding_of(&row).is_some());
+    crate::entry::admit::check_link(core.network.as_ref(), saved.spec(), networked)
+        .map_err(not_started)?;
     let settings = GuestSettings::of_start(
         RunStart::Restore,
         saved.spec(),
@@ -186,8 +202,6 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
                 ))
             })?;
     }
-    // A NIC takes its slot's TAP queue and the hub, lent for the start; the start takes its VMM
-    // process with them, then lays its disks out in that process's chain directory.
     // A NIC takes a stocked process born holding a slot's TAP queue, with that slot, where the
     // driver keeps one; else its slot's TAP queue and the hub are lent for the start, and the
     // start takes its VMM process with them. The disks are laid out in that process's chain
@@ -206,6 +220,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         input.sandbox,
         input.generation.0,
         saved.spec(),
+        input.deadline,
     )
     .map_err(not_started)?;
     let network = match lent
@@ -222,12 +237,22 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             }));
         }
     };
+    let admit = networked.then(|| timeline.begin(PhaseLabel::NetworkAdmit));
+    let admitted = (input.admit)();
+    if let Some(admit) = admit {
+        timeline.end_nested(admit);
+    }
+    admitted.map_err(not_started)?;
     timeline.lap(PhaseLabel::Network);
+    if claimed.is_some() {
+        timeline.say("process", "stocked");
+    }
     let process = match claimed {
         Some(process) => process,
         None => crate::entry::admit::TakenProcess::take(
-            &core.driver,
+            core,
             input.operation,
+            (input.sandbox, input.generation.0),
             saved.spec(),
             &network,
             input.deadline,
@@ -305,12 +330,12 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         return Err(unwind(error));
     }
     let description = VmDescription::new(spec)
-        .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
+        .map_err(|error| unwind(EngineError::invalid(error.to_string())))?;
     let claim = core
         .identity
         .sign_claim(input.sandbox, Some(input.tenant), input.generation.0)
-        .map_err(not_started)?;
-    let seed = seed(core).map_err(unwind)?;
+        .map_err(unwind)?;
+    let mut seed = seed(core).map_err(unwind)?;
     timeline.lap(PhaseLabel::RootfsDeviceOrder);
     let layered = core.assembly.memory_layers(input.sandbox, input.generation);
     // A part the run maps from its device until a filled copy is held: its chain is wanted by
@@ -373,17 +398,20 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         },
     };
     let mapped = guard.mapped();
+    let form = memory_map(
+        mapped.is_some(),
+        mapped.is_some_and(|image| image.part.is_some()),
+        part_device.is_some(),
+        device.is_some(),
+        layered
+            .as_ref()
+            .is_some_and(|layered| !layered.layers.is_empty()),
+    );
+    METRICS.restore_memory_total.with(form).inc();
+    timeline.say("memory", form.text());
     tracing::info!(
         sandbox = %input.sandbox,
-        memory = %memory_map(
-            mapped.is_some(),
-            mapped.is_some_and(|image| image.part.is_some()),
-            part_device.is_some(),
-            device.is_some(),
-            layered
-                .as_ref()
-                .is_some_and(|layered| !layered.layers.is_empty()),
-        ),
+        memory = form.text(),
         image = %mapped.map(|image| image.id.to_string()).unwrap_or_default(),
         "a restore's memory is mapped"
     );
@@ -430,6 +458,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
                 location: snafu::location!(),
             };
             return Err(if disposition.may_release() {
+                process.left_no_vm();
                 unwind(error)
             } else {
                 RestoreFailure::InDoubt { vm: None, error }
@@ -480,6 +509,8 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
     );
     let class = input.class.unwrap_or(saved.spec().priority);
     let service = is_service(description.spec());
+    // The load took its time: the guest's clock is set to what it is now.
+    seed.wall_clock_unix_nanos = wall_clock(core);
     let restore = RestoreHello {
         seed: &seed,
         reclaim_min_age_ms: core.settings.restored_reclaim_age(class),
@@ -653,16 +684,16 @@ pub(crate) fn memory_map(
     part_device: bool,
     device: bool,
     layers: bool,
-) -> &'static str {
+) -> RestoredMemory {
     match (image, filled_part, part_device, device, layers) {
-        (true, true, _, _, _) => "image+part",
-        (true, false, true, _, _) => "image+part-device",
-        (true, false, false, _, _) => "image",
-        (false, _, true, _, _) => "part-device",
-        (false, _, false, true, true) => "layers+device",
-        (false, _, false, true, false) => "device",
-        (false, _, false, false, true) => "layers",
-        (false, _, false, false, false) => "file",
+        (true, true, _, _, _) => RestoredMemory::ImagePart,
+        (true, false, true, _, _) => RestoredMemory::ImagePartDevice,
+        (true, false, false, _, _) => RestoredMemory::Image,
+        (false, _, true, _, _) => RestoredMemory::PartDevice,
+        (false, _, false, true, true) => RestoredMemory::LayersDevice,
+        (false, _, false, true, false) => RestoredMemory::Device,
+        (false, _, false, false, true) => RestoredMemory::Layers,
+        (false, _, false, false, false) => RestoredMemory::File,
     }
 }
 

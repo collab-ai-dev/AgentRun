@@ -7,7 +7,7 @@ use agentrun_chains::names::{image_name, writer_name};
 use agentrun_cow::{CowEngine, EngineOptions};
 use agentrun_identity::{ArtifactId, SandboxId};
 
-use super::{ClosureWait, DiskSettleReport};
+use super::{ClosureWait, DiskSettleReport, DiskSettling, FORGET_EVERY};
 use crate::entry::hydration::{DistributionLevel, FlatAsk};
 use crate::subsystems::{ServedClosure, chain_documents};
 use crate::testing::FakeNode;
@@ -620,4 +620,56 @@ fn same_file(one: &std::path::Path, other: &std::path::Path) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let of = |path| std::fs::metadata(path).map(|meta| (meta.dev(), meta.ino()));
     of(one).unwrap() == of(other).unwrap()
+}
+
+/// A closure that names its template's images still serves those a start does not find decoded: a
+/// settle of its disks leaves the record with them, and the last of what it serves takes it away.
+#[test]
+fn a_record_that_names_only_its_template_s_images_stays() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut served = ServedClosure {
+        source: "sha256:source".to_owned(),
+        artifact: None,
+        grants: Vec::new(),
+        memory: None,
+        disks: Vec::new(),
+        images: vec![crate::subsystems::ServedImage {
+            manifest: "{}".to_owned(),
+            grants: Vec::new(),
+        }],
+        image_reads: None,
+    };
+    super::rewrite_served(dir.path(), &served).unwrap();
+    let read = ServedClosure::read(dir.path()).unwrap();
+    assert_eq!(read.as_ref(), Some(&served));
+    served.images.clear();
+    super::rewrite_served(dir.path(), &served).unwrap();
+    assert!(ServedClosure::read(dir.path()).unwrap().is_none());
+}
+
+#[test]
+fn a_closure_that_left_the_node_is_forgotten_and_one_that_is_here_stays_noted() {
+    let (node, here, disk, ..) = served_checkpoint(false);
+    let (_, gone, ..) = served_checkpoint(false);
+    let settling = DiskSettling::default();
+    let snapshots = node.dir.path().join("snapshots");
+    let name = |artifact| format!("{}{artifact}", crate::entry::remote::FETCHED_CLOSURE);
+    std::fs::create_dir_all(snapshots.join(name(here.artifact_id))).unwrap();
+    for remote in [&here, &gone, &here] {
+        settling.note(remote, std::slice::from_ref(&disk));
+        settling.laid.lock().insert(remote.artifact_id);
+    }
+    let noted = |artifact| {
+        let noted = settling.noted.lock();
+        assert_eq!(noted.order.len(), noted.places.len());
+        (noted.contains(artifact), settling.laid(artifact))
+    };
+    let start = Instant::now();
+    settling.forget_gone(&node.dir.path().join("none"), start);
+    assert_eq!(noted(gone.artifact_id), (true, true), "nothing was listed");
+    settling.forget_gone(&snapshots, start + FORGET_EVERY / 2);
+    assert_eq!(noted(gone.artifact_id), (true, true), "not yet");
+    settling.forget_gone(&snapshots, start + FORGET_EVERY);
+    assert_eq!(noted(gone.artifact_id), (false, false));
+    assert_eq!(noted(here.artifact_id), (true, true));
 }

@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_artifact_format::DiskChainDocument;
+use agentrun_artifact_format::{DiskChainDocument, DiskLayer};
 use agentrun_chains::names::temporary_name;
 use agentrun_internal_api::models as internal;
 use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
@@ -38,13 +38,14 @@ use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
 use parking_lot::{Condvar, Mutex};
 
-use crate::engine::Engine;
+use crate::engine::{Core, Engine};
 use crate::entry::capture::prepare_staging;
 use crate::entry::decoded;
 use crate::entry::registered::{PoolPin, decoded_path};
 use crate::entry::warm::WarmSpec;
 use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
 use crate::error::{EngineError, Result, StaleInstanceSnafu};
+use crate::ledger::{Charge, Need};
 use crate::subsystems::{FetchPurpose, RemoteFile, ResolvedTemplate, chain_documents};
 
 /// The wait a busy pull advises.
@@ -630,6 +631,8 @@ impl<D: Driver + 'static> Engine<D> {
         let deadline_ms = u64::try_from(core.now_ms())
             .unwrap_or(0)
             .saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
+        let room =
+            |dir: &Path, need: &Need| core.room_to_bring(dir, need, purpose.is_waited(), deadline);
         let base = hold_files(
             core.remote.as_ref(),
             &core.settings.data_dir,
@@ -641,6 +644,7 @@ impl<D: Driver + 'static> Engine<D> {
                 copies: &pull.copies,
                 shards: &[],
                 purpose,
+                room: Some(&room),
             },
             deadline_ms,
             deadline,
@@ -662,6 +666,46 @@ impl<D: Driver + 'static> Engine<D> {
     }
 }
 
+/// Asks for room for what a job is about to bring into a directory, before its first byte.
+type AskRoom<'a> = dyn Fn(&Path, &Need) -> Result<Charge<'a>> + 'a;
+
+/// What bringing `layers` and decoding them takes: the objects that are not here already, and at
+/// most what each layer decodes to.
+pub(super) fn need_of(layers: &[DiskLayer], is_here: &dyn Fn(&DiskLayer) -> bool) -> Need {
+    let sum = |sizes: &mut dyn Iterator<Item = u64>| sizes.fold(0, u64::saturating_add);
+    let fetched = layers.iter().filter(|layer| !is_here(layer));
+    Need {
+        staging: sum(&mut fetched.map(|layer| layer.encoded_size)),
+        output: sum(&mut layers.iter().map(|layer| layer.layer_size)),
+        pins: Vec::new(),
+    }
+}
+
+impl<D: Driver + 'static> Core<D> {
+    /// Room for `need` in `dir`, for bytes that come from an origin: where a start waits for them
+    /// it waits for room until `until`, and work that nobody waits for is told at once. Refused
+    /// retryably, so the start finds another node rather than fill this one's disk.
+    pub(super) fn room_to_bring(
+        &self,
+        dir: &Path,
+        need: &Need,
+        is_waited: bool,
+        until: Instant,
+    ) -> Result<Charge<'_>> {
+        let charge = if is_waited {
+            self.ledger.foreground(dir, need, until)
+        } else {
+            self.ledger.background(dir, need)
+        };
+        charge.map_err(|refused| {
+            EngineError::refused(Refusal::busy(
+                format!("what the start needs of an origin is not brought here: {refused}"),
+                agentrun_domain::BUSY_RETRY_AFTER_MS,
+            ))
+        })
+    }
+}
+
 /// The files of a template a pull holds.
 struct PulledFiles<'a> {
     origin: &'a str,
@@ -672,6 +716,15 @@ struct PulledFiles<'a> {
     /// The data directories whose decoded images are held too, where they are.
     shards: &'a [PathBuf],
     purpose: &'a FetchPurpose,
+    /// None where the files are made for another host's disk.
+    room: Option<&'a AskRoom<'a>>,
+}
+
+impl<'a> PulledFiles<'a> {
+    /// Room for `need` under `data`, until the answer drops.
+    fn room(&self, data: &Path, need: &Need) -> Result<Option<Charge<'a>>> {
+        self.room.map(|ask| ask(data, need)).transpose()
+    }
 }
 
 /// Holds `files` under `data`, fetched through `remote` before `deadline_ms`: the disk and each
@@ -699,6 +752,11 @@ fn hold_files(
             TemplateDisk::Image(image) => {
                 let path = super::remote::decoded_image(data, &image.digest);
                 decoded::hold(&path, image.size, Some(until), || {
+                    let need = Need {
+                        output: image.size,
+                        ..Need::default()
+                    };
+                    let _room = files.room(data, &need)?;
                     let mut file = image.clone();
                     file.name = "image".to_owned();
                     fetch(std::slice::from_ref(&file))?;
@@ -725,6 +783,16 @@ fn hold_files(
             )?;
         }
         for (index, pin) in files.pool.iter().enumerate() {
+            let need = Need {
+                output: pin.size,
+                ..Need::default()
+            };
+            let is_held = fs::metadata(pin.path(data)).is_ok_and(|meta| meta.len() == pin.size);
+            let _room = if is_held {
+                None
+            } else {
+                files.room(data, &need)?
+            };
             pool_file(pin, data, &staging, index, &fetch)
                 .map_err(|error| fault(origin, error.to_string()))?;
         }
@@ -768,6 +836,7 @@ pub fn hold_registered_files(
             copies: &template.copies,
             shards: &[],
             purpose: &FetchPurpose::start_waits(),
+            room: None,
         },
         deadline_unix_ms,
         Instant::now() + left,
@@ -776,18 +845,19 @@ pub fn hold_registered_files(
 }
 
 /// Decodes the images that the registered template `root` names, but not its root, into the
-/// decoded store under `data_dir`, fetched through `remote` before `until`. An image that one of
-/// the data directories `shards` holds is not fetched again.
-pub(super) fn hold_registered_images(
-    remote: &dyn crate::subsystems::RemoteStore,
-    data_dir: &Path,
+/// decoded store of the node, fetched before `until`. An image that one of the data directories
+/// `shards` holds is not fetched again.
+pub(super) fn hold_registered_images<D: Driver + 'static>(
+    core: &Core<D>,
     shards: &[PathBuf],
     root: &crate::entry::RegisteredRoot,
     until: Instant,
 ) -> Result<()> {
+    let data_dir = &core.settings.data_dir;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     let left = until.saturating_duration_since(Instant::now());
     let deadline = now.unwrap_or_default().saturating_add(left).as_millis();
+    let room = |dir: &Path, need: &Need| core.room_to_bring(dir, need, true, until);
     let files = PulledFiles {
         origin: &root.template.origin,
         disk: &TemplateDisk::Holes,
@@ -796,9 +866,10 @@ pub(super) fn hold_registered_images(
         copies: &root.template.copies,
         shards,
         purpose: &FetchPurpose::later_starts(),
+        room: Some(&room),
     };
     let deadline = u64::try_from(deadline).unwrap_or(u64::MAX);
-    hold_files(remote, data_dir, &files, deadline, until).map(drop)
+    hold_files(core.remote.as_ref(), data_dir, &files, deadline, until).map(drop)
 }
 
 /// Where the origin of `pull` holds what the template names.
@@ -900,6 +971,7 @@ fn decode_fetched(
     }
     let path = decoded_path(data, &document);
     decoded::hold(&path, document.virtual_size, Some(until), || {
+        let _room = files.room(data, &need_of(&document.lowers, &|_| false))?;
         let files: Vec<RemoteFile> = document
             .lowers
             .iter()

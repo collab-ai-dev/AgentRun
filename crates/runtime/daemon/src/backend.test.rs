@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use tracing_subscriber::fmt::MakeWriter;
 
 use super::{
-    BackendInputs, BackendKind, HostFacts, choose, cloud_hypervisor_config,
+    BackendInputs, BackendKind, HostFacts, NODE_PROOFS, choose, cloud_hypervisor_config,
     cloud_hypervisor_proof_answers, configured_setting, cpu_identity, decided_capabilities,
     firecracker_config, group_id, kvm_abi, landlock_abi, probe_account, probe_context,
     prove_at_start, start_proof_answers, vmm_store_dirs,
@@ -238,7 +238,8 @@ fn each_process_decides_what_it_uses_of_its_backend_and_its_node_file() {
             matches!(
                 capability.spec().source,
                 ProbeSource::Kernel | ProbeSource::Binary
-            ) || START_PROOFS.contains(capability),
+            ) || START_PROOFS.contains(capability)
+                || NODE_PROOFS.contains(capability),
             "{capability:?} needs a proof taken once the driver is composed"
         );
     }
@@ -270,6 +271,20 @@ fn each_process_decides_what_it_uses_of_its_backend_and_its_node_file() {
         &configuration,
     );
     assert!(native.len() > control.len());
+    let decided = |list: &[(HostCapability, Option<Setting>)], wanted| {
+        list.iter().any(|(capability, _)| *capability == wanted)
+    };
+    // The node proves its cgroup tree always, and its network where it has one of its own.
+    for capability in [HostCapability::CgroupV2, HostCapability::CloneIntoCgroup] {
+        assert!(decided(&control, capability), "{capability:?}");
+    }
+    for capability in [
+        HostCapability::NfTablesDestroy,
+        HostCapability::NativeNetwork,
+    ] {
+        assert!(!decided(&control, capability), "{capability:?}");
+        assert!(decided(&native, capability), "{capability:?}");
+    }
 
     let cloud = decided_capabilities(
         Process::Control,

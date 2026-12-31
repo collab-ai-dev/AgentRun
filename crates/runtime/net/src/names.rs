@@ -107,6 +107,16 @@ impl fmt::Debug for IfName {
     }
 }
 
+/// What an uplink's root end has after the tag, which makes its name as long as a name may be.
+const UPLINK_PADDING: &str = "0000000000";
+
+/// The hub that the root end `link` leads to, where its name is that of a node's uplink.
+pub fn hub_of_uplink(link: &str) -> Option<String> {
+    let tag = link.strip_prefix("av")?.strip_suffix(UPLINK_PADDING)?;
+    (tag.len() == 3 && tag.bytes().all(|b| base36::ALPHABET.contains(&b)))
+        .then(|| format!("arhub-{tag}"))
+}
+
 /// Every host-wide name of one node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostNames {
@@ -143,7 +153,7 @@ impl HostNames {
 
     /// The uplink's root end: `av<tag>0000000000`.
     pub fn uplink_root(&self) -> IfName {
-        IfName(format!("av{}0000000000", self.tag))
+        IfName(format!("av{}{UPLINK_PADDING}", self.tag))
     }
 
     /// The prefix of the uplink's root end, which the policy table matches as a wildcard.
@@ -191,12 +201,14 @@ impl HostNames {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     }
 
-    /// The policy table of another node in `tables` whose node derives this node's tag: each
-    /// node's wildcards would drop the other's traffic, so this node refuses to start.
+    /// The policy or claim table of another node in `tables` whose node derives this node's tag:
+    /// each node's wildcards would drop the other's traffic, so this node refuses to start. A node
+    /// that is starting has its claim table alone yet.
     pub fn tag_conflict<'a>(&self, tables: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
         tables.into_iter().find(|table| {
             table
                 .strip_prefix(POLICY_TABLE_PREFIX)
+                .or_else(|| table.strip_prefix(CLAIM_TABLE_PREFIX))
                 .filter(|node| *node != self.node.as_str())
                 .and_then(|node| NodeId::parse(node).ok())
                 .is_some_and(|node| HubTag::of(&node) == self.tag)

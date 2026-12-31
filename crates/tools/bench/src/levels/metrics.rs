@@ -65,7 +65,7 @@ pub const SNAPSHOT_PHASES: [NamedPhase; 5] = [
     },
     NamedPhase {
         name: "total",
-        source: PhaseSource::Operation("sandbox_restore"),
+        source: PhaseSource::Operation("startup_create"),
     },
 ];
 

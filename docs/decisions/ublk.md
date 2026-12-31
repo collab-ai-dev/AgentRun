@@ -47,7 +47,7 @@ its issues 096, 445, 453, 554, 556, 557 and 558. Numbers are from its shared lab
 | Alternatives | An add on each start; a flat-file clone for each restore (waited 1.2 to 1.3 s at the median in a burst of 1,000, and once gave guests a disk of zeros) |
 | Cost | A stocked device costs its queues' requests, a character device and its ring: about 0.1 MiB for one queue of 64 tags and 0.25 MiB for four. A started device kept ahead or between two disks costs the host about 1.5 MiB (M-297): 256 of them about 0.4 GiB on an idle node. Where the driver resizes, no added device of the memory or disk-base shape is stocked from the start, so a burst of more than 128 distinct checkpoints or images adds each further device on its path (not measured) |
 | Failure | `START_DEV` took 350 to 380 ms at the median at 1,000 concurrent starts, on the kernel's one `kernfs` lock (DR-375); `ENOMEM` from per-CPU allocations hit about a tenth of a burst (retried) |
-| Evidence | DR-231 (`ADD_DEV` 1,078 and 2,268 ms at p50 and p99 in a burst, on the driver's control mutex), DR-375, issue 445 |
+| Evidence | DR-231 (`ADD_DEV` 1,078 and 2,268 ms at p50 and p90 in a burst, on the driver's control mutex), DR-375, issue 445 |
 | Qualification | The device bench of [implementation/benchmarks.md](../implementation/benchmarks.md) at 1,000 starts |
 | Reversal | A driver without host-wide serialization of add and start |
 

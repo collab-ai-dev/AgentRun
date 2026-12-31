@@ -543,15 +543,23 @@ impl<D: Driver + 'static> Engine<D> {
             return Vec::new();
         }
         let data_dir = &core.settings.data_dir;
+        let dirs = match core.settings.data_dirs.as_slice() {
+            [] => std::slice::from_ref(data_dir),
+            dirs => dirs,
+        };
         let mut images = Vec::new();
         for (index, file) in overlay.images.iter().enumerate() {
             let named = file.path.as_path();
-            // Each node decodes an image under its own data directory by the same name.
+            // Each node decodes an image under one of its own data directories, by the same name.
             let decoded = named
                 .file_name()
-                .map(|name| data_dir.join("decoded").join(name))
-                .inspect(|path| crate::entry::image_uses::uses(path))
-                .filter(|path| path.is_file())
+                .and_then(|name| {
+                    dirs.iter().find_map(|dir| {
+                        let path = dir.join("decoded").join(name);
+                        crate::entry::image_uses::uses(&path);
+                        path.is_file().then_some(path)
+                    })
+                })
                 .unwrap_or_else(|| named.to_path_buf());
             let chain = crate::subsystems::chain_documents::decoded_assembly(&decoded)
                 .and_then(|assembly| crate::subsystems::chain_documents::told(data_dir, &assembly));

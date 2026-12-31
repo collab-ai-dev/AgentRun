@@ -53,12 +53,8 @@ fn a_pass_is_due_by_count_age_or_a_spent_pool() {
     assert!(pass_due(1, Some(now), now, true));
 }
 
-#[test]
-fn a_pass_owns_its_sockets_and_zones() {
-    let gens = generations(2);
-    let pass = SweepPass::new(vec![gens[1]]);
-    let port = gens[1].listener_port();
-    let socket = |local: &str, port: u16| SockEntry {
+fn socket(local: &str, port: u16) -> SockEntry {
+    SockEntry {
         family: Family::V4,
         protocol: 6,
         state: 6,
@@ -67,7 +63,14 @@ fn a_pass_owns_its_sockets_and_zones() {
         remote: ip("169.254.0.21"),
         remote_port: 50_000,
         id: [0; 48],
-    };
+    }
+}
+
+#[test]
+fn a_pass_owns_its_sockets_and_zones() {
+    let gens = generations(2);
+    let pass = SweepPass::new(vec![gens[1]]);
+    let port = gens[1].listener_port();
     assert!(pass.owns_socket(&socket("192.0.0.8", port)));
     assert!(!pass.owns_socket(&socket("192.0.0.8", gens[0].listener_port())));
     assert!(!pass.owns_socket(&socket("10.0.0.1", port)));
@@ -89,6 +92,10 @@ fn the_purge_keeps_what_held_generations_account_for() {
     assert_eq!(purge.stale_zone(&entry("169.254.0.21", held)), None);
     assert_eq!(purge.stale_zone(&entry("169.254.0.21", stale)), Some(stale));
     assert_eq!(purge.stale_zone(&entry("169.254.0.21", 0)), None);
+    // A listener's port is its generation's zone. Another socket of the hub is no listener.
+    assert!(!purge.is_stale_socket(&socket("192.0.0.8", held)));
+    assert!(purge.is_stale_socket(&socket("192.0.0.8", stale)));
+    assert!(!purge.is_stale_socket(&socket("10.0.0.1", stale)));
 }
 
 #[test]

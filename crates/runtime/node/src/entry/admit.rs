@@ -18,8 +18,8 @@ use agentrun_identity::{OperationId, SandboxId};
 use agentrun_internal_api::models as internal;
 use agentrun_net::{AdmissionPhase, LedgerState, MarkLedger, MarkRange, NetworkEpoch, Take};
 use agentrun_node_store::{BodyCodec, NativeAdmission, NativeMarks, NodeState, WriterUse};
-use agentrun_vmm_driver::Driver;
-use parking_lot::Mutex;
+use agentrun_vmm_driver::{Driver, GivenBack};
+use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
@@ -31,7 +31,7 @@ use crate::error::{EngineError, PolicyRevokedSnafu, Result, StoreSnafu};
 use crate::kp;
 use crate::metrics::{PHASES, PhaseLabel};
 use crate::policies::{NamedPolicies, PolicyCatalog};
-use crate::subsystems::{EgressAdmission, ExportTableEntry, HeldSlot};
+use crate::subsystems::{EgressAdmission, ExportTableEntry, HeldSlot, NetworkPlane};
 
 /// The shard table an admission's record is encoded for.
 const TABLE: &str = "native_admissions";
@@ -197,6 +197,9 @@ pub(crate) struct AdmissionRecord {
 pub(crate) struct Marks {
     pub(crate) range: MarkRange,
     pub(crate) ledger: Mutex<Option<MarkLedger>>,
+    /// Held over every record of the ledger, before `ledger` and past it: a reservation is
+    /// written without the ledger's lock, which every start takes, and never over a retirement.
+    pub(crate) recording: Mutex<()>,
     /// Whether the epoch is retiring: no mark is handed out, and the node's traffic is degraded.
     retiring: AtomicBool,
     /// Whether the next epoch's readmission of the running guests is still under way: marks are
@@ -212,6 +215,7 @@ impl Marks {
         Ok(Marks {
             range,
             ledger: Mutex::new(None),
+            recording: Mutex::new(()),
             retiring: AtomicBool::new(false),
             readmitting: AtomicBool::new(false),
         })
@@ -265,17 +269,37 @@ pub(crate) fn resumed<'a, D: Driver + 'static>(
         .ok_or_else(|| EngineError::invalid("the mark ledger did not resume"))
 }
 
+/// The ledger as recorded; none on a node that never admitted. A record that does not read, or
+/// one that is gone while admissions are recorded, is an error: an epoch begun anew would hand
+/// out marks that guests of the lost one still hold open.
 fn stored_marks<D: Driver + 'static>(core: &Core<D>) -> Result<Option<LedgerState>> {
-    let stored = core.store.shards()[0]
-        .read(|view| view.marks())
-        .context(StoreSnafu)?;
-    Ok(stored.and_then(|marks| {
-        Some(LedgerState {
-            epoch: NetworkEpoch::new(marks.epoch).ok()?,
-            boot_id: marks.boot_id,
-            high_water: marks.high_water,
-            retiring: !marks.retiring.is_empty(),
-        })
+    let shards = core.store.shards();
+    let stored = shards[0].read(|view| view.marks()).context(StoreSnafu)?;
+    let Some(marks) = stored else {
+        for shard in shards {
+            let admissions = shard
+                .read(|view| view.admissions())
+                .context(StoreSnafu)?
+                .len();
+            if admissions > 0 {
+                return Err(EngineError::invalid(format!(
+                    "the mark ledger's record is gone, and {admissions} admissions are recorded: \
+                     no mark is handed out"
+                )));
+            }
+        }
+        return Ok(None);
+    };
+    let epoch = NetworkEpoch::new(marks.epoch).map_err(|error| {
+        EngineError::invalid(format!(
+            "the mark ledger's record does not read, and no mark is handed out: {error}"
+        ))
+    })?;
+    Ok(Some(LedgerState {
+        epoch,
+        boot_id: marks.boot_id,
+        high_water: marks.high_water,
+        retiring: !marks.retiring.is_empty(),
     }))
 }
 
@@ -313,35 +337,62 @@ pub(crate) enum MarkUse {
 }
 
 /// Takes a mark of the epoch: a reservation the ledger asks for is recorded first. The last
-/// marks of an epoch are not an update's.
+/// marks of an epoch are not an update's. One taker in a block records the next block's
+/// reservation while half of its own is left; the others go on.
 pub(crate) fn take_mark<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,
     used: MarkUse,
 ) -> Result<(NetworkEpoch, u32)> {
-    let mut ledger = core.marks.ledger.lock();
-    let ledger = resumed(core, &mut ledger)?;
-    if used == MarkUse::Update && ledger.kept_for_starts() {
-        return Err(no_mark(
-            operation,
-            &"the last marks of the epoch are kept for sandboxes that start",
-        ));
-    }
     loop {
-        match ledger.take() {
-            Ok(Take::Mark(mark)) => {
-                publish_remaining(ledger);
-                return Ok((ledger.epoch(), mark.get()));
+        let taken = {
+            let mut ledger = core.marks.ledger.lock();
+            let ledger = resumed(core, &mut ledger).map_err(|error| no_mark(operation, &error))?;
+            if used == MarkUse::Update && ledger.kept_for_starts() {
+                return Err(no_mark(
+                    operation,
+                    &"the last marks of the epoch are kept for sandboxes that start",
+                ));
             }
-            Ok(Take::Reserve(state)) => {
-                put_marks(core, operation, &state)?;
-                ledger.reserved(&state);
+            match ledger.take() {
+                Ok(Take::Mark(mark)) => {
+                    publish_remaining(ledger);
+                    let is_half_spent = ledger.next_reservation().is_some();
+                    Some((ledger.epoch(), mark.get(), is_half_spent))
+                }
+                Ok(Take::Reserve(_)) => None,
+                // A spent or retiring epoch: the next start (or the retirement's retry) begins
+                // another, so the refusal is the network's for now, not the node's fault.
+                Err(error) => return Err(no_mark(operation, &error)),
             }
-            // A spent or retiring epoch: the next start (or the retirement's retry) begins
-            // another, so the refusal is the network's for now, not the node's fault.
-            Err(error) => return Err(no_mark(operation, &error)),
+        };
+        let Some((epoch, mark, is_half_spent)) = taken else {
+            reserve(core, operation, &core.marks.recording.lock())?;
+            continue;
+        };
+        if is_half_spent
+            && let Some(recording) = core.marks.recording.try_lock()
+            && let Err(error) = reserve(core, operation, &recording)
+        {
+            tracing::warn!(%error, "the next marks were not reserved ahead: the next start tries again");
         }
+        return Ok((epoch, mark));
     }
+}
+
+/// Records the reservation of the next block, where it is still due.
+fn reserve<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    _recording: &MutexGuard<'_, ()>,
+) -> Result<()> {
+    let due = resumed(core, &mut core.marks.ledger.lock())?.next_reservation();
+    let Some(state) = due else {
+        return Ok(());
+    };
+    put_marks(core, operation, &state)?;
+    resumed(core, &mut core.marks.ledger.lock())?.reserved(&state);
+    Ok(())
 }
 
 fn no_mark(operation: &OperationId, reason: &dyn std::fmt::Display) -> EngineError {
@@ -705,13 +756,24 @@ pub(crate) fn renew_nic(
     }
 }
 
-/// Refuses a restore of a guest that holds another link than this node gives its guests.
+/// Refuses a restore of a guest that holds another link than this node gives its guests, and of
+/// one with none where the run is `networked`: its admission would be of a slot that no VM uses.
 pub(crate) fn check_link(
     plane: &dyn crate::subsystems::NetworkPlane,
     spec: &agentrun_vmm_ir::VmSpec,
+    networked: bool,
 ) -> Result<()> {
-    let (Some(nic), Some(guest)) = (spec.nics.first(), plane.native_guest()) else {
+    let Some(guest) = plane.native_guest() else {
         return Ok(());
+    };
+    let Some(nic) = spec.nics.first() else {
+        return match networked {
+            false => Ok(()),
+            true => Err(EngineError::Unsupported {
+                what: "a network for a guest whose checkpoint has no NIC".to_owned(),
+                location: snafu::location!(),
+            }),
+        };
     };
     match nic.first_difference(&guest.nic) {
         None => Ok(()),
@@ -733,6 +795,7 @@ pub(crate) fn lend_network<D: Driver + 'static>(
     sandbox: SandboxId,
     generation: u64,
     spec: &agentrun_vmm_ir::VmSpec,
+    until: std::time::Instant,
 ) -> Result<Option<crate::subsystems::LentNetwork>> {
     let queues: usize = spec
         .nics
@@ -742,7 +805,7 @@ pub(crate) fn lend_network<D: Driver + 'static>(
     if queues == 0 {
         return Ok(None);
     }
-    match core.network.lend(sandbox, generation, queues) {
+    match core.network.lend(sandbox, generation, queues, until) {
         Ok(Some(lent)) => Ok(Some(lent)),
         Ok(None) => Err(EngineError::Unsupported {
             what: "a VM with a NIC on a node with no native network".to_owned(),
@@ -973,6 +1036,8 @@ pub struct StandingBinding {
     pub sandbox: SandboxId,
     /// The run whose admission it is.
     pub generation: u64,
+    /// The admission's mark, whose gates are open.
+    pub mark: u32,
     /// The effective policy digest it is admitted under.
     pub policy_digest: String,
     /// The new flows a second of the sandbox's own, where it has them.
@@ -1005,11 +1070,13 @@ fn standing_binding(
     let runs = matches!(entry.state, NodeState::Running | NodeState::Warm)
         && entry.record.execution_generation.0 == row.generation;
     let policy_digest = record_of(row)?.policy_digest;
+    let mark = u32::try_from(row.mark).ok()?;
     let settled = section_of(&entry)
         .is_some_and(|section| section.policy_digest == policy_digest && !section.unsettled());
     (runs && settled).then_some(StandingBinding {
         sandbox: row.sandbox_id,
         generation: row.generation,
+        mark,
         policy_digest,
         new_flows_per_sec: (entry.record.limits().flows()).and_then(|flows| flows.new_per_sec()),
     })
@@ -1233,9 +1300,15 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
 /// names the chain directory the disks are laid out in, and the start's `create` or `restore`
 /// claims it. Dropped, it is given back: a process no VM started in ends with its directories,
 /// and one a start claimed is no longer the driver's to give back.
+///
+/// It holds a copy of the TAP queue of its run's slot from the moment it is taken, so the network
+/// counts it from then on, and hears of its end from here where no VM came of it. A slot whose
+/// queue a process may still hold is readied for no other run.
 pub(crate) struct TakenProcess<'a, D: Driver> {
     driver: &'a D,
+    network: &'a dyn NetworkPlane,
     operation: OperationId,
+    run: (SandboxId, u64),
     backend_id: Option<agentrun_identity::BackendId>,
 }
 
@@ -1274,25 +1347,40 @@ pub(crate) fn claim_pooled<'a, D: Driver>(
         .claim_pooled(*operation, shape_of(spec), &|token| {
             network.take_pooled(sandbox, generation, token)
         })?;
-    // The process was born holding the slot's queue, so the slot counts it from the claim: a
-    // start that fails before its launch releases the slot while the process may still be
-    // ending, and the slot is never readied for a recycle under a queue the process holds. The
-    // launch counts the same VMM once; one whose exit is never reported leaves its slot to be
-    // destroyed at the release bound.
-    network.vmm_launched(sandbox, generation, backend_id);
-    Some(TakenProcess {
-        driver: &core.driver,
-        operation: *operation,
-        backend_id: Some(backend_id),
-    })
+    Some(TakenProcess::of(
+        core,
+        *operation,
+        (sandbox, generation),
+        Some(backend_id),
+    ))
 }
 
 impl<'a, D: Driver> TakenProcess<'a, D> {
-    /// Takes a process of the shape `spec` needs, with the TAP queues of `network`; a driver
-    /// with no process to take answers none, and the start spawns at its call.
-    pub(crate) fn take(
-        driver: &'a D,
+    /// The process `backend_id` that `run` took. The launch of its VM counts it no second time.
+    fn of(
+        core: &'a Core<D>,
         operation: OperationId,
+        run: (SandboxId, u64),
+        backend_id: Option<agentrun_identity::BackendId>,
+    ) -> Self {
+        if let Some(backend_id) = backend_id {
+            core.network.vmm_launched(run.0, run.1, backend_id);
+        }
+        TakenProcess {
+            driver: &core.driver,
+            network: core.network.as_ref(),
+            operation,
+            run,
+            backend_id,
+        }
+    }
+
+    /// Takes a process of the shape `spec` needs for `run`, with the TAP queues of `network`; a
+    /// driver with no process to take answers none, and the start spawns at its call.
+    pub(crate) fn take(
+        core: &'a Core<D>,
+        operation: OperationId,
+        run: (SandboxId, u64),
         spec: &agentrun_vmm_ir::VmSpec,
         network: &agentrun_vmm_driver::NetworkAttachment<'_>,
         deadline: std::time::Instant,
@@ -1304,18 +1392,21 @@ impl<'a, D: Driver> TakenProcess<'a, D> {
                 queues.iter().filter_map(|queue| queue.fd()).collect()
             }
         };
-        let backend_id = driver
+        let backend_id = (core.driver)
             .take_process(operation, shape, &taps, deadline)
             .map_err(|source| EngineError::Driver {
                 operation: "take a VMM process",
                 source,
                 location: snafu::location!(),
             })?;
-        Ok(TakenProcess {
-            driver,
-            operation,
-            backend_id,
-        })
+        Ok(TakenProcess::of(core, operation, run, backend_id))
+    }
+
+    /// The start that claimed it failed, and no VM of it runs.
+    pub(crate) fn left_no_vm(mut self) {
+        if let Some(backend_id) = self.backend_id.take() {
+            self.network.vmm_exited(self.run.0, self.run.1, backend_id);
+        }
     }
 
     /// The process's ID, where one was taken.
@@ -1326,8 +1417,10 @@ impl<'a, D: Driver> TakenProcess<'a, D> {
 
 impl<D: Driver> Drop for TakenProcess<'_, D> {
     fn drop(&mut self) {
-        if let Some(backend_id) = self.backend_id.take() {
-            self.driver.give_back_process(self.operation, backend_id);
+        if let Some(backend_id) = self.backend_id.take()
+            && self.driver.give_back_process(self.operation, backend_id) == GivenBack::Ended
+        {
+            self.network.vmm_exited(self.run.0, self.run.1, backend_id);
         }
     }
 }

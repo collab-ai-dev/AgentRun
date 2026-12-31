@@ -143,8 +143,8 @@ fn chains_of_file<D: Driver + 'static>(
         // An image of a chain's oldest generations is not the image of the chain: what the others
         // hold is in no page of it.
         if is_it(&image)
-            && let Some((_, document)) = core.chain_document(chain)
-            && GenerationNames::of_chain(&document) == generations
+            && let Some(held) = core.chain_document(chain)
+            && GenerationNames::of_chain(&held.document) == generations
         {
             chains.push(chain);
         }

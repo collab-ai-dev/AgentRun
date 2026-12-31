@@ -56,6 +56,7 @@ pub(crate) enum Retirement {
 pub(crate) fn retire_if_due<D: Driver + 'static>(core: &Core<D>, wait: Duration) -> Retirement {
     let operation = OperationId::new_create();
     {
+        let _recording = core.marks.recording.lock();
         let mut ledger = core.marks.ledger.lock();
         let ledger = match resumed(core, &mut ledger) {
             Ok(ledger) => ledger,
@@ -113,6 +114,7 @@ pub(crate) fn finish<D: Driver + 'static>(core: &Core<D>, wait: Duration) -> Ret
         return Retirement::Unfinished(refusal);
     }
     {
+        let _recording = core.marks.recording.lock();
         let mut ledger = core.marks.ledger.lock();
         let ledger = match resumed(core, &mut ledger) {
             Ok(ledger) => ledger,

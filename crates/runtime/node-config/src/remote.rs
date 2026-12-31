@@ -232,6 +232,9 @@ pub enum Realization {
 pub struct RemoteBlockSettings {
     /// The sparse chunk cache; `<system_dir>/sparse-chunks` where unset.
     pub sparse_cache_dir: Option<PathBuf>,
+    /// The bytes that cache may hold beside the hot entries; 0 is a tenth of its filesystem, at
+    /// most 32 GiB.
+    pub sparse_cache_max_bytes: u64,
     /// The most played back of one disk or image, in MiB; 0 is 1 GiB.
     pub playback_budget_mib: u64,
     /// Play back the first reads recorded of a disk and of its images.
@@ -266,6 +269,7 @@ impl Default for RemoteBlockSettings {
     fn default() -> Self {
         RemoteBlockSettings {
             sparse_cache_dir: None,
+            sparse_cache_max_bytes: 0,
             playback_budget_mib: 0,
             playback: Switch::On,
             realizations: vec![Realization::Served, Realization::Assembled],

@@ -1204,8 +1204,7 @@ async fn started<D: Driver + 'static>(
         start.options.network = unless_cancelled(&run.cancelled, bound).await??;
     }
     let mut asked_for = fetch::Asked::default();
-    // The first time a worker takes it: a start that then waits for a fetch waits for that.
-    let mut queued = Some(run.received);
+    let mut waited = agentrun_node::Received::at(run.received);
     loop {
         let missing = {
             let worker = shared.placement.workers.acquire();
@@ -1214,11 +1213,7 @@ async fn started<D: Driver + 'static>(
             let accepted = Arc::clone(&run.accepted);
             let (operation, received) = (run.operation.to_string(), run.received);
             let mut asked = start.clone();
-            let queued = queued.take();
-            let ran = shared.run(LaneKind::Starts, move |engine| {
-                if let Some(queued) = queued {
-                    PHASES.observe(PhaseLabel::PlacedCreateDispatch, queued.elapsed());
-                }
+            let ran = shared.run_since(LaneKind::Starts, waited, move |engine| {
                 asked.create.budget = budget.saturating_sub(received.elapsed());
                 start_accepted(&task, engine, &operation, asked, &accepted, asked_for)
             });
@@ -1231,8 +1226,10 @@ async fn started<D: Driver + 'static>(
         // the template is here. So a start asks again until it lacks nothing.
         asked_for.note(&missing);
         let left = budget.saturating_sub(run.received.elapsed());
+        let begun = Instant::now();
         let fetch = fetch::fetch(shared, &mut start, missing, left);
         unless_cancelled(&run.cancelled, fetch).await??;
+        waited.fetching += begun.elapsed();
     }
 }
 

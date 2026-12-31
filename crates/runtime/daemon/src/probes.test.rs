@@ -7,7 +7,7 @@ use super::*;
 #[tokio::test]
 async fn a_family_is_reached_while_its_endpoint_answers() {
     let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoints = ProbeSettings {
+    let mut endpoints = ProbeSettings {
         ipv4_endpoint: Some(endpoint.local_addr().unwrap()),
         // Nothing listens there: port 1 of the loopback refuses.
         ipv6_endpoint: Some("[::1]:1".parse().unwrap()),
@@ -16,7 +16,8 @@ async fn a_family_is_reached_while_its_endpoint_answers() {
     assert!(probe.reached().is_empty(), "nothing is known before a look");
     probe.look(&endpoints).await;
     assert_eq!(probe.reached(), [EgressConnectV4]);
-    drop(endpoint);
+    // The port of an endpoint that is gone may be another's by now: one that nobody has.
+    endpoints.ipv4_endpoint = Some("127.0.0.1:1".parse().unwrap());
     probe.look(&endpoints).await;
     assert!(probe.reached().is_empty(), "the next look says so");
 }

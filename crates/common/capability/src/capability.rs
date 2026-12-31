@@ -35,15 +35,13 @@ pub enum HostCapability {
     CloneIntoCgroup,
     /// `mkfs.erofs` from erofs-utils 1.9.4 or later.
     ErofsUtils,
-    /// `nft` and `ss` are installed.
-    NetworkTools,
     /// `nf_tables` with set element destroy.
     NfTablesDestroy,
     /// The connection tracking table.
     Conntrack,
     /// The forwarding sysctls of the profile's families are on.
     IpForwarding,
-    /// The neighbour tables' hard limits hold the host's entries and the stock.
+    /// The neighbour tables' hard limits hold the host's own entries.
     NeighbourLimits,
     /// `/dev/net/tun` opens.
     Tun,
@@ -132,7 +130,6 @@ impl HostCapability {
         C::CgroupV2,
         C::CloneIntoCgroup,
         C::ErofsUtils,
-        C::NetworkTools,
         C::NfTablesDestroy,
         C::Conntrack,
         C::IpForwarding,
@@ -307,14 +304,6 @@ impl HostCapability {
                 "mkfs.erofs from erofs-utils 1.9.4 or later",
                 "refused",
                 Binary,
-            ),
-            C::NetworkTools => spec(
-                CONTROL,
-                required,
-                NATIVE,
-                "nft and ss are installed",
-                "refused",
-                Kernel,
             ),
             C::NfTablesDestroy => spec(
                 CONTROL,
