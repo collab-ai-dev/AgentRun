@@ -54,7 +54,23 @@ struct Rule {
     failure: Failure,
 }
 
-/// The fake store.
+/// The thread that accepts ends with this. A property test starts a store for each of its cases, and
+/// thousands of them left behind are more than the host's memory.
+#[derive(Debug)]
+struct Accepting {
+    port: u16,
+    ended: Arc<AtomicBool>,
+}
+
+impl Drop for Accepting {
+    fn drop(&mut self) {
+        self.ended.store(true, Ordering::SeqCst);
+        // The thread looks once it has accepted.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+    }
+}
+
+/// The fake store. It serves until the last clone of it is gone.
 #[derive(Clone, Debug)]
 pub struct FakeS3 {
     pub port: u16,
@@ -87,14 +103,18 @@ pub struct FakeS3 {
     /// `<method> <key>` of each request that was done, in order; the method of a copy is `COPY`,
     /// and that of a listing `LIST`, of a prefix or, with a `*`, of one directory.
     log: Arc<Mutex<Vec<String>>>,
+    /// Absent in the store's own threads.
+    accepting: Option<Arc<Accepting>>,
 }
 
 impl FakeS3 {
     /// A store of `bucket` that takes `access_key`'s signature, serving on a thread.
     pub fn start(bucket: &str, access_key: &str) -> FakeS3 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let fake = FakeS3 {
-            port: listener.local_addr().unwrap().port(),
+        let port = listener.local_addr().unwrap().port();
+        let ended = Arc::new(AtomicBool::new(false));
+        let serving = FakeS3 {
+            port,
             bucket: bucket.to_owned(),
             access_key: access_key.to_owned(),
             objects: Arc::default(),
@@ -114,11 +134,21 @@ impl FakeS3 {
             sent: Arc::default(),
             rules: Arc::default(),
             log: Arc::default(),
+            accepting: None,
         };
-        let serving = fake.clone();
+        let fake = FakeS3 {
+            accepting: Some(Arc::new(Accepting {
+                port,
+                ended: Arc::clone(&ended),
+            })),
+            ..serving.clone()
+        };
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { return };
+                if ended.load(Ordering::SeqCst) {
+                    return;
+                }
                 let serving = serving.clone();
                 std::thread::spawn(move || serving.serve(stream));
             }
