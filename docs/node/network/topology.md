@@ -97,7 +97,9 @@ TAP, since the descriptor closes. The TAP gets the discipline `noqueue`: a packe
 default keeps a second one before it, with a lock and a timer of its own for each guest. The takeover at a restart lists the hub's
 links once, with their indexes, from a sysfs of the hub, which takes no `rtnl`. **Refills yield to starts**: they build
 one slot at a time while a start runs and for 100 ms after the last, unless the stock is
-below its urgent floor (a sixteenth of the low watermark, 1 to 64): a TAP's build takes `rtnl`. A start counts from its begin
+below its urgent floor (a sixteenth of the low watermark, 1 to 64): a TAP's build takes `rtnl`, which is one lock for the
+whole host (`scripts/trace-rtnl.sh` names who holds it and who waits; the stock itself is the answer of `GET /v1/network`).
+A start counts from its begin
 to its end, however it ends: a create, a resume, a rollback, a take of frozen stock and the restore a restarted node makes; a build of warm
 stock is none. **The stock makes way for 5 s at most** where starts follow each other with no quiet 100 ms between them: a busy
 node has one nearly always, and slots would neither be built nor destroyed as they should. A build

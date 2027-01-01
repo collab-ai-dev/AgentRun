@@ -22,6 +22,9 @@ In an incident the operator wants the present state and the slot of one sandbox.
 - `--doctor` proves that links and tables can be made, and names no other user of `rtnl`.
 - `scripts/trace-latency.sh` traces page faults and served reads, and no lock.
 
+- `GET /v1/network` answers the stock, the addresses, the last sweep and pages of the held slots, from the slot book in memory.
+- `scripts/trace-rtnl.sh` traces the lock. The table it prints is tested on recorded events; the probes ran on no host yet.
+
 ## Proposed solution
 
 `GET /v1/network` with the admin token, answered from the slot book in memory with no kernel call: the hub's and the uplink's names, the stock (ready, target, building), the takes by outcome, the addresses in use and cooling, and the last sweep; with `?slots=true` a page of slots with their sandboxes. A script beside `trace-latency.sh` that measures the waits for and the holds of `rtnl` by program name for some seconds, and a sentence of the runbook that names it.
@@ -33,8 +36,8 @@ In an incident the operator wants the present state and the slot of one sandbox.
 
 ## Acceptance criteria
 
-- [ ] The route needs the admin token, answers 404 on a node without native networking, and its counts are the slot book's.
-- [ ] The page of slots holds the book's lock for a bounded number of slots at a time.
+- [x] The route needs the admin token, answers 404 on a node without native networking, and its counts are the slot book's.
+- [x] The page of slots holds the book's lock for a bounded number of slots at a time.
 - [ ] On a host where another program holds `rtnl`, the script names that program.
 
 ## References

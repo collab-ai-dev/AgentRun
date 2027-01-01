@@ -352,6 +352,21 @@ pub trait NetworkPlane: Send + Sync {
         None
     }
 
+    /// What the plane holds of the node's native network, from memory and with no call to the
+    /// kernel; none where the node has none.
+    fn network_state(&self) -> Option<crate::subsystems::NetworkState> {
+        None
+    }
+
+    /// The slots that runs hold: of the `most` sandboxes that come after `after` in their order.
+    fn held_slots(
+        &self,
+        _after: Option<SandboxId>,
+        _most: usize,
+    ) -> Vec<crate::subsystems::HeldSlotState> {
+        Vec::new()
+    }
+
     /// A start of a VM that somebody waits for began: what builds and destroys slots makes way
     /// for it. Every one has its [`NetworkPlane::start_ended`], however it ends.
     fn start_began(&self) {}

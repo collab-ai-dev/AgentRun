@@ -577,6 +577,11 @@ impl NetMetrics {
         self.native_slots_supplied_total.with(how).inc();
     }
 
+    /// The starts counted that came to their slot as `how`.
+    pub fn supplied(&self, how: Supplied) -> u64 {
+        self.native_slots_supplied_total.get(how)
+    }
+
     /// Counts one slot queued for destruction.
     pub fn slot_doomed(&self, why: Doom) {
         self.native_slots_doomed_total.with(why).inc();

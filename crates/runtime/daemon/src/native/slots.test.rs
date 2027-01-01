@@ -276,22 +276,74 @@ fn a_sweep_pass_is_due_for_aged_generations_and_a_failed_one_puts_them_back() {
     }
     let generations = book.sweep_due().unwrap();
     assert_eq!(generations.len(), 1);
-    book.pass_ended(&Halved {
-        done: Vec::new(),
-        alone: Vec::new(),
-        again: generations.clone(),
-    });
+    let took = Duration::from_millis(7);
+    book.pass_ended(
+        &Halved {
+            done: Vec::new(),
+            alone: Vec::new(),
+            again: generations.clone(),
+        },
+        took,
+    );
     assert_eq!(book.sweeping(), 1, "a failed pass puts them back");
+    let last = book.state().sweep.last.unwrap();
+    assert_eq!((last.taken, last.left, last.took_ms), (1, 1, 7));
     book.book.lock().pool_spent = true;
     assert!(book.sweep_due().is_none(), "and not for the next moment");
     std::thread::sleep(agentrun_net::SWEEP_RETRY);
     let generations = book.sweep_due().unwrap();
-    book.pass_ended(&Halved {
-        done: generations,
-        alone: Vec::new(),
-        again: Vec::new(),
-    });
+    book.pass_ended(
+        &Halved {
+            done: generations,
+            alone: Vec::new(),
+            again: Vec::new(),
+        },
+        took,
+    );
     assert_eq!(book.sweeping(), 0);
+    let sweep = book.state().sweep;
+    assert_eq!(sweep.last.map(|last| (last.taken, last.left)), Some((1, 0)));
+    assert_eq!((sweep.waiting, sweep.oldest_secs), (0, None));
+}
+
+#[test]
+fn an_operator_reads_the_stock_and_pages_through_the_held_slots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (book, _) = book(dir.path(), 2, 8, 1);
+    refill(&book);
+    let before = book.state();
+    assert!(before.hub.starts_with("arhub-"), "{}", before.hub);
+    assert_eq!((before.stock.ready, before.stock.target), (2, 2));
+    assert_eq!((before.stock.held, before.addresses.in_use), (0, 2));
+    assert_eq!(before.sweep.last, None);
+    assert!(book.held_page(None, 10).is_empty());
+
+    let mut holders: Vec<_> = (0..3).map(sandbox).collect();
+    for (run, holder) in holders.iter().enumerate() {
+        let until = Instant::now() + Duration::from_secs(20);
+        book.claim(*holder, run as u64, until).unwrap();
+    }
+    let state = book.state();
+    assert_eq!(state.stock.held, 3);
+    assert!(state.taken.ready + state.taken.built >= before.taken.ready + before.taken.built + 3);
+    assert_eq!(
+        state.addresses.in_use,
+        (state.stock.held + state.stock.ready) as u64
+    );
+
+    holders.sort();
+    let first = book.held_page(None, 2);
+    let rest = book.held_page(Some(first[1].sandbox), 2);
+    let paged: Vec<_> = first.iter().chain(&rest).map(|slot| slot.sandbox).collect();
+    assert_eq!(paged, holders);
+    let slot = book.held_slot(&first[0].sandbox, first[0].run).unwrap();
+    assert_eq!(
+        (slot.tap, slot.zone, slot.subnet),
+        (first[0].tap.clone(), first[0].zone, first[0].subnet)
+    );
+    // A page goes on after a sandbox that gave its slot back meanwhile.
+    book.release(&first[1].sandbox, first[1].run).unwrap();
+    assert_eq!(book.held_page(Some(first[1].sandbox), 2), rest);
 }
 
 #[test]

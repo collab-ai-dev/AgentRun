@@ -1105,6 +1105,7 @@ ROUTES_WITHOUT_CONTRACT = {
     ("agentrun-node-api", "GET", "/readyz"): "a probe",
     ("agentrun-node-api", "GET", "/metrics"): "the scrape of a node, behind its control token",
     ("agentrun-node-api", "GET", "/v1/info"): "the operator's own route of one node, behind the admin token",
+    ("agentrun-node-api", "GET", "/v1/network"): "the operator's own route of one node, behind the admin token",
     ("agentrun-node-api", "POST", "/v1/drain"): "the operator's own route of one node, behind the admin token",
     ("agentrun-node-api", "DELETE", "/v1/drain"): "the operator's own route of one node, behind the admin token",
     ("agentrun-node-api", "PUT", "/v1/templates/{}"): "the operator's own route of one node, behind the admin token",
@@ -1777,6 +1778,7 @@ def gate_drill_steps():
     run([sys.executable, os.path.join("scripts", "pvm-acceptance.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "replica-writer.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "regression.test.py")], capture=True)
+    run([sys.executable, os.path.join("scripts", "trace-rtnl.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "seed-sweep.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "e2b-candidate.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "aio-business-images.test.py")], capture=True)

@@ -51,8 +51,8 @@ use agentrun_network_policy::{
 };
 use agentrun_node::egress::{EgressSupervisor, ExecutionKey};
 use agentrun_node::subsystems::{
-    EgressAdmission, HeldSlot, LentNetwork, NET_GRACE, NativeGuest, NetPlane, NetworkPlane,
-    PolicyEvidence, PolicyStep, PolicyTransfer,
+    EgressAdmission, HeldSlot, HeldSlotState, LentNetwork, NET_GRACE, NativeGuest, NetPlane,
+    NetworkPlane, NetworkState, PolicyEvidence, PolicyStep, PolicyTransfer,
 };
 use agentrun_node::{StandingBinding, StandingSlot};
 use agentrun_node_channel::net::v1 as wire;
@@ -1193,8 +1193,9 @@ impl NativeNetwork {
                 "generations are set apart: their addresses are not given out until a later sweep removes what they left"
             );
         }
-        self.slots.pass_ended(&ended);
-        agentrun_net::NET_METRICS.swept(begun.elapsed());
+        let took = begun.elapsed();
+        self.slots.pass_ended(&ended, took);
+        agentrun_net::NET_METRICS.swept(took);
         ended.alone.is_empty() && ended.again.is_empty()
     }
 
@@ -1759,6 +1760,14 @@ impl agentrun_vmm_driver::SlotSource for PooledSlots {
 impl NetworkPlane for NativeNetwork {
     fn native_guest(&self) -> Option<NativeGuest> {
         Some(self.guest.clone())
+    }
+
+    fn network_state(&self) -> Option<NetworkState> {
+        Some(self.slots.state())
+    }
+
+    fn held_slots(&self, after: Option<SandboxId>, most: usize) -> Vec<HeldSlotState> {
+        self.slots.held_page(after, most)
     }
 
     fn retiring_admissions(&self, epoch: u64) -> usize {

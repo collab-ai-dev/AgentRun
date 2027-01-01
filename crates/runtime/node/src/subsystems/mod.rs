@@ -20,6 +20,7 @@ mod local;
 mod lookups;
 mod mounts;
 mod net;
+mod network_state;
 mod planes;
 mod published;
 mod read_roots;
@@ -66,6 +67,9 @@ pub use mounts::{PlaneMounts, StoreLedger};
 pub use net::{
     DrainedHook, Guests, KeptLink, NetConnection, NetLink, NetPlane, NoLink, ResumeAnswer,
     ResumeReply, SlotFacts, digest_bytes, export_entry, route_of,
+};
+pub use network_state::{
+    AddressState, HeldSlotState, NetworkState, StockState, SweepPassState, SweepState, TakenSlots,
 };
 pub use planes::{
     ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, Cut, EgressAdmission,

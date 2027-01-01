@@ -222,12 +222,14 @@ Four conditions cover most of what a user of the E2B SDK sees. The numbers are w
 The network of a node has its own metrics ([metrics.md](metrics.md#control-process)). Read before anything is changed:
 **no `conntrack -F`**, which cuts every guest's connections, and no link, route, table or namespace of the node removed by hand
 while it runs. A restart of the control process keeps guests and connections, and takes the whole stock over again: it repairs
-no slow stock.
+no slow stock. What the network holds now, the metrics' figures between two scrapes, is the answer of `GET /v1/network` on the
+node's admin API; `?slots=true` names the slot of each sandbox. It comes from the node's memory: `ip` and `nft` in the hub
+take the locks that a slow node waits for ([contracts/node-control.md](../contracts/node-control.md#node-admin)).
 
 | Condition | Where it shows | First look |
 |---|---|---|
 | Starts wait for a slot | `agentrun_native_slots_supplied_total`: `waited`, `built` or `refused` grow; `agentrun_native_slot_waits` above 0 | `agentrun_native_slots{place="ready"}` that climbs again: the burst was larger than the stock, and `pool.slot.low_watermark` is to hold a burst. One that stays at 0: the log's line of the last build that failed, and the next row. More `pool.slot.refill_workers` than 8 make it slower |
-| The kernel's lock for links is taken by others | `agentrun_native_slot_step_seconds{step="build"}` far above what it is on this host at rest | What else makes or lists links here: a container runtime's network plugin, a monitoring agent that lists links each second, a second node that fills its stock, a network manager that takes the node's links for its own (`agentrund --doctor` names the missing files). The node itself has nothing to change |
+| The kernel's lock for links is taken by others | `agentrun_native_slot_step_seconds{step="build"}` far above what it is on this host at rest | `scripts/trace-rtnl.sh` names the processes that hold the lock and those that wait for it. What else makes or lists links here: a container runtime's network plugin, a monitoring agent that lists links each second, a second node that fills its stock, a network manager that takes the node's links for its own (`agentrund --doctor` names the missing files). The node itself has nothing to change |
 | Addresses are not given out again | `agentrun_native_sweep_waiting_seconds` past 11, `agentrun_native_network_ipam_slots{state="free"}` falling | The log's line of the sweep that failed. It is tried again each second; running guests keep their network. A table that is nearly full makes its dump slow: `agentrun_native_conntrack_entries` beside `agentrun_native_conntrack_maximum`. Drain the node before the pool ends |
 | The pool of addresses ends | `free` at 0 with the sweep in time; `agentrun_native_early_reuse_total` grows | More runs end than the pool holds for the 40 s that each address rests: a wider `network.native.ipv4_cidr` or `ipv6_cidr` on a node that is empty, or fewer slots kept |
 | Nothing of any guest leaves the node | `agentrun_native_uplink_up` is 0 | The uplink's root end (`av<tag>0000000000`): something else on the host manages it, or took it down |
