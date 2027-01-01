@@ -213,7 +213,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0089](feature/0089-a-node-uses-only-its-first-data-directory.md) | feature | A node uses only its first data directory: one delta root, no shard placement, no root_full or split_roots, no template home, no paused relief | in-progress | p2 | M8 |
 | [0090](bug/0090-firecracker-harvest-waits-the-snapshot-bound-not-the-control-bound.md) | bug | Firecracker's harvest waits the snapshot bound (at least 120 s), not the 2 s control bound: a stalled VMM holds a round instead of failing it | closed | p2 | M8 |
 | [0091](bug/0091-encode-and-publication-metrics-are-served-by-no-process.md) | bug | Encode and publication metrics are served by no process: agentrun_memory_encode_* and agentrun_publication_* are never registered | closed | p3 | M8 |
-| [0092](feature/0092-sdk-exec-cannot-ask-for-supervision.md) | feature | The Rust SDK's exec cannot ask for a supervision: the wire request always sends supervision: None | in-progress | p3 | M8 |
+| [0092](feature/0092-sdk-exec-cannot-ask-for-supervision.md) | feature | The Rust SDK's exec cannot ask for a supervision: the wire request always sends supervision: None | closed | p3 | M8 |
 | [0093](feature/0093-windows-and-macos-guests-have-no-node-path.md) | feature | Windows and macOS guests have never run here: no recipe prepares their images, and no drill proves them on a KVM host | open | p2 | M8 |
 | [0094](feature/0094-desktops-have-no-sdk-cli-or-browser-surface.md) | feature | No client was ever run against a desktop: the page, the screen, the pointer and accessibility are tested against fakes | open | p3 | M8 |
 | [0095](test-infra/0095-the-sentry-gate-tooling-is-not-ported.md) | test-infra | The sentry's regression gate has no tooling: no driver, census, gVisor harness, runtime suites, gate reader or host check, so the gate cannot pass | open | p2 | none |
@@ -236,7 +236,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0112](bug/0112-a-standalone-record-answers-a-placeholder-network.md) | bug | A standalone node's sandbox record answers a placeholder effective network, not the binding's | open | p3 | M8 |
 | [0113](bug/0113-a-node-s-warm-take-answers-no-warm-for-held-stock.md) | bug | A node's warm take answers no_warm for stock a probe holds, so a cell never retries a held take at once | closed | p2 | M8 |
 | [0114](bug/0114-a-node-record-never-names-its-warm-key.md) | bug | A node's sandbox record never names its warm key | closed | p3 | M8 |
-| [0115](bug/0115-no-node-starts-its-backend-s-pool-refill.md) | bug | No node starts its backend's pool refill: CPU shares are never written, and the read advice and pool stock depend on the same thread | in-progress | p1 | M8 |
+| [0115](bug/0115-no-node-starts-its-backend-s-pool-refill.md) | bug | No node starts its backend's pool refill: CPU shares are never written, and the read advice and pool stock depend on the same thread | closed | p1 | M8 |
 | [0116](bug/0116-the-node-s-class-limits-are-never-applied.md) | bug | A standalone node's class limits are never applied: [classes.*.limits] is parsed and unused | in-progress | p2 | M8 |
 | [0117](bug/0117-a-restore-keeps-the-checkpoint-s-priority-and-limits.md) | bug | A restore keeps the checkpoint's priority and limits instead of the sandbox's | closed | p2 | M8 |
 | [0118](bug/0118-scratch-disks-are-mounted-relatime.md) | bug | Scratch disks are mounted relatime, not as the guest's access-time argument says | closed | p3 | M8 |
