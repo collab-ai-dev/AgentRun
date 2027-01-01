@@ -189,11 +189,12 @@ impl EnvFile {
     }
 }
 
-/// Publishes `file` at `path`: the directory root's and 0700, the file 0600, written beside its
-/// name and renamed over it, with no sync.
+/// Publishes `file` at `path`: the directory 0700 and the guest's root's where it is made here, the
+/// file 0600 and of the directory's owner (the tenant's root, in a tree that has one of its own),
+/// written beside its name and renamed over it, with no sync.
 pub fn publish(path: &std::path::Path, file: &EnvFile) -> std::io::Result<()> {
     use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown};
 
     let text = file
         .render()
@@ -214,6 +215,10 @@ pub fn publish(path: &std::path::Path, file: &EnvFile) -> std::io::Result<()> {
         .mode(0o600)
         .open(&staged)?;
     out.write_all(text.as_bytes())?;
+    let (owner, ours) = (std::fs::metadata(dir)?, out.metadata()?);
+    if (owner.uid(), owner.gid()) != (ours.uid(), ours.gid()) {
+        fchown(&out, Some(owner.uid()), Some(owner.gid()))?;
+    }
     drop(out);
     std::fs::rename(&staged, path)
 }

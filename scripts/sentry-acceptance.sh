@@ -627,8 +627,12 @@ fi
 acc_expect "/etc/resolv.conf is a real file" file \
   "$(sx "${id}" 'if [ -L /etc/resolv.conf ]; then echo symlink; elif [ -f /etc/resolv.conf ]; then echo file; else echo absent; fi')"
 if [[ "${tenant_root}" == true ]]; then
-  acc_unported "the published environment is a file of the tenant's /run" \
-    "the agent publishes /run/agentrun/environment.env in the guest's own /run, which the tenant's tree does not bind"
+  acc_expect "the published environment is a file of the tenant's /run" "# agentrun-environment-v1 600 0" \
+    "$(sx "${id}" 'f=/run/agentrun/environment.env; echo "$(head -n 1 $f) $(stat -c "%a %u" $f)"')"
+  acc_expect "the tenant cannot change the published environment" refused \
+    "$(sx "${id}" '(echo >> /run/agentrun/environment.env) 2>/dev/null && echo written || echo refused')"
+  acc_expect "a launcher starts a command with the published environment" started \
+    "$(sx "${id}" '/run/agentrun-tools/bin/agentrun-agent --env-exec -- /bin/echo started')"
 fi
 
 if [[ "${tenant_root}" == false ]]; then

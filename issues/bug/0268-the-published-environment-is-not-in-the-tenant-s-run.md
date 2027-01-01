@@ -16,10 +16,14 @@ The agent publishes `/run/agentrun/environment.env` in the guest's own `/run`. A
 
 A read-only bind of the directory into the tenant's tree, or a decision that a tenant reads its environment from its process alone, with the page and the drill changed to it.
 
+## State
+
+The agent's tenant init binds the directory read-only into the tenant's tree, and the directory and the file are the tenant's root's. `agentrun-agent --env-exec` finds the file there. Three steps of the drill look at it. They have not run on a host yet.
+
 ## Acceptance criteria
 
 - [ ] The step "the published environment is a file of the tenant's /run" of `scripts/sentry-acceptance.sh` runs and passes.
-- [ ] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
+- [x] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
 
 ## References
 

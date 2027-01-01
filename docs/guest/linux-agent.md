@@ -273,7 +273,7 @@ one guest file; the public API is [contracts/api/sandboxes.md](../contracts/api/
 | Characters | UTF-8, no NUL; backslash, double quote, dollar and backtick escaped; multiline values keep literal newlines |
 | Bounds | 128 entries; names at most 256 bytes; values at most 32,768 bytes; at most 131,072 bytes in all |
 | Publication | Present even when empty; atomic rename in the same directory, no sync. One update at a time, from the map it starts from to the map it leaves, so none undoes another; a request that changes nothing answers the held map and writes no file |
-| Permissions | Root-owned directory 0700, file 0600; a configured reader group gets 0750 and 0640 |
+| Permissions | Root-owned directory 0700, file 0600; a configured reader group gets 0750 and 0640. In a sentry guest the directory is also bound read-only into the tenant's tree, and it and the file are the tenant's root's ([boot-contract.md](boot-contract.md)) |
 | Restore | Memory keeps the map, its revision and its epoch; a disk-only boot applies the boot record again |
 
 The file holds user defaults only: per-command overrides and host-only credentials are excluded; `AGENTRUN_INTERNAL_*` names

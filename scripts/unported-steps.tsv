@@ -40,6 +40,5 @@ origin-populations	--registered-template	0264
 origin-populations	--aio's registered templates	0264
 origin-populations	memory=*	0264
 origin-populations	*: --*	0264
-sentry-acceptance	the published environment is a file of the tenant's /run	0268
 sentry-acceptance	a hardened command is refused	0099
 sentry-acceptance	a bubblewrap sandbox is refused	0099

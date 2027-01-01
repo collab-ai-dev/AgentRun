@@ -396,7 +396,8 @@ the agent's own `/run` directory, and cgroup2 with `favordynmods` at `/sys/fs/cg
 4. Run `agentrun-agent --tenant-init`, before the network init: with `agentrun_sentry_userns=on` it first mounts the overlay (step 2); it
 resolves every path within the tree, makes the tree's `/proc`, `/sys`, `/dev`, `/run` and `/tmp` (`/tmp` a directory of the disk, mode
 1777), mounts `/run` (`mode=0755`, 64 MiB) and `/dev/shm` (mode 1777, the guest's bound), both `nosuid,nodev` and, with a range, owned by
-the range's first ID, binds the tools read-only (`nosuid,nodev`), replaces a link `/etc/resolv.conf` with an empty file, and points
+the range's first ID, binds the tools, the agent's own directory and the environment file's read-only (`nosuid,nodev`; the last is
+mode 0700 and the tenant's root's), replaces a link `/etc/resolv.conf` with an empty file, and points
 `/etc/machine-id` at the agent's file. A failure exits 111, which panics the guest.
 
 5. The agent, once in the workload's cgroup and before its listeners accept, starts the sentry with the tenant tree as its view root
