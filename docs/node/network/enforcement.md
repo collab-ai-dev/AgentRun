@@ -610,10 +610,9 @@ and the start names it in the log.
 kept binding names and that nothing used for an hour, on file and in memory; one that is named and unused for an hour leaves the
 memory alone.
 
-A pause writes the inline document its guest ran under into the checkpoint's closure, as the member
-`network-policy`, before the seal; a resume or restore that holds no document of that digest reads it from
-the closure, checked against the digest its request names, and reads the control plane only where the
-closure carries none.
+A pause writes no policy into the checkpoint's closure. A resume or restore that holds no document of the digest its request
+names reads an inline document from the control plane, checked against that digest. **Not built:** the document as a member of the
+closure, which such a restore would read first, so that it starts while the control plane is away.
 
 ### The synchronization worker
 
