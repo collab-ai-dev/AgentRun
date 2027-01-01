@@ -883,6 +883,11 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
         return Err(end_after_failure(core, boot.operation, live, error));
     }
     let application = record.application.as_ref();
+    let waiting = (boot.patience.cancel).or_exit(core.driver.when_ended(&live.vm));
+    let patience = Patience {
+        until: boot.patience.until,
+        cancel: &waiting,
+    };
     let launch = || match application {
         None => Ok(live),
         Some(application) => match crate::entry::create::start_application(
@@ -890,7 +895,7 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
             &target,
             boot.operation,
             application,
-            boot.patience,
+            patience,
         ) {
             Ok(()) => Ok(live),
             Err(error) => Err(end_after_failure(core, boot.operation, live, error)),
@@ -902,7 +907,7 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
             &target,
             &row.record,
             record.environment.as_ref(),
-            boot.patience,
+            patience,
         )
     };
     let (live, envd) = match application {

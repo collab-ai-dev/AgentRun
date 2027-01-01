@@ -16,7 +16,8 @@ use ahash::AHashMap;
 use parking_lot::{Condvar, Mutex};
 
 use crate::error::{BudgetExhaustedSnafu, CancelledSnafu, Result};
-use crate::subsystems::CancelFlag;
+use crate::restore::wait_failure;
+use crate::subsystems::{CancelFlag, GuestError};
 
 /// What an attempt starts, which says who may cancel it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +66,16 @@ impl Patience<'_> {
             return CancelledSnafu { sandbox }.fail();
         }
         Ok(())
+    }
+
+    /// [`Patience::check`] in a wait for the guest of `sandbox`, whose VMM's end `cancel` follows
+    /// ([`CancelFlag::or_exit`]): nobody answers once it ended.
+    pub(crate) fn check_guest(&self, sandbox: SandboxId) -> Result<()> {
+        self.check(sandbox)?;
+        if self.cancel.vmm_exit().is_none() {
+            return Ok(());
+        }
+        Err(wait_failure(sandbox, GuestError::Cancelled, self.cancel))
     }
 }
 

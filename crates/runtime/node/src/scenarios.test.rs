@@ -866,6 +866,76 @@ fn a_kill_ends_a_create_whose_application_does_not_get_ready() {
     assert!(node.host.live_of(id).is_empty());
 }
 
+/// Nobody answers the readiness check of an application whose VMM ended: the start of it does so
+/// then, and not with the application's timeout, and says whose fault that is. A boot over the
+/// disks of a pause waits the same way.
+#[test]
+fn a_start_whose_vmm_ends_before_its_application_is_ready_ends_at_once() {
+    for (guest_ends, again) in [(true, false), (false, false), (false, true)] {
+        let node = FakeNode::local();
+        let engine = node.engine();
+        let id = sandbox();
+        let request = node.boot_request(id);
+        let options = StartOptions {
+            start: Some(serde_json::json!({
+                "argv": ["server"],
+                "readiness": {
+                    "probe": {"kind": "tcp", "port": 80},
+                    "period_ms": 10,
+                    "timeout_secs": 50,
+                },
+            })),
+            ..StartOptions::default()
+        };
+        if again {
+            engine
+                .create_with_options(request.clone(), options.clone())
+                .unwrap();
+            let of_disks = PauseRequest {
+                filesystem_only: true,
+                drop_page_cache: false,
+                ..pause()
+            };
+            engine.pause(id, of_disks).unwrap();
+            engine.run_chores();
+        }
+        let asked = {
+            let mut script = node.guest.script.lock();
+            script.never_ready.push("server".into());
+            script.probes
+        };
+        let start = || match again {
+            false => engine.create_with_options(request, options).map(drop),
+            true => engine.resume(id, mutation()).map(drop),
+        };
+        let (started, ended) = beside(&node, id, None, start, |backend| {
+            let until = Instant::now() + AT_ONCE;
+            while node.guest.script.lock().probes == asked {
+                assert!(Instant::now() < until, "the application is asked");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            match guest_ends {
+                true => node.host.end_guest(backend),
+                false => node.host.crash(backend, false),
+            }
+            Instant::now()
+        });
+        assert!(ended.elapsed() < AT_ONCE, "{:?}", ended.elapsed());
+        let error = started.unwrap_err();
+        let code = match guest_ends {
+            true => InternalCode::GuestNotReady,
+            false => InternalCode::VmmFailed,
+        };
+        assert_eq!(error.status_code(), StatusCode::Internal(code), "{error}");
+        let state = match again {
+            false => NodeState::Ended,
+            true => NodeState::Paused,
+        };
+        assert_eq!(engine.get(id).unwrap().state(), state);
+        assert!(node.host.live_of(id).is_empty());
+    }
+}
+
 /// The process stops while a guest it restores is silent. It waits for no bound of the guest, and
 /// the sandbox runs again with the next process: its stop is no failure of the restore.
 #[test]

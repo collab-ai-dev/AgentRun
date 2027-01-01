@@ -874,7 +874,7 @@ pub(crate) fn bring_up_restored<D: Driver + 'static>(
         fresh: false,
         deadline: patience.until.min(replacement_deadline()),
     };
-    let cut = || patience.cancel.is_set();
+    let cut = || patience.cancel.is_cancelled();
     let (run, up) = bring_up_unless(&core.guest, target, &before, &ask, &cut);
     Some(match up {
         Ok(up) => Brought {

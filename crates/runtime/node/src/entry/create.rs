@@ -883,10 +883,16 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         };
         let beside = application.is_some() && run.is_some();
+        let waiting = attempt
+            .cancel_flag()
+            .or_exit(core.driver.when_ended(&live.vm));
+        let patience = Patience {
+            until: attempt.deadline(),
+            cancel: &waiting,
+        };
         let launch = || match &application {
             None => Ok(live),
             Some(application) => {
-                let patience = attempt.patience();
                 match start_application(core, &target, admitted.operation, application, patience) {
                     Ok(()) => Ok(live),
                     Err(error) => Err(self.end_failed(admitted, live, error)),
@@ -924,7 +930,7 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let daemon = || {
             let before = run?;
-            let cut = || attempt.cancel_flag().is_set();
+            let cut = || waiting.is_cancelled();
             let (run, up) = crate::envd::bring_up_unless(&core.guest, &target, &before, &ask, &cut);
             Some((before, run, up))
         };
@@ -943,7 +949,7 @@ impl<D: Driver + 'static> Engine<D> {
                 session: Some(up.session),
             }),
             Some((_, _, Err(error))) if admitted.options.archived.is_none() => {
-                let error = attempt.patience().check(sandbox).err().unwrap_or(error);
+                let error = patience.check_guest(sandbox).err().unwrap_or(error);
                 return Err(self.end_failed(admitted, live, error));
             }
             Some((before, tried, Err(error))) => {
@@ -3077,9 +3083,9 @@ const FIRST_LOOK: Duration = Duration::from_millis(50);
 const LONGEST_LOOK: Duration = Duration::from_secs(1);
 
 /// Waits for the readiness check of the guest's application: the probe every period, within the
-/// readiness timeout and what `patience` allows. A probe that does not pass in time fails the
-/// start, and so does an application that ended meanwhile, at once: nothing answers its probe
-/// again.
+/// readiness timeout and what `patience` allows, whose flag follows the guest's VMM. A probe that
+/// does not pass in time fails the start, and so does an application or a VMM that ended
+/// meanwhile, at once: nothing answers its probe again.
 pub(crate) fn wait_ready<D: Driver + 'static>(
     core: &Core<D>,
     target: &crate::subsystems::GuestTarget,
@@ -3094,6 +3100,7 @@ pub(crate) fn wait_ready<D: Driver + 'static>(
     let until = deadline.min(timeout);
     let mut last = "was not tried";
     loop {
+        patience.check_guest(sandbox)?;
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             // The start's own time is no fault of the application.
@@ -3122,7 +3129,7 @@ pub(crate) fn wait_ready<D: Driver + 'static>(
         let next = until.min(Instant::now() + period);
         let mut look = FIRST_LOOK;
         loop {
-            patience.check(sandbox)?;
+            patience.check_guest(sandbox)?;
             still_runs(core, target, until)?;
             let left = next.saturating_duration_since(Instant::now());
             if left.is_zero() {
