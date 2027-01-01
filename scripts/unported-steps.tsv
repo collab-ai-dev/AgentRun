@@ -10,14 +10,6 @@ linux-kvm-acceptance	the guest * bench	0262
 linux-suites	node pager	0276
 linux-suites	pager takeover	0276
 managed-cell-acceptance	an enforcing round takes both orphans and leaves the archive	0270
-native-egress-acceptance	the worker inventory probe build	0262
-native-egress-acceptance	the egress worker probes	0262
-native-egress-acceptance	egress worker crash recovery and version replacement	0262
-native-egress-acceptance	old worker exits after its last execution ends	0262
-native-egress-acceptance	the 50-guest worker resource population	0262
-native-egress-acceptance	the transport probes' protocol targets	0262
-native-egress-acceptance	guest SSH, MySQL/TLS and QUIC probes at boot	0262
-native-egress-acceptance	guest SSH, MySQL/TLS and QUIC probes after resume	0262
 origin-populations	--prefault-threads *	0264
 origin-populations	--prefault-threads-node *	0264
 origin-populations	--ublk-copy *	0264

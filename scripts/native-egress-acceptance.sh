@@ -99,7 +99,6 @@ collision_only=0
 load_only=0
 kvm_acceptance=0
 transport_probes=0
-transport_unported=0
 
 while (( $# > 0 )); do
   case "$1" in
@@ -246,14 +245,10 @@ if (( build )); then
   cargo build --release -p agentrun-daemon -p agentrun-image-tools -p agentrun-cli \
     > "${report_dir}/build.log" 2>&1 \
     || acc_die "release build failed: $(tail -3 "${report_dir}/build.log" | tr '\n' ' ')"
-  if (( worker_probes )); then
-    if grep -qxF 'name = "agentrun-bench-egress-inspect"' crates/tools/bench/Cargo.toml; then
-      cargo build --release -p agentrun-bench --bin agentrun-bench-egress-inspect \
-        >> "${report_dir}/build.log" 2>&1 \
-        || acc_die "release build failed: $(tail -3 "${report_dir}/build.log" | tr '\n' ' ')"
-    else
-      acc_unported "the worker inventory probe build" "agentrun-bench has no agentrun-bench-egress-inspect, which reads an egress worker's admissions from its management socket"
-    fi
+  if (( transport_probes )); then
+    cargo build --release -p agentrun-bench --bin agentrun-bench-quic-transport \
+      >> "${report_dir}/build.log" 2>&1 \
+      || acc_die "release build failed: $(tail -3 "${report_dir}/build.log" | tr '\n' ' ')"
   fi
 fi
 
@@ -288,8 +283,8 @@ env -u AGENTRUN_CONFIG AGENTRUN_DATA_DIR="${mount_dir}/node" AGENTRUN_ARTIFACT_R
   scripts/doctor.sh > "${report_dir}/doctor.log" 2>&1 \
   || acc_die "scripts/doctor.sh failed: $(grep FAIL "${report_dir}/doctor.log" | tr '\n' ' ')"
 # The workers send a guest's pings from ping sockets, which only the groups in this range of the
-# host may open: an echo step times out on a host that leaves the workers' group out, whatever the
-# node does. Said in the summary, where the step is read.
+# host may open: a host that leaves the workers' group out answers no echo, whatever the node does,
+# and its echo steps count as skipped.
 ping_groups="$(sed -n 's/^WARN net.ipv4.ping_group_range: //p' "${report_dir}/doctor.log" | head -1)"
 [[ -n "${ping_groups}" ]] \
   && acc_note "WARN no guest's ping is answered on this host: net.ipv4.ping_group_range is ${ping_groups}"
@@ -344,9 +339,6 @@ acc_toml_set "${node_config}" network.ingress forwarded_metadata_key_file "\"${s
 acc_toml_set "${node_config}" network.native dns_resolver "\"${dns_resolver}\""
 
 if (( worker_probes )); then
-  if [[ ! -x "${bin}/agentrun-bench-egress-inspect" ]]; then
-    acc_unported "the egress worker probes" "agentrun-bench builds no agentrun-bench-egress-inspect, which reads an egress worker's admissions from its management socket"
-  fi
   # shellcheck source=scripts/egress-worker-lifecycle.sh
   source scripts/egress-worker-lifecycle.sh || acc_die "scripts/egress-worker-lifecycle.sh could not be read"
 fi
@@ -929,7 +921,9 @@ record_probe_lines() { # <label> <answer> <invert>
         ;;
       FAIL*)
         probe_lines=$(( probe_lines + 1 ))
-        if (( invert == 1 )) && [[ "${line}" == *IPv4* ]]; then
+        if [[ -n "${ping_groups}" && "${line}" == *"ICMP echo"* ]]; then
+          acc_skip "${label}: ${line#FAIL }: net.ipv4.ping_group_range of this host is ${ping_groups}"
+        elif (( invert == 1 )) && [[ "${line}" == *IPv4* ]]; then
           acc_pass "${label}: the new deny file holds: ${line#FAIL }"
         else
           acc_fail "${label}: ${line#FAIL }"
@@ -1004,8 +998,6 @@ transport_check() { # <description> <sandbox> <log name>
   if (( transport_probes )); then
     succeeds "$1" scripts/egress-protocol-probe.sh check "${bin}/agentrun" "${endpoint}" \
       "${secrets}/tenant-token" "$2" "${witness_v4}" "${witness_v6}" "${report_dir}/$3"
-  elif (( transport_unported )); then
-    acc_unported "$1" "AgentRun builds no agentrun-bench-quic-transport"
   fi
 }
 
@@ -1459,24 +1451,20 @@ trap 'kill "${udp_witness}" 2>/dev/null; witness_down; teardown' EXIT
 witness_up || acc_die "the witness network ${witness_ns} could not be made"
 
 if (( transport_probes )); then
-  if [[ ! -x "${bin}/agentrun-bench-quic-transport" ]]; then
-    acc_unported "the transport probes' protocol targets" "AgentRun builds no agentrun-bench-quic-transport, the QUIC peer and client the probes run"
-    transport_probes=0
-    transport_unported=1
-  else
-    acc_start protocol-targets "${report_dir}/protocol-targets.log" scripts/egress-protocol-probe.sh serve \
-      "${witness_ns}" "${witness_v4}" "${witness_v6}" "${report_dir}/protocol-targets" \
-      "${bin}/agentrun-bench-quic-transport"
-    targets_ready=0
-    for _ in $(seq 100); do
-      if grep -q "serving protocol targets" "${report_dir}/protocol-targets.log" 2>/dev/null; then
-        targets_ready=1
-        break
-      fi
-      sleep 0.1
-    done
-    (( targets_ready )) || acc_die "protocol targets did not become ready"
-  fi
+  [[ -x "${bin}/agentrun-bench-quic-transport" ]] \
+    || acc_die "${bin}/agentrun-bench-quic-transport, which the transport probes run, is not built"
+  acc_start protocol-targets "${report_dir}/protocol-targets.log" scripts/egress-protocol-probe.sh serve \
+    "${witness_ns}" "${witness_v4}" "${witness_v6}" "${report_dir}/protocol-targets" \
+    "${bin}/agentrun-bench-quic-transport"
+  targets_ready=0
+  for _ in $(seq 100); do
+    if grep -q "serving protocol targets" "${report_dir}/protocol-targets.log" 2>/dev/null; then
+      targets_ready=1
+      break
+    fi
+    sleep 0.1
+  done
+  (( targets_ready )) || acc_die "protocol targets did not become ready"
 fi
 
 # The witnesses are shown to work before any guest is asked.

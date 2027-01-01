@@ -104,6 +104,11 @@ path = "src/density/main.rs"
 name = "agentrun-bench-start-parts"
 path = "src/start_parts/main.rs"
 
+# A QUIC peer and its client: what the network drill runs across a guest's egress.
+[[bin]]
+name = "agentrun-bench-quic-transport"
+path = "src/quic_transport.rs"
+
 [features]
 # The scheduling bench's `--virtual-time`: a paused clock, which only tokio's test utilities have.
 virtual-time = ["tokio/test-util"]
@@ -204,6 +209,8 @@ lz4_flex.workspace = true
 parking_lot.workspace = true
 # The scheduling bench's mock nodes derive the class of a ticket from its encoded resources.
 prost.workspace = true
+# The transport probes' QUIC peer and client.
+quinn.workspace = true
 # The certificate authority of the public path's bench.
 rcgen.workspace = true
 # The processor time of each hop's threads.
