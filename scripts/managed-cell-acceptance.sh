@@ -634,6 +634,9 @@ store_call() { # <token-file> <method> <path> [body]
 node_admin() { # <index> <method> <path> [body]: the node's admin routes
   mc_http "${last}" "$2" "$(node_url "$1")$3" "${secrets}/admin-token" "${4-}"
 }
+node_network() { # <index>: what the node's network holds, with the slots of its runs
+  [[ "$(node_admin "$1" GET "/v1/network?slots=true&limit=500")" == 200 ]] && answer
+}
 node_control() { # <index> <method> <path> [body]: the node's control token
   mc_http "${last}" "$2" "$(node_url "$1")$3" "${secrets}/$(node_stem "$1")-control-token" "${4-}"
 }
@@ -4130,6 +4133,9 @@ section_kill() {
   asked="$(proxy_count 'agentrun_ingress_api_calls_total{outcome="final"}')"
   check "it answers 410 again" gone "${url}"
   acc_expect "and asks no API server for it" "${asked}" "$(proxy_count 'agentrun_ingress_api_calls_total{outcome="final"}')"
+  for (( k = 0; k < nodes; k++ )); do
+    acc_hub_settled "after the kill, node $(( k + 1 ))" node_network "${k}"
+  done
   errors="$(cat "${report_dir}"/*.log 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -c ' ERROR ' || true)"
   acc_note "ERROR lines across every log: ${errors}"
 }

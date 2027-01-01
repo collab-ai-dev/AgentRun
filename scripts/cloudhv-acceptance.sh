@@ -663,6 +663,8 @@ acc_expect "a killed sandbox leaves no Cloud Hypervisor holding the scratch" non
 entries="${entries% }"
 acc_expect "a killed sandbox leaves no run directory under ${vms_dir}" empty "${entries:-empty}"
 
+acc_hub_settled "after the kills" admin GET "/v1/network?slots=true&limit=500"
+
 # The external vhost-user-fs steps, with the drill's own provider.
 if [[ -n "${virtiofsd}" ]]; then
   fs_drill

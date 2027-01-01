@@ -559,3 +559,4 @@ acc_expect "its refusal names idle_reclaim" 1 "$(grep -c idle_reclaim <<< "${ref
 for id in "${boot_ls}" "${boot_be}" "${restored_ls}" "${restored_be}" "${boot_rests}" "${restored_rests}"; do
   [[ -n "${id}" ]] && succeeds "delete ${id}" tenant delete "${id}"
 done
+acc_hub_settled "after the deletes" admin GET "/v1/network?slots=true&limit=500"
