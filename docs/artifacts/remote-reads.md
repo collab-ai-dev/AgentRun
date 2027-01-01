@@ -197,8 +197,10 @@ would race the same sources once more, and a peer with a damaged copy, near and 
 1. The span is withdrawn, and the sources are asked **one at a time**, the origin first, each into a buffer that no other
 read sees. No local class and no flight takes part. A read of one attempt takes a place of the scheduler for itself.
 
-2. Bytes that pass the check are answered, and written to the cache behind the answer. Bytes that do not leave their
-source out of this read.
+2. Bytes that pass the check are answered, and written to the cache behind the answer. Bytes that do not leave a **peer**
+out of this read. The origin, for which nobody stands in, is asked again after the wait of rule 4: the same bytes a second time
+mean that its copy is damaged, and it is left out; other bytes were damaged on their way, and it is asked on, until the
+read's own deadline.
 
 3. A flight keeps a note of which source brought which of its bytes, and the table keeps it with the last flights that left. A source
 that brought the whole failed span within the last 5 s is asked last. Where several brought it, none is held to have; where a

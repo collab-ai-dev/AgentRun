@@ -661,51 +661,55 @@ impl<S: ByteSource> ByteSource for Blocking<S> {
     fn withdraw(&self, offset: u64, length: u64) -> std::result::Result<(), Self::Error> {
         self.inner.withdraw(offset, length)
     }
+
+    fn read_again(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        check: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> std::result::Result<bool, Self::Error> {
+        self.inner.read_again(offset, buf, check)
+    }
 }
 
-#[test]
-fn a_chain_read_whose_run_is_not_in_the_cache_answers_from_the_bytes_its_warm_delivered() {
-    use agentrun_remote_reads::{
-        BrokerConfig, BrokerKind, BrokerSettings, ChunkStore, Engine, EngineSettings, RangeBroker,
-        ReadKind, RemoteSource, SparseCache,
-    };
-    use agentrun_ublk::{Detached, Handed};
-    use std::sync::atomic::Ordering;
+/// A disk of 8 MiB over one layer, whose object is in no cache yet, read as a guest's device reads it.
+struct Waited {
+    broker: agentrun_remote_reads::RangeBroker,
+    backing:
+        super::ChainBacking<super::Bootstrapped<Blocking<agentrun_remote_reads::BrokerObject>>>,
+    origin: Arc<crate::testkit::MemorySource>,
+    /// The reads that may block.
+    blocking: Arc<std::sync::atomic::AtomicUsize>,
+    _runtimes: [tokio::runtime::Runtime; 2],
+}
 
-    let mut data = vec![0u8; 4 << 20];
-    for (index, block) in data.chunks_mut(4096).enumerate() {
-        block.fill((index % 251) as u8 + 1);
-    }
-    let mut lower = agentrun_layer_codec::LayerEncoder::new(Vec::new(), 8 << 20).unwrap();
-    lower.data(0, &data).unwrap();
-    let lower = lower.finish().unwrap().0;
-    let (text, objects) = crate::testkit::disk_chain_of(8 << 20, vec![lower], &[]);
-    let object = ObjectRef::new(objects[0].0, objects[0].1.len() as u64);
-    // The run's cache write lags behind its answer; then a run that finds no write-behind room,
-    // which is never written and whose flight goes at once.
-    for lagging in [true, false] {
-        let serving = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let reads = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let origin = crate::testkit::MemorySource::with(objects.clone());
-        let cache = Arc::new(Lagging {
-            inner: Arc::new(SparseCache::new(&dir.path().join("sparse"))),
-            shut: parking_lot::Mutex::new(false),
-            opened: parking_lot::Condvar::new(),
-        });
+impl Waited {
+    /// Over `layer`, with room for `behind` bytes of runs that are written behind their answers.
+    fn new(
+        layer: Vec<u8>,
+        cache: Arc<dyn agentrun_remote_reads::ChunkStore>,
+        behind: u64,
+    ) -> Waited {
+        use agentrun_remote_reads::{
+            BrokerConfig, BrokerKind, BrokerSettings, Engine, EngineSettings, RangeBroker,
+            ReadKind, RemoteSource,
+        };
+        let runtime = |threads| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(threads)
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (serving, reads) = (runtime(2), runtime(1));
+        let (text, objects) = crate::testkit::disk_chain_of(8 << 20, vec![layer], &[]);
+        let object = ObjectRef::new(objects[0].0, objects[0].1.len() as u64);
+        let origin = crate::testkit::MemorySource::with(objects);
         let broker = {
             let _entered = serving.enter();
             RangeBroker::new(
                 Engine::new(EngineSettings {
-                    guest_write_behind: if lagging { 256 << 20 } else { 1024 },
+                    guest_write_behind: behind,
                     ..EngineSettings::default()
                 }),
                 BrokerConfig {
@@ -716,7 +720,7 @@ fn a_chain_read_whose_run_is_not_in_the_cache_answers_from_the_bytes_its_warm_de
                         ..BrokerSettings::default()
                     },
                     complete: Vec::new(),
-                    cache: Some(Arc::clone(&cache) as Arc<dyn ChunkStore>),
+                    cache: Some(cache),
                     sources: vec![Arc::clone(&origin) as Arc<dyn RemoteSource>],
                     peers: None,
                 },
@@ -737,56 +741,119 @@ fn a_chain_read_whose_run_is_not_in_the_cache_answers_from_the_bytes_its_warm_de
             },
         )
         .unwrap();
-        let backing = super::ChainBacking::waiting(
-            reader,
-            room,
-            super::WaitingReads {
-                broker: broker.clone(),
-                objects: vec![object],
-                runtime: reads.handle().clone(),
-                rooms: crate::rooms::ReadRooms::default(),
-                blocking: serving.handle().clone(),
-                kind: crate::metrics::WaitingKind::Disk,
-            },
-        );
-        cache.shut(lagging);
-        let (fetches, blocked) = (
-            origin.fetches.load(Ordering::SeqCst),
-            blocking.load(Ordering::SeqCst),
-        );
-        let offset = (2 << 20) + 5 * 4096;
+        let waiting = super::WaitingReads {
+            broker: broker.clone(),
+            objects: vec![object],
+            runtime: reads.handle().clone(),
+            rooms: crate::rooms::ReadRooms::default(),
+            blocking: serving.handle().clone(),
+            kind: crate::metrics::WaitingKind::Disk,
+        };
+        Waited {
+            backing: super::ChainBacking::waiting(reader, room, waiting),
+            broker,
+            origin,
+            blocking,
+            _runtimes: [serving, reads],
+        }
+    }
+
+    /// The fetches so far, and the reads that may block.
+    fn counts(&self) -> (u32, usize) {
+        use std::sync::atomic::Ordering::SeqCst;
+        (self.origin.fetches.load(SeqCst), self.blocking.load(SeqCst))
+    }
+
+    /// The 4 KiB at `offset`, which the node does not hold, or why there are none.
+    fn read(&self, offset: u64) -> std::result::Result<Vec<u8>, String> {
+        use agentrun_ublk::{BlockBacking as _, Detached, Handed};
         let (answered, answer) = std::sync::mpsc::channel();
         let done = Detached::new(move |buf, read| {
-            let _ = answered.send((buf, read.is_ok()));
+            let _ = answered.send(read.map(|()| buf).map_err(|error| format!("{error:?}")));
         });
         assert!(matches!(
-            agentrun_ublk::BlockBacking::read_detached(&backing, offset, 4096, done),
+            self.backing.read_detached(offset, 4096, done),
             Handed::Started
         ));
-        let (buf, read) = answer
+        answer
             .recv_timeout(std::time::Duration::from_secs(20))
-            .expect("the read is answered");
+            .expect("the read is answered")
+    }
+}
+
+#[test]
+fn a_chain_read_whose_run_is_not_in_the_cache_answers_from_the_bytes_its_warm_delivered() {
+    let mut data = vec![0u8; 4 << 20];
+    for (index, block) in data.chunks_mut(4096).enumerate() {
+        block.fill((index % 251) as u8 + 1);
+    }
+    let mut layer = agentrun_layer_codec::LayerEncoder::new(Vec::new(), 8 << 20).unwrap();
+    layer.data(0, &data).unwrap();
+    let layer = layer.finish().unwrap().0;
+    // The run's cache write lags behind its answer; then a run that finds no write-behind room,
+    // which is never written and whose flight goes at once.
+    for lagging in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Lagging {
+            inner: Arc::new(agentrun_remote_reads::SparseCache::new(
+                &dir.path().join("sparse"),
+            )),
+            shut: parking_lot::Mutex::new(false),
+            opened: parking_lot::Condvar::new(),
+        });
+        let behind = if lagging { 256 << 20 } else { 1024 };
+        let disk = Waited::new(layer.clone(), Arc::clone(&cache) as _, behind);
+        cache.shut(lagging);
+        let (fetches, blocked) = disk.counts();
+        let at = (2 << 20) + 5 * 4096;
+        let read = disk.read(at as u64);
         cache.shut(false);
-        assert!(read, "the read failed (lagging {lagging})");
-        let at = offset as usize;
         assert!(
-            buf == data[at..at + 4096],
+            read.expect("the read failed") == data[at..at + 4096],
             "the read's bytes (lagging {lagging})"
         );
         assert_eq!(
-            blocking.load(Ordering::SeqCst),
-            blocked,
-            "the read took its warm's bytes without a read that may block (lagging {lagging})"
-        );
-        assert_eq!(
-            origin.fetches.load(Ordering::SeqCst),
-            fetches + 1,
-            "the read fetched its bytes once (lagging {lagging})"
+            disk.counts(),
+            (fetches + 1, blocked),
+            "one fetch, whose bytes the read took without a read that may block (lagging {lagging})"
         );
         if !lagging {
-            assert!(broker.stats().cache_writes_skipped > 0);
+            assert!(disk.broker.stats().cache_writes_skipped > 0);
         }
     }
+}
+
+/// A line that damages answers, each in another way, before an origin that is the only source. What
+/// a warm delivers fails its check, and as no run is written the chain lacks it still, each time. The
+/// read that may block asks the origin until the bytes come whole.
+#[test]
+fn a_chain_read_over_a_line_that_damages_its_answers_gets_the_right_bytes() {
+    use std::sync::atomic::Ordering;
+    let data: Vec<u8> = (0u32..4 << 20)
+        .map(|at| (at.wrapping_mul(0x9e37_79b9) >> 24) as u8)
+        .collect();
+    let mut layer = agentrun_layer_codec::LayerEncoder::new(Vec::new(), 8 << 20).unwrap();
+    layer.data(0, &data).unwrap();
+    // A layer stored whole carries no check of its blocks.
+    let mut checked = agentrun_layer_codec::ZFileEncoder::new(Vec::new(), 16_384).unwrap();
+    checked.push(&layer.finish().unwrap().0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cache = agentrun_remote_reads::SparseCache::new(&dir.path().join("sparse"));
+    let disk = Waited::new(checked.finish().unwrap().0, Arc::new(cache), 1024);
+    let (fetches, blocked) = disk.counts();
+    // One for each warm, the plain read and the first of the reads again.
+    disk.origin
+        .damages
+        .store(super::WARM_AGAIN as u32 + 3, Ordering::SeqCst);
+    let at = (2 << 20) + 5 * 4096;
+    let read = disk
+        .read(at as u64)
+        .expect("a read whose bytes the origin has");
+    assert!(read == data[at..at + 4096], "its bytes");
+    assert_eq!(disk.origin.damages.load(Ordering::SeqCst), 0);
+    let (fetched, blocking) = disk.counts();
+    assert_eq!(fetched - fetches, super::WARM_AGAIN as u32 + 4);
+    assert!(blocking > blocked, "the read that may block");
 }
 
 /// A sparse cache that counts its calls that may open an entry or wait on the disk.

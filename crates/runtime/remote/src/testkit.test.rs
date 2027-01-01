@@ -223,8 +223,8 @@ pub(crate) fn disk_chain(
     disk_chain_of(size, vec![lower, upper], prefetch)
 }
 
-/// The disk chain of `layers` (LSMT layer files stored whole, base first) for a disk of `size`
-/// bytes, with `prefetch` as its prefetch hint: its canonical text and its objects.
+/// The disk chain of `layers` (LSMT layer files, stored whole or as ZFiles, base first) for a disk of
+/// `size` bytes, with `prefetch` as its prefetch hint: its canonical text and its objects.
 pub(crate) fn disk_chain_of(
     size: u64,
     layers: Vec<Vec<u8>>,
@@ -247,7 +247,7 @@ pub(crate) fn disk_chain_of(
                 offset: 0,
                 length: bytes.len() as u64,
             },
-            layer_size: bytes.len() as u64,
+            layer_size: open.layer_size(),
             index: open.lsmt().index(),
             index_entries: open.lsmt().index_entries(),
         });
@@ -304,6 +304,8 @@ pub(crate) struct MemorySource {
     pub asked: Mutex<Vec<(ObjectName, std::ops::Range<u64>)>>,
     /// The offset whose fetch is refused at once, and how many times still.
     pub refuses: Mutex<(u64, usize)>,
+    /// How many fetches more bring damaged bytes, each other ones.
+    pub damages: AtomicU32,
 }
 
 impl MemorySource {
@@ -406,7 +408,14 @@ impl RemoteSource for MemorySource {
             let Some(slice) = bytes.get(request.offset as usize..end) else {
                 return Err(SourceFailure::new(SourceFault::NotHere, "past the end"));
             };
-            Ok(Box::new(Frames(Some(Bytes::copy_from_slice(slice)))) as Box<dyn SourceBody>)
+            let mut answer = slice.to_vec();
+            let left = (self.damages).fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+            if let Ok(left) = left {
+                answer.iter_mut().for_each(|byte| *byte ^= 1 << (left % 8));
+            }
+            Ok(Box::new(Frames(Some(Bytes::from(answer)))) as Box<dyn SourceBody>)
         })
     }
 }

@@ -411,6 +411,9 @@ the CPU offers it. Unit vectors pin both the raw and the standard forms. `agentr
 both forms, chosen by the CPU when the program runs; the local COW engine, which both VMMs link, computes its page and
 header checksums with the `crc32` instruction.
 
+A layer or a memory object that is stored with the compression `none` has no check of its own: what a range of it brings is
+trusted as its source and the connection to it are, and damage on the way reaches the guest. Both defaults compress, and so check.
+
 ## Interoperability
 
 | Direction | Qualification |

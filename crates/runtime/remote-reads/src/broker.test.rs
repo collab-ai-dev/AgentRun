@@ -29,7 +29,12 @@ enum Step {
     StallAfter(u64),
     /// Serves after this first-byte latency.
     Slow(Duration),
+    /// Serves with the bits of this mask turned in byte [`TURNED`] of the object.
+    Turned(u8),
 }
+
+/// The byte that is damaged where one is.
+const TURNED: usize = 1000;
 
 #[derive(Debug)]
 struct Behavior {
@@ -193,15 +198,23 @@ impl RemoteSource for Fake {
             let stall_after = match step {
                 Step::Fail(fault) => return Err(SourceFailure::new(fault, "injected")),
                 Step::StallAfter(n) => Some(n as usize),
-                Step::Serve | Step::Slow(_) => None,
+                Step::Serve | Step::Slow(_) | Step::Turned(_) => None,
             };
             let Some(data) = self.data.get(&request.object.name) else {
                 return Err(SourceFailure::new(SourceFault::NotHere, "no such object"));
             };
             let start = request.offset as usize;
             let end = start + request.length as usize;
+            let mut bytes = data.slice(start..end);
+            if let Step::Turned(mask) = step
+                && (start..end).contains(&TURNED)
+            {
+                let mut bad = bytes.to_vec();
+                bad[TURNED - start] ^= mask;
+                bytes = Bytes::from(bad);
+            }
             Ok(Box::new(FakeBody {
-                bytes: data.slice(start..end),
+                bytes,
                 at: 0,
                 frame,
                 delay,
@@ -1517,7 +1530,7 @@ async fn a_withdrawn_span_is_fetched_again() {
 /// `data` with one byte turned.
 fn turned(data: &Bytes) -> Bytes {
     let mut bad = data.to_vec();
-    bad[1000] ^= 0xff;
+    bad[TURNED] ^= 0xff;
     Bytes::from(bad)
 }
 
@@ -1591,11 +1604,32 @@ async fn bytes_that_no_source_has_right_are_no_outage() {
     let (endpoint, peer) = peer_fake(o, &turned(&data), 1);
     let rig = peer_rig(o, &origin, &[(endpoint.clone(), Arc::clone(&peer))]);
     assert_eq!(again(&rig.broker, &o, &data).await.unwrap(), None);
-    assert_eq!((origin.requests().len(), peer.requests().len()), (1, 1));
+    // The origin's are the same a second time: they lie so in it.
+    assert_eq!((origin.requests().len(), peer.requests().len()), (2, 1));
     let stats = rig.broker.stats();
     assert_eq!((stats.format_failures, stats.format_unrecovered), (1, 1));
     let record = rig.engine.providers().record(&endpoint.provider(), 1);
     assert!(!record.lacks(&o.name, Instant::now()));
+}
+
+/// A store that is the only source, and a line on which each answer is damaged in another way: the
+/// store's own bytes are good, so it is asked until they come whole.
+#[tokio::test(start_paused = true)]
+async fn bytes_damaged_on_their_way_are_asked_of_the_only_source_again() {
+    let o = object(46, 64 * K);
+    let data = pattern(64 * K as usize, 46);
+    let origin = Arc::new(Fake::new(&[(o, &data)]));
+    origin.script(&[1, 2, 4, 2].map(Step::Turned));
+    let rig = single(BrokerKind::Memory, &origin);
+    let good = again(&rig.broker, &o, &data).await.unwrap().unwrap();
+    assert_eq!(good, data[..(8 * K) as usize]);
+    assert_eq!(origin.requests().len(), 5);
+    let stats = rig.broker.stats();
+    assert_eq!((stats.format_failures, stats.format_unrecovered), (1, 0));
+    // The same damage twice in a row lies in the store.
+    origin.script(&[1, 2, 2].map(Step::Turned));
+    assert_eq!(again(&rig.broker, &o, &data).await.unwrap(), None);
+    assert_eq!(origin.requests().len(), 8);
 }
 
 /// A source that cannot answer now is asked again until the deadline.
