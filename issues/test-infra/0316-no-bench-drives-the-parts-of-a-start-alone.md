@@ -18,9 +18,9 @@ The refill's width, the stocks' marks, the bytes read at once and the frames kep
 
 ## Current behavior
 
-- `crates/tools/bench/Cargo.toml` names no bench of the network's slot book, of the VMM's process pool, of the remote read engine or of the pager.
-- The bench of whole guests has a level that turns a population over (`churn`), one that restores a checkpoint, and one with an open loop of arrivals.
-- No level drains the process stock on purpose, writes to a disk during a burst, or says whether images were decoded or served.
+- `agentrun-bench-start-parts` (`crates/tools/bench/src/start_parts`) has the five parts: `slots`, `processes`, `reads`, `memory` and `disks`. On a host of 12 CPUs each ends in under ten seconds with its defaults, in a build without optimization too.
+- The stocks' defaults are not judged with it: that takes a release build on a host that runs nothing else.
+- The bench of whole guests has a level that turns a population over (`churn`), one that restores a checkpoint, and one with an open loop of arrivals. No level drains the process stock on purpose, writes to a disk during a burst, or says whether images were decoded or served.
 
 ## Proposed solution
 
@@ -32,9 +32,9 @@ One binary with a subcommand for each part, no guest in any of them: `slots` (bu
 
 ## Acceptance criteria
 
-- [ ] Each subcommand runs in under a minute with its short form, on a host of 12 CPUs.
+- [x] Each subcommand runs in under a minute with its short form, on a host of 12 CPUs.
 - [ ] The slot stock's and the process stock's defaults are judged with it, and the result stands beside the constants.
-- [ ] The memory path's subcommand compares every byte it reads.
+- [x] The memory path's subcommand compares every byte it reads.
 
 ## References
 
