@@ -21,6 +21,10 @@ serde_json.workspace = true
 sha2.workspace = true
 snafu.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 agentrun-identity.workspace = true
@@ -29,6 +33,8 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# The suite over a real guest starts its VMM and speaks to it.
+agentrun-vmm-firecracker.workspace = true
 rustix = { workspace = true, features = ["mm", "net", "param", "process"] }
 
 [lints]

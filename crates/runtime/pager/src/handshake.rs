@@ -1,11 +1,13 @@
 //! The VMM's side of a pager on Linux: the handshake that brings its `userfaultfd` and regions,
 //! a replacement's takeover of the descriptor, and the descriptor as a pager's fault source.
 
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_uffd_sys::{Install, SharedUserfaultfd, UffdMsg, Userfaultfd};
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
 use snafu::ResultExt;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
@@ -147,6 +149,47 @@ impl Drop for HandshakeSocket {
     }
 }
 
+/// A VMM's process, watched for its end.
+#[derive(Debug)]
+pub struct VmmWatch(AsyncFd<OwnedFd>);
+
+impl VmmWatch {
+    /// The watch over the process of `vmm`: refused where it ended already.
+    pub fn of(vmm: &PeerIdentity) -> Result<Self> {
+        let pid = Pid::from_raw(vmm.pid)
+            .ok_or_else(|| PagerError::refused("a VMM", format!("the process {}", vmm.pid)))?;
+        let process = pidfd_open(pid, PidfdFlags::NONBLOCK)
+            .map_err(std::io::Error::from)
+            .context(IoSnafu {
+                op: format!("watch the process {}", vmm.pid),
+            })?;
+        check_started(vmm.pid, vmm.start_time, "a VMM")?;
+        let process = agentrun_uffd_sys::register_readable_fd(process).context(IoSnafu {
+            op: "register a VMM's process",
+        })?;
+        Ok(VmmWatch(process))
+    }
+
+    /// Waits for the process to end.
+    pub async fn ended(&self) {
+        // The one failure is a runtime that shuts down, with the pager in it.
+        let _ = self.0.readable().await;
+    }
+}
+
+/// Refuses the process `pid` where it did not start at `start_time`. Read once the process is held:
+/// one that took the number of a process that ended, before or meanwhile, started later.
+fn check_started(pid: i32, start_time: u64, what: &'static str) -> Result<()> {
+    let started = read_start_time(pid)?;
+    if started != start_time {
+        return Err(PagerError::refused(
+            what,
+            format!("process {pid} started at {started}, not at {start_time}"),
+        ));
+    }
+    Ok(())
+}
+
 /// A replacement takes the descriptor of the VMM that is `pid` and started at `start_time`: the one
 /// `userfaultfd` among its descriptors, by `pidfd_getfd`, made non-blocking.
 pub fn take_over(pid: i32, start_time: u64) -> Result<Userfaultfd> {
@@ -156,15 +199,7 @@ pub fn take_over(pid: i32, start_time: u64) -> Result<Userfaultfd> {
     let fd = agentrun_uffd_sys::take_descriptor(pid, number).context(IoSnafu {
         op: format!("take descriptor {number} of {pid}"),
     })?;
-    // Read after the descriptor is here: a process that took the number of one that ended, before
-    // or meanwhile, started later.
-    let started = read_start_time(pid)?;
-    if started != start_time {
-        return Err(PagerError::refused(
-            "a takeover",
-            format!("process {pid} started at {started}, not at {start_time}"),
-        ));
-    }
+    check_started(pid, start_time, "a takeover")?;
     let uffd = Userfaultfd::from_fd(fd);
     uffd.set_nonblocking().context(IoSnafu {
         op: "make the userfaultfd non-blocking",

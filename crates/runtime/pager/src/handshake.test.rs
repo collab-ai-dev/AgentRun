@@ -73,18 +73,58 @@ async fn another_peer_is_refused() {
     assert!(socket.accept(8192).await.is_err());
 }
 
-/// A process of its own: another test of this one may hold a `userfaultfd` meanwhile.
+/// A process of its own: another test of this one may hold a `userfaultfd` meanwhile. The kernel
+/// closes what a program does not inherit after it let the spawn return, so the child answers once
+/// before it is looked at.
 #[test]
 fn a_process_without_a_userfaultfd_is_not_taken_over() {
-    let mut child = std::process::Command::new("sleep")
-        .arg("60")
+    use std::io::{Read, Write};
+    let mut child = std::process::Command::new("cat")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
         .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+    let mut answer = [0u8; 1];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut answer)
         .unwrap();
     let pid = child.id() as i32;
     let taken = take_over(pid, read_start_time(pid).unwrap());
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(taken.unwrap_err().to_string().contains("userfaultfd"));
+}
+
+#[tokio::test]
+async fn a_watch_ends_with_the_process_it_was_made_for() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let vmm = PeerIdentity {
+        pid,
+        start_time: read_start_time(pid).unwrap(),
+        uid: me().uid,
+    };
+    let watch = VmmWatch::of(&vmm).unwrap();
+    let early = tokio::time::timeout(std::time::Duration::from_millis(50), watch.ended());
+    assert!(early.await.is_err(), "the process runs");
+    child.kill().unwrap();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), watch.ended());
+    ended.await.unwrap();
+    child.wait().unwrap();
+    assert!(VmmWatch::of(&vmm).is_err(), "a process that is gone");
+    let later = PeerIdentity {
+        start_time: me().start_time + 1,
+        ..me()
+    };
+    let error = VmmWatch::of(&later).unwrap_err();
+    assert!(error.to_string().contains("started at"), "{error}");
 }
 
 /// A process with a `userfaultfd` that took the number of the VMM asked for is not that VMM. A host

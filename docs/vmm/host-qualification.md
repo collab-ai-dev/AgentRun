@@ -87,7 +87,7 @@ unimplemented when a template names it.
 | `landlock` | control | **required** | The kernel's Landlock ABI is 4 or later; each VMM is restricted at `min(kernel ABI, 6)` | The host fails qualification `host.landlock` and the node does not start ([D-18](../decisions/register.md#deviations-from-sandbox-lab)) |
 | `process_landlock` | network, remote, egress workers | optional (`node.landlock`, `off`) | As `landlock` | Those processes hold no ruleset ([security/isolation.md](../security/isolation.md#the-rulesets-of-the-node-processes)) |
 | `cgroup_io`, `cgroup_pids` | control | optional (`vmm.cgroup_io`, `vmm.cgroup_pids`, `auto`) | The root delegates the controller | The controller is not enabled. Without `io` the bytes a VMM reads and writes are not counted: they are missing from the sandbox's usage and its [metrics](../operations/metrics.md#control-process). Without `pids` a VMM's tasks are bounded by the node's group alone |
-| `userfaultfd` | control | optional (`remote_memory.userfaultfd`, `off`) | `/dev/userfaultfd` and missing-fault support | No pager (no plan takes one) |
+| `userfaultfd` | control | optional (`remote_memory.userfaultfd`, `off`) | `/dev/userfaultfd` with missing faults and the event of a discard | No pager (no plan takes one) |
 | `lower_dax` | control | optional (`remote_block.lower_dax`, `auto`) | The pmem device proof: four guests at once each run from a read-only pmem device mounted with DAX | Overlay images are block devices |
 | `ublk_worker_recovery` | remote | optional (`remote_block.device.worker_recovery`, `auto`) | `UBLK_F_USER_RECOVERY` with re-issue | A device whose worker dies fails its I/O |
 | `ublk_user_copy` | remote | optional (no setting) | `UBLK_F_USER_COPY` | The remote process serves no device |

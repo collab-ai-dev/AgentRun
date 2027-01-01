@@ -8,12 +8,16 @@
  *   <disk> zeroout ok                          its second MiB zeroed out (BLKZEROOUT): zeros
  *   <disk> discard ok reads=<zero|kept|other>  its third MiB discarded (BLKDISCARD), and what reads
  *   <disk> untouched MiB ok                    its fourth MiB still what was written
+ *   memory <n> ok                              each second from 1: each page of 16 MiB of the init's
+ *                                              memory held what was last written there, and one in
+ *                                              eight was written anew for the next check
  *   tick <n> prev=<8 digits>                   each second from 1: <n> written as 8 digits into
  *                                              block 1024+n of vdb (4 KiB blocks), synced, then
  *                                              block 1024+n-1 read back
  *
  * A step that fails says `<disk> <step> failed: <why>`, and the drive's later steps are skipped;
- * the other drive and the ticks go on. In `prev=` a byte never written (zero) reads `0` and any
+ * the other drive and the ticks go on. A page of memory that holds something else says
+ * `memory <n> failed: <which page, and what it holds>`, and the check goes on from there. In `prev=` a byte never written (zero) reads `0` and any
  * other byte but a digit `?`, so tick 1 reads `00000000`. Every read and write is O_DIRECT: what
  * reads back came from the device, not the guest's page cache. As PID 1 it never exits.
  */
@@ -44,6 +48,9 @@
 #define BLOCK 4096L
 /* The first block of the ticks, past the 4 MiB the drive steps use. */
 #define TICK_BASE 1024L
+/* The memory that each second checks, and the parts that it writes in turn. */
+#define MEMORY_PAGES (16 * MIB / BLOCK)
+#define MEMORY_PARTS 8
 
 static void say(const char *format, ...) {
     char line[512];
@@ -208,6 +215,40 @@ static void *aligned(long size) {
     return posix_memalign(&buffer, BLOCK, size) == 0 ? buffer : NULL;
 }
 
+/* What word `word` of page `page` of the checked memory holds once second `round` wrote it. */
+static uint64_t held(long page, long word, uint64_t round) {
+    return ((uint64_t)page << 32 | (uint64_t)word << 20) ^ (round + 1) * 0x9e3779b97f4a7c15ULL;
+}
+
+static void fill(uint64_t *memory, long page, uint64_t round) {
+    long words = BLOCK / (long)sizeof *memory;
+    for (long word = 0; word < words; word++)
+        memory[page * words + word] = held(page, word, round);
+}
+
+/* Checks the memory in second `n` and writes one part of it anew. `written` names the second that
+ * wrote each part last. */
+static void check_memory(uint64_t *memory, uint64_t *written, uint64_t n) {
+    long words = BLOCK / (long)sizeof *memory, bad = 0;
+    for (long page = 0; page < MEMORY_PAGES; page++) {
+        uint64_t round = written[page % MEMORY_PARTS];
+        for (long word = 0; word < words; word++) {
+            uint64_t want = held(page, word, round), got = memory[page * words + word];
+            if (got == want) continue;
+            if (bad++ == 0)
+                say("memory %llu failed: page %ld word %ld holds %llx, not the %llx of second %llu",
+                    (unsigned long long)n, page, word, (unsigned long long)got,
+                    (unsigned long long)want, (unsigned long long)round);
+            fill(memory, page, round);
+            break;
+        }
+    }
+    long part = (long)(n % MEMORY_PARTS);
+    written[part] = n;
+    for (long page = part; page < MEMORY_PAGES; page += MEMORY_PARTS) fill(memory, page, n);
+    if (bad == 0) say("memory %llu ok", (unsigned long long)n);
+}
+
 static void forever(void) {
     for (;;) pause();
 }
@@ -240,7 +281,14 @@ int main(void) {
         say("vdb open failed: %s", strerror(errno));
         forever();
     }
+    uint64_t *memory = aligned(MEMORY_PAGES * BLOCK), written[MEMORY_PARTS] = {0};
+    if (!memory) {
+        say("no memory for the checks");
+        forever();
+    }
+    for (long page = 0; page < MEMORY_PAGES; page++) fill(memory, page, 0);
     for (unsigned long n = 1;; n++) {
+        check_memory(memory, written, n);
         memset(block, 0, BLOCK);
         snprintf((char *)block, BLOCK, "%08lu", n);
         if (write_all(fd, block, BLOCK, (long)(TICK_BASE + n) * BLOCK) != 0 || fdatasync(fd) != 0)

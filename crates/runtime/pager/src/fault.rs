@@ -9,6 +9,10 @@
 //! installed, so faults in flight cannot outnumber the threads touching guest memory, and the
 //! range broker's foreground places bound the fetches. A loop that waited for a permit would
 //! stop reading events, and an unread removal is the one thing that must not happen.
+//!
+//! Beside the faults the loop installs a restore's plan behind its guest ([`PlaybackInstall`]). That
+//! is only an optimisation: a page it leaves out is one that the guest faults in, so nothing that
+//! happens to it ends the pager.
 
 use std::ops::Range;
 use std::os::fd::AsRawFd;
@@ -16,7 +20,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use agentrun_artifact_format::PAGE_SIZE;
+use agentrun_artifact_format::{GenerationBitmap, PAGE_SIZE};
 use agentrun_remote_reads::ReadKind;
 use agentrun_uffd_sys::abi::UFFDIO_COPY_MODE_DONTWAKE;
 use agentrun_uffd_sys::{Install, UffdEvent, UffdMsg};
@@ -31,6 +35,7 @@ use crate::fetch::{DataReader, PageFetch};
 use crate::geometry::Regions;
 use crate::inflight::{Claim, InFlight};
 use crate::metrics::PagerMetrics;
+use crate::playback::windows;
 use crate::sets::PageSet;
 use crate::span::{Span, SpanSource, plan_span};
 use crate::succession::{ReadingMark, RemovalJournal, write_replacing};
@@ -90,10 +95,19 @@ impl Default for PagerSettings {
     }
 }
 
+/// What a pager installs behind its guest's faults, from its arming on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PlaybackInstall {
+    /// The plan, in plan order; empty, nothing is installed.
+    pub plan: Vec<Range<u64>>,
+    /// Its windows in flight at once: the broker's background streams.
+    pub at_once: usize,
+}
+
 /// How a pager ended without failing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultEnd {
-    /// The VMM's address space is gone (`ENODEV`, or a read of no event).
+    /// The VMM's address space is gone (`ENODEV`, or a read of no event), or its process.
     VmmExited,
 }
 
@@ -115,6 +129,7 @@ pub struct Pager<F: FaultSource> {
     // A removal that could not be journaled leaves the reading mark set for good.
     mark_stuck: Mutex<bool>,
     uffd: Arc<F>,
+    playback: PlaybackInstall,
     settings: PagerSettings,
     metrics: &'static PagerMetrics,
 }
@@ -140,6 +155,7 @@ pub struct PagerParts<F: FaultSource> {
     /// The succession records, where the pager keeps them.
     pub journal: Option<RemovalJournal>,
     pub mark: Option<ReadingMark>,
+    pub playback: PlaybackInstall,
     pub settings: PagerSettings,
     pub metrics: &'static PagerMetrics,
 }
@@ -183,12 +199,18 @@ impl<F: FaultSource> Pager<F> {
             data: parts.data,
             regions: parts.regions,
             uffd: Arc::new(parts.uffd),
+            playback: parts.playback,
             settings: parts.settings,
             metrics: parts.metrics,
         }))
     }
 
-    /// The pages the guest discarded (loaded from a predecessor's records before serving).
+    /// Takes over the pages that the guest discarded under a predecessor, before this one serves.
+    pub fn inherit(&self, removed: &GenerationBitmap) -> Result<()> {
+        self.removed.insert_bitmap(removed)
+    }
+
+    /// The pages the guest discarded.
     pub fn removed(&self) -> &PageSet {
         &self.removed
     }
@@ -215,11 +237,13 @@ impl<F: FaultSource> Pager<F> {
     }
 
     /// The fault loop. `receipt`, where given, is published just before the first wait; a
-    /// takeover wakes every region after it.
+    /// takeover wakes every region after it and plays nothing back. It ends once `vmm_ended` does:
+    /// the descriptor says nothing of an address space that is gone while this process holds it.
     pub async fn serve(
         self: &Arc<Self>,
         receipt: Option<&Path>,
         takeover: bool,
+        vmm_ended: impl Future<Output = ()>,
     ) -> Result<FaultEnd> {
         let fd = F::readable(&self.uffd).context(IoSnafu {
             op: "register the userfaultfd",
@@ -227,14 +251,23 @@ impl<F: FaultSource> Pager<F> {
         if let Some(path) = receipt {
             write_replacing(path, b"{\"armed\":true}")?;
         }
+        // Ends with the loop, however that ends.
+        let mut playback = JoinSet::new();
         if takeover {
             self.wake_all()?;
+        } else if !self.playback.plan.is_empty() {
+            playback.spawn(Arc::clone(self).play_back());
         }
         let mut tasks: JoinSet<Result<()>> = JoinSet::new();
         let mut events: Vec<UffdMsg> = Vec::with_capacity(EVENTS_PER_READ);
+        tokio::pin!(vmm_ended);
         loop {
             tokio::select! {
                 biased;
+                () = &mut vmm_ended => {
+                    tasks.abort_all();
+                    return Ok(FaultEnd::VmmExited);
+                }
                 Some(done) = tasks.join_next(), if !tasks.is_empty() => {
                     match done {
                         Ok(Ok(())) => {}
@@ -310,6 +343,7 @@ impl<F: FaultSource> Pager<F> {
                         }
                     }
                     if removals {
+                        self.fold_journal();
                         self.clear_mark();
                     }
                 }
@@ -362,6 +396,16 @@ impl<F: FaultSource> Pager<F> {
                 *self.mark_stuck.lock() = true;
             }
             self.metrics.removed();
+        }
+    }
+
+    /// Folds a journal that grew long. The reading mark is set meanwhile: no capture reads the two
+    /// records between their change.
+    fn fold_journal(&self) {
+        if let Some(journal) = self.journal.lock().as_mut().filter(|j| j.is_long())
+            && let Err(error) = journal.fold(&self.removed)
+        {
+            tracing::warn!(%error, "a pager's journal of removals was not folded, and goes on as it is");
         }
     }
 
@@ -528,39 +572,40 @@ impl<F: FaultSource> Pager<F> {
                         stop = Some(Ok(Installed::Deferred));
                         return false;
                     }
-                    let out =
-                        self.uffd
-                            .copy(host + at * PAGE_SIZE, piece, UFFDIO_COPY_MODE_DONTWAKE);
-                    let done = out.done / PAGE_SIZE;
-                    if done > 0 {
-                        self.served.insert(first..first + done);
-                        self.read_record.insert(first..first + done);
-                        installed += done;
-                    }
-                    match out.errno {
-                        None if done == pages => true,
-                        None | Some(EAGAIN) => {
-                            stop = Some(Ok(Installed::Deferred));
-                            false
+                    let mut page = first;
+                    while let Some(left) = piece
+                        .get(((page - first) * PAGE_SIZE) as usize..)
+                        .filter(|left| !left.is_empty())
+                    {
+                        let to = host + (page - span.first) * PAGE_SIZE;
+                        let out = self.uffd.copy(to, left, UFFDIO_COPY_MODE_DONTWAKE);
+                        let done = out.done / PAGE_SIZE;
+                        if done > 0 {
+                            self.served.insert(page..page + done);
+                            self.read_record.insert(page..page + done);
+                            installed += done;
+                            page += done;
                         }
-                        Some(EEXIST) => {
-                            self.served.insert(first + done..first + done + 1);
-                            self.wake_page(first + done);
-                            stop = Some(Ok(Installed::Done));
-                            false
-                        }
-                        Some(ESRCH) | Some(ENOENT) => {
-                            stop = Some(Ok(Installed::Gone));
-                            false
-                        }
-                        Some(errno) => {
-                            stop = Some(Err(PagerError::refused(
+                        stop = Some(match out.errno {
+                            None if page == first + pages => break,
+                            // The kernel stopped at a page that is there, and says which one when
+                            // asked again.
+                            Some(EAGAIN) if done > 0 => continue,
+                            None | Some(EAGAIN) => Ok(Installed::Deferred),
+                            Some(EEXIST) => {
+                                self.served.insert(page..page + 1);
+                                self.wake_page(page);
+                                Ok(Installed::Done)
+                            }
+                            Some(ESRCH) | Some(ENOENT) => Ok(Installed::Gone),
+                            Some(errno) => Err(PagerError::refused(
                                 "an install",
                                 format!("UFFDIO_COPY answered errno {errno}"),
-                            )));
-                            false
-                        }
+                            )),
+                        });
+                        return false;
                     }
+                    true
                 },
             )
             .await?;
@@ -574,6 +619,144 @@ impl<F: FaultSource> Pager<F> {
             Some(Ok(Installed::Deferred)) if installed > 0 => Ok(Installed::Done),
             Some(other) => other,
         }
+    }
+
+    /// Installs the plan window by window, in plan order.
+    async fn play_back(self: Arc<Self>) {
+        let mut windows = windows(&self.playback.plan).into_iter();
+        let mut running = JoinSet::new();
+        loop {
+            while running.len() < self.playback.at_once.max(1)
+                && let Some(window) = windows.next()
+            {
+                let pager = Arc::clone(&self);
+                running.spawn(async move {
+                    // One that takes too long ends alone.
+                    tokio::time::timeout(pager.settings.deadline, pager.play_window(window))
+                        .await
+                        .unwrap_or(Ok(()))
+                });
+            }
+            let error: agentrun_error::BoxError = match running.join_next().await {
+                None => return,
+                Some(Ok(Ok(()))) => continue,
+                Some(Ok(Err(error))) => agentrun_error::BoxError::new(error),
+                Some(Err(_)) => agentrun_error::BoxError::new(PagerError::refused(
+                    "a window of the playback",
+                    "its task panicked",
+                )),
+            };
+            tracing::warn!(%error, "a guest's playback ends early: it faults the rest in");
+            return;
+        }
+    }
+
+    /// Installs the data pages of `window` that are not there. Zeros are left to the guest's faults,
+    /// which the loop answers with no read.
+    async fn play_window(&self, window: Range<u64>) -> Result<()> {
+        let mut page = window.start;
+        while page < window.end {
+            let left = window.end - page;
+            let served = self.served.run_from(page, left);
+            if served > 0 {
+                page += served;
+                continue;
+            }
+            let span = plan_span(
+                &self.chain,
+                &self.removed,
+                &self.served,
+                &self.regions,
+                page,
+                left,
+            )
+            .ok_or_else(|| PagerError::refused("a playback", "a page outside the image"))?;
+            if let SpanSource::Data {
+                generation,
+                data_page,
+            } = span.source
+            {
+                self.play_span(&span, generation, data_page).await?;
+            }
+            page += span.pages;
+        }
+        Ok(())
+    }
+
+    /// Reads a data span at background priority and installs what arrives.
+    async fn play_span(&self, span: &Span, generation: usize, data_page: u64) -> Result<()> {
+        let fetch = self
+            .fetches
+            .get(generation)
+            .ok_or_else(|| PagerError::refused("a playback", "a generation with no reader"))?;
+        let mut failed = Ok(());
+        fetch
+            .fetch(
+                generation,
+                self.data.as_ref(),
+                data_page,
+                span.pages,
+                ReadKind::Startup { urgent: false },
+                |at, piece| match self.play_piece(span.first + at, piece) {
+                    Ok(goes_on) => goes_on,
+                    Err(error) => {
+                        failed = Err(error);
+                        false
+                    }
+                },
+            )
+            .await?;
+        failed
+    }
+
+    /// Installs `piece` from page `first` on, but for the pages that are there and those the guest
+    /// discarded, under the removal check. Whether the span goes on: not where a discard is under
+    /// way or the VMM is gone. An install wakes whoever waits for its pages.
+    fn play_piece(&self, first: u64, piece: &[u8]) -> Result<bool> {
+        let _read = self.install.read().unwrap_or_else(|e| e.into_inner());
+        let end = first + piece.len() as u64 / PAGE_SIZE;
+        let mut page = first;
+        while page < end {
+            if self.served.contains(page) || self.removed.contains(page) {
+                page += 1;
+                continue;
+            }
+            let stop = |set: &PageSet| set.first_in(page..end).unwrap_or(end);
+            let run = page..stop(&self.served).min(stop(&self.removed));
+            let bytes = |page: u64| ((page - first) * PAGE_SIZE) as usize;
+            let (Some(host), Some(src)) = (
+                self.regions.host_of(page),
+                piece.get(bytes(run.start)..bytes(run.end)),
+            ) else {
+                return Err(PagerError::refused(
+                    "a playback",
+                    "a page outside the image",
+                ));
+            };
+            let out = self.uffd.copy(host, src, 0);
+            let done = out.done / PAGE_SIZE;
+            self.served.insert(page..page + done);
+            self.metrics.played(done);
+            page += done;
+            match out.errno {
+                None if page >= run.end => {}
+                // The kernel stopped at a page that is there, and says which one when asked again.
+                Some(EAGAIN) if done > 0 => {}
+                // A fault installed it meanwhile.
+                Some(EEXIST) => {
+                    self.served.insert(page..page + 1);
+                    page += 1;
+                }
+                None | Some(EAGAIN | ESRCH | ENOENT) => return Ok(false),
+                Some(errno) => {
+                    return Err(PagerError::refused(
+                        "a playback",
+                        format!("UFFDIO_COPY answered errno {errno}"),
+                    ));
+                }
+            }
+        }
+        Ok(true)
     }
 }
 

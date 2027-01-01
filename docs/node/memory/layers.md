@@ -463,10 +463,11 @@ field 22 of `/proc/<pid>/task/<pid>/stat`, counting fields after the last `)`. A
 
 5. It reads **one** message within 10 s of the accept: at most 64 KiB with `MSG_CMSG_CLOEXEC`, room for 4 descriptors;
 none, or more than one, refuses the handshake and closes what came. The descriptor is made non-blocking whatever flags
-the VMM set. The body is JSON, a list of `{base_host_virt_addr, size, offset, page_size_kib?}`: 1 to 256 regions; a
-`page_size_kib` present must equal the page size, in bytes despite its name (Firecracker 1.16.1 sends 4096); sizes
-above zero and whole pages; addresses and image offsets page-aligned, with no overflow; no overlap in host space or in
-image space; the sizes sum to exactly the image's bytes.
+the VMM set. The body is JSON, a list of `{base_host_virt_addr, size, offset, page_size?, page_size_kib?}`: 1 to 256
+regions; a `page_size` or `page_size_kib` present must equal the page size, both in bytes (Firecracker sends the two with
+the same value, and the second, whose name is wrong, goes with its version 2.0); sizes above zero and whole pages;
+addresses and image offsets page-aligned, with no overflow; no overlap in host space or in image space; the sizes sum to
+exactly the image's bytes.
 
 6. It writes the VMM's identity and regions (`pager.vm.json`) before it serves, then starts the succession records.
 
@@ -476,7 +477,11 @@ at most 60 s for it, and no vCPU runs before it.
 8. The pager keeps its end of the VMM's socket open and never reads it again: closing it would tell the VMM its handler is
 gone.
 
-The VMM makes the descriptor with `O_CLOEXEC | UFFD_USER_MODE_ONLY`, so kernel-mode faults never reach user space.
+The VMM makes the descriptor with `O_CLOEXEC` and without `UFFD_USER_MODE_ONLY`: KVM touches a guest's page from the
+kernel, and such a fault must reach the pager too. Only an account that may open `/dev/userfaultfd`, or root, gets such a
+descriptor. Where the setting is on, the control process asks the host at its start for a descriptor with missing faults and
+the event of a discard, and is refused with the kernel's reason where it has none
+([host qualification](../../vmm/host-qualification.md)).
 
 ### The fault loop
 
@@ -497,7 +502,7 @@ unread removal is the one thing that must not happen.
 | Protection slot | 128 MiB |
 
 1. Before its first wait the loop awaits arming, which publishes the receipt; a failure ends it. A takeover then wakes
-every registered region (`UFFDIO_WAKE`). Playback starts here ([artifacts/remote-reads.md](../../artifacts/remote-reads.md#playback)).
+every registered region (`UFFDIO_WAKE`). Otherwise the playback starts here (below).
 
 2. Each turn waits for the descriptor to be readable **and** for the next fault task to end: a task that fails ends the
 loop at once, whether or not the guest faults again.
@@ -512,7 +517,8 @@ spurious readiness waits again; zero events end it as `ENODEV` does.
 instead of reading again.
 
 5. A batch with no removal clears the mark at once: a fault read and never answered is sent round again by a successor's
-wake. Each event is then dispatched **without waiting for anything**, and the mark is cleared after the batch.
+wake. Each event is then dispatched **without waiting for anything**. After a batch with removals a journal that grew long
+is folded ([takeover](#takeover)), and then the mark is cleared.
 
 6. A fault on a page that resolves to zero, while fewer than 16 were answered in this batch, is answered in the loop with
 `UFFDIO_ZEROPAGE` when the claim is its own and the install does not defer; every other fault becomes a task.
@@ -522,6 +528,9 @@ batch was read under is let go, each range joins the removal set, its pages leav
 records it. Removals are handled in the loop, never spawned, so the set changes before any event is dispatched.
 
 8. A fork, remap or other event ends the pager: no such feature is negotiated.
+
+9. The loop ends with the VMM's process, which it watches by a `pidfd` opened before the first wait and checked against the
+start time: the kernel says nothing on the descriptor of an address space that is gone while the pager holds it.
 
 **Removals and `EAGAIN`.** The kernel raises a count for the length of a discard and lowers it when the removal event is
 *read*; while it is raised, every `UFFDIO_COPY` and `UFFDIO_ZEROPAGE` fails with `EAGAIN`. So `EAGAIN` with nothing filled is
@@ -557,6 +566,20 @@ the faulted page and counts as present. Only installed pages are counted; data p
 not, as they cost no read. The pager counts faults, pages served, zero pages, removed ranges, deferred installs, coalesced
 faults and pages playback installed.
 
+**Playback.** A restore's recorded plan ([artifacts/remote-reads.md](../../artifacts/remote-reads.md#playback)) is installed
+behind the guest, in plan order, in windows, as many at once as the broker has background streams. It is an optimisation
+only: a page it leaves out is one that the guest faults in.
+
+- It reads at background priority and claims no span, so no fault waits for it. Zeros are left to the faults, which the loop
+  answers with no read.
+- A piece is installed page run by page run under the install lock taken for read, around the pages that are served and those
+  the guest discarded, with a copy that wakes. A page that a fault installed meanwhile (`EEXIST`) counts as served and the
+  piece goes on after it. The kernel answers `EAGAIN` for a copy that stopped at such a page too, so `EAGAIN` ends the span
+  only where nothing went in: a discard is under way.
+- A window has the time of one fault and then ends alone. Another failure ends the playback with a warning in the log, never
+  the pager.
+- What it installs is counted as played and does not join the read record: nobody asked for it.
+
 ### Takeover
 
 While `remote_memory.pager_recovery` (true by default) holds, the pager keeps **succession records** for a replacement
@@ -565,16 +588,21 @@ remote process:
 | Record | Form |
 |---|---|
 | `pager.reading` | One byte, mapped shared, so a set or clear is one store and survives a kill: set before every read of the descriptor, cleared once every removal the read returned is recorded. A removal that cannot be appended leaves it set for good |
-| `pager.removals` | An append-only journal of 16-byte records, first and end page as u64 little-endian, one `write` each |
-| `pager.discarded` | The published bitmap of discarded pages |
-| `pager.reads` | The read record |
+| `pager.removals` | A journal of 16-byte records, first and end page as u64 little-endian, one `write` each |
+| `pager.discarded` | The published bitmap of discarded pages: every page discarded until the journal was folded into it |
+
+**Folding.** A journal of 1 MiB (65,536 discards) is folded: the bitmap of every page discarded so far is published by a
+rename, and then the journal begins again. The mark is set meanwhile, so that no capture reads the two between their change,
+and whoever reads both reads **the journal first**: what it no longer holds, the bitmap does. A process that ends between the
+two steps leaves both, which say the same. A fold that fails keeps the journal and is tried once it grew by as much again.
 
 A replacement reads `pager.vm.json`, which must name the expected VMM, and refuses to serve where the reading mark is set,
 missing or unreadable. It finds the VMM's descriptor by the one `anon_inode:[userfaultfd]` entry of `/proc/<pid>/fd` (more
 than one refuses) and takes it with `pidfd_open` and `pidfd_getfd`, and then checks that the process started when the
 record says: the number of one that ended is given again. It refuses a journal that ends inside a record. It loads the published bitmap and the journal into its
 removal set before it serves (the page count must equal the image's), wakes every region after arming so that a fault its
-predecessor read and never answered is sent round again, continues the read record, and plays nothing back.
+predecessor read and never answered is sent round again, and plays nothing back. Its read record begins anew. What the
+guest does while nobody serves (a fault, a discard) waits in the kernel for the replacement.
 
 A capture of a pager-served guest reads the journal's length with the mark clear on both sides of the read, trying every
 50 µs for at most 5 ms and failing after; it takes whole records only. Its given-back set is the published bitmap and every

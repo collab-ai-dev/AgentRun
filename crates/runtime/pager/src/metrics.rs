@@ -87,6 +87,16 @@ impl PagerMetrics {
         self.kept_frame_reads_total.value()
     }
 
+    /// Pages a playback installed since the process started.
+    pub fn pages_played(&self) -> u64 {
+        self.playback_pages_total.value()
+    }
+
+    /// Ranges the guest gave back since the process started.
+    pub fn ranges_removed(&self) -> u64 {
+        self.removed_ranges_total.value()
+    }
+
     /// Faults counted since the process started.
     pub fn faults(&self) -> u64 {
         self.faults_total.value()

@@ -1451,6 +1451,7 @@ dependencies = [
  "agentrun-metrics",
  "agentrun-remote-reads",
  "agentrun-uffd-sys",
+ "agentrun-vmm-firecracker",
  "futures-util",
  "parking_lot",
  "proptest",
@@ -1461,6 +1462,7 @@ dependencies = [
  "snafu",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

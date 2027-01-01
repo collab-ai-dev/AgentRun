@@ -82,7 +82,7 @@ pub enum HostCapability {
     CgroupIo,
     /// The root delegates the `pids` controller.
     CgroupPids,
-    /// `/dev/userfaultfd` with missing faults.
+    /// `/dev/userfaultfd` with missing faults and the event of a discard.
     Userfaultfd,
     /// The VMM attaches pmem for a lower layer.
     LowerDax,
@@ -493,7 +493,7 @@ impl HostCapability {
                 CONTROL,
                 optional(Some("remote_memory.userfaultfd"), Setting::Off),
                 None,
-                "/dev/userfaultfd and missing-fault support",
+                "/dev/userfaultfd with missing faults and the event of a discard",
                 "no pager",
                 Kernel,
             ),

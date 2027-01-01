@@ -11,13 +11,14 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use std::collections::HashMap;
+    use std::future::pending;
     use std::sync::Arc;
 
     use agentrun_artifact_format::{GenerationBitmap, ObjectName, PAGE_SIZE};
     use agentrun_error::BoxError;
     use agentrun_pager::{
         DataReader, GenerationChain, GenerationPages, METRICS, PageFetch, PageSource, Pager,
-        PagerParts, PagerSettings, Regions,
+        PagerParts, PagerSettings, PlaybackInstall, Regions,
     };
     use agentrun_remote_reads::{BoxFuture, ObjectRef, ReadKind};
     use agentrun_uffd_sys::Userfaultfd;
@@ -221,6 +222,7 @@ mod linux {
             uffd,
             journal: None,
             mark: None,
+            playback: PlaybackInstall::default(),
             settings: PagerSettings {
                 span_pages: 8,
                 ..PagerSettings::default()
@@ -236,7 +238,7 @@ mod linux {
             .unwrap();
         let serving = {
             let pager = Arc::clone(&pager);
-            runtime.spawn(async move { pager.serve(None, false).await })
+            runtime.spawn(async move { pager.serve(None, false, pending()).await })
         };
 
         // Several threads fault on interleaved pages, each page more than once.

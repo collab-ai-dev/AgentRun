@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::pending;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -22,6 +23,13 @@ const ENODEV: i32 = 19;
 const EAGAIN: i32 = 11;
 const EEXIST: i32 = 17;
 const ENOENT: i32 = 2;
+
+/// The one region of a guest of `pages` pages.
+fn regions(pages: u64) -> Regions {
+    let size = pages * PAGE_SIZE;
+    let body = format!(r#"[{{"base_host_virt_addr":{BASE},"size":{size},"offset":0}}]"#);
+    Regions::parse(body.as_bytes(), size).unwrap()
+}
 
 /// An install as the fake kernel saw it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,9 +118,11 @@ impl FakeUffd {
         while done < len.min(limit) {
             let address = at + done;
             if kernel.pages.contains_key(&address) {
+                // After pages that went in, the kernel says only that it stopped.
+                let errno = if done == 0 { EEXIST } else { EAGAIN };
                 return Install {
                     done,
-                    errno: Some(EEXIST),
+                    errno: Some(errno),
                 };
             }
             let page = match bytes {
@@ -237,7 +247,7 @@ impl DataReader for Objects {
     ) -> BoxFuture<'a, std::result::Result<(), BoxError>> {
         Box::pin(async move {
             let Some(data) = self.0.get(&object.name) else {
-                return std::future::pending().await;
+                return pending().await;
             };
             let at = offset as usize;
             buf.copy_from_slice(&data[at..at + buf.len()]);
@@ -323,6 +333,18 @@ impl Image {
         journal: Option<RemovalJournal>,
         mark: Option<ReadingMark>,
     ) -> Arc<Pager<Shared>> {
+        self.playing(uffd, readable, settings, (journal, mark), &[])
+    }
+
+    /// [`Image::pager`] that plays `plan` back.
+    fn playing(
+        &self,
+        uffd: &Arc<FakeUffd>,
+        readable: &[usize],
+        settings: PagerSettings,
+        (journal, mark): (Option<RemovalJournal>, Option<ReadingMark>),
+        plan: &[Range<u64>],
+    ) -> Arc<Pager<Shared>> {
         let objects = readable
             .iter()
             .map(|&g| (name(g as u8 + 1), self.data[g].clone()))
@@ -332,18 +354,18 @@ impl Image {
                 object: ObjectRef::new(name(g as u8 + 1), self.data[g].len() as u64),
             })
             .collect();
-        let body = format!(
-            r#"[{{"base_host_virt_addr":{BASE},"size":{},"offset":0}}]"#,
-            PAGES * PAGE_SIZE
-        );
         Pager::new(PagerParts {
             chain: self.chain.clone(),
             fetches,
             data: Arc::new(Objects(objects)),
-            regions: Regions::parse(body.as_bytes(), PAGES * PAGE_SIZE).unwrap(),
+            regions: regions(PAGES),
             uffd: Shared(Arc::clone(uffd)),
             journal,
             mark,
+            playback: PlaybackInstall {
+                plan: plan.to_vec(),
+                at_once: 2,
+            },
             settings,
             metrics: &METRICS,
         })
@@ -376,7 +398,7 @@ async fn faults_install_the_chain_and_wake_every_data_page_installed() {
     let pager = image.pager(&uffd, &[0, 1], settings(8), None, None);
     let serving = tokio::spawn({
         let pager = Arc::clone(&pager);
-        async move { pager.serve(None, false).await }
+        async move { pager.serve(None, false, pending()).await }
     });
     // Faults in bursts larger than one read, each page touched twice.
     for round in 0..2 {
@@ -432,13 +454,13 @@ async fn a_discarded_page_joins_the_removal_set_and_faults_back_as_zero() {
     let image = Image::new();
     let dir = tempfile::tempdir().unwrap();
     let journal_path = dir.path().join("removals");
-    let journal = RemovalJournal::open(&journal_path).unwrap();
+    let journal = RemovalJournal::open(&journal_path, &dir.path().join("discarded")).unwrap();
     let mark = ReadingMark::create(&dir.path().join("reading")).unwrap();
     let uffd = FakeUffd::new();
     let pager = image.pager(&uffd, &[0, 1], settings(4), Some(journal), Some(mark));
     let serving = tokio::spawn({
         let pager = Arc::clone(&pager);
-        async move { pager.serve(None, false).await }
+        async move { pager.serve(None, false, pending()).await }
     });
     let page = 22;
     assert!(image.is_data(page));
@@ -483,18 +505,23 @@ async fn the_loop_ends_when_the_address_space_is_gone() {
         let uffd = FakeUffd::new();
         let pager = image.pager(&uffd, &[0, 1], settings(8), None, None);
         uffd.end(how);
-        let end = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false))
+        let end = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false, pending()))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(end, FaultEnd::VmmExited);
     }
+    // The descriptor says nothing of it while the pager holds it: the VMM's own end does.
+    let image = Image::new();
+    let pager = image.pager(&FakeUffd::new(), &[0, 1], settings(8), None, None);
+    let end = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false, async {}));
+    assert_eq!(end.await.unwrap().unwrap(), FaultEnd::VmmExited);
     // Any other read error is the pager's failure.
     let image = Image::new();
     let uffd = FakeUffd::new();
     let pager = image.pager(&uffd, &[0, 1], settings(8), None, None);
     uffd.end(5);
-    assert!(pager.serve(None, false).await.is_err());
+    assert!(pager.serve(None, false, pending()).await.is_err());
 }
 
 #[tokio::test]
@@ -503,7 +530,7 @@ async fn an_event_no_feature_asked_for_or_a_fault_outside_the_image_ends_the_loo
     let uffd = FakeUffd::new();
     let pager = image.pager(&uffd, &[0, 1], settings(8), None, None);
     uffd.push(&[UffdMsg::with_words(UFFD_EVENT_FORK, [7, 0, 0])]);
-    let error = pager.serve(None, false).await.unwrap_err();
+    let error = pager.serve(None, false, pending()).await.unwrap_err();
     assert!(error.to_string().contains("refused"), "{error}");
 
     let uffd = FakeUffd::new();
@@ -512,7 +539,7 @@ async fn an_event_no_feature_asked_for_or_a_fault_outside_the_image_ends_the_loo
         UFFD_EVENT_PAGEFAULT,
         [0, BASE + PAGES * PAGE_SIZE, 0],
     )]);
-    assert!(pager.serve(None, false).await.is_err());
+    assert!(pager.serve(None, false, pending()).await.is_err());
 }
 
 #[tokio::test]
@@ -523,7 +550,7 @@ async fn a_takeover_publishes_its_receipt_and_wakes_every_region() {
     let dir = tempfile::tempdir().unwrap();
     let receipt = dir.path().join("armed.json");
     uffd.end(ENODEV);
-    let end = pager.serve(Some(&receipt), true).await.unwrap();
+    let end = pager.serve(Some(&receipt), true, pending()).await.unwrap();
     assert_eq!(end, FaultEnd::VmmExited);
     assert_eq!(std::fs::read(&receipt).unwrap(), b"{\"armed\":true}");
     assert_eq!(
@@ -551,7 +578,7 @@ async fn a_present_page_ends_a_span_and_is_woken_and_counted_served() {
         .insert(host(23), kernel_page.clone());
     let serving = tokio::spawn({
         let pager = Arc::clone(&pager);
-        async move { pager.serve(None, false).await }
+        async move { pager.serve(None, false, pending()).await }
     });
     uffd.push(&[fault(21)]);
     assert_eq!(present(&uffd, 21).await, image.expected(21));
@@ -589,7 +616,7 @@ async fn a_deferred_install_waits_and_tries_again() {
     let pager = image.pager(&uffd, &[0, 1], settings(1), None, None);
     let serving = tokio::spawn({
         let pager = Arc::clone(&pager);
-        async move { pager.serve(None, false).await }
+        async move { pager.serve(None, false, pending()).await }
     });
     // A data page and a zero page each meet an unread removal (`EAGAIN`, nothing installed).
     let (data, zero) = (3, 4);
@@ -621,7 +648,7 @@ async fn an_address_space_gone_mid_install_ends_the_fault_quietly() {
     uffd.kernel.lock().answers.extend([(0, ENOENT)]);
     uffd.push(&[fault(3)]);
     uffd.end(ENODEV);
-    let end = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false))
+    let end = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false, pending()))
         .await
         .unwrap()
         .unwrap();
@@ -636,7 +663,7 @@ async fn an_install_the_kernel_refuses_otherwise_ends_the_pager() {
     let pager = image.pager(&uffd, &[0, 1], settings(1), None, None);
     uffd.kernel.lock().answers.extend([(0, 14)]);
     uffd.push(&[fault(3)]);
-    let error = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false))
+    let error = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false, pending()))
         .await
         .unwrap()
         .unwrap_err();
@@ -659,7 +686,7 @@ async fn a_fault_past_its_deadline_ends_the_pager() {
         None,
     );
     uffd.push(&[fault(3)]);
-    let error = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false))
+    let error = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false, pending()))
         .await
         .unwrap()
         .unwrap_err();
@@ -669,18 +696,15 @@ async fn a_fault_past_its_deadline_ends_the_pager() {
 #[test]
 fn a_pager_whose_regions_do_not_hold_the_chain_is_refused() {
     let image = Image::new();
-    let body = format!(
-        r#"[{{"base_host_virt_addr":{BASE},"size":{},"offset":0}}]"#,
-        (PAGES - 1) * PAGE_SIZE
-    );
     let parts = PagerParts {
         chain: image.chain.clone(),
         fetches: Vec::new(),
         data: Arc::new(Objects(HashMap::new())),
-        regions: Regions::parse(body.as_bytes(), (PAGES - 1) * PAGE_SIZE).unwrap(),
+        regions: regions(PAGES - 1),
         uffd: Shared(FakeUffd::new()),
         journal: None,
         mark: None,
+        playback: PlaybackInstall::default(),
         settings: PagerSettings::default(),
         metrics: &METRICS,
     };
@@ -703,7 +727,7 @@ async fn a_page_removed_right_after_its_zero_fill_is_not_counted_served() {
     }));
     let serving = tokio::spawn({
         let pager = Arc::clone(&pager);
-        async move { pager.serve(None, false).await }
+        async move { pager.serve(None, false, pending()).await }
     });
     uffd.push(&[fault(zero)]);
     for _ in 0..5_000 {
@@ -732,7 +756,7 @@ async fn no_install_runs_between_a_removals_read_and_its_record() {
     }));
     let serving = tokio::spawn({
         let pager = Arc::clone(&pager);
-        async move { pager.serve(None, false).await }
+        async move { pager.serve(None, false, pending()).await }
     });
     uffd.discard(3);
     for _ in 0..5_000 {
@@ -755,9 +779,191 @@ async fn a_zero_fill_the_kernel_refuses_ends_the_pager() {
     // The loop tries it first and then its task.
     uffd.kernel.lock().answers.extend([(0, 14), (0, 14)]);
     uffd.push(&[fault(4)]);
-    let error = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false))
+    let error = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false, pending()))
         .await
         .unwrap()
         .unwrap_err();
     assert!(error.to_string().contains("ZEROPAGE"), "{error}");
+}
+
+fn serving(
+    pager: &Arc<Pager<Shared>>,
+    takeover: bool,
+) -> tokio::task::JoinHandle<Result<FaultEnd>> {
+    let pager = Arc::clone(pager);
+    tokio::spawn(async move { pager.serve(None, takeover, pending()).await })
+}
+
+/// The bytes of `pages` as the chain holds them, zeros where it has none.
+fn bytes_of(image: &Image, pages: Range<u64>) -> Vec<u8> {
+    pages.flat_map(|page| image.expected(page)).collect()
+}
+
+#[tokio::test]
+async fn a_playback_installs_its_plan_with_no_fault_and_leaves_zeros_to_the_guest() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let plan = [30..PAGES, 0..10];
+    let pager = image.playing(&uffd, &[0, 1], settings(8), (None, None), &plan);
+    let loop_ = serving(&pager, false);
+    let planned = |page: u64| !(10..30).contains(&page);
+    for page in (0..PAGES).filter(|page| planned(*page) && image.is_data(*page)) {
+        assert!(
+            present(&uffd, page).await == image.expected(page),
+            "page {page}"
+        );
+    }
+    for page in (0..PAGES).filter(|page| !planned(*page) || !image.is_data(*page)) {
+        assert!(uffd.present(page).is_none(), "page {page}");
+        assert!(!pager.served().contains(page), "page {page}");
+    }
+    // What nobody asked for is no first read, and each install wakes who waits.
+    assert_eq!(pager.read_record().count(), 0);
+    for call in uffd.calls() {
+        assert!(matches!(call, Call::Copy { mode: 0, .. }), "{call:?}");
+    }
+    // The guest faults the rest in, and its touch of a page that is there is a wake.
+    uffd.push(&[fault(31), fault(11), fault(12)]);
+    assert!(present(&uffd, 11).await == image.expected(11));
+    assert!(present(&uffd, 12).await == image.expected(12));
+    uffd.end(ENODEV);
+    assert_eq!(loop_.await.unwrap().unwrap(), FaultEnd::VmmExited);
+}
+
+#[tokio::test]
+async fn a_successor_plays_nothing_back() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let plan = [0..1, 1..PAGES];
+    let pager = image.playing(&uffd, &[0, 1], settings(8), (None, None), &plan);
+    let loop_ = serving(&pager, true);
+    uffd.push(&[fault(0)]);
+    present(&uffd, 0).await;
+    uffd.end(ENODEV);
+    loop_.await.unwrap().unwrap();
+    let copies = uffd.calls();
+    let copies = copies.iter().filter(|c| matches!(c, Call::Copy { .. }));
+    assert_eq!(copies.count(), 1);
+}
+
+#[test]
+fn a_piece_of_a_playback_goes_around_what_is_there_and_what_was_discarded() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(8), None, None);
+    let piece = bytes_of(&image, 0..16);
+    // Page 3 was discarded, page 6 is served, and page 9 was installed a moment ago.
+    pager.removed.insert(3..4);
+    pager.served.insert(6..7);
+    uffd.kernel.lock().pages.insert(host(9), vec![7; 4]);
+    assert!(pager.play_piece(0, &piece).unwrap());
+    for page in 0..16 {
+        let there = uffd.present(page);
+        match page {
+            3 | 6 => assert!(there.is_none(), "page {page}"),
+            9 => assert_eq!(there.unwrap(), vec![7; 4], "a present page stays"),
+            _ => assert!(there.unwrap() == image.expected(page), "page {page}"),
+        }
+    }
+    assert!(pager.served().contains(9));
+    assert!(!pager.served().contains(3));
+
+    // A discard under way, or a VMM that is gone, ends the span; what went in counts.
+    for errno in [EAGAIN, ESRCH] {
+        uffd.kernel.lock().answers.extend([(2, EAGAIN), (0, errno)]);
+        let piece = bytes_of(&image, 40..44);
+        let at = if errno == EAGAIN { 40 } else { 44 };
+        assert!(!pager.play_piece(at, &piece).unwrap());
+        assert_eq!(pager.served().run_from(at, 4), 2, "errno {errno}");
+    }
+    uffd.kernel.lock().answers.push_back((0, 14));
+    let error = pager.play_piece(50, &bytes_of(&image, 50..51)).unwrap_err();
+    assert!(error.to_string().contains("errno 14"), "{error}");
+}
+
+#[tokio::test]
+async fn a_playback_that_fails_or_never_ends_leaves_the_guest_its_faults() {
+    let image = Image::new();
+    for refused in [false, true] {
+        let uffd = FakeUffd::new();
+        // The top generation's object never answers; the base's installs are refused once.
+        let limit = PagerSettings {
+            span_pages: 1,
+            deadline: Duration::from_millis(50),
+        };
+        if refused {
+            uffd.kernel.lock().answers.push_back((0, 14));
+        }
+        let plan = if refused {
+            [0..10, 10..20]
+        } else {
+            [20..30, 30..40]
+        };
+        let pager = image.playing(&uffd, &[0], limit, (None, None), &plan);
+        let loop_ = serving(&pager, false);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!loop_.is_finished(), "refused {refused}");
+        uffd.push(&[fault(0), fault(50)]);
+        for page in [0, 50] {
+            assert!(present(&uffd, page).await == image.expected(page));
+        }
+        uffd.end(ENODEV);
+        assert_eq!(loop_.await.unwrap().unwrap(), FaultEnd::VmmExited);
+    }
+}
+
+#[tokio::test]
+async fn a_long_journal_is_folded_by_the_loop_and_a_successor_finds_every_page() {
+    use crate::peer::PeerIdentity;
+    use crate::succession::{JOURNAL_FOLD_BYTES, Records, VmRecord};
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let dir = tempfile::tempdir().unwrap();
+    let records = Records::in_dir(dir.path());
+    let peer = PeerIdentity {
+        pid: 1,
+        start_time: 2,
+        uid: 3,
+    };
+    let vm = VmRecord::new(peer, &regions(PAGES));
+    let (mut journal, mark) = records.begin(&vm).unwrap();
+    // One record short of its fold, each of page 1.
+    while !journal.is_long() {
+        journal.append(1..2).unwrap();
+    }
+    let path = dir.path().join("pager.removals");
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(JOURNAL_FOLD_BYTES - 16).unwrap();
+    drop(journal);
+    let journal = RemovalJournal::open(&path, &dir.path().join("pager.discarded")).unwrap();
+    let pager = image.pager(&uffd, &[0, 1], settings(1), Some(journal), Some(mark));
+    pager.removed.insert(1..2);
+    let loop_ = serving(&pager, false);
+    uffd.discard(5);
+    for _ in 0..5_000 {
+        if std::fs::metadata(&path).unwrap().len() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    uffd.discard(7);
+    uffd.end(ENODEV);
+    loop_.await.unwrap().unwrap();
+    let left = records.inherit(&vm.peer, PAGES).unwrap();
+    assert_eq!(left.removed, pager.removed().to_bitmap());
+    assert_eq!(left.regions, regions(PAGES));
+
+    // The successor answers each of them with zeros.
+    let uffd = FakeUffd::new();
+    let next = image.pager(&uffd, &[0, 1], settings(1), None, None);
+    next.inherit(&left.removed).unwrap();
+    let loop_ = serving(&next, true);
+    uffd.push(&[fault(1), fault(5), fault(7), fault(0)]);
+    for page in [1, 5, 7] {
+        assert!(present(&uffd, page).await.iter().all(|byte| *byte == 0));
+    }
+    assert!(present(&uffd, 0).await == image.expected(0));
+    uffd.end(ENODEV);
+    loop_.await.unwrap().unwrap();
 }

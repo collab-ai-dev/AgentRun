@@ -66,6 +66,7 @@ suites=(
     "agentrun-uffd-sys|--lib|"
     "agentrun-pager|--test paging|"
     "agentrun-vmm-driver|--test cgroup|"
+    "agentrun-pager|--test guest|"
     "agentrun-vmm-firecracker|--test spawn|"
     "agentrun-vmm-firecracker|--test binary|"
     "agentrun-vmm-cloud-hypervisor|--test spawn|"

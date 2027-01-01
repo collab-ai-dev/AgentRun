@@ -41,6 +41,9 @@ const UFFDIO_API: u32 = 0xC018_AA3F;
 const UFFD_API: u64 = 0xAA;
 /// `_UFFDIO_REGISTER`: the bit of `ioctls` that registers ranges for missing faults.
 const UFFDIO_REGISTER_BIT: u64 = 1 << 0x00;
+/// `UFFD_FEATURE_EVENT_REMOVE`: the descriptor tells of each page that a guest gives back. Without it a
+/// handler would bring such a page's old bytes back.
+const UFFD_FEATURE_EVENT_REMOVE: u64 = 1 << 3;
 
 /// `PAGEMAP_SCAN`: `_IOWR('f', 16, struct pm_scan_arg)`, 96 bytes.
 const PAGEMAP_SCAN: u32 = 0xC060_6610;
@@ -494,7 +497,7 @@ fn pagemap_scan() -> ProbeOutcome {
 }
 
 /// `/dev/userfaultfd`, and the API handshake of a descriptor it makes: registration offers
-/// missing faults.
+/// missing faults, and the descriptor tells of discarded pages.
 #[allow(unsafe_code)]
 fn userfaultfd() -> ProbeOutcome {
     let device = match OpenOptions::new()
@@ -543,8 +546,14 @@ fn userfaultfd() -> ProbeOutcome {
             api[2]
         ));
     }
+    if api[1] & UFFD_FEATURE_EVENT_REMOVE == 0 {
+        return ProbeOutcome::absent(format!(
+            "userfaultfd tells of no discarded page (features {:#x})",
+            api[1]
+        ));
+    }
     ProbeOutcome::present(format!(
-        "/dev/userfaultfd with missing faults (features {:#x})",
+        "/dev/userfaultfd with missing faults and discards (features {:#x})",
         api[1]
     ))
 }
