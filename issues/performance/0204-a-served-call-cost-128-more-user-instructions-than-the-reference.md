@@ -270,8 +270,9 @@ Pitfalls:
 
 ## Proposed next steps
 
-None for the targets. Found and not fixed: a link whose text ends in `/` and names a file that is not a directory
-answers the file, where Linux answers `ENOTDIR`; it is wrong in both sentries and on both of this sentry's paths.
+None for the targets. Found beside them, and fixed in this sentry since: a link whose text ends in `/` and names a file
+that is not a directory answered the file, where Linux answers `ENOTDIR`. One difference is left: an open with `O_CREAT`
+through such a link is refused with `ENOTDIR` or `ENOENT`, where Linux answers `EISDIR`.
 
 ## Acceptance criteria
 

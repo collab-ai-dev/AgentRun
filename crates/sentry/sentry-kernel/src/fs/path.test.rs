@@ -555,6 +555,41 @@ fn a_normal_path_is_told_in_one_pass_as_by_its_names() {
     }
 }
 
+/// As on Linux: `file/` and `file/.` are no directory, whether a caller or a link says so.
+#[test]
+fn a_last_link_whose_text_asks_for_a_directory_leads_to_no_file() {
+    let mut c = world_with(|fs, dev| {
+        fs.link(dev, b"etc/slash", b"/usr/lib/libc.so/");
+        fs.link(dev, b"etc/dot", b"/usr/lib/libc.so/.");
+        fs.link(dev, b"usr/lib/near", b"libc.so/");
+        fs.link(dev, b"etc/chain", b"slash");
+        fs.link(dev, b"etc/dir", b"/usr/lib/");
+        fs.link(dev, b"etc/gone", b"/nowhere/");
+    });
+    for link in [
+        b"/etc/slash".as_slice(),
+        b"/etc/dot",
+        b"/usr/lib/near",
+        b"/etc/chain",
+    ] {
+        let name = String::from_utf8_lossy(link);
+        assert_eq!(c.stat(link).err(), Some(Errno::ENOTDIR), "{name}");
+        assert_eq!(
+            c.open(link, O_RDONLY, 0).err(),
+            Some(Errno::ENOTDIR),
+            "{name}"
+        );
+    }
+    assert!(c.stat(b"/etc/dir").is_ok());
+    assert_eq!(c.stat(b"/etc/gone").err(), Some(Errno::ENOENT));
+    // Nor does an open through such a link make the file.
+    assert!(
+        c.open(b"/etc/gone", O_CREAT | O_RDONLY, 0o600).is_err(),
+        "a name that only a directory fits"
+    );
+    assert_eq!(c.stat(b"/nowhere").err(), Some(Errno::ENOENT));
+}
+
 #[test]
 fn a_last_link_is_read_once_and_the_call_goes_on_where_it_leads() {
     let mut c = world_with(|fs, dev| {

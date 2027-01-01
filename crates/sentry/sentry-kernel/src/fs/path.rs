@@ -811,6 +811,11 @@ pub fn walk_scoped_at(
                 searched = vec![false; depth(&cur) + 1];
             }
             dotdots |= has_dotdot(&text);
+            // A last link whose text ends in a `/` leads to a directory or nowhere: a name behind
+            // the text asks it of whatever its last name leads to.
+            if last && trailing_slash(&text) {
+                todo.push_front(b".".to_vec());
+            }
             for n in names(&text).rev() {
                 todo.push_front(n.to_vec());
             }
@@ -1112,14 +1117,14 @@ where
 /// The path a last-name link leads to: its text read with one request below the plain place of
 /// the path (a link earlier on the way answers `ELOOP`, so none), an absolute text as it is and a
 /// relative one from the link's directory, in normal form. None for an empty text, a text with
-/// `..`, or a path with no plain place.
+/// `..` or one that only a directory fits, or a path with no plain place.
 fn splice_last(ctx: &ThreadContext, view: &View, lex: &[u8]) -> Option<Vec<u8>> {
     let p = view.real_dir(lex, None)?;
     if p.rel.is_empty() {
         return None;
     }
     let text = readlink_below(ctx, p.dir, p.rel).ok()?;
-    if text.is_empty() || has_dotdot(&text) {
+    if text.is_empty() || has_dotdot(&text) || needs_dir(&text) {
         return None;
     }
     let joined = if text.starts_with(b"/") {
