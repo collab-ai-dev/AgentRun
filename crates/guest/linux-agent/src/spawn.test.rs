@@ -19,6 +19,7 @@ fn launcher(dir: &std::path::Path) -> Launcher {
         users: Arc::new(crate::users::UserFiles::at(passwd, group)),
         privileged: false,
         oom: Arc::default(),
+        trees: None,
     }
 }
 
@@ -31,6 +32,7 @@ fn spec(argv: &[&str], kind: LaunchKind) -> LaunchSpec {
         run_as: None,
         confinement: None,
         oom_score_adj: None,
+        whole_tree: false,
     }
 }
 

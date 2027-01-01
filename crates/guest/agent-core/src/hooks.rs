@@ -470,6 +470,7 @@ async fn run_action<P: GuestPlatform>(
                 run_as: set.run_as.clone(),
                 confinement: None,
                 oom_score_adj: None,
+                whole_tree: false,
             };
             run_exec(platform.as_ref(), spec, time).await
         }

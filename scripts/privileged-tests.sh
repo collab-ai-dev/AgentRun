@@ -80,6 +80,7 @@ suites=(
     "agentrun-image-tools|--lib|the_kernel_and_fsck_read_a_templates_images"
     "agentrun-image-tools|--lib|the_build_makes_the_writable_disk"
     "agentrun-linux-agent|--lib|in_a_mount_namespace"
+    "agentrun-linux-agent|--lib|in_a_cgroup_of_its_own"
     "agentrun-capability|--lib|probe"
     "agentrun-daemon|--test children|"
     "agentrun-daemon|--test pings|"

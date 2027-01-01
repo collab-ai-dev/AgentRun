@@ -30,6 +30,7 @@ pub mod placeholders;
 pub mod platform;
 pub mod reaper;
 pub mod reclaim;
+pub mod run_tree;
 pub mod sdk_group;
 pub mod seed;
 pub mod sentry;

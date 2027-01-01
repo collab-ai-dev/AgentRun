@@ -158,6 +158,8 @@ mod linux {
             users: Arc::new(crate::users::UserFiles::of_guest()),
             privileged: rustix::process::geteuid().is_root(),
             oom: Arc::clone(&oom),
+            trees: pid1
+                .then(|| crate::run_tree::RunTrees::under(std::path::Path::new(cgroup::WORKLOAD))),
         };
         // In a sentry guest, the agent's own sentry: every execution and session runs in it.
         let sentry_binary = boot.sentry.as_ref().map(|_| {

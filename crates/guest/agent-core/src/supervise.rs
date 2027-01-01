@@ -5,7 +5,8 @@
 //!   failures in a row end the execution: SIGTERM to its group, SIGKILL after a 10 s grace.
 //! - **Restart.** `never`, `on_failure` (an exit other than 0, or a liveness end) or `always`,
 //!   after a pause of 10 s doubled after each start, up to 300 s; a run of at least 600 s
-//!   resets it. A kill a client asks for ends the supervision for good.
+//!   resets it. What the run before left running is ended first. A kill a client asks for ends the
+//!   supervision for good.
 //! - **Holds.** No check runs and no restart begins while the guest's filesystems are frozen or a
 //!   hook closed the application for a capture, and no check while the SDK daemon it is of rests; a
 //!   held check counts no failure. What a hook stopped starts again in a guest that is whole.
@@ -289,6 +290,8 @@ async fn supervise<P: GuestPlatform>(
             entry.state.lock().over = true;
             return;
         }
+        // What the run left running has the pause to go: the next one needs its ports.
+        process.end_left();
         let timings = *supervisor.timings.lock();
         if started.elapsed() >= timings.restart_reset {
             pause = timings.restart_first;
@@ -358,6 +361,7 @@ async fn start<P: GuestPlatform>(
         run_as: request.run_as.clone(),
         confinement: request.confinement.clone(),
         oom_score_adj: request.oom_score_adj,
+        whole_tree: true,
     };
     shared.rest.starting(Some(name));
     let drain = crate::process::Drain::Bounded;

@@ -25,6 +25,7 @@ fn spec(kind: LaunchKind, argv: &[&str]) -> LaunchSpec {
         run_as: None,
         confinement: None,
         oom_score_adj: None,
+        whole_tree: false,
     }
 }
 
@@ -215,6 +216,7 @@ async fn a_launch_into_the_sentry_keeps_its_oom_score_adj() {
         run_as: Some(RunAs::Root(RunAsRoot {})),
         confinement: Some(Confinement::Kernel(KernelConfinement {})),
         oom_score_adj: Some(-500),
+        whole_tree: false,
     };
     let sentry = drill.sentry.clone();
     let asked = tokio::task::spawn_blocking(move || sentry.ask_start(&spec))

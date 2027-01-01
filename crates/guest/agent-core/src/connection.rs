@@ -1327,6 +1327,8 @@ async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result
         run_as: request.run_as.clone(),
         confinement: request.confinement.clone(),
         oom_score_adj: request.oom_score_adj,
+        // Its next run needs the ports and the locks of this one.
+        whole_tree: request.supervision.is_some(),
     };
     shared.rest.starting(request.name.as_deref());
     // The restart of a supervised execution waits for no program that its leader left running.
@@ -1380,6 +1382,7 @@ async fn create_session<P: GuestPlatform>(
         run_as: request.run_as,
         confinement: request.confinement,
         oom_score_adj: None,
+        whole_tree: false,
     };
     let process = launch(shared, reference, None, spec, Drain::Bounded).await?;
     let found = job.context.attach(&process, &[], window_of(&job.request));

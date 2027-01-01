@@ -75,6 +75,7 @@ fn spec(kind: LaunchKind, run_as: Option<RunAs>, confinement: Option<Confinement
         run_as,
         confinement,
         oom_score_adj: None,
+        whole_tree: false,
     }
 }
 

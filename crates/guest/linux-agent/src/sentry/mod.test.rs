@@ -316,6 +316,7 @@ fn spec(kind: LaunchKind, argv: &[&str], run_as: Option<RunAs>) -> LaunchSpec {
         run_as,
         confinement: None,
         oom_score_adj: None,
+        whole_tree: false,
     }
 }
 

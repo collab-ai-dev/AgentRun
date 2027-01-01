@@ -94,6 +94,7 @@ async fn the_agent_port_reports_its_evidence_and_refuses_what_the_profile_refuse
         run_as: None,
         confinement: None,
         oom_score_adj: None,
+        whole_tree: false,
     };
     let refused = guest.spawn(pty).await.unwrap_err();
     assert_eq!(refused.error.code, AgentErrorCode::Unsupported);

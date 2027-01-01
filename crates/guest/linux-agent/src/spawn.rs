@@ -6,8 +6,10 @@
 //!   one more is refused as busy before anything is written for it.
 //! - Pipes put the child in a process group of its own; a PTY puts it in a session of its own
 //!   with the PTY as its terminal. A kill reaches the group, or every process of the session.
+//! - A child whose end must reach everything it started is also put in a cgroup of its own. Any
+//!   other child pays nothing for it.
 //! - The hook between fork and exec makes a fixed list of system calls and allocates nothing:
-//!   the session or group, the terminal, the OOM score, the groups and the IDs.
+//!   the cgroup, the session or group, the terminal, the OOM score, the groups and the IDs.
 //! - On Linux, each child's pidfd tells when the leader ended, with a wait that does not consume
 //!   the status: the leader stays unreaped until its output drains.
 
@@ -18,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::task::{Context, Poll, ready};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentrun_agent_core::{
     BoxFuture, ExitInfo, LaunchKind, LaunchSpec, ProcessControl, ProcessInput, ProcessOutput,
@@ -31,6 +33,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
 use crate::oom::OomRecord;
+use crate::run_tree::{RunTree, RunTrees};
 use crate::users::{Identity, environment, resolve};
 
 /// The birth threads.
@@ -322,6 +325,9 @@ pub struct Launcher {
     pub privileged: bool,
     /// The guest's OOM kills, which the end of a child asks for its own.
     pub oom: Arc<OomRecord>,
+    /// The cgroups of the commands that end with everything they started, in an agent that has
+    /// the guest's cgroups.
+    pub trees: Option<Arc<RunTrees>>,
 }
 
 /// The refusal of a start that failed before a child existed.
@@ -360,6 +366,8 @@ struct Ids {
 
 /// What the hook between fork and exec does, prepared before the fork so it allocates nothing.
 struct Hook {
+    /// The file through which the child enters its command's cgroup.
+    door: Option<OwnedFd>,
     pty: bool,
     oom_score_adj: Option<Vec<u8>>,
     ids: Option<Ids>,
@@ -368,6 +376,10 @@ struct Hook {
 impl Hook {
     /// Runs in the child between fork and exec: system calls only.
     fn run(&self) -> std::io::Result<()> {
+        if let Some(door) = &self.door {
+            // A command that cannot enter runs all the same: a kill reaches its group.
+            let _ = rustix::io::write(door, b"0");
+        }
         if self.pty {
             rustix::process::setsid()?;
             rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
@@ -484,7 +496,9 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
         }
     });
     command.current_dir(&cwd);
+    let (tree, door) = tree_of(launcher, &spec).unzip();
     let hook = Hook {
+        door,
         pty: matches!(spec.kind, LaunchKind::Pty { .. }),
         oom_score_adj: spec.oom_score_adj.map(|adj| adj.to_string().into_bytes()),
         ids: (launcher.privileged && !identity.is_root()).then(|| Ids {
@@ -523,7 +537,8 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
             master = Some(pty_master);
         }
     }
-    let needs_hook = hook.pty || hook.oom_score_adj.is_some() || hook.ids.is_some();
+    let needs_hook =
+        hook.door.is_some() || hook.pty || hook.oom_score_adj.is_some() || hook.ids.is_some();
     if needs_hook {
         install_hook(&mut command, hook);
     }
@@ -548,7 +563,23 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
         watch: watch.map_err(undriven)?,
         born,
         oom: Arc::clone(&launcher.oom),
+        tree,
     })
+}
+
+/// The cgroup of a command whose end reaches everything it started, and the way into it. Where
+/// none can be made the command runs without one.
+fn tree_of(launcher: &Launcher, spec: &LaunchSpec) -> Option<(RunTree, OwnedFd)> {
+    let trees = launcher.trees.as_ref().filter(|_| spec.whole_tree)?;
+    match trees.make() {
+        Ok(made) => Some(made),
+        Err(error) => {
+            crate::log::line(&format!(
+                "a command has no cgroup of its own, and a kill reaches its group alone: {error}"
+            ));
+            None
+        }
+    }
 }
 
 /// A child that nobody drives yet. One that nobody comes to drive is ended with its group and
@@ -604,6 +635,7 @@ pub struct Started {
     watch: ExitWatch,
     born: Instant,
     oom: Arc<OomRecord>,
+    tree: Option<RunTree>,
 }
 
 impl std::fmt::Debug for Started {
@@ -629,6 +661,7 @@ pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
         watch,
         born,
         oom,
+        tree,
     } = started;
     let watched = watch.on_runtime().map_err(undriven)?;
     let mut pty = None;
@@ -680,6 +713,7 @@ pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
             leader: Mutex::new(Leader::Held),
             born,
             oom,
+            tree: Mutex::new(tree),
         }),
     })
 }
@@ -806,8 +840,8 @@ enum Leader {
     Held,
     /// Its PID may be another process's.
     Reaped {
-        /// Whether something was left in its group or its session at that moment, and nobody
-        /// ended it since.
+        /// Whether something was left in its group, its session or its cgroup at that moment, and
+        /// nobody ended it since.
         left: bool,
     },
 }
@@ -823,10 +857,19 @@ struct LinuxProcess {
     /// Before the leader was forked.
     born: Instant,
     oom: Arc<OomRecord>,
+    /// The cgroup of a command that ends with everything it started, until nothing is left in it.
+    /// Taken under `leader`'s lock.
+    tree: Mutex<Option<RunTree>>,
 }
 
 impl LinuxProcess {
-    /// Signals the unreaped leader's group, and its session where it leads one.
+    /// Ends whatever runs in the command's own cgroup. Whether it has one that ends it.
+    fn kill_tree(&self) -> bool {
+        (self.tree.lock().as_ref()).is_some_and(|tree| tree.kill().is_ok())
+    }
+
+    /// Signals the unreaped leader's group, and its session where it leads one. SIGKILL reaches
+    /// the whole of its cgroup where it has one.
     fn signal_held(&self, signal: Signal) -> std::io::Result<()> {
         let pid = rustix::process::Pid::from_raw(self.pid as i32)
             .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
@@ -837,9 +880,13 @@ impl LinuxProcess {
                 Signal::Kill => rustix::process::Signal::KILL,
             },
         );
-        // A PTY's leader leads a session, whose jobs have groups of their own.
-        if signal == Signal::Kill && self.pty.is_some() && crate::session::kill(pid) > 0 {
-            return Ok(());
+        if signal == Signal::Kill {
+            // The group was signalled too: what moved to another cgroup may still be in it.
+            let whole = self.kill_tree();
+            // A PTY's leader leads a session, whose jobs have groups of their own.
+            if (self.pty.is_some() && crate::session::kill(pid) > 0) || whole {
+                return Ok(());
+            }
         }
         sent.map_err(Into::into)
     }
@@ -894,6 +941,12 @@ impl ProcessControl for LinuxProcess {
             left = rustix::process::test_kill_process_group(pid).is_ok()
                 || (self.pty.is_some() && crate::session::has_left(pid));
         }
+        // An empty one is removed here, and not when the process is forgotten.
+        let mut tree = self.tree.lock();
+        if (tree.as_ref()).is_some_and(|tree| !tree.holds_a_process()) {
+            *tree = None;
+        }
+        left |= tree.is_some();
         *leader = Leader::Reaped { left };
     }
 
@@ -903,9 +956,26 @@ impl ProcessControl for LinuxProcess {
             Leader::Held => self.signal_held(Signal::Kill).is_ok(),
             Leader::Reaped { left } => {
                 *leader = Leader::Reaped { left: false };
-                left && rustix::process::Pid::from_raw(self.pid as i32)
-                    .is_some_and(|pid| crate::session::kill_left(pid) > 0)
+                if !left {
+                    return false;
+                }
+                let held = self
+                    .tree
+                    .lock()
+                    .as_ref()
+                    .is_some_and(RunTree::holds_a_process);
+                let whole = self.kill_tree() && held;
+                let of_group = rustix::process::Pid::from_raw(self.pid as i32)
+                    .is_some_and(|pid| crate::session::kill_left(pid) > 0);
+                whole || of_group
             }
+        }
+    }
+
+    fn emptied(&self, most: Duration) -> BoxFuture<()> {
+        match self.tree.lock().as_ref().map(RunTree::place) {
+            Some(place) => Box::pin(crate::run_tree::emptied(place, most)),
+            None => Box::pin(std::future::ready(())),
         }
     }
 }

@@ -5,6 +5,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::time::Duration;
 
 use agentrun_agent_state::SeedPlan;
 use agentrun_guest_wire::operations::{
@@ -87,6 +88,9 @@ pub struct LaunchSpec {
     pub confinement: Option<Confinement>,
     /// Its OOM score adjustment.
     pub oom_score_adj: Option<i32>,
+    /// Whether a kill reaches everything it started, also a program that began a session of its
+    /// own, where the platform can hold them together.
+    pub whole_tree: bool,
 }
 
 /// A signal the core sends a process's group or session.
@@ -129,8 +133,9 @@ impl ExitInfo {
 
 /// The handle of a started process.
 pub trait ProcessControl: Send + Sync + 'static {
-    /// Signals the process's group, and the whole session of one that leads a session. A leader
-    /// that was reaped names nobody any more: nothing is signalled.
+    /// Signals the process's group, and the whole session of one that leads a session. SIGKILL
+    /// reaches everything that a process of a whole tree started. A leader that was reaped names
+    /// nobody any more: nothing is signalled.
     fn signal(&self, signal: Signal) -> io::Result<()>;
 
     /// Sets a PTY's size.
@@ -144,10 +149,17 @@ pub trait ProcessControl: Send + Sync + 'static {
     fn reap(&self);
 
     /// Ends what the process left running, after its leader was reaped: what is still of its
-    /// group, and of the session of one that led a session. Answers whether it ended anything.
-    /// A platform that cannot tell them from another's processes ends nothing.
+    /// group, of the session of one that led a session, and of a whole tree. Answers whether it
+    /// ended anything. A platform that cannot tell them from another's processes ends nothing.
     fn end_left(&self) -> bool {
         false
+    }
+
+    /// Resolves once nothing of a whole tree runs, or after `most`: what was killed may hold its
+    /// ports for a moment. At once for any other process.
+    fn emptied(&self, most: Duration) -> BoxFuture<()> {
+        let _ = most;
+        Box::pin(std::future::ready(()))
     }
 
     /// Whether the leader ended for memory as `ended`: by the kernel, whose log may tell it after
