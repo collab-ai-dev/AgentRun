@@ -163,6 +163,59 @@ fn a_tenant_past_its_quota_is_found() {
     assert_eq!(kind, ViolationKind::Quota, "{detail}");
 }
 
+/// Gives `tenant` a bound that its sandboxes, less the excused ones, exceed by `excess`.
+fn over_by(s: &mut Simulation, tenant: TenantId, excess: u64) {
+    let held = s.quota_counts()[&tenant];
+    for of in s.tenants.iter_mut().filter(|t| t.id == tenant) {
+        (of.quota.limit, of.quota.margin) = (held.live - held.live_excused - excess, 0);
+    }
+}
+
+/// A node that is silent for a while hides its sandboxes. They are no new ones once it speaks.
+#[test]
+fn an_excess_that_was_excused_outlasts_the_silence_of_a_node() {
+    let counted = |s: &Simulation| s.checks.counted.sandboxes.len() >= 6 && s.alive.len() >= 6;
+    let mut s = until(Workload::Quota, |c| c.dwell_min_ms = 15_000, counted);
+    let life = &s.lives[s.alive.first().unwrap()];
+    let (tenant, node, now) = (life.tenant, life.node, s.clock.now());
+    over_by(&mut s, tenant, 1);
+    s.checks.quota_carried.insert(tenant, 1);
+    for silent in [true, false] {
+        s.nodes[node].set_silent(silent, now);
+        s.check_quota();
+        assert_eq!(s.violation_count, 0, "{silent}: {:?}", s.violations);
+    }
+    s.checks.quota_carried.insert(tenant, 0);
+    let (kind, detail) = broken(&mut s);
+    assert_eq!(kind, ViolationKind::Quota, "{detail}");
+}
+
+/// A create takes one charge. Where its first node fell silent over it and it went on to another,
+/// the first node comes back with a sandbox that no charge covers, until its kill lands.
+#[test]
+fn a_sandbox_that_its_create_went_on_without_is_excused_until_its_kill_is_due() {
+    let held = |s: &Simulation| held_for(s, 0).is_some();
+    let mut s = until(Workload::Quota, |c| c.dwell_min_ms = 15_000, held);
+    let (sandbox, operation) = held_for(&s, 0).unwrap();
+    s.checks.counted = Counted::default();
+    over_by(&mut s, sandbox.tenant(), 1);
+    let other = s.lives.keys().copied().find(|id| *id != sandbox);
+    let create = s.creates.get_mut(&operation).unwrap();
+    let Some(ClientOutcome::Placed { sandbox: given, .. }) = &mut create.outcome else {
+        unreachable!("the create was answered with its sandbox");
+    };
+    *given = other.unwrap();
+    s.check_quota();
+    assert_eq!(s.violation_count, 0, "{:?}", s.violations);
+    // Its node has been there for long enough to be told.
+    let long_ago = UnixMs(s.clock.now().0 - ORPHAN_GRACE_MS);
+    let life = s.lives.get_mut(&sandbox).unwrap();
+    life.born = long_ago;
+    s.nodes[life.node].life_since = long_ago;
+    s.check_quota();
+    assert_eq!(s.violations[0].kind, ViolationKind::Quota);
+}
+
 /// What a reconcile came too early for is over the bound until it ends, and nothing new is.
 #[test]
 fn an_excess_that_was_excused_falls_and_does_not_rise_again() {
@@ -170,10 +223,7 @@ fn an_excess_that_was_excused_falls_and_does_not_rise_again() {
     let mut s = until(Workload::Quota, |c| c.dwell_min_ms = 15_000, counted);
     let one = *s.alive.first().unwrap();
     let tenant = s.lives[&one].tenant;
-    let (count, excused) = s.quota_counts()[&tenant];
-    for of in s.tenants.iter_mut().filter(|t| t.id == tenant) {
-        (of.quota.limit, of.quota.margin) = (count - excused - 2, 0);
-    }
+    over_by(&mut s, tenant, 2);
     s.checks.quota_carried.insert(tenant, 2);
     s.check_quota();
     assert_eq!(s.violation_count, 0, "{:?}", s.violations);

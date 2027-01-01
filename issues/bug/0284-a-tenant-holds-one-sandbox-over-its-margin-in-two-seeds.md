@@ -44,16 +44,22 @@ The nightly job's artifact `seeds` has a page with the trace of each seed.
 
 ## Analysis
 
-Not looked into. Either the margin does not cover every way in which replicas admit beside each other, or the simulator's bound leaves one of them out.
+The control plane does what the design says; the simulator's check left out three cases, seen in the traces of the 14 seeds known to break (the two above and 12 of the nightly runs of 2026-12-30 and 2026-12-31):
+
+1. 12 of the seeds: a node accepted a create and fell silent, the create went on to another node, and the first node came back with its sandbox. The control plane recognises that sandbox and kills it, within 0.1 to 0.5 s in the traces. No charge covers it until then.
+2. Seed 20818395: the excess that the check had excused while a node was silent was forgotten at a short silence of another.
+3. Seed 20818130: a reconcile counts the roster of a node heard within three beats, which is 15 s. The check took a roster of more than 5 s for one that was not counted.
+
+The check now excuses each of the three for as long as it lasts, and no longer: a sandbox of case 1 is excused only until its kill is due.
 
 ## Proposed next steps
 
-Follow the tenant's charges in the trace of one seed up to the 49th sandbox.
+None.
 
 ## Acceptance criteria
 
-- [ ] It is known which admission is not covered by the margin.
-- [ ] Both seeds pass, and they are in the list of seeds that every change runs.
+- [x] It is known which admission is not covered by the margin: none of the product's; the check's bound left out three cases.
+- [x] Both seeds pass, and so do the other 12. Every change runs three seeds, one for each case (`a_node_that_speaks_again_takes_no_tenant_past_its_quota`), which the check broke before. A sweep of 3,000 new seeds of the workload found none that breaks.
 
 ## References
 

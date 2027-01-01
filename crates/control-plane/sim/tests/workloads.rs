@@ -106,6 +106,26 @@ fn what_a_reconcile_came_too_early_for_is_no_excess() {
     }
 }
 
+/// Nodes fall silent while a tenant is at its quota. One comes back with a sandbox whose create
+/// went on to another node; one is away for a moment, with sandboxes that the last reconcile
+/// counted past the bound; one is counted by a roster that is almost three beats old.
+#[test]
+fn a_node_that_speaks_again_takes_no_tenant_past_its_quota() {
+    for seed in [20_818_150, 20_818_395, 20_818_130] {
+        for check_every_step in [true, false] {
+            let report = run(SimConfig {
+                load: Duration::from_secs(55),
+                settle: Duration::from_secs(20),
+                check_every_step,
+                ..SimConfig::of(Workload::Store, seed)
+            });
+            assert!(report.passed(), "{report}");
+            assert!(report.stats.silences > 0, "{report}");
+            assert!(report.stats.quota_full > 0, "{report}");
+        }
+    }
+}
+
 #[test]
 fn one_seed_replays_one_run() {
     for workload in Workload::ALL {
