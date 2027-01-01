@@ -385,8 +385,8 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0294](test-infra/0294-nothing-watches-what-the-remote-process-costs.md) | test-infra | No bench, stored count or tool says what a step of the remote process costs or where a guest hangs | open | p2 | none |
 | [0295](test-infra/0295-kill-points-do-not-stand-in-the-binary-that-ships.md) | test-infra | The scenarios that stop a node at a chosen step do not run on the binary that ships | open | p3 | none |
 | [0296](performance/0296-a-used-disk-device-serves-its-own-chain-only.md) | performance | A disk device that nobody uses any more is kept for its own chain only | open | p3 | none |
-| [0297](feature/0297-an-idle-pause-can-cut-a-session-of-the-last-second.md) | feature | An idle pause can cut a session that opened within the last second | open | p3 | none |
-| [0298](feature/0298-the-linux-agent-has-no-file-watches.md) | feature | The Linux agent has no file watches, which the guest wire defines | open | p3 | none |
+| [0297](feature/0297-an-idle-pause-can-cut-a-session-of-the-last-second.md) | feature | An idle pause can cut a session that opened within the last second | closed | p3 | none |
+| [0298](feature/0298-the-linux-agent-has-no-file-watches.md) | feature | The Linux agent has no file watches, which the guest wire defines | closed | p3 | none |
 | [0299](performance/0299-cloud-hypervisor-s-vsock-worker-nests-an-epoll.md) | performance | Cloud Hypervisor's vsock worker nests an epoll, so each dial of a guest takes a lock of the whole host | open | p3 | none |
 | [0300](feature/0300-a-guest-s-commands-have-no-process-trees.md) | feature | What a command started outside its process group outlives its kill, and nobody counts what a command used | closed | p2 | none |
 | [0301](performance/0301-a-launch-with-a-user-or-a-terminal-forks-the-agent.md) | performance | A launch with a user, a terminal or an OOM score forks the whole agent | open | p3 | none |
@@ -394,9 +394,9 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0303](test-infra/0303-no-scenario-joins-both-ingresses-or-has-a-guest-that-breaks-the-wire.md) | test-infra | No scenario joins both ingresses, and none has a guest agent that breaks the wire's rules | open | p2 | none |
 | [0304](test-infra/0304-the-vsock-devices-have-no-test-under-load.md) | test-infra | The vsock devices of both VMMs have no test with the loads that guests put on them | open | p2 | none |
 | [0305](test-infra/0305-drill-steps-are-missing-for-guests-that-fail-to-start-and-for-hooks.md) | test-infra | Drill steps are missing for guests that fail to start, for hooks at an expiry and for a disk that stands still | open | p2 | none |
-| [0306](feature/0306-the-remote-process-s-end-is-known-from-its-connection-alone.md) | feature | The control process learns that the remote process ended from its connection alone, and has no state for one of another version | open | p3 | none |
+| [0306](feature/0306-the-remote-process-s-end-is-known-from-its-connection-alone.md) | feature | The control process learns that the remote process ended from its connection alone, and has no state for one of another version | closed | p3 | none |
 | [0307](feature/0307-the-sentry-s-rarely-used-socket-features-cannot-be-turned-off.md) | feature | The sentry's rarely used socket features cannot be turned off for a sandbox | open | p2 | none |
-| [0308](feature/0308-the-node-does-not-tell-how-a-sentry-ended.md) | feature | The node does not tell how a guest's sentry ended: a panic counts as any other end | open | p3 | none |
+| [0308](feature/0308-the-node-does-not-tell-how-a-sentry-ended.md) | feature | The node does not tell how a guest's sentry ended: a panic counts as any other end | closed | p3 | none |
 | [0309](bug/0309-the-acl-of-an-image-s-file-cannot-be-changed-before-the-file-is-written.md) | bug | In a guest, the ACL of a file of the image cannot be changed or removed before the file is written | open | p2 | none |
 | [0310](feature/0310-a-hub-keeps-the-addresses-of-an-earlier-configuration.md) | feature | A node's hub keeps the addresses and inner routes of an earlier configuration | closed | p3 | none |
 | [0311](feature/0311-an-operator-cannot-see-a-node-s-network-stock-or-who-holds-the-link-lock.md) | feature | An operator cannot ask a running node for its network's state, nor see who else holds the kernel's link lock | open | p3 | none |

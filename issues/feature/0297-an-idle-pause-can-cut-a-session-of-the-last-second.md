@@ -3,9 +3,11 @@ id: 297
 title: "An idle pause can cut a session that opened within the last second"
 type: feature
 labels: [type/feature, area/node, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in de03bac8"
 ---
 
 ## Summary
@@ -31,8 +33,8 @@ Beat more often: every sandbox of the node pays for it, and the gap only becomes
 
 ## Acceptance criteria
 
-- [ ] A session that opens at any moment around an idle pause either prevents it or waits for the resume; a test interleaves both.
-- [ ] A network process that does not answer delays no other sandbox's pause.
+- [x] A session that opens at any moment around an idle pause either prevents it or waits for the resume; a test interleaves both.
+- [x] A network process that does not answer delays no other sandbox's pause.
 
 ## References
 

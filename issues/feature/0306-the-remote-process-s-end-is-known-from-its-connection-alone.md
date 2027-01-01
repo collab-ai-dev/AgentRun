@@ -3,9 +3,11 @@ id: 306
 title: "The control process learns that the remote process ended from its connection alone, and has no state for one of another version"
 type: feature
 labels: [type/feature, area/node, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 89346f91"
 ---
 
 ## Summary
@@ -31,8 +33,8 @@ A shorter bound on the beats: a host under load would then lose healthy processe
 
 ## Acceptance criteria
 
-- [ ] A remote process that is killed while a child holds its socket is `Down` within 100 ms.
-- [ ] A remote process of another version is told apart from one that is down.
+- [x] A remote process that is killed while a child holds its socket is `Down` within 100 ms.
+- [x] A remote process of another version is told apart from one that is down.
 
 ## References
 
