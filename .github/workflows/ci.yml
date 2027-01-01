@@ -153,6 +153,8 @@ jobs:
   privileged:
     name: privileged Linux suites and Redis
     runs-on: ubuntu-latest
+    # A suite that hangs is ended and named by its script; this is the bound on all else.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - name: Kernel features and tools the suites use
