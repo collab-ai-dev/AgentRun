@@ -4,8 +4,6 @@
 # unported, neither passed nor failed; its line goes in the change that makes it run.
 any	the API server asks adapter profile *	0254
 any	ACC_VMM_LANDLOCK=*	0255
-any	the AIO templates' prime in their start	0256
-any	the AIO templates' prime in their wire start	0256
 capture-trim-acceptance	a boot of the template on a served root	0257
 cloudhv-acceptance	set the best-effort disk ceiling of * MiB/s per vCPU, * s burst	0258
 cloudhv-acceptance	*: its disk is held to its class's ceiling	0258

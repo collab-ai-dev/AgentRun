@@ -3,9 +3,11 @@ id: 287
 title: "The indexes of the disk chains that a remote process holds open have no bound together, and no start is refused for them"
 type: performance
 labels: [type/performance, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-31
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in c0686465"
 ---
 
 ## Summary
@@ -32,8 +34,8 @@ A fixed guess for each chain: a real chain can be above it, and it would be refu
 
 ## Acceptance criteria
 
-- [ ] A chain above the bound is refused before a request goes out, and the text names both figures.
-- [ ] The figure is not below what a counting allocator sees for 128 layers of 4 KiB runs.
+- [x] A chain above the bound is refused before a request goes out, and the text names both figures.
+- [x] The figure is not below what a counting allocator sees for 128 layers of 4 KiB runs.
 
 ## References
 

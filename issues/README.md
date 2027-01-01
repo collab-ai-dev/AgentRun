@@ -375,7 +375,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0284](bug/0284-a-tenant-holds-one-sandbox-over-its-margin-in-two-seeds.md) | bug | A tenant holds one sandbox more than its limit and margin in two seeds of the simulated store workload | closed | p3 | none |
 | [0285](feature/0285-no-worker-encodes-a-held-captures-memory.md) | feature | Only a publication encodes the memory of a held handoff capture; no worker does, and nothing counts what is owed | closed | p3 | none |
 | [0286](bug/0286-memory-layers-beside-served-disks-are-not-published.md) | bug | A checkpoint's memory is published without the layers over its base, where its disks are served | closed | p1 | none |
-| [0287](performance/0287-the-indexes-of-open-disk-chains-have-no-bound-together.md) | performance | The indexes of the disk chains that a remote process holds open have no bound together, and no start is refused for them | open | p3 | none |
+| [0287](performance/0287-the-indexes-of-open-disk-chains-have-no-bound-together.md) | performance | The indexes of the disk chains that a remote process holds open have no bound together, and no start is refused for them | closed | p3 | none |
 | [0288](test-infra/0288-no-drill-makes-the-origin-or-a-peer-fail-under-load.md) | test-infra | No drill makes the origin or a peer fail while guests read from it, and the S3 client never met a real store | open | p2 | none |
 | [0289](feature/0289-the-page-fault-handler-lacks-what-a-plan-needs.md) | feature | The page fault handler lacks the parts that a plan needs before it may name it | closed | p3 | none |
 | [0290](feature/0290-a-publication-as-a-template-starts-over-after-a-restart.md) | feature | A publication of a sandbox as a template version starts over when its node restarts | open | p3 | none |
@@ -407,5 +407,5 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0316](test-infra/0316-no-bench-drives-the-parts-of-a-start-alone.md) | test-infra | No bench drives the parts of a start alone: the slot stock, the process stock, the read engine, the memory path, the disk layouts | open | p2 | none |
 | [0317](test-infra/0317-no-test-ends-the-node-in-the-middle-of-its-network-s-work.md) | test-infra | No test ends the node in the middle of its network's work | open | p2 | none |
 | [0318](test-infra/0318-the-linux-suites-do-not-look-inside-a-hub-for-leftovers.md) | test-infra | The Linux suites do not look inside a hub for leftovers, and no test guards the order of a restore's memory slots and events | open | p3 | none |
-| [0319](feature/0319-a-plain-command-cannot-ask-for-a-cgroup-of-its-own.md) | feature | A plain command cannot ask for a cgroup of its own, and no CPU time of a command is told | open | p3 | none |
+| [0319](feature/0319-a-plain-command-cannot-ask-for-a-cgroup-of-its-own.md) | feature | A plain command cannot ask for a cgroup of its own, and no CPU time of a command is told | closed | p3 | none |
 | [0320](feature/0320-no-plan-gives-a-guest-to-the-page-fault-handler.md) | feature | No plan gives a guest to the page fault handler | open | p3 | none |

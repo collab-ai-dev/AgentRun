@@ -16,10 +16,14 @@ The AIO images need commands that run after the application is ready and before 
 
 A `prime` list in the start contract (`specs/` first), run between readiness and settle, with its own bound.
 
+## State
+
+The start contract has `prime`, and a startup build runs it. `scripts/aio-templates.sh` names one for each AIO template: the business's service, a shell command, and a file read, listed and removed. The commands were run against a small stand-in of the gateway, not in a guest: a build of such a template has yet to run.
+
 ## Acceptance criteria
 
 - [ ] The AIO templates of the drills name their prime and the build runs it.
-- [ ] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
+- [x] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
 
 ## References
 

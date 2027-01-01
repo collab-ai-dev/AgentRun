@@ -3,9 +3,11 @@ id: 319
 title: "A plain command cannot ask for a cgroup of its own, and no CPU time of a command is told"
 type: feature
 labels: [type/feature, area/guest, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 576e452f"
 ---
 
 ## Summary
@@ -31,9 +33,9 @@ A cgroup for every command: it costs a start two writes and a directory, and mos
 
 ## Acceptance criteria
 
-- [ ] A plain command that asks for it leaves no process at its kill, also none that called `setsid`.
-- [ ] Its exit states the CPU time it used.
-- [ ] A command that does not ask makes no directory.
+- [x] A plain command that asks for it leaves no process at its kill, also none that called `setsid`.
+- [x] Its exit states the CPU time it used.
+- [x] A command that does not ask makes no directory.
 
 ## References
 
