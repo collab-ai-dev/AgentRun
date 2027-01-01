@@ -408,7 +408,9 @@ whole: all), each object's digest bytes and its size as u64 little-endian; then 
 largest request, each little-endian. Nothing else enters it, so two checkpoints whose chains hold the same generations map
 one device, whatever chain, checkpoint or tenant names them: the base of every checkpoint of one template is one device on
 the node, and its page cache holds the template's pages once. The first member **founds** the device: the device reads under
-the founder's grants and tenant and keeps one record of first reads, which is the founder's. The last member to leave stops and deletes it. A part
+the founder's grants and tenant and keeps one record of first reads, which is the founder's: what the device read for one member is in
+the page cache for the next, so no device sees a later member's reads. A later member's capture keeps the recorded order that the device
+plays back, where it plays one. The last member to leave stops and deletes it. A part
 device that also presents its base presents the generations below the part as a device of their own, whose key covers only
 those generations; the member joins both, and either device that ends ends the member. The VMM maps it `MAP_PRIVATE`, and the
 kernel fills guest faults from the device's page cache. A page the guest writes becomes the VMM's

@@ -8,11 +8,10 @@ use agentrun_chains::VmDir;
 use agentrun_cow::DeviceDescriptor;
 use agentrun_identity::{BackendId, BackendKind, ExecutionGeneration, ObjectDigest, SandboxId};
 
-use super::{MemoryOpen, PartOpen, ServedRuns};
+use super::{MemoryOpen, MemoryPlay, PartOpen, ServedRuns};
 use crate::subsystems::assembly::{ServedChain, ServedClosure, ServedDisk};
 use crate::subsystems::backings::{BackingKind, ServedBackings};
 use crate::testing::FakeBackings;
-use agentrun_node_channel::records::backing::Playback;
 
 fn sandbox() -> SandboxId {
     SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6").unwrap()
@@ -129,7 +128,13 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
     let closure = closure();
     assert!(!runs.holds(sandbox(), generation));
     let node = runs
-        .open_memory(sandbox(), generation, &closure, Playback::default(), None)
+        .open_memory(
+            sandbox(),
+            generation,
+            &closure,
+            &MemoryPlay::default(),
+            None,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(runs.memory_node(sandbox(), generation), Some(node.node));
@@ -199,9 +204,15 @@ fn a_close_that_failed_is_asked_again_by_its_backing_s_number() {
         MemoryOpen::default(),
     );
     let generation = ExecutionGeneration(3);
-    runs.open_memory(sandbox(), generation, &closure(), Playback::default(), None)
-        .unwrap()
-        .unwrap();
+    runs.open_memory(
+        sandbox(),
+        generation,
+        &closure(),
+        &MemoryPlay::default(),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(runs.close_owed(), vec![]);
     backings.refuse_closes.store(true, Ordering::SeqCst);
     runs.close_run(sandbox(), generation.0);
@@ -235,9 +246,15 @@ fn a_run_s_root_backing_stays_for_its_readers_after_its_vmm_exits() {
     let generation = ExecutionGeneration(3);
     let closure = closure();
     assert!(runs.keep(sandbox(), generation).is_none());
-    runs.open_memory(sandbox(), generation, &closure, Playback::default(), None)
-        .unwrap()
-        .unwrap();
+    runs.open_memory(
+        sandbox(),
+        generation,
+        &closure,
+        &MemoryPlay::default(),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     runs.open_disk(
         &vm,
         sandbox(),
@@ -314,7 +331,7 @@ fn a_closure_with_no_memory_chain_opens_no_memory_backing() {
             sandbox(),
             ExecutionGeneration(1),
             &closure,
-            Playback::default(),
+            &MemoryPlay::default(),
             None,
         )
         .unwrap()
@@ -430,9 +447,15 @@ fn a_run_lets_its_devices_go_before_it_closes_their_backings() {
     let vm = VmDir::at(&vm_dir);
     let generation = ExecutionGeneration(2);
     let closure = closure();
-    runs.open_memory(sandbox(), generation, &closure, Playback::default(), None)
-        .unwrap()
-        .unwrap();
+    runs.open_memory(
+        sandbox(),
+        generation,
+        &closure,
+        &MemoryPlay::default(),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     runs.open_disk(
         &vm,
         sandbox(),
@@ -544,8 +567,14 @@ fn a_run_holds_its_backings_while_their_opens_run() {
         document: ObjectDigest::of_bytes(b"memory"),
     });
     let generation = ExecutionGeneration(1);
-    runs.open_memory(sandbox(), generation, &closure, Playback::default(), None)
-        .unwrap();
+    runs.open_memory(
+        sandbox(),
+        generation,
+        &closure,
+        &MemoryPlay::default(),
+        None,
+    )
+    .unwrap();
     let _ = runs.open_disk(
         &vm,
         sandbox(),
@@ -569,8 +598,14 @@ fn a_run_holds_its_backings_while_their_opens_run() {
     backings.refuse.store(true, Ordering::SeqCst);
     let generation = ExecutionGeneration(3);
     assert!(
-        runs.open_memory(sandbox(), generation, &closure, Playback::default(), None)
-            .is_err()
+        runs.open_memory(
+            sandbox(),
+            generation,
+            &closure,
+            &MemoryPlay::default(),
+            None
+        )
+        .is_err()
     );
     assert!(runs.holds(sandbox(), generation));
     runs.close_run(sandbox(), generation.0);
@@ -854,14 +889,26 @@ fn a_memory_open_the_layout_does_not_map_is_closed_when_the_right_one_opens() {
     let closure = closure();
     // The open sent beside the disks answers, and the layout then opens another device.
     let early = runs
-        .send_memory(sandbox(), generation, &closure, Playback::default(), None)
+        .send_memory(
+            sandbox(),
+            generation,
+            &closure,
+            &MemoryPlay::default(),
+            None,
+        )
         .unwrap()
         .unwrap()
         .wait()
         .unwrap();
     let reopened_before = crate::metrics::METRICS.memory_open_reopened_total.value();
     let mapped = runs
-        .open_memory(sandbox(), generation, &closure, Playback::default(), None)
+        .open_memory(
+            sandbox(),
+            generation,
+            &closure,
+            &MemoryPlay::default(),
+            None,
+        )
         .unwrap()
         .unwrap();
     assert_ne!(early.node, mapped.node);
@@ -894,8 +941,8 @@ fn a_run_names_the_first_generation_whose_data_its_memory_device_reads() {
         Arc::clone(&backings) as Arc<dyn ServedBackings>,
         MemoryOpen::default(),
     );
-    let (generation, playback) = (ExecutionGeneration(1), Playback::default());
-    runs.open_memory(sandbox(), generation, &closure(), playback, None)
+    let (generation, play) = (ExecutionGeneration(1), MemoryPlay::default());
+    runs.open_memory(sandbox(), generation, &closure(), &play, None)
         .unwrap();
     assert_eq!(runs.running_closures()[0].memory, Some(0));
     let part = |base: Option<&str>| PartOpen {

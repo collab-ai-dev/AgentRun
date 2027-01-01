@@ -137,6 +137,11 @@ pub struct MemoryBackingSpec {
     pub playback_install: Option<bool>,
     #[serde(default)]
     pub playback_budget_pages: u64,
+    /// The first reads, in image pages, that are played back in place of the chain's recorded
+    /// order: those of the run that a checkpoint of this node was captured from, which no
+    /// published chain names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first_reads: Vec<[u64; 2]>,
 }
 
 /// `pager.owner.json`: the process serving a memory backing.

@@ -993,6 +993,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             source: SharedSource::Memory {
                 spec: Box::new(MemoryBackingSpec {
                     playback: Playback::Off,
+                    first_reads: Vec::new(),
                     ..spec.clone()
                 }),
                 below: match presents {

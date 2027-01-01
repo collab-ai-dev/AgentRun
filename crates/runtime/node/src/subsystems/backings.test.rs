@@ -90,6 +90,7 @@ fn memory_spec(system: &Path) -> MemoryBackingSpec {
         playback: Playback::Off,
         playback_install: None,
         playback_budget_pages: 0,
+        first_reads: Vec::new(),
     }
 }
 

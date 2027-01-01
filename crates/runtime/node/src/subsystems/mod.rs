@@ -60,12 +60,12 @@ pub use guest::{
 };
 pub use health::{BEAT, HUNG_AFTER, Health, MISSED_BEATS, RemoteHealth, UNANSWERED_HUNG};
 pub use link::LinkedGuest;
-pub(crate) use local::run_dir_name;
 pub use local::{
     HeadDisk, HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_READS,
     MEMORY_WRITER, TemplateHead, TemplateHeadRecord, TemplateRecord, drive_reads_name,
     template_heads_dir,
 };
+pub(crate) use local::{kept_memory_reads, run_dir_name};
 pub use mounts::{PlaneMounts, StoreLedger};
 pub use net::{
     DrainedHook, Guests, KeptLink, NetConnection, NetLink, NetPlane, NoLink, ResumeAnswer,

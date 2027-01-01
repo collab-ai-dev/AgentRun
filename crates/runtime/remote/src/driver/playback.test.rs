@@ -49,6 +49,26 @@ fn a_recorded_order_is_played_back_in_its_order() {
     }
 }
 
+/// A checkpoint that its own node resumes: the chain is its template's, the reads are its run's.
+#[test]
+fn the_first_reads_that_the_spec_names_stand_in_for_the_chain_s() {
+    let dir = tempfile::tempdir().unwrap();
+    for prefetch in [vec![run(9, 2), run(1, 3)], Vec::new()] {
+        let (document, chain) = opened(dir.path(), prefetch);
+        let mut spec = memory_spec(dir.path(), 1, "i");
+        // The last run lies beyond the image, as one of a larger guest's would.
+        spec.first_reads = vec![[20, 2], [4, 1], [40, 3]];
+        for playback in [SpecPlayback::Recorded, SpecPlayback::RecordedOrNewest] {
+            spec.playback = playback;
+            let planned = plan(&spec, &document, &chain, None, true);
+            assert_eq!(planned, vec![20..22, 4..5]);
+            assert_eq!(order(&spec, &document), "recorded");
+        }
+        spec.playback = SpecPlayback::Off;
+        assert!(plan(&spec, &document, &chain, None, true).is_empty());
+    }
+}
+
 #[test]
 fn without_a_recorded_order_the_newest_generation_s_data_is_played_back() {
     let dir = tempfile::tempdir().unwrap();

@@ -238,7 +238,7 @@ impl DeviceReads {
     }
 }
 
-fn page_runs(pairs: &[[u64; 2]]) -> Vec<PageRun> {
+pub(super) fn page_runs(pairs: &[[u64; 2]]) -> Vec<PageRun> {
     let run = |[first_page, pages]: &[u64; 2]| PageRun {
         first_page: *first_page,
         pages: *pages,

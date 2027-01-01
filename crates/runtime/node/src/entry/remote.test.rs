@@ -1900,13 +1900,9 @@ fn a_capture_over_a_memory_device_keeps_its_read_record_and_a_failed_flush_costs
     let record: agentrun_node_channel::records::backing::MemoryReadRecord =
         serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
     assert_eq!(record.runs, vec![[40, 3], [2, 2]]);
-    let prefetch = crate::entry::publish::kept_memory_reads(&kept).unwrap();
     assert_eq!(
-        prefetch
-            .iter()
-            .map(|run| (run.first_page, run.pages))
-            .collect::<Vec<_>>(),
-        vec![(40, 3), (2, 2)]
+        crate::subsystems::kept_memory_reads(&kept),
+        vec![[40, 3], [2, 2]]
     );
 
     // A flush that fails costs the hint only: the capture seals without it.
@@ -1922,6 +1918,59 @@ fn a_capture_over_a_memory_device_keeps_its_read_record_and_a_failed_flush_costs
             .exists()
     );
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+}
+
+/// The chain under the resumed run is the one its first run stood on, with an order that another
+/// guest recorded; what this guest read first is in its checkpoint's hold.
+#[test]
+fn a_local_resume_over_a_memory_device_plays_back_what_its_own_run_read_first() {
+    let node = FakeNode::served();
+    let (remote, disk, _) = published_served(&node);
+    let (engine, id) = (node.engine(), sandbox());
+    engine
+        .create_from_published(remote_request(&node, id, &remote), remote, vec![disk])
+        .unwrap();
+    let read = vec![[40, 3], [2, 2]];
+    *node.backings.memory_record.lock() =
+        Some(agentrun_node_channel::records::backing::MemoryReadRecord {
+            version: agentrun_node_channel::records::RecordVersion::CURRENT,
+            reads: 5,
+            full: false,
+            runs: read.clone(),
+        });
+    let pause = || {
+        engine
+            .pause(
+                id,
+                crate::PauseRequest {
+                    mutation: crate::testing::mutation(),
+                    filesystem_only: false,
+                    drop_page_cache: false,
+                    hook_timeout_ms: None,
+                    archived: false,
+                },
+            )
+            .unwrap()
+            .checkpoint()
+            .unwrap()
+    };
+    let first = pause();
+    engine.resume(id, crate::testing::mutation()).unwrap();
+    // A record that does not read costs the order, not the resume.
+    let second = pause();
+    assert_ne!(first, second);
+    let kept = hold_of_checkpoint(&node, second).dir().to_path_buf();
+    std::fs::write(kept.join(crate::subsystems::MEMORY_READS), b"{").unwrap();
+    engine.resume(id, crate::testing::mutation()).unwrap();
+
+    let opened = node.backings.memory.lock();
+    let first_reads: Vec<_> = opened.iter().map(|spec| spec.first_reads.clone()).collect();
+    assert_eq!(first_reads, [Vec::new(), read, Vec::new()]);
+    assert!(
+        opened
+            .iter()
+            .all(|spec| spec.manifest == opened[0].manifest)
+    );
 }
 
 #[test]

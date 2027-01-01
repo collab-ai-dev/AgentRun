@@ -351,6 +351,7 @@ pub fn memory_spec(system: &Path, execution: u64, incarnation: &str) -> MemoryBa
         playback: Playback::Off,
         playback_install: None,
         playback_budget_pages: 0,
+        first_reads: Vec::new(),
     }
 }
 

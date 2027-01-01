@@ -80,7 +80,7 @@ use crate::subsystems::disk_import::{AskRoom, DiskContent, write_disk};
 use crate::subsystems::lookups::{RunNames, StoreImages};
 use crate::subsystems::run_tables::{DerivedTable, LayerPlace, RunTables};
 use crate::subsystems::runs;
-use crate::subsystems::served::{MemoryOpen, ServedRuns};
+use crate::subsystems::served::{MemoryOpen, MemoryPlay, ServedRuns};
 
 /// The name of a layered guest's memory writer in its chain directory.
 pub const MEMORY_WRITER: &str = "memory.cow";
@@ -535,12 +535,30 @@ fn held_part(hold: &Hold, head: &str) -> Option<HeldPart> {
     remote_part_of(&hold.chain(head).ok()?)
 }
 
-/// A restore's run: its sandbox, its generation and its memory's playback.
-type RestoreRun = (
-    SandboxId,
-    ExecutionGeneration,
-    agentrun_node_channel::records::backing::Playback,
-);
+/// A restore's run: its sandbox, its generation and what its memory reads ahead.
+type RestoreRun<'a> = (SandboxId, ExecutionGeneration, &'a MemoryPlay);
+
+/// The page runs of the memory read record kept at `path`, at most the prefetch list's bound;
+/// none where no record is kept, or it does not read.
+pub(crate) fn kept_memory_reads(path: &Path) -> Vec<[u64; 2]> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    match serde_json::from_slice::<agentrun_node_channel::records::backing::MemoryReadRecord>(
+        &bytes,
+    ) {
+        Ok(mut record) => {
+            record
+                .runs
+                .truncate(agentrun_artifact_format::MAX_MEMORY_PREFETCH);
+            record.runs
+        }
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "a kept memory read record does not read");
+            Vec::new()
+        }
+    }
+}
 
 /// The part device a restore opened before its disks, with what it asked: the layout after
 /// them takes it where it opens that part.
@@ -1894,6 +1912,17 @@ impl LocalAssembly {
         let held = hold
             .as_ref()
             .and_then(|hold| held_part(hold, &memory_head(&name)));
+        // What the captured run read first is what the next one reads first. The chain's own order
+        // is that of whoever its publication recorded.
+        let play = MemoryPlay {
+            playback,
+            first_reads: match (&hold, &served) {
+                (Some(hold), Some(closure)) if !records && closure.memory.is_some() => {
+                    kept_memory_reads(&hold.dir().join(MEMORY_READS))
+                }
+                _ => Vec::new(),
+            },
+        };
         laps.lap("hold");
         // An image of the generations below the held chain's part lies under the held chain;
         // any other is the run's whole memory.
@@ -1922,7 +1951,7 @@ impl LocalAssembly {
                 sandbox,
                 generation,
                 closure,
-                playback,
+                &play,
                 open.as_ref(),
             )?,
             None => None,
@@ -1960,7 +1989,7 @@ impl LocalAssembly {
                 }
             }
         }
-        let run = (sandbox, generation, playback);
+        let run = (sandbox, generation, &play);
         // A guest with a live filesystem maps its memory shared, as a vhost-user device does:
         // it restores an image by a copy, with no layer over it.
         let shared = !saved.spec().filesystems.is_empty();
@@ -2682,7 +2711,7 @@ impl LocalAssembly {
     /// which the part's device presents.
     fn open_part_device(
         &self,
-        (run, early): (RestoreRun, &mut EarlyMemory),
+        (run, early): (RestoreRun<'_>, &mut EarlyMemory),
         served: Option<&ServedClosure>,
         part: &crate::flat::RemotePart,
         base: Option<PathBuf>,
@@ -2706,7 +2735,7 @@ impl LocalAssembly {
                     part.first, part.last, part.chain
                 ))
             })?;
-        let (sandbox, generation, playback) = run;
+        let (sandbox, generation, play) = run;
         let open = crate::subsystems::served::PartOpen {
             first: part.first,
             last: part.last,
@@ -2729,13 +2758,10 @@ impl LocalAssembly {
         };
         let opened = match opened {
             Some(nodes) => Some(nodes),
-            None => self.served_runs()?.open_memory(
-                sandbox,
-                generation,
-                closure,
-                playback,
-                Some(&open),
-            )?,
+            None => {
+                self.served_runs()?
+                    .open_memory(sandbox, generation, closure, play, Some(&open))?
+            }
         };
         opened
             .filter(|nodes| nodes.descriptor.is_some())
@@ -2779,7 +2805,7 @@ impl LocalAssembly {
     fn stand_on_part_device(
         &self,
         vm: &VmDir,
-        run: (RestoreRun, &mut EarlyMemory),
+        run: (RestoreRun<'_>, &mut EarlyMemory),
         served: Option<&ServedClosure>,
         base: UnderPart<'_>,
         part: &crate::flat::RemotePart,
@@ -2865,7 +2891,7 @@ impl LocalAssembly {
     fn lay_out_over_part(
         &self,
         vm: &VmDir,
-        (run, early): (RestoreRun, &mut EarlyMemory),
+        (run, early): (RestoreRun<'_>, &mut EarlyMemory),
         served: Option<&ServedClosure>,
         over: HeldOver<'_>,
         checkpoint: &Path,

@@ -612,6 +612,7 @@ fn a_cold_restore_stands_on_the_remote_process_devices() {
         playback: Playback::Off,
         playback_install: None,
         playback_budget_pages: 0,
+        first_reads: Vec::new(),
     };
     let memory = backings.open_memory(memory_spec.clone()).unwrap();
     let mut pages = Vec::new();
@@ -765,6 +766,7 @@ fn a_memory_device_reads_from_the_origin_alone() {
             playback: Playback::NewestGeneration,
             playback_install: None,
             playback_budget_pages: PAGES,
+            first_reads: Vec::new(),
         })
         .unwrap();
     let mut pages = Vec::new();
@@ -922,6 +924,7 @@ fn a_restore_reads_its_memory_from_the_holder_it_was_told() {
             playback: Playback::Off,
             playback_install: None,
             playback_budget_pages: 0,
+            first_reads: Vec::new(),
         })
         .unwrap();
     let mut pages = Vec::new();

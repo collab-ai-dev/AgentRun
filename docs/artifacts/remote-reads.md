@@ -666,8 +666,8 @@ A restore of memory fetches a **plan** behind its guest. `remote_memory.playback
 |---|---|
 | `off` | None; the switch that turns playback off |
 | `newest_generation` | The newest generation's own data runs: what the execution the checkpoint was sealed from wrote |
-| `recorded` | The manifest's prefetch list ([The record of first reads](#the-record-of-first-reads)) |
-| `recorded_or_newest` (default) | The prefetch list where it holds extents, otherwise the newest generation's data runs (for a first checkpoint, its whole base) |
+| `recorded` | The manifest's prefetch list ([The record of first reads](#the-record-of-first-reads)). A resume or a fork on the node that captured the checkpoint takes the record that its hold keeps instead: the chain under it is the one the captured run stood on, whose list another guest recorded |
+| `recorded_or_newest` (default) | That record, or the prefetch list, where it holds extents, otherwise the newest generation's data runs (for a first checkpoint, its whole base) |
 
 The plan is cut, in order, at `remote_memory.playback_budget_mib` (0 means 1 GiB), the last extent truncated. A restore
 whose first reads are being recorded plays back nothing (it would record its own playback), and neither does a pager that

@@ -59,6 +59,16 @@ impl Default for MemoryOpen {
     }
 }
 
+/// What a run's memory device reads ahead of its guest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MemoryPlay {
+    /// Which of the chain's pages.
+    pub playback: Playback,
+    /// The first reads of the run that the checkpoint was captured from, where its hold keeps
+    /// them: they stand in for the order of the chain under it, which an older run recorded.
+    pub first_reads: Vec<[u64; 2]>,
+}
+
 /// A part a run's memory device presents: generations `first` to `last` of the closure's memory
 /// chain, over `base` where the run maps a base of its own, else over the device of the
 /// generations below the part that the part's device presents.
@@ -521,10 +531,10 @@ impl ServedRuns {
         sandbox: SandboxId,
         generation: ExecutionGeneration,
         closure: &ServedClosure,
-        playback: Playback,
+        play: &MemoryPlay,
         part: Option<&PartOpen>,
     ) -> Result<Option<MemoryNodes>, BoxError> {
-        match self.send_memory(sandbox, generation, closure, playback, part)? {
+        match self.send_memory(sandbox, generation, closure, play, part)? {
             Some(sent) => sent.wait().map(Some),
             None => Ok(None),
         }
@@ -540,7 +550,7 @@ impl ServedRuns {
         sandbox: SandboxId,
         generation: ExecutionGeneration,
         closure: &'a ServedClosure,
-        playback: Playback,
+        play: &MemoryPlay,
         part: Option<&PartOpen>,
     ) -> Result<Option<SentMemoryOpen<'a>>, BoxError> {
         let Some(chain) = &closure.memory else {
@@ -574,9 +584,10 @@ impl ServedRuns {
                 }),
                 base: part.and_then(|part| part.base.clone()),
             }),
-            playback,
+            playback: play.playback,
             playback_install: None,
             playback_budget_pages: self.memory.playback_budget_pages,
+            first_reads: play.first_reads.clone(),
         })?;
         Ok(Some(SentMemoryOpen {
             runs: self,
