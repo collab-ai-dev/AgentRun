@@ -345,6 +345,10 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) unreserved: Mutex<AHashSet<SandboxId>>,
     /// The memory encodes running, one for each artifact.
     pub(crate) encodes: crate::entry::encode::EncodeFlights,
+    /// The owed memory encodes that failed, and when each is tried again.
+    pub(crate) encode_tries: Mutex<crate::entry::owed_encodes::Tries>,
+    /// Wakes the loop that settles the owed memory encodes: a stop owes one.
+    pub(crate) encodes_owed: Wake<()>,
     /// The chains of the memory bases that checkpoints were published over lately.
     pub(crate) memory_bases: crate::entry::memory_bases::MemoryBases,
     pub(crate) unaccounted: Mutex<AHashSet<BackendId>>,
@@ -687,6 +691,8 @@ impl<D: Driver + 'static> Engine<D> {
             orphans_swept: Mutex::new(Instant::now()),
             unreserved: Mutex::new(AHashSet::new()),
             encodes: crate::entry::encode::EncodeFlights::default(),
+            encode_tries: Mutex::default(),
+            encodes_owed: Wake::new(),
             memory_bases: crate::entry::memory_bases::MemoryBases::default(),
             unaccounted: Mutex::new(AHashSet::new()),
             ended_vmms: Mutex::new(AHashSet::new()),

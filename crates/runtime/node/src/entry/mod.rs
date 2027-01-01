@@ -47,6 +47,7 @@ pub(crate) mod maintenance;
 pub(crate) mod memory_bases;
 pub(crate) mod memory_start;
 pub(crate) mod network_mend;
+pub(crate) mod owed_encodes;
 pub(crate) mod own_pauses;
 pub(crate) mod owners;
 mod patch;

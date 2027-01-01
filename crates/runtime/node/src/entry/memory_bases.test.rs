@@ -72,7 +72,7 @@ pub(crate) fn document_of(node: &FakeNode, chain: ChainIdentity) -> MemoryChainD
 }
 
 /// The object that holds the pages of `chain`'s newest generation.
-fn data_of(node: &FakeNode, chain: ChainIdentity) -> String {
+pub(crate) fn data_of(node: &FakeNode, chain: ChainIdentity) -> String {
     let document = document_of(node, chain);
     match &document.generations.last().unwrap().data {
         GenerationData::Raw { object } => object.name.to_string(),

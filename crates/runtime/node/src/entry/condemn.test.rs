@@ -371,6 +371,12 @@ fn hold_by(node: &FakeNode, holder: Holder) -> (String, Option<OriginRead>) {
             layer
         }
         Holder::MemoryBase => crate::entry::memory_bases::tests::based(node),
+        Holder::MemoryEncode => {
+            // The chain that a held capture's diff lies over, which only its owed encode names.
+            let parent = crate::testing::rounds_chain(node);
+            crate::entry::owed_encodes::tests::owed_over(node, parent);
+            crate::entry::memory_bases::tests::data_of(node, parent)
+        }
         Holder::Toolkit => {
             let image = crate::entry::exports::tests::mounted_image(node).1;
             crate::entry::exports::tests::unused_for_long(node);
@@ -437,6 +443,7 @@ fn every_holder_s_objects_are_claimed() {
         Holder::Checkpoint,
         Holder::Image,
         Holder::MemoryBase,
+        Holder::MemoryEncode,
         Holder::Toolkit,
         Holder::Custody,
         Holder::Import,

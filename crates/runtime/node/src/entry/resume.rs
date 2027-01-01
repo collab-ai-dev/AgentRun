@@ -334,9 +334,14 @@ impl<D: Driver + 'static> Engine<D> {
                     .then(|| crate::entry::publish::sealed_chain(core, &snapshot.artifact_id))
                     .flatten()
             });
-        // The plan of the checkpoint's memory: a flat image of its whole chain where the node
-        // holds one, leased at once. A cold boot maps none.
+        // A cold boot maps no memory.
         let cold = crate::entry::disk_pause::is_cold(&entry);
+        let chain = match chain {
+            None if over_rounds && !cold => self.chain_over_rounds(snapshot.artifact_id)?,
+            named => named,
+        };
+        // The plan of the checkpoint's memory: a flat image of its whole chain where the node
+        // holds one, leased at once.
         let plan = || {
             core.plan_flat_in(&directory, chain)
                 // A held chain over a part whose base was a device: an image of the generations

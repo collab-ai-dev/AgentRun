@@ -1270,29 +1270,6 @@ fn archive_all(node: &FakeNode) {
     }
 }
 
-/// Marks the checkpoint `artifact` of `id` as a held capture's diff over the rounds' chain
-/// `parent`, as a running handoff's stop owes it.
-fn diff_over(
-    node: &FakeNode,
-    id: agentrun_identity::SandboxId,
-    artifact: agentrun_identity::ArtifactId,
-    parent: agentrun_identity::ChainIdentity,
-) {
-    let core = &node.engine().core;
-    let checkpoint = crate::entry::create::load_checkpoint(core, &artifact).unwrap();
-    let sealing = core.store.begin_sealing(agentrun_node_store::SealingStep {
-        sandbox_id: id,
-        artifact_id: artifact,
-        directory: checkpoint.directory.clone(),
-    });
-    crate::entry::encode::owe_encode_over(core, artifact, id, parent, &sealing).unwrap();
-    assert_eq!(
-        node.engine().pending_parent(artifact).unwrap(),
-        Some(parent)
-    );
-    crate::testing::FakeDriver::mark_diff(std::path::Path::new(&checkpoint.directory));
-}
-
 /// Names `chain` as the memory chain of the checkpoint `artifact`.
 fn name_chain(
     node: &FakeNode,
@@ -1583,7 +1560,7 @@ fn a_source_fallback_of_a_held_diff_restores_over_its_rounds_chain() {
     // generation.
     let rounds = crate::testing::memory_chain(&node, true, &[3]);
     let chain = crate::testing::memory_chain(&node, true, &[3, 5]);
-    diff_over(&node, id, artifact, rounds);
+    node.owe_over_rounds(id, artifact, rounds);
     name_chain(&node, artifact, chain);
 
     // No image of the chain yet: refused before a VMM is taken, the chain wanted by the build.
@@ -1623,14 +1600,20 @@ fn a_source_fallback_of_a_held_diff_restores_over_its_rounds_chain() {
 }
 
 #[test]
-fn a_diff_with_no_chain_plan_is_refused_retryably_and_keeps_its_row() {
+fn a_restore_of_a_diff_nobody_encoded_encodes_it_and_is_refused_until_its_image_is_there() {
     let node = FakeNode::new();
+    node.remote
+        .serves_flattens
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let (id, artifact) = archived(&node);
     let rounds = crate::testing::memory_chain(&node, true, &[3]);
-    diff_over(&node, id, artifact, rounds);
+    node.owe_over_rounds(id, artifact, rounds);
 
+    // Nobody encoded it: the restore asks for its chain itself, and is refused while that fails.
+    node.publisher.state.lock().stop_encode_fails = 1;
     let asked = node.host.calls().len();
     let error = restore_archived(&node, id, artifact).unwrap_err();
+    assert!(error.to_string().contains("an injected failure"), "{error}");
     assert!(is_unavailable(&error), "{error}");
     assert!(agentrun_error::ErrorExt::is_retryable(&error), "{error}");
     assert!(
@@ -1644,10 +1627,23 @@ fn a_diff_with_no_chain_plan_is_refused_retryably_and_keeps_its_row() {
         Some("archived")
     );
     assert!(crate::entry::create::load_checkpoint(&node.engine().core, &artifact).is_ok());
+    let engine = node.engine();
+    assert_eq!(engine.pending_parent(artifact).unwrap(), Some(rounds));
+
+    // The next one encodes it, and wants an image of the chain: the one after it runs over that.
+    let error = restore_archived(&node, id, artifact).unwrap_err();
+    assert!(error.to_string().contains("holds no image yet"), "{error}");
+    let chain = node.publisher.state.lock().stop_chains[0];
     assert_eq!(
-        node.engine().pending_parent(artifact).unwrap(),
-        Some(rounds)
+        engine.installed_memory_chain(artifact).unwrap(),
+        Some(chain)
     );
+    // The restore held the sandbox, so the node's own pass ends the row.
+    engine.settle_owed_encodes(&|| false);
+    assert_eq!(engine.pending_parent(artifact).unwrap(), None);
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let restored = restore_archived(&node, id, artifact).unwrap();
+    assert_eq!(restored.sandbox.state(), NodeState::Running);
 }
 
 #[test]

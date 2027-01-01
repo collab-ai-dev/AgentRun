@@ -1255,12 +1255,30 @@ fn a_held_capture_after_rounds_is_published_as_the_last_generation_of_their_chai
         crate::testing::MEMORY_FILE,
         "{plan}"
     );
-    let artifact = state.stop_encodes[0].0;
-    assert_eq!(
-        plan["sealed"]["chain"],
-        agentrun_identity::ChainIdentity::of_bytes(format!("{artifact}:stop").as_bytes())
-            .to_string()
-    );
+    assert_eq!(plan["sealed"]["chain"], state.stop_chains[0].to_string());
+    // The checkpoint names its chain. The archive held the sandbox, so the node's own pass names it
+    // there too, and then nothing is owed.
+    let (artifact, chain) = (state.stop_encodes[0].0, state.stop_chains[0]);
+    drop(state);
+    let engine = node.engine();
+    let named = engine.installed_memory_chain(artifact).unwrap();
+    assert_eq!(named, Some(chain));
+    engine.settle_owed_encodes(&|| false);
+    assert!(engine.pending_memory_encodes().unwrap().is_empty());
+    assert_eq!(node.publisher.state.lock().stop_encodes.len(), 1);
+}
+
+#[test]
+fn a_stop_over_rounds_wakes_the_loop_of_the_owed_encodes() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let owed = &node.engine().core.encodes_owed;
+    let woken = || owed.wait(std::time::Duration::ZERO).unwrap().by_event;
+    assert!(!woken());
+    node.engine()
+        .handoff_pause(id, mutation(), running_handoff(8))
+        .unwrap();
+    assert!(woken());
 }
 
 #[test]
@@ -1269,10 +1287,6 @@ fn a_source_fallback_after_rounds_restores_at_once_from_the_image_its_publicatio
     node.remote
         .serves_flattens
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    // The stop's encode seals the held capture's diff over the rounds as `chain`, whose objects
-    // the node's publication store holds whole.
-    let chain = crate::testing::memory_chain(&node, true, &[3, 5]);
-    node.publisher.state.lock().stop_chain = Some(chain);
     let id = node.create();
     let paused = node
         .engine()
@@ -1280,6 +1294,9 @@ fn a_source_fallback_after_rounds_restores_at_once_from_the_image_its_publicatio
         .unwrap();
     let artifact = paused.checkpoint().unwrap();
     settle(&node);
+    // The stop's encode sealed the held capture's diff over the rounds, in objects that the
+    // node's publication store holds whole.
+    let chain = node.publisher.state.lock().stop_chains[0];
     // The commit ended the held VM: the sandbox is archived on the capture it kept.
     let engine = node.engine();
     let view = engine.get(id).unwrap();
@@ -1377,8 +1394,9 @@ fn rounds_and_their_stop_are_encoded_into_the_node_s_publication_store() {
     assert_eq!(round.generations[0].owned_pages, round.total_pages());
     settle(&node);
     let state = node.publisher.state.lock();
-    // Each ensure that found no chain tried again, always over the round's.
+    // Each try that found no chain lay over the round's, and the first that did was the last.
     assert!(!state.stop_encodes.is_empty());
+    assert!(state.stop_chains.len() <= 1, "{:?}", state.stop_chains);
     assert!(
         state
             .stop_encodes

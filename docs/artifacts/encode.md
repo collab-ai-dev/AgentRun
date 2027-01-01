@@ -48,13 +48,18 @@ The encode runs once, by the first of these:
 
 | Who | When |
 |---|---|
-| The encode worker | After a held handoff capture commits, after a failure, and for each pending row at the node's start; one worker (an encode is one core of compression) |
+| The encode worker | After a held handoff capture commits, after a failure, and for each pending row at the node's start; one worker (an encode is one core of compression), the thread `engine-encodes` of the control process |
 | A resume of the sandbox | It meets a checkpoint that names no chain, before it plans the restore |
 | A restore from the artifact | A fork child, a rollback, a restore of a pause's checkpoint |
 | A publication | Its encode order is built |
 
 Each caller asks one **singleflight** keyed by the checkpoint's artifact ID: a caller that finds the
-encode running waits for that run; a caller that finds nobody running encodes.
+encode running waits for that run; a caller that finds nobody running encodes. A resume holds its sandbox's lock while it waits,
+so **whoever runs the encode never waits for that lock**: where another call has the sandbox, step 4 below is left out, the row
+stays `selected`, and the worker finishes it. The one that waited reads the selected result.
+
+A resume or a restore that encoded is refused all the same, retryably, until the node has built an image of the chain: the diff
+alone holds only the last pages ([node/memory/layers.md](../node/memory/layers.md#takeover)).
 
 **Each sealed disk delta is encoded once.** The publication store keeps an index of the layers it encoded from sealed
 deltas, at `<objects>/.delta-layers/<encoding>-<compression>-<encoder build>/<dev>-<ino>-<len>-<mtime>.<mtime_nsec>`, keyed
@@ -77,7 +82,8 @@ state:  pending -> selected -> installed
 ```
 
 1. **Encode.** The encoder writes the generation's objects into the publication store under fresh
-assigned names. Nothing names them yet.
+assigned names. Nothing names them yet: whoever encodes holds the store's activity lock until step 2 committed, so no reclaim
+runs meanwhile.
 
 2. **Select.** In one transaction of the node database: if the row is `pending`, set `selected` to the
 chain's document and object list and the state to `selected`. If the row is already `selected`,
@@ -124,8 +130,8 @@ has at most one row owned by a pause, and one row for each fork it was the sourc
 ## Failures
 
 An encode fails only as a disk or a store does: the seal refused the rest. The worker tries again after
-a delay that starts at 1 s and doubles up to 60 s, six times, then waits until a caller asks. A caller that needs the
-chain tries at once. A checkpoint whose encode keeps failing stays paused with its inputs and the last
+1 s, then after twice as long each time, six times in about a minute; then it waits until a caller asks. A start of the node
+counts anew. A caller that needs the chain tries at once. A checkpoint whose encode keeps failing stays paused with its inputs and the last
 reason. A resume, a child's restore or a publication fails with that reason as `artifact_unavailable`,
 retryable, until the cause is gone. A kill ends the row.
 
@@ -134,7 +140,7 @@ retryable, until the cause is gone. A kill ends the row.
 | Held | Why | Until |
 |---|---|---|
 | The parent chain's objects in the hydration store (a hold the pause takes before its launch is released) | A chain at its target depth is folded: the encode reads the newest generations the node holds whole, and nothing else would keep them once the guest's backing is gone | The row ends; the worker lets go of the holds whose row is gone within 30 s; a starting node takes the holds again |
-| The parent chain against the collector | The collector's roots include every pending row's chain ([artifacts/collection.md](collection.md#roots-and-claims)) | The row ends |
+| The parent chain and the selected one against the collector and the node's own reclaim | Both are on the node's list of holders ([artifacts/collection.md](collection.md#on-the-node)); the chain a settled encode installed stays on it with its checkpoint | The row ends; the installed chain: the checkpoint goes |
 | The checkpoint and its parent artifact against the sweep | The sweep protects what a pending row names | The row ends |
 
 ## Metrics
@@ -143,6 +149,8 @@ retryable, until the cause is gone. A kill ends the row.
 |---|---|
 | `agentrun_memory_encode_total`, `agentrun_memory_encode_failed_total` | Encodes that selected a chain, and that failed |
 | `agentrun_memory_encode_repairs_total` | Projections repaired from a selected result |
+| `agentrun_memory_encode_pending` | Encodes the node owes |
+| `agentrun_memory_encode_given_up` | Those of them that the worker tries no more (alert: a checkpoint's memory is not portable, and the log names it with the reason) |
+| `agentrun_memory_encode_oldest_pending_seconds` | How long the oldest of them has been owed |
 
-The pending rows, those the worker gave up and the wait of the oldest have no gauge yet, as the worker itself is not built: today the
-publication alone encodes a held capture. The gap is open in `issues/`.
+The worker sets the three gauges after each of its passes, which are 30 s apart at most; no scrape reads the store.

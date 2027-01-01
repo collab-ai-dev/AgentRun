@@ -191,7 +191,14 @@ pub enum PublicationError {
         location: Location,
     },
 
-    #[snafu(display("a store of the pending encode failed"))]
+    #[snafu(display("the encode failed: {source}"))]
+    Encoder {
+        source: BoxError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("a store of the pending encode failed: {source}"))]
     EncodeStore {
         source: BoxError,
         #[snafu(implicit)]
@@ -254,7 +261,8 @@ impl PublicationError {
                 }
                 Fault::NotHere | Fault::Permanent => FailureClass::Blocked,
             },
-            PublicationError::EncodeStore { source, .. } => {
+            PublicationError::Encoder { source, .. }
+            | PublicationError::EncodeStore { source, .. } => {
                 if source.is_retryable() {
                     FailureClass::Retryable
                 } else {
@@ -302,7 +310,8 @@ impl ErrorExt for PublicationError {
     fn status_code(&self) -> StatusCode {
         match self {
             PublicationError::Origin { source, .. } => source.status_code(),
-            PublicationError::EncodeStore { source, .. } => source.status_code(),
+            PublicationError::Encoder { source, .. }
+            | PublicationError::EncodeStore { source, .. } => source.status_code(),
             PublicationError::Chain { source, .. } => source.status_code(),
             PublicationError::Fenced { .. } => StatusCode::Internal(InternalCode::Conflict),
             _ => match self.class() {

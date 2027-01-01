@@ -104,6 +104,8 @@ pub enum Projection {
     },
     /// The sandbox moved on from the checkpoint: nothing was written.
     Moved,
+    /// Another call holds the sandbox: nothing was written, and a later settle asks again.
+    Busy,
 }
 
 /// The node's stores as the selected result reaches them; each call is one transaction.
@@ -150,6 +152,14 @@ pub enum Settled {
         encoded: bool,
         /// Projections repaired from it.
         repairs: u32,
+    },
+    /// The artifact row names `result`; the sandbox was in another call's hands. The row stays
+    /// `selected`, and a later settle finishes it.
+    Selected {
+        /// The selected result.
+        result: Box<SelectedResult>,
+        /// Whether this call encoded it.
+        encoded: bool,
     },
     /// No row: the checkpoint ended, or an earlier call finished; the artifact row is the truth.
     Gone,
@@ -216,6 +226,12 @@ where
         .await
         .context(EncodeStoreSnafu)?;
     repairs += repaired(artifact, "sandbox", sandbox_projection, &result);
+    if sandbox_projection == Projection::Busy {
+        return Ok(Settled::Selected {
+            result: Box::new(result),
+            encoded,
+        });
+    }
     stores.finish(artifact).await.context(EncodeStoreSnafu)?;
     Ok(Settled::Installed {
         result: Box::new(result),
@@ -242,7 +258,7 @@ fn repaired(
             );
             1
         }
-        Projection::Installed | Projection::Equal | Projection::Moved => 0,
+        Projection::Installed | Projection::Equal | Projection::Moved | Projection::Busy => 0,
     }
 }
 

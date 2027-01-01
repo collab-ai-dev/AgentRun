@@ -199,6 +199,7 @@ pub enum BackgroundLoop {
     Maintenance,
     Hydration,
     Networks,
+    Encodes,
     Flat,
     Chore,
     Death,
@@ -337,6 +338,8 @@ pub enum Holder {
     Image,
     /// The chain of a memory base that a checkpoint was published over lately.
     MemoryBase,
+    /// A memory encode the node owes, or a checkpoint whose memory is the chain of one.
+    MemoryEncode,
     /// A sandbox or a checkpoint whose guest mounts a toolkit, or a start that is about to.
     Toolkit,
     /// An import in custody.

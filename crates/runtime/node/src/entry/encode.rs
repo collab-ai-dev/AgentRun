@@ -17,6 +17,10 @@
 //! E1 to E4) leaves what the next caller completes: a `selected` row is installed and never
 //! encoded again. One singleflight per artifact runs the encode: a caller that finds it running
 //! waits for that run.
+//!
+//! A caller may hold the lock of the encode's sandbox while it waits for the flight, so nothing in
+//! the flight waits for that lock: where another call has it, the row stays `selected`, and the
+//! node's own pass over the rows ([`crate::entry::owed_encodes`]) finishes it later.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -77,16 +81,33 @@ pub struct EncodeRecord {
     /// held capture's diff completes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// When it was owed, in Unix milliseconds.
+    #[serde(default)]
+    pub owed_at_ms: i64,
 }
 
 impl EncodeRecord {
-    /// A record no encode answered yet.
-    pub fn pending() -> Self {
+    /// A record no encode answered yet, owed at `owed_at_ms` as a generation of `parent`.
+    pub fn owed(parent: Option<ChainIdentity>, owed_at_ms: i64) -> Self {
         EncodeRecord {
             state: "pending".to_owned(),
             selected: None,
-            parent: None,
+            parent: parent.map(|chain| chain.to_string()),
+            owed_at_ms,
         }
+    }
+
+    /// The chains it stands on and made: what an encode of it reads, and its selected result.
+    pub(crate) fn chains(&self) -> impl Iterator<Item = ChainIdentity> {
+        let selected = (self.selected.as_ref())
+            .map(|result| ChainIdentity::of_bytes(result.document.as_bytes()));
+        self.parent().into_iter().chain(selected)
+    }
+
+    /// Whether the node alone cannot settle it: it names no chain to encode over and holds no
+    /// result, so only who owed it knows what to encode.
+    pub(crate) fn waits_for_caller(&self) -> bool {
+        self.selected.is_none() && self.parent().is_none()
     }
 
     /// The chain it is one more generation of.
@@ -190,15 +211,11 @@ impl<D: Driver + 'static> NodeStores<'_, D> {
             .context(StoreSnafu)
     }
 
-    fn decode(row: &MemoryEncodeRow) -> Result<EncodeRecord> {
-        row.body.decode(TABLE).context(StoreSnafu)
-    }
-
     fn pending_now(&self, artifact: ArtifactId) -> Result<Option<PendingEncode>> {
         let Some(row) = self.row(artifact)? else {
             return Ok(None);
         };
-        let record = Self::decode(&row)?;
+        let record = record_of_row(&row)?;
         let state = match record.state.as_str() {
             "pending" => EncodeState::Pending,
             "selected" => EncodeState::Selected,
@@ -296,7 +313,11 @@ impl<D: Driver + 'static> NodeStores<'_, D> {
         result: &SelectedResult,
     ) -> Result<Projection> {
         let core = self.core;
-        let _lock = core.lock(sandbox, Access::Recovery)?;
+        // At once or not at all: whoever has the sandbox may wait for this encode.
+        let now = std::time::Instant::now();
+        let Some(_lock) = core.lock_until(sandbox, Access::Recovery, now)? else {
+            return Ok(Projection::Busy);
+        };
         let identity = result.identity();
         let Some(entry) = core.row(&sandbox) else {
             kp::kp_e4(&self.operation);
@@ -413,6 +434,60 @@ impl<D: Driver + 'static> EncodeStores for Owned<'_, D> {
     }
 }
 
+fn unavailable(what: String) -> EngineError {
+    EngineError::ArtifactUnavailable {
+        what,
+        location: snafu::location!(),
+    }
+}
+
+/// The record a row of an encode holds.
+pub(crate) fn record_of_row(row: &MemoryEncodeRow) -> Result<EncodeRecord> {
+    row.body.decode(TABLE).context(StoreSnafu)
+}
+
+/// Encodes the diff that `checkpoint`, a running handoff's held capture, holds as the last
+/// generation of the rounds' chain `parent`, by the publisher that encoded the rounds.
+fn encode_over_rounds<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &CheckpointRecord,
+    artifact: ArtifactId,
+    parent: ChainIdentity,
+) -> std::result::Result<SelectedResult, BoxError> {
+    let directory = std::path::Path::new(&checkpoint.directory);
+    // The capture holds only the pages written since the last round: without the rounds' chain its
+    // memory is not whole.
+    let layout = (core.driver.memory_diff_layout(directory))
+        .map_err(|error| boxed(unavailable(format!("the diff of {artifact}: {error}"))))?
+        .ok_or_else(|| {
+            boxed(unavailable(format!(
+                "{artifact} holds no diff over its rounds"
+            )))
+        })?;
+    let chain = core
+        .publication
+        .encode_stop(&crate::subsystems::StopEncode {
+            artifact,
+            dir: directory,
+            layout: &layout,
+            cpu_template: &checkpoint.cpu_template,
+            parent,
+        })?;
+    let store = crate::entry::maintenance::publication_store(&core.settings).map_err(boxed)?;
+    let sealed = agentrun_publication::memory::sealed_chain(&store, chain, artifact)
+        .map_err(BoxError::new)?;
+    tracing::info!(%artifact, %parent, %chain, "a held capture's diff is encoded over its rounds");
+    // A restore of the capture here, the last attempt of a handoff whose targets fail, maps an
+    // image of this chain and never the diff: the build makes it from now, so that the fallback
+    // finds it at once rather than a refusal that ends the move.
+    core.flat_builds
+        .note_whole(chain, checkpoint.sandbox_id.tenant(), directory);
+    Ok(SelectedResult {
+        document: sealed.document,
+        objects: sealed.objects,
+    })
+}
+
 /// Ends the encode a pause of `sandbox` owns, with its paused state: a kill or a resume.
 pub(crate) fn end_pause_encode<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) {
     let ended = core.store.node().write(WriterUse::StepRecords, |txn| {
@@ -438,23 +513,20 @@ pub(crate) fn owe_encode_over<D: Driver + 'static>(
     parent: ChainIdentity,
     _sealing: &SealGuard,
 ) -> Result<()> {
-    let record = EncodeRecord {
-        parent: Some(parent.to_string()),
-        ..EncodeRecord::pending()
-    };
-    owe(core, artifact, sandbox, RowOwner::Pause, &record)
+    owe(core, artifact, sandbox, RowOwner::Pause, Some(parent))
 }
 
-/// Writes the row of the encode of `artifact` as `record`, once: a row already there is left as
-/// it is.
+/// Writes the row of the encode of `artifact`, a generation of `parent` where one is named, once:
+/// a row already there is left as it is.
 fn owe<D: Driver + 'static>(
     core: &Core<D>,
     artifact: ArtifactId,
     sandbox: SandboxId,
     owner: RowOwner,
-    record: &EncodeRecord,
+    parent: Option<ChainIdentity>,
 ) -> Result<()> {
-    let body = BodyCodec::json(TABLE, record).context(StoreSnafu)?;
+    let record = EncodeRecord::owed(parent, core.now_ms());
+    let body = BodyCodec::json(TABLE, &record).context(StoreSnafu)?;
     core.store
         .node()
         .write(WriterUse::StepRecords, |txn| {
@@ -502,23 +574,60 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<()> {
         let core = &self.core;
         core.check_alive()?;
-        owe(core, artifact, sandbox, owner, &EncodeRecord::pending())
+        owe(core, artifact, sandbox, owner, None)
     }
 
-    /// The chain the pending encode of `artifact` is one more generation of, where a row owes
-    /// one.
-    pub(crate) fn pending_parent(&self, artifact: ArtifactId) -> Result<Option<ChainIdentity>> {
+    /// The record of the encode of `artifact`, where the node owes one.
+    fn owed_record(&self, artifact: ArtifactId) -> Result<Option<EncodeRecord>> {
         let row = self
             .core
             .store
             .node()
             .read(|view| view.memory_encode(&artifact))
             .context(StoreSnafu)?;
-        let Some(row) = row else {
-            return Ok(None);
+        row.map(|row| record_of_row(&row)).transpose()
+    }
+
+    /// The chain the pending encode of `artifact` is one more generation of, where a row owes
+    /// one.
+    pub(crate) fn pending_parent(&self, artifact: ArtifactId) -> Result<Option<ChainIdentity>> {
+        Ok((self.owed_record(artifact)?).and_then(|record| record.parent()))
+    }
+
+    /// The chain of the memory of `artifact`, a held capture that a running handoff took after its
+    /// rounds: the one its encode selected, encoded now where nobody did, else the one an earlier
+    /// settle installed. None where neither is. The caller may hold the sandbox's lock.
+    pub(crate) fn chain_over_rounds(&self, artifact: ArtifactId) -> Result<Option<ChainIdentity>> {
+        let core = &self.core;
+        let Some(record) = self.owed_record(artifact)? else {
+            return self.installed_memory_chain(artifact);
         };
-        let record: EncodeRecord = row.body.decode(TABLE).context(StoreSnafu)?;
-        Ok(record.parent())
+        if record.waits_for_caller() {
+            return Ok(None);
+        }
+        let parent = record.parent();
+        let checkpoint = load_checkpoint(core, &artifact)?;
+        // No row names what the encode writes before it is selected: until then no reclaim of the
+        // store runs.
+        let store = crate::entry::maintenance::publication_store(&core.settings)?;
+        let _encoding = match record.selected {
+            Some(_) => None,
+            None => Some(crate::entry::publish::encoding(&store).map_err(|error| {
+                unavailable(format!("the memory encode of {artifact}: {error}"))
+            })?),
+        };
+        let settled = self.settle_memory_encode(artifact, || match parent {
+            Some(parent) => encode_over_rounds(core, &checkpoint, artifact, parent),
+            None => Err(boxed(unavailable(format!(
+                "the encode of {artifact} names no chain of rounds"
+            )))),
+        })?;
+        match settled {
+            Settled::Installed { result, .. } | Settled::Selected { result, .. } => {
+                Ok(Some(result.identity()))
+            }
+            Settled::Gone => self.installed_memory_chain(artifact),
+        }
     }
 
     /// Settles the encode of `artifact` from its row: encodes with `encoder` only where the
@@ -533,7 +642,20 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         core.check_alive()?;
         let flight = core.encodes.enter(artifact);
-        let _running = flight.lock();
+        let running = flight.lock();
+        let settled = self.settle_alone(artifact, encoder);
+        drop(running);
+        core.encodes.leave(artifact, &flight);
+        settled
+    }
+
+    /// [`Engine::settle_memory_encode`] of a caller that runs alone for `artifact`.
+    fn settle_alone(
+        &self,
+        artifact: ArtifactId,
+        encoder: impl FnOnce() -> std::result::Result<SelectedResult, BoxError>,
+    ) -> Result<Settled> {
+        let core = &self.core;
         let stores = NodeStores {
             core,
             operation: OperationId::new_create(),
@@ -547,17 +669,13 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let settled = at_once(settle(&owned, artifact, || {
             std::future::ready(encoder().map_err(|source| {
-                agentrun_publication::PublicationError::EncodeStore {
+                agentrun_publication::PublicationError::Encoder {
                     source,
                     location: snafu::location!(),
                 }
             }))
         }));
-        core.encodes.leave(artifact, &flight);
-        settled.map_err(|error| EngineError::ArtifactUnavailable {
-            what: format!("the memory encode of {artifact}: {error}"),
-            location: snafu::location!(),
-        })
+        settled.map_err(|error| unavailable(format!("the memory encode of {artifact}: {error}")))
     }
 
     /// The memory chain the artifact row of `artifact` names, once an encode installed it.

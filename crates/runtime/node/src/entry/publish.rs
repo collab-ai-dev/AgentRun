@@ -1070,11 +1070,11 @@ fn lineage_plan<D: Driver + 'static>(
 }
 
 impl<D: Driver + 'static> Engine<D> {
-    /// The memory's encode plan of a running handoff's held capture taken after rounds: its
-    /// diff encoded by the publisher that encoded the rounds as the last generation of their
-    /// chain, which the pending encode names, and taken by the publication as a sealed chain
-    /// standing for the diff file. None
-    /// where no encode over a chain is owed.
+    /// The memory's encode plan of a running handoff's held capture taken after rounds: the chain
+    /// its encode selected, its diff as the last generation of the rounds' chain, taken by the
+    /// publication as a sealed chain standing for the diff file. None where no encode over a chain
+    /// was owed. The capture holds only the pages written since the last round: without the chain
+    /// its memory is not whole, so a failure refuses the publication.
     fn over_rounds_plan(
         &self,
         checkpoint: &crate::engine::CheckpointRecord,
@@ -1085,50 +1085,24 @@ impl<D: Driver + 'static> Engine<D> {
             agentrun_identity::ChainIdentity,
         )>,
     > {
-        let core = &self.core;
-        let Some(parent) = self.pending_parent(artifact)? else {
+        let Some(chain) = self.chain_over_rounds(artifact)? else {
             return Ok(None);
         };
         let directory = std::path::Path::new(&checkpoint.directory);
-        let unavailable = |what: String| EngineError::ArtifactUnavailable {
-            what,
-            location: snafu::location!(),
-        };
-        // The capture holds only the pages written since the last round: without the rounds'
-        // chain its memory is not whole, so a failure refuses the publication.
-        let layout = core
-            .driver
-            .memory_diff_layout(directory)
-            .map_err(|error| unavailable(format!("the diff of {artifact}: {error}")))?
-            .ok_or_else(|| unavailable(format!("{artifact} holds no diff over its rounds")))?;
-        let chain = core
-            .publication
-            .encode_stop(&crate::subsystems::StopEncode {
-                artifact,
-                dir: directory,
-                layout: &layout,
-                cpu_template: &checkpoint.cpu_template,
-                parent,
-            })
-            .map_err(|error| {
-                unavailable(format!(
-                    "the memory of {artifact} over its rounds' chain {parent}: {error}"
-                ))
-            })?;
-        tracing::info!(%artifact, %parent, %chain, "a held capture's diff is encoded over its rounds");
-        // A restore of the capture here, the last attempt of a handoff whose targets fail, maps
-        // an image of this chain and never the diff: the build makes it from now, so that the
-        // fallback finds it at once rather than a refusal that ends the move.
-        core.flat_builds
-            .note_whole(chain, checkpoint.sandbox_id.tenant(), directory);
-        Ok(Some((
-            agentrun_publication::MemoryPlan::Sealed {
+        let layout = (self.core.driver.memory_diff_layout(directory)).map_err(|error| {
+            EngineError::ArtifactUnavailable {
+                what: format!("the diff of {artifact}: {error}"),
+                location: snafu::location!(),
+            }
+        })?;
+        Ok(layout.map(|layout| {
+            let plan = agentrun_publication::MemoryPlan::Sealed {
                 file: layout.image,
                 chain,
                 referenced: Vec::new(),
-            },
-            chain,
-        )))
+            };
+            (plan, chain)
+        }))
     }
 
     /// Ensures the publication of a checkpoint the node holds: the first ensure writes the job's
@@ -2149,7 +2123,7 @@ fn store_error<D: Driver + 'static>(
 }
 
 /// Holds the store for an encode, once a reclaim that runs ends.
-fn encoding(
+pub(crate) fn encoding(
     store: &agentrun_publication::store::PublicationStore,
 ) -> agentrun_publication::Result<agentrun_publication::store::Activity> {
     use agentrun_publication::store::RECLAIM_WAIT;
@@ -2447,7 +2421,7 @@ fn kept_root(published: &std::path::Path, artifact: &ArtifactId) -> Option<Strin
 
 /// What the chain document `document`, which the publication of `artifact` reads or wrote in the
 /// store at `published`, names. A document that is gone went with its publication.
-fn encoded_chain(
+pub(crate) fn encoded_chain(
     published: &std::path::Path,
     artifact: ArtifactId,
     document: &agentrun_identity::ObjectDigest,
@@ -2456,7 +2430,7 @@ fn encoded_chain(
     let path = published.join(object_path(&agentrun_artifact_format::ObjectName::Content(
         *document,
     )));
-    let who = || format!("the publication of {artifact}");
+    let who = || format!("the chain of {artifact}");
     match std::fs::read_to_string(&path) {
         Ok(text) => chain_paths(&text, document)
             .ok_or_else(|| unreadable(who(), &format!("{document} does not decode"))),

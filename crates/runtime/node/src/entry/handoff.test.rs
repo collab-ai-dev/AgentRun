@@ -836,8 +836,8 @@ fn converged_rounds_stand_and_the_held_capture_is_the_rest_of_them() {
     assert_eq!(state(&node, id), NodeState::Ended);
 }
 
-/// The first stop's encode still stands in its row, which only a pass of the reconcile takes away:
-/// the second stop must not meet it as a refusal, which would end the run.
+/// The first stop's encode still stands in its row, which its move left and only a pass of the
+/// reconcile takes away: the second stop must not meet it as a refusal, which would end the run.
 #[test]
 fn a_guest_moves_again_before_the_record_of_its_last_stop_is_gone() {
     let node = rounds_node(&[50_000, 20, 50_000, 20]);
@@ -845,6 +845,8 @@ fn a_guest_moves_again_before_the_record_of_its_last_stop_is_gone() {
     let engine = node.engine();
     let pause = || engine.handoff_pause(id, mutation(), rounds_record(8, "abort"));
     let first = pause().unwrap().checkpoint().unwrap();
+    let store = engine.store().node();
+    let row = store.read(|view| view.memory_encode(&first)).unwrap();
     node.archives
         .answers
         .lock()
@@ -860,6 +862,12 @@ fn a_guest_moves_again_before_the_record_of_its_last_stop_is_gone() {
         }
     }
     assert_eq!(state(&node, id), NodeState::Running, "the move was undone");
+    // As a move that is undone before anybody encoded leaves it.
+    store
+        .write(agentrun_node_store::WriterUse::StepRecords, |txn| {
+            txn.put_memory_encode(row.as_ref().unwrap())
+        })
+        .unwrap();
     let owed = |artifact| engine.pending_parent(artifact).unwrap().is_some();
     assert!(owed(first), "the row of the first stop is still there");
     let second = pause().unwrap();

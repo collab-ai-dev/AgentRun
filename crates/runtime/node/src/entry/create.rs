@@ -1594,6 +1594,10 @@ impl<D: Driver + 'static> Engine<D> {
             })
             // A served closure's restores map an image decoded here, where one is.
             .or(fetched);
+        let chain = match chain {
+            None if over_rounds => self.chain_over_rounds(artifact_id)?,
+            named => named,
+        };
         // The part an inbound running handoff's rounds filled is sealed before the plan.
         if let Some(chain) = chain {
             core.checkpoint_chains.note(artifact_id, chain);
