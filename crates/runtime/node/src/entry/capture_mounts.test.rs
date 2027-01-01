@@ -138,6 +138,7 @@ fn a_snapshot_parks_each_scratch_disk_and_the_guest_mounts_it_again_after() {
             .map(|phase| PHASES.phase_count(phase))
     };
     let before = timed();
+    node.network.journal.take();
     node.engine()
         .snapshot(
             id,
@@ -152,6 +153,25 @@ fn a_snapshot_parks_each_scratch_disk_and_the_guest_mounts_it_again_after() {
     assert_eq!(script.mounted_again, vec![(id, 0, 1)]);
     let after = timed();
     assert!(after[0] > before[0] && after[1] > before[1], "{after:?}");
+    drop(script);
+    // Who comes while the guest is without its disk is told to come again, and its egress stays.
+    let steps = node.network.journal.take();
+    let of_network = steps.iter().filter(|step| step.starts_with("network"));
+    assert_eq!(
+        of_network.collect::<Vec<_>>(),
+        [&"network: hold sessions", &"network: let sessions"]
+    );
+}
+
+#[test]
+fn a_snapshot_that_takes_nothing_from_its_guest_refuses_no_session() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine().create(node.boot_request(id)).unwrap();
+    node.network.journal.take();
+    node.engine().snapshot(id, snapshot_request()).unwrap();
+    let steps = node.network.journal.take();
+    assert!(!steps.contains(&"network: hold sessions"), "{steps:?}");
 }
 
 /// Only the process that asked the guest to unmount knew that it had to mount again.
@@ -205,6 +225,9 @@ fn a_busy_scratch_disk_refuses_the_snapshot_and_the_guest_runs_on() {
         .unwrap_err();
     assert!(error.to_string().contains("pid 9"), "{error}");
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    let steps = node.network.journal.take();
+    let last = steps.iter().rfind(|step| step.ends_with("sessions"));
+    assert_eq!(last, Some(&"network: let sessions"), "{steps:?}");
 }
 
 fn snapshot_request() -> crate::SnapshotRequest {
@@ -435,6 +458,43 @@ fn a_restore_refuses_a_scratch_disk_its_checkpoint_does_not_hold() {
     assert!(error.to_string().contains("scratch"), "{error}");
     assert!(node.guest.script.lock().blocks.is_empty());
     assert!(node.host.live().is_empty());
+}
+
+/// A checkpoint fetched from its publication says where its guest mounts each scratch disk: a
+/// start on another node names none, and finds the disk in its place. One that does not say it is
+/// refused with no VM started, since its guest would find an empty read-only directory there.
+#[test]
+fn a_fetched_checkpoint_brings_its_scratch_disks_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let engine = node.engine();
+    let source = sandbox();
+    engine
+        .create_with_options(node.boot_request(source), mounted(vec![scratch("cache")]))
+        .unwrap();
+    let remote = node.publish_remote_of(source);
+    let named = crate::entry::carried_scratch::SCRATCH_DISKS;
+    assert!(remote.files.iter().any(|file| file.name == named));
+    let mut silent = remote.clone();
+    silent.artifact_id = agentrun_identity::ArtifactId::new_v7(false, crate::testing::tenant());
+    silent.files.retain(|file| file.name != named);
+
+    let id = sandbox();
+    engine
+        .create_from_remote(node.remote_request(id, &remote), remote)
+        .unwrap();
+    let mounted = (id, "cache".to_owned());
+    assert!(node.guest.script.lock().blocks.contains(&mounted));
+
+    let live = node.host.live().len();
+    let id = sandbox();
+    let error = engine
+        .create_from_remote(node.remote_request(id, &silent), silent)
+        .unwrap_err();
+    assert!(error.to_string().contains("scratch"), "{error}");
+    assert_eq!(node.host.live().len(), live);
 }
 
 /// A fork's child restores the source's checkpoint, which dropped the scratch disks: its
@@ -800,7 +860,13 @@ fn a_template_is_not_published_from_a_sandbox_with_a_live_mount() {
         agentrun_identity::ArtifactPurpose::ForkSource,
     );
     let error = (node.engine())
-        .snapshot_named(id, snapshot_request(), artifact)
+        .snapshot_source(
+            id,
+            snapshot_request(),
+            artifact,
+            agentrun_identity::ArtifactId::new_v7(false, id.tenant()),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        )
         .unwrap_err();
     assert!(error.to_string().contains("live_fs_template"), "{error}");
 }

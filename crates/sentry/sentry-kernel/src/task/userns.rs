@@ -140,6 +140,7 @@ static LIVE: AtomicUsize = AtomicUsize::new(0);
 /// A user namespace a tenant process made.
 pub struct UserNs {
     id: u64,
+    number: super::nsnum::NsNumber,
     /// None: the parent is the first namespace.
     parent: Option<Arc<UserNs>>,
     /// 1 for a child of the first.
@@ -274,6 +275,7 @@ impl UserNs {
             .is_some_and(|p| p.setgroups_denied.load(Ordering::Acquire));
         Ok(Arc::new(UserNs {
             id,
+            number: Default::default(),
             parent: parent.clone(),
             level: parent_level + 1,
             owner,
@@ -289,6 +291,11 @@ impl UserNs {
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The number `/proc/<pid>/ns/user` shows.
+    pub fn number(&self) -> u32 {
+        self.number.get()
     }
 
     /// Its own limit of descendant user namespaces.

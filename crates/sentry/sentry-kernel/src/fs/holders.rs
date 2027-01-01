@@ -18,6 +18,19 @@ fn at_or_below(path: &[u8], held: &[u8]) -> bool {
     below(path, held).is_some()
 }
 
+/// The descriptor tables of the threads of `process`, each once.
+pub fn fd_tables(process: &Process) -> Vec<Arc<FdTable>> {
+    let threads = process.state.lock().threads.clone();
+    let mut tables: Vec<Arc<FdTable>> = Vec::new();
+    for t in &threads {
+        let table = t.fs.files.get();
+        if !tables.iter().any(|x| Arc::ptr_eq(x, &table)) {
+            tables.push(table);
+        }
+    }
+    tables
+}
+
 /// Whether `process` holds `path` (absolute and normal) or a file below it.
 pub fn holds(process: &Process, path: &[u8]) -> bool {
     let (threads, exe) = {
@@ -27,13 +40,8 @@ pub fn holds(process: &Process, path: &[u8]) -> bool {
     if !exe.is_empty() && at_or_below(path, &exe) {
         return true;
     }
-    let mut tables: Vec<Arc<FdTable>> = Vec::new();
     let mut contexts: Vec<Arc<FsContext>> = Vec::new();
     for t in &threads {
-        let table = t.fs.files.get();
-        if !tables.iter().any(|x| Arc::ptr_eq(x, &table)) {
-            tables.push(table);
-        }
         let context = t.fs.context.get();
         if !contexts.iter().any(|x| Arc::ptr_eq(x, &context)) {
             contexts.push(context);
@@ -48,7 +56,7 @@ pub fn holds(process: &Process, path: &[u8]) -> bool {
             return true;
         }
     }
-    for table in &tables {
+    for table in fd_tables(process) {
         for n in table.numbers() {
             let held = table
                 .get(n)

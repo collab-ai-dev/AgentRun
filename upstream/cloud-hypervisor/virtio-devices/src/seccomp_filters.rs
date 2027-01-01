@@ -115,14 +115,10 @@ fn virtio_balloon_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
 
 fn virtio_block_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
     vec![
-        // The local COW engine sets up a ring on each queue's thread and
-        // sleeps while another queue holds the blocks it changes.
-        #[cfg(feature = "local-cow")]
-        (libc::SYS_clock_nanosleep, vec![]),
+        // The local COW engine reads its chain's index through a ring of the
+        // queue's thread, which it sets up at the first read.
         #[cfg(feature = "local-cow")]
         (libc::SYS_io_uring_setup, vec![]),
-        #[cfg(feature = "local-cow")]
-        (libc::SYS_nanosleep, vec![]),
         (libc::SYS_fallocate, vec![]),
         (libc::SYS_fcntl, vec![]),
         (libc::SYS_fdatasync, vec![]),

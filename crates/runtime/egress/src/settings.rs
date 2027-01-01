@@ -37,6 +37,9 @@ pub struct WorkerSettings {
     pub dns_timeout_ms: u64,
     /// The resolver of a network that names no DNS servers.
     pub dns_resolver: SocketAddr,
+    /// Whether the guests solicit a router (Android's on IPv6 alone): the worker then tells them
+    /// an IPv6 `dns_resolver`.
+    pub guests_solicit: bool,
     /// A UDP session's idle bound, in seconds.
     pub udp_idle_secs: u64,
     /// How long a closed UDP tuple cools before reuse, in seconds.
@@ -70,6 +73,7 @@ impl Default for WorkerSettings {
             connect_timeout_ms: 10_000,
             dns_timeout_ms: 5_000,
             dns_resolver: SocketAddr::from(([1, 1, 1, 1], 53)),
+            guests_solicit: false,
             udp_idle_secs: 60,
             udp_reuse_delay_secs: 120,
             audit_file: None,

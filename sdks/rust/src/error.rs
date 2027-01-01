@@ -3,13 +3,15 @@
 use std::any::Any;
 use std::time::Duration;
 
-use agentrun_desktop_protocol::{Helper, HelperExit};
+use agentrun_desktop_protocol::HelperExit;
 use agentrun_error::{
     BodyCode, DataPlaneCode, ErrorBody, ErrorExt, HttpStatus, PublicAnswer, PublicCode, StatusCode,
     stack_trace_debug,
 };
 use agentrun_guest_wire::{AgentError, AgentErrorCode};
 use snafu::{Location, Snafu};
+
+use crate::data_plane::StreamCursor;
 
 /// The SDK's result.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -167,6 +169,79 @@ pub enum Error {
         location: Location,
     },
 
+    /// The agent answered none of the connections that were made to it.
+    #[snafu(display(
+        "the agent answered none of {attempts} connections, the last because: {last}"
+    ))]
+    ConnectTimedOut {
+        attempts: u32,
+        /// Why the last of them failed.
+        last: Box<Error>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// The agent did not answer a request in time. It may have done what was asked: a repeat under
+    /// this key does nothing twice.
+    #[snafu(display(
+        "the agent did not answer in time, and may have done what was asked: repeat it under its \
+         key {key}"
+    ))]
+    RequestTimedOut {
+        key: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// The process reads its input no more, or it ended. Its events go on.
+    #[snafu(display("the process reads no more input, after {sent} bytes were sent to it"))]
+    InputEnded {
+        sent: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// The agent did not take input that the process still waits for.
+    #[snafu(display("the process's input was refused: {reason}"))]
+    InputRefused {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// The process runs, and this client does not follow it: attach to it to do so.
+    #[snafu(display("this client does not follow the process: {reason}"))]
+    Detached {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// The process ended, and the agent no longer had all of its output.
+    #[snafu(display(
+        "the output of execution {execution_id} has holes: {stdout} bytes of its standard output \
+         and {stderr} of its standard error are gone"
+    ))]
+    OutputLost {
+        execution_id: u64,
+        stdout: u64,
+        stderr: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// The sandbox was paused while the client followed a process, which goes on once the sandbox
+    /// is resumed.
+    #[snafu(display("the sandbox is paused, and its process with it"))]
+    SandboxPaused {
+        /// The process, where its start was answered.
+        execution: Option<u64>,
+        /// How far its output was read: attach with it after a resume.
+        cursor: StreamCursor,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// The agent sent something the wire does not allow here.
     #[snafu(display("the agent broke the protocol: {reason}"))]
     Protocol {
@@ -176,9 +251,10 @@ pub enum Error {
     },
 
     /// A desktop helper refused a request, or never ran (`exit` is `None`).
-    #[snafu(display("{} refused: {message}", helper.name()))]
+    #[snafu(display("{helper} refused: {message}"))]
     Helper {
-        helper: Helper,
+        /// The helper's name.
+        helper: &'static str,
         exit: Option<HelperExit>,
         message: String,
         #[snafu(implicit)]
@@ -273,6 +349,7 @@ pub(crate) fn data_plane_public(code: DataPlaneCode) -> PublicCode {
         DataPlaneCode::ExplicitResumeRequired => PublicCode::ExplicitResumeRequired,
         DataPlaneCode::OwnerUnresolved => PublicCode::LifecycleConflict,
         DataPlaneCode::Unsupported => PublicCode::UnsupportedCombination,
+        DataPlaneCode::GuestRefused => PublicCode::LifecycleConflict,
         DataPlaneCode::Gone => PublicCode::Gone,
         DataPlaneCode::ConnectionLimit => PublicCode::RateLimited,
         DataPlaneCode::OwnerUnavailable | DataPlaneCode::RouteClosed => {
@@ -333,7 +410,18 @@ impl ErrorExt for Error {
             | Error::ReadBody { .. }
             | Error::Timeout { .. }
             | Error::ConnectionClosed { .. }
+            | Error::ConnectTimedOut { .. }
             | Error::Io { .. } => passing_fault(),
+            Error::RequestTimedOut { .. } => {
+                StatusCode::Public(PublicCode::OperationOutcomeAmbiguous.answer())
+            }
+            Error::InputEnded { .. }
+            | Error::InputRefused { .. }
+            | Error::Detached { .. }
+            | Error::OutputLost { .. }
+            | Error::SandboxPaused { .. } => {
+                StatusCode::Public(PublicCode::LifecycleConflict.answer())
+            }
             Error::Decode { .. } | Error::Encode { .. } | Error::Tls { .. } => {
                 StatusCode::Public(PublicCode::Internal.answer())
             }

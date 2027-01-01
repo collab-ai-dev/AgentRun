@@ -108,6 +108,10 @@ fn sys_ioctl(ctx: &mut ThreadContext) -> SysResult<u64> {
 pub const TIOCOUTQ: u32 = 0x5411;
 /// `SIOCGSTAMP`.
 pub const SIOCGSTAMP: u32 = 0x8906;
+/// `SIOCATMARK`.
+pub const SIOCATMARK: u32 = 0x8905;
+/// `SIOCOUTQNSD`.
+pub const SIOCOUTQNSD: u32 = 0x894B;
 /// `SIOCGIFCONF`.
 pub const SIOCGIFCONF: u32 = 0x8912;
 /// `SIOCETHTOOL`.
@@ -121,7 +125,8 @@ pub const IFREQ_SIZE: usize = 40;
 /// The largest `SIOCGIFCONF` buffer.
 pub const IFCONF_MAX: usize = 64 * 1024;
 
-/// The requests of a socket: `FIONREAD`, `TIOCOUTQ`, `SIOCGSTAMP`, `SIOCGIFCONF` and the
+/// The requests of a socket: `FIONREAD`, `TIOCOUTQ`, `SIOCATMARK` and `SIOCOUTQNSD` of a TCP
+/// stream, `SIOCGSTAMP`, `SIOCGIFCONF` and the
 /// network device reads, which for a Unix socket of a namespace a process made go to that
 /// namespace's query socket; `SIOCETHTOOL` `EOPNOTSUPP`; everything else `ENOTTY`.
 fn socket_ioctl(
@@ -154,7 +159,8 @@ fn socket_ioctl(
             land(ctx, arg, &n.to_ne_bytes())?;
             Ok(0)
         }
-        TIOCOUTQ => {
+        SIOCATMARK | SIOCOUTQNSD if !record.is_some_and(|s| s.kind.is_tcp()) => Err(Errno::ENOTTY),
+        TIOCOUTQ | SIOCATMARK | SIOCOUTQNSD => {
             let mut b = [0u8; 4];
             host.net_ioctl(raw, request, &mut b)?;
             land(ctx, arg, &b)?;

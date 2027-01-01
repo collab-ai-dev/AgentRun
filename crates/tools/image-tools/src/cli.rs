@@ -45,6 +45,18 @@ pub fn invalid_text(option: &'static str, error: &dyn std::fmt::Display) -> Tool
     .build()
 }
 
+/// The JSON of a runtime option: the text itself where it is an object, or the content of the
+/// file that it names.
+pub fn runtime_text(text: &str) -> Result<String> {
+    if text.trim_start().starts_with('{') {
+        return Ok(text.to_owned());
+    }
+    std::fs::read_to_string(text).context(crate::error::IoSnafu {
+        action: "read the runtime",
+        path: text,
+    })
+}
+
 /// Parses `--object-compression` and `--zfile-block-kib`.
 pub fn compression(
     text: &str,

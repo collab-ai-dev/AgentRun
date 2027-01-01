@@ -3,6 +3,7 @@ use std::fs;
 use super::*;
 use crate::chain::ChainReader;
 use crate::cut::Cut;
+use crate::error::ChainError;
 use crate::hold::Hold;
 use crate::testing::{BLOCK, EngineUpdater, node};
 
@@ -22,6 +23,34 @@ fn a_tier_folds_the_whole_first_run_of_its_lowest_full_level() {
     // The fold cascades into the next level.
     assert_eq!(windows(&[0, 0, 0, 0, 1, 1, 1]), [(0, 3), (0, 3)]);
     assert_eq!(windows(&[0, 1, 1, 1, 1, 2]), [(1, 4)]);
+}
+
+#[test]
+fn a_stop_folds_nothing_but_the_oldest_deltas_of_a_hold_too_deep_to_lay_out() {
+    let most = crate::LAY_OUT_MOST;
+    assert_eq!(FoldPolicy::STOP.plan(&[0; 16]), []);
+    assert_eq!(FoldPolicy::STOP.plan(&vec![0; most]), []);
+    let oldest = FoldWindow {
+        newest: most - 1,
+        oldest: most,
+    };
+    assert_eq!(FoldPolicy::STOP.plan(&vec![0; most + 1]), [oldest]);
+}
+
+#[test]
+fn a_policy_keeps_no_hold_that_a_restore_cannot_lay_out() {
+    let most = crate::hold::LAY_OUT_MOST;
+    assert_eq!(most, 30);
+    assert_eq!(
+        FoldPolicy::new(3, most).unwrap(),
+        FoldPolicy {
+            fanin: 3,
+            hold_most: most
+        }
+    );
+    for (fanin, hold_most) in [(1, 16), (4, 0), (4, most + 1)] {
+        assert!(FoldPolicy::new(fanin, hold_most).is_err());
+    }
 }
 
 #[test]
@@ -128,6 +157,7 @@ fn a_fold_reads_as_the_deltas_it_folds() {
     let node = node(16);
     let (hold, expected) = four_deltas(&node);
     let chain = hold.chain("d3.d0.cow").unwrap();
+    let counted = crate::METRICS.folds();
     let middle = fold_window(
         &node.root.merging(),
         hold.dir(),
@@ -136,9 +166,12 @@ fn a_fold_reads_as_the_deltas_it_folds() {
             newest: 1,
             oldest: 2,
         },
+        &|| false,
     )
     .unwrap();
     assert_eq!(middle.name, "d2.d0.cow");
+    let folds = crate::METRICS.folds();
+    assert!(folds.0 > counted.0 && folds.1 >= counted.1 + middle.copied_blocks * BLOCK);
     assert_eq!(middle.folded, ["d2.d0.cow", "d1.d0.cow"]);
     assert_eq!(middle.level, 1);
     assert!(!hold.dir().join("d1.d0.cow").exists());
@@ -164,6 +197,7 @@ fn a_fold_reads_as_the_deltas_it_folds() {
             newest: 0,
             oldest: 2,
         },
+        &|| false,
     )
     .unwrap();
     assert_eq!(all.level, 2);
@@ -190,6 +224,7 @@ fn a_failed_fold_leaves_the_hold_as_it_was() {
             newest: 0,
             oldest: 3,
         },
+        &|| false,
     );
     assert!(error.is_err());
     assert_eq!(hold.chain("d3.d0.cow").unwrap(), chain);
@@ -203,6 +238,7 @@ fn a_failed_fold_leaves_the_hold_as_it_was() {
                 newest: 2,
                 oldest: 2,
             },
+            &|| false
         )
         .is_err()
     );
@@ -245,6 +281,7 @@ fn a_fold_keeps_a_data_block_of_zeros_a_hole_and_reads_it_zero() {
             newest: 0,
             oldest: 1,
         },
+        &|| false,
     )
     .unwrap();
     assert_eq!(read_hold(&node, &hold, "z1.d0.cow"), expected);
@@ -285,7 +322,7 @@ fn a_fold_interrupted_at_each_step_leaves_the_hold_reading_the_same() {
         .iter()
         .map(|name| fs::read(hold.dir().join(name)).unwrap())
         .collect();
-    fold_window(&node.root.merging(), hold.dir(), &chain, window).unwrap();
+    fold_window(&node.root.merging(), hold.dir(), &chain, window, &|| false).unwrap();
     for (name, bytes) in ["d1.d0.cow", "d0.d0.cow"].iter().zip(&kept) {
         fs::write(hold.dir().join(name), bytes).unwrap();
     }
@@ -306,6 +343,29 @@ fn a_fold_interrupted_at_each_step_leaves_the_hold_reading_the_same() {
     )
     .unwrap();
     assert_eq!(removed, ["h"]);
+}
+
+#[test]
+fn a_fold_that_is_left_leaves_nothing_of_itself() {
+    let node = node(16);
+    let (hold, expected) = four_deltas(&node);
+    let chain = hold.chain("d3.d0.cow").unwrap();
+    let window = FoldWindow {
+        newest: 0,
+        oldest: 3,
+    };
+    let asked = std::cell::Cell::new(0);
+    let left = || {
+        asked.set(asked.get() + 1);
+        asked.get() == 2
+    };
+    let error = fold_window(&node.root.merging(), hold.dir(), &chain, window, &left).unwrap_err();
+    assert!(matches!(error, ChainError::FoldLeft { .. }), "{error:?}");
+    assert_eq!(asked.get(), 2, "it copied one piece, and no other after");
+    assert_eq!(fs::read_dir(node.root.merging()).unwrap().count(), 0);
+    let stands = hold.chain("d3.d0.cow").unwrap();
+    assert_eq!(stands.inodes(), chain.inodes());
+    assert_eq!(read_hold(&node, &hold, "d3.d0.cow"), expected);
 }
 
 #[test]
@@ -391,4 +451,21 @@ fn a_kept_fold_placed_part_way_or_of_another_chain_leaves_the_chain_reading_the_
     assert!(!place_kept_fold(dir, "d0.d0.cow", &other).unwrap());
     assert!(!other.exists());
     assert_eq!(read_hold(&node, &hold, "d3.d0.cow"), expected);
+}
+
+#[test]
+fn the_folds_of_a_chain_write_at_most_what_the_deltas_they_take_hold() {
+    let policy = FoldPolicy {
+        fanin: 2,
+        hold_most: 8,
+    };
+    assert_eq!(policy.bound(&[]), 0);
+    assert_eq!(policy.bound(&[(0, 5)]), 0, "one delta folds with nothing");
+    assert_eq!(policy.bound(&[(0, 5), (1, 7)]), 0, "nor do two levels");
+    assert_eq!(policy.bound(&[(0, 5), (0, 7)]), 12);
+    // The fold of the two newest is of the third's level, and the next fold takes both.
+    assert_eq!(policy.bound(&[(0, 5), (0, 7), (1, 100)]), 12 + 112);
+    // The import at the bottom, a whole disk, is in no fold.
+    let imported = [(0, 5), (0, 7), (IMPORTED_LEVEL, 1 << 40)];
+    assert_eq!(policy.bound(&imported), 12);
 }

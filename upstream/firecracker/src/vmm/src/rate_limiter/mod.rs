@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use utils::time::MockClock;
 use utils::time::{Clock, TimerFd};
 
+mod idle_credit;
 pub mod persist;
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -199,6 +200,10 @@ impl TokenBucket {
 
             self.last_update += time_adjustment;
             self.budget = std::cmp::min(self.budget.saturating_add(tokens), self.size);
+            if self.budget == self.size {
+                // Time that passes over a full bucket is no credit for later.
+                self.last_update = now;
+            }
         }
     }
 
@@ -220,6 +225,10 @@ impl TokenBucket {
                 self.one_time_burst = 0;
             }
         }
+
+        // On each call, and not only where the bucket has too few tokens: the time that a full
+        // bucket sat idle would fill it a second time then.
+        self.auto_replenish();
 
         if tokens > self.budget {
             // Hit the bucket bottom, let's auto-replenish and try again.

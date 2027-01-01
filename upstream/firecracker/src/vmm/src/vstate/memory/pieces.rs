@@ -553,6 +553,46 @@ mod tests {
         assert_eq!(mapped[1].file_offset().unwrap().start(), 8 * MIB);
     }
 
+    /// The `VmFlags` of the mapping that holds `address`.
+    fn vm_flags(address: usize) -> Vec<String> {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mut inside = false;
+        for line in smaps.lines() {
+            let (first, rest) = line.split_once(' ').unwrap_or((line, ""));
+            if let Some((start, end)) = first.split_once('-') {
+                let bound = |hex| usize::from_str_radix(hex, 16).unwrap();
+                inside = (bound(start)..bound(end)).contains(&address);
+            } else if inside && first == "VmFlags:" {
+                return rest.split_whitespace().map(str::to_owned).collect();
+            }
+        }
+        panic!("no mapping holds {address:#x}");
+    }
+
+    #[test]
+    fn test_holes_take_no_huge_page() {
+        let file = sparse_file(16 * MIB, &[(8 * MIB, 4 * MIB)]);
+        let regions = [(GuestAddress(0), u64_to_usize(16 * MIB))];
+        let runs = [[8 * MIB, 4 * MIB]];
+        let mapped = snapshot_file_in_pieces(
+            file,
+            &regions,
+            false,
+            libc::MADV_HUGEPAGE,
+            Some(&runs),
+            None,
+        )
+        .unwrap();
+        let has = |at: u64, flag: &str| {
+            let host = mapped[0].as_ptr() as usize + u64_to_usize(at);
+            vm_flags(host).iter().any(|one| one == flag)
+        };
+        for hole in [MIB, 13 * MIB] {
+            assert!(has(hole, "nh") && !has(hole, "hg"), "the hole at {hole}");
+        }
+        assert!(has(9 * MIB, "hg") && !has(9 * MIB, "nh"));
+    }
+
     #[test]
     fn test_snapshot_file_too_short() {
         let file = sparse_file(MIB, &[]);

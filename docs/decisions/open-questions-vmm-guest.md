@@ -218,17 +218,20 @@ takes the answer, while the same key after a restore runs the hook again
 - `drop_caches` writes `3`; `compact_memory` writes `1`; each step that blocks runs on a thread of its own and answers `timed_out`
   past its budget.
 - `fstrim` sweeps the writable, trimmable `/dev` filesystems once per device, excluding scratch drives, as one line of bytes from a
-  cursor, in ranges of 128 MiB (the VMM's discard cap). Outside a named round the least extent is 1 MiB.
+  cursor, in ranges of 128 MiB (the VMM's discard cap). Outside a named round the least extent is 64 KiB.
 - `stop_reclaim` turns off DAMON context 0 where one exists, else the `damon_reclaim` module where it is enabled, and answers
-  `unsupported` where neither is there; a kdamond still running at the budget answers `failed`. It records the hold and the floor
-  (the file pages at the stop).
+  `unsupported` where the guest has neither; a kdamond still running at the budget answers `failed`. It records the hold and the
+  floor (the file pages at the stop). A module that was stopped before it is held as well, and answers `ran`: the pacer would start
+  the reclaim again under the capture otherwise.
 - The start's reclaim step runs only in an agent that is the guest's PID 1. Its context's scheme is DAMON sysfs's: `paddr`,
   action `pageout`, `nr_accesses` 0 to 0, a minimum age of the given age in aggregation intervals, the quotas and watermarks of
   the boot contract's reclaim module, and one `anon` filter that matches (so anonymous pages are left alone). A write the kernel
   refuses during the start is logged and the agent starts without reclaim.
 - The pacer counts a reclaim's run in its looks since the start it saw, and the bytes given back between two looks; the first look
-  of a run has no difference and is not quiet. The module is paced only once a look found it enabled. A stop the pacer makes records
-  the floor as a capture's stop does; a capture's hold keeps it from starting until the seed releases it.
+  of a run has no difference and is not quiet. The module is paced only once a look found it enabled, and once it is stopped it is never
+  started again: the pacer starts a context over the module's range with the module's age. The module keeps the place where its
+  quota ended the last pass; the run after it waits for a target that is gone, reads as enabled and takes nothing. A stop the pacer
+  makes records the floor as a capture's stop does; a capture's hold keeps it from starting until the seed releases it.
 - A seed's reclaim age is written to the context's scheme at the next look and committed at once where the context runs; where no
   reclaim runs at all, a seed's age starts the context then (once per guest run).
 
@@ -255,7 +258,7 @@ and the initial delay again after a restore's seed; a liveness end counts as a f
   vCPUs x max(32, 2 x vCPUs) pages a counter (0.25 MiB at 2 vCPUs, 32 MiB at 64). A row keeps the `stat` count where its process
   ended before the second read. `smaps_rollup` is not read, for its cost on a process of many mappings.
 - An answer that drains the sentries keeps 128 KiB for samples (512 KiB less the drain's 384 KiB); one that does not keeps 508 KiB.
-  `kernel_tasks` is not sampled.
+  `kernel_tasks` counts as a sample's other parts do; its rows are given to one event sample and then forgotten.
 - The answer's offer also names where each sentry's log was read to; one sequence of offers serves both, and a restore forgets the
   samples and offers but keeps the log cursors.
 - The OCI runtime's index is parsed and listed by `SentryIndex` of `agentrun-sentry-control`, which the agent's diagnostics and
@@ -351,7 +354,7 @@ the node. Warm boot stock is refused only where its build goes through a create'
 for DAMON reclaim and page reporting. **Reading taken**: both drivers render the base, then their own words (the init, the root, the
 access times, `maxcpus=`, the hot-plug state, the lower stack, Android's word), then the three rows in the table's order: DAMON reclaim
 (or `agentrun_reclaim_min_age_ms=` for a guest whose memory grows, where [contracts/guest-wire.md](../contracts/guest-wire.md#boot-arguments)
-orders it after Android's word), `page_reporting.page_reporting_order=6`, then the kernel features in their stated order. The init,
+orders it after Android's word), `page_reporting.page_reporting_order=`, then the kernel features in their stated order. The init,
 the agent and the kernel read each word by name, so the place only keeps every base word ahead of the node's.
 
 ### What "unless the base names it" leaves out of DAMON reclaim
@@ -380,11 +383,11 @@ Android); `false` turns them off on Android too, `true` keeps them on Linux. The
 
 ### The class a restored guest's hello names
 
-[vmm/jail.md](../vmm/jail.md#priority) gives a restored best-effort guest its class's age in its hello. **Reading taken**: a create
+[vmm/jail.md](../vmm/jail.md#priority) gives a restored guest its class's age in its hello. **Reading taken**: a create
 from a checkpoint takes the create's class; a resume of a paused sandbox the class its row keeps, or where the row keeps none the class
 its own checkpoint describes; a restore of warm stock latency-sensitive, the class stock is sold as. The VMM of each runs at that class's
-priority and under the sandbox's own limits, not the checkpoint's: the restore writes them before its vCPUs run. A latency-sensitive guest's hello names no age: it keeps the age
-its line booted with, which a template's startup build boots at latency-sensitive. A disk-only checkpoint booted cold takes the age of
+priority and under the sandbox's own limits, not the checkpoint's: the restore writes them before its vCPUs run. Every restored
+guest's hello names an age, a latency-sensitive one's too: a snapshot of a best-effort sandbox holds the short age. A disk-only checkpoint booted cold takes the age of
 the class its description carries, as its jail takes that class's priority.
 
 ### Bounds of a class's reclaim age
@@ -418,10 +421,12 @@ it, as no interface name holds `:`), so a required proof never refuses a node fo
 ### How long a proof's answer is kept
 
 **Reading taken**: an answer that held is kept under `<system_dir>/proofs/`, keyed by the binary and, for a proof that boots a
-guest, the guest kernel and the tools drive (each by path, size and modification time), and by the host kernel's release and
-version. A later start takes the kept answer without running the proof. A failure is not kept: a passing failure (a loaded host,
+guest, the guest kernel and the tools drive (each by path, size and modification time), by the host kernel's release and
+version, and by the module that serves its KVM (`kvm_pvm`, `kvm_intel` or `kvm_amd`: one host kernel can hold them all). A later start takes the kept answer without running the proof. A failure is not kept: a passing failure (a loaded host,
 a VMM slow to listen) is proved again at the next start instead of keeping a feature off or the node refused. A host that fails
-for good pays its proofs' time at every start.
+for good pays its proofs' time at every start. One refusal is kept, that of a guest kernel: the guest took the request to plug
+or unplug a step of memory and not one block moved, as with a kernel that lacks the option. A step that moved in part, and a guest
+that plugged nothing on Cloud Hypervisor, which does not say whether the guest had booted, are proved again.
 
 ### The guest of the rounds proof
 

@@ -17,9 +17,11 @@ use std::io::{ErrorKind, Read as _};
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use agentrun_error::BoxError;
 use agentrun_identity::SandboxId;
+use agentrun_net::NetError;
 use agentrun_net::channel::frames::{FrameReader, send_frame};
 use agentrun_node_channel::records::backing::{
     DiskReadRecord, MEMORY_DEVICE, MEMORY_READS, MemoryBackingOwner, MemoryBackingSpec,
@@ -32,7 +34,7 @@ use parking_lot::Mutex;
 use prost::Message as _;
 
 use crate::error::EngineError;
-use crate::subsystems::remote::{OPEN_BOUND, RemoteChannel};
+use crate::subsystems::remote::{HEALTH_POLL, OPEN_BOUND, RemoteChannel};
 
 /// What a backing serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -193,6 +195,7 @@ fn read_record<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Resul
 /// while the start lays its disks out, and [`SentMemory::receive`] reads the answer after them.
 #[derive(Debug)]
 pub struct SentMemory {
+    channel: RemoteChannel,
     stream: UnixStream,
     state_dir: PathBuf,
 }
@@ -201,7 +204,7 @@ impl SentMemory {
     /// Reads the answer of the sent open: the backing's owner, and the device its records name.
     pub fn receive(self) -> Result<OpenedMemory, EngineError> {
         const WHAT: &str = "a memory backing's open";
-        let (answer, _reader, stream) = receive(WHAT, self.stream)?;
+        let (answer, _reader, stream) = self.channel.receive(WHAT, self.stream)?;
         let wire::answer::Answer::Opened(record) = answer else {
             return Err(refused(WHAT, format!("answered {answer:?}"), false));
         };
@@ -237,46 +240,73 @@ impl SentMemory {
     }
 }
 
-/// Reads an open's answer from `stream` with the descriptors it carries.
-fn receive(
-    what: &str,
-    stream: UnixStream,
-) -> Result<(wire::answer::Answer, FrameReader, UnixStream), EngineError> {
-    let mut reader = FrameReader::new();
-    let body = reader
-        .read_frame(&stream)
-        .map_err(|error| {
+impl RemoteChannel {
+    /// Reads an open's answer from `stream` with the descriptors it carries, unless the process
+    /// is judged hung or down before.
+    fn receive(
+        &self,
+        what: &str,
+        stream: UnixStream,
+    ) -> Result<(wire::answer::Answer, FrameReader, UnixStream), EngineError> {
+        let mut reader = FrameReader::new();
+        let until = Instant::now() + OPEN_BOUND;
+        let silent = |error: NetError| {
             refused(
                 what,
                 format!("the remote process did not answer: {error}"),
                 true,
             )
-        })?
-        .ok_or_else(|| refused(what, "the remote process closed before it answered", true))?;
-    let answer = wire::Answer::decode(body.as_slice()).map_err(|error| {
-        refused(
-            what,
-            format!("an answer that does not decode: {error}"),
-            false,
-        )
-    })?;
-    ContractVersion::REMOTE
-        .admit(answer.version.map(ContractVersion::from))
-        .map_err(|error| refused(what, error.to_string(), false))?;
-    let _ = stream.set_read_timeout(None);
-    match answer.answer {
-        Some(wire::answer::Answer::Refused(refusal)) => {
-            Err(refused(what, refusal.reason, refusal.retryable))
+        };
+        let body = loop {
+            if let Some(body) = reader.next_frame().map_err(silent)? {
+                break body;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(refused(what, "the remote process missed its bound", true));
+            }
+            let _ = stream.set_read_timeout(Some(left.min(HEALTH_POLL)));
+            match reader.fill(&stream) {
+                Ok(0) => {
+                    return Err(refused(
+                        what,
+                        "the remote process closed before it answered",
+                        true,
+                    ));
+                }
+                Ok(_) => {}
+                Err(NetError::System { error, .. })
+                    if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    self.admit(what)?;
+                }
+                Err(NetError::System { error, .. }) if error.kind() == ErrorKind::Interrupted => {}
+                Err(error) => return Err(silent(error)),
+            }
+        };
+        let answer = wire::Answer::decode(body.as_slice()).map_err(|error| {
+            refused(
+                what,
+                format!("an answer that does not decode: {error}"),
+                false,
+            )
+        })?;
+        ContractVersion::REMOTE
+            .admit(answer.version.map(ContractVersion::from))
+            .map_err(|error| refused(what, error.to_string(), false))?;
+        let _ = stream.set_read_timeout(None);
+        match answer.answer {
+            Some(wire::answer::Answer::Refused(refusal)) => {
+                Err(refused(what, refusal.reason, refusal.retryable))
+            }
+            Some(wire::answer::Answer::Unsupported(unsupported)) => {
+                Err(refused(what, unsupported.reason, false))
+            }
+            Some(answer) => Ok((answer, reader, stream)),
+            None => Err(refused(what, "an answer with no member", false)),
         }
-        Some(wire::answer::Answer::Unsupported(unsupported)) => {
-            Err(refused(what, unsupported.reason, false))
-        }
-        Some(answer) => Ok((answer, reader, stream)),
-        None => Err(refused(what, "an answer with no member", false)),
     }
-}
 
-impl RemoteChannel {
     /// Sends an open and reads its answer with the descriptors it carries.
     fn open(
         &self,
@@ -284,14 +314,12 @@ impl RemoteChannel {
         request: wire::request::Request,
     ) -> Result<(wire::answer::Answer, FrameReader, UnixStream), EngineError> {
         let stream = self.send(what, request)?;
-        receive(what, stream)
+        self.receive(what, stream)
     }
 
     /// Sends an open on a connection of its own, bounded for its answer.
     fn send(&self, what: &str, request: wire::request::Request) -> Result<UnixStream, EngineError> {
-        self.admit(what)?;
-        let mut stream = UnixStream::connect(self.socket())
-            .map_err(|error| refused(what, format!("the remote process is down: {error}"), true))?;
+        let mut stream = self.connect(what)?;
         let frame = encode_frame(&wire::Request {
             version: Some(ContractVersion::REMOTE.into()),
             request: Some(request),
@@ -299,7 +327,6 @@ impl RemoteChannel {
         .map_err(|error| refused(what, error.to_string(), false))?;
         stream
             .set_write_timeout(Some(OPEN_BOUND))
-            .and_then(|()| stream.set_read_timeout(Some(OPEN_BOUND)))
             .map_err(|error| refused(what, error.to_string(), true))?;
         std::io::Write::write_all(&mut stream, &frame)
             .map_err(|error| refused(what, format!("the request was not sent: {error}"), true))?;
@@ -360,6 +387,7 @@ impl RemoteChannel {
             wire::request::Request::OpenMemory(wire::OpenMemory { spec: bytes }),
         )?;
         Ok(SentMemory {
+            channel: self.clone(),
             stream,
             state_dir: spec.state_dir.clone(),
         })
@@ -444,8 +472,8 @@ pub trait ServedBackings: Send + Sync + std::fmt::Debug {
         true
     }
 
-    /// Why backings are withdrawn now (the remote process is hung or down); none while they
-    /// are not.
+    /// Why no further backing is opened now: the remote process is hung or down, or the host has
+    /// next to no room for its devices. None while one may be opened.
     fn withdrawn(&self) -> Option<String> {
         None
     }
@@ -683,8 +711,14 @@ impl RemoteBackings {
 
 impl ServedBackings for RemoteBackings {
     fn withdrawn(&self) -> Option<String> {
-        let (judged, reason) = self.channel.health()?.judged();
-        judged.withdrawn().then_some(reason)
+        let health = self.channel.health()?;
+        let (judged, reason) = health.judged();
+        if judged.withdrawn() {
+            return Some(reason);
+        }
+        health
+            .room_low()
+            .then(|| "the host's ublk devices are nearly all taken".to_owned())
     }
 
     fn serves(&self) -> bool {

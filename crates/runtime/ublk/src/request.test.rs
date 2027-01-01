@@ -182,13 +182,29 @@ fn a_read_of_more_than_half_the_largest_transfer_is_large() {
 }
 
 #[test]
-fn large_last_keeps_each_group_in_its_order() {
-    let mut items = vec![(1, true), (2, false), (3, true), (4, false), (5, false)];
-    large_last(&mut items, |&(_, large)| large);
-    assert_eq!(
-        items.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
-        vec![2, 4, 5, 1, 3]
-    );
+fn large_last_keeps_each_group_of_a_queue_in_its_order() {
+    let mut items = vec![
+        (7, 1, true),
+        (7, 2, false),
+        (7, 3, true),
+        (7, 4, false),
+        (7, 5, false),
+    ];
+    let order = |items: &[(u32, i32, bool)]| items.iter().map(|(_, n, _)| *n).collect::<Vec<_>>();
+    large_last(&mut items, |item| item.0, |item| item.2);
+    assert_eq!(order(&items), vec![2, 4, 5, 1, 3]);
+    // Another queue's reads keep their places: its large read, which may be a guest's fault of
+    // an image, waits for no small read of the first.
+    let mut items = vec![
+        (7, 1, true),
+        (3, 2, true),
+        (7, 3, false),
+        (3, 4, false),
+        (9, 5, true),
+        (7, 6, false),
+    ];
+    large_last(&mut items, |item| item.0, |item| item.2);
+    assert_eq!(order(&items), vec![3, 4, 6, 2, 5, 1]);
 }
 
 #[test]

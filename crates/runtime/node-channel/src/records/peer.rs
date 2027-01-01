@@ -181,6 +181,9 @@ pub struct PeerFetched {
     pub objects: Vec<ObjectDigest>,
     pub bytes: u64,
     pub fetched_bytes: u64,
+    /// Why the named objects are not all among them, where they are not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
 }
 
 /// One holder of a seed.
@@ -189,6 +192,24 @@ pub struct SeedPeer {
     pub endpoint: String,
     pub node_instance: String,
     pub direct_addresses: Vec<SocketAddr>,
+}
+
+impl SeedPeer {
+    fn refusal(&self) -> Option<String> {
+        if !is_endpoint_id(&self.endpoint) {
+            return Some("a peer whose endpoint is not 64 lowercase hexadecimal digits".into());
+        }
+        let addresses = self.direct_addresses.len();
+        if addresses == 0 || addresses > MAX_SOURCE_ADDRESSES {
+            return Some(format!("a peer of {addresses} addresses, not 1 to 32"));
+        }
+        None
+    }
+}
+
+/// Whether `id` spells an endpoint's ID: its public key in lowercase hex.
+pub fn is_endpoint_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The record of the remote process's peer endpoint, in the node's run directory: written once
@@ -230,6 +251,6 @@ impl PeerSeed {
         if self.expires_at - now_unix_secs > 125 {
             return Some("the seed expires more than 125 s ahead".into());
         }
-        None
+        self.peers.iter().find_map(SeedPeer::refusal)
     }
 }

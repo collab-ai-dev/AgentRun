@@ -172,6 +172,11 @@ pub trait NetworkPlane: Send + Sync {
     fn close_egress(&self, sandbox: SandboxId) -> Result<(), BoxError>;
     /// Opens the sandbox's egress again: a capture failed with the guest running.
     fn open_egress(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Lets no new session to the guest until as many calls of [`NetworkPlane::let_sessions`]
+    /// came: the guest is without a filesystem of its own for a while. Its egress stays open.
+    fn hold_sessions(&self, _sandbox: SandboxId) {}
+    /// Takes one [`NetworkPlane::hold_sessions`] back.
+    fn let_sessions(&self, _sandbox: SandboxId) {}
     /// Releases the sandbox's network after its run ended. A VMM that took its network may
     /// still be exiting: what it was lent goes back only after [`NetworkPlane::vmm_exited`].
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
@@ -363,13 +368,14 @@ pub trait NetworkPlane: Send + Sync {
     }
 
     /// Lends a VM about to start for run `generation` of `sandbox` the network its NIC takes:
-    /// the slot's TAP queue (a copy for each of its `queues`) and the hub. None on a node
-    /// with no native network.
+    /// the slot's TAP queue (a copy for each of its `queues`) and the hub, waiting for a slot
+    /// no longer than `until`. None on a node with no native network.
     fn lend(
         &self,
         _sandbox: SandboxId,
         _generation: u64,
         _queues: usize,
+        _until: std::time::Instant,
     ) -> Result<Option<LentNetwork>, BoxError> {
         Ok(None)
     }
@@ -572,6 +578,15 @@ pub trait MountPlane: Send + Sync {
     }
     /// Releases the sandbox's mount sessions after its run ended.
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+
+    /// Removes each scratch base that no mount session holds, that was not handed out lately and
+    /// whose file name `is_named` does not know; answers how many went and their bytes on disk.
+    fn evict_scratch_bases(
+        &self,
+        _is_named: &dyn Fn(&str) -> bool,
+    ) -> Result<(usize, u64), BoxError> {
+        Ok((0, 0))
+    }
 
     /// Releases the live mounts' servers of a sandbox whose pause capture stopped its VM: each
     /// server uploads what it holds and stops. The sandbox keeps its count, so a resume here
@@ -922,8 +937,10 @@ pub struct RoundEncode<'a> {
     /// The parent is the chain the guest's memory stands on, another checkpoint's: the first
     /// round of a guest that did not boot.
     pub lineage: bool,
-    /// The root's cut at this round, where it was cut.
-    pub root_cut: Option<&'a agentrun_vmm_driver::RootCut>,
+    /// The root's chain at this round's cut, where it was cut, as the stop will send it.
+    pub root: Option<&'a agentrun_publication::LocalDisk>,
+    /// Raised once nobody waits for the round: its encode is not asked again.
+    pub given_up: &'a agentrun_publication::Stop,
 }
 
 /// An encoded round.
@@ -933,6 +950,8 @@ pub struct EncodedRound {
     pub memory_chain: agentrun_identity::ContentDigest,
     /// The root's chain document at the round's cut, where it was cut and published.
     pub rootfs_chain: Option<agentrun_identity::ContentDigest>,
+    /// The layers of that chain that this node does not hold.
+    pub rootfs_base: Option<agentrun_publication::ChainBase>,
 }
 
 /// `archives:handoff-round`: the target of a running handoff is asked to fetch a round.
@@ -950,6 +969,10 @@ pub struct HandoffRound {
     pub memory_chain: agentrun_identity::ContentDigest,
     /// The root's chain at the round's cut.
     pub rootfs_chain: Option<agentrun_identity::ContentDigest>,
+    /// The layers of that chain that the source does not hold.
+    pub rootfs_base: Option<agentrun_publication::ChainBase>,
+    /// The root's index in the device layout, where it was cut.
+    pub rootfs_drive: Option<u32>,
     /// When the target gives the fetch up, Unix milliseconds.
     pub deadline_ms: i64,
 }

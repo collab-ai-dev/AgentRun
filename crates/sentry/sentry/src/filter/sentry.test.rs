@@ -30,15 +30,15 @@ fn the_layout_has_its_counts_and_places() {
     assert_eq!(prog(Some(VDSO)).len(), 696);
     assert!(jumps_land_inside(&p));
     assert!(jumps_land_inside(&prog(Some(VDSO))));
-    assert_eq!(p[207].k, ALLOW);
-    assert_eq!(p[207].code, super::super::bpf::RET);
+    assert_eq!(p[209].k, ALLOW);
+    assert_eq!(p[209].code, super::super::bpf::RET);
     assert_eq!(p[686].k, KILL_PROCESS);
-    assert_eq!(p[114].code, JEQ);
-    assert_eq!(p[114].k, 0);
-    assert_eq!(p[114].jt, 92, "the first table entry jumps 92 ahead");
-    assert_eq!(p[205].k, 123);
-    assert_eq!(p[206].code, super::super::bpf::JA);
-    assert_eq!(p[208].k, nr::CLONE);
+    assert_eq!(p[116].code, JEQ);
+    assert_eq!(p[116].k, 0);
+    assert_eq!(p[116].jt, 92, "the first table entry jumps 92 ahead");
+    assert_eq!(p[207].k, 123);
+    assert_eq!(p[208].code, super::super::bpf::JA);
+    assert_eq!(p[210].k, nr::CLONE);
 }
 
 #[test]
@@ -287,11 +287,15 @@ fn sockets_take_nine_kinds_with_two_flags() {
 }
 
 #[test]
-fn options_follow_the_one_table_with_the_own_sets_and_read() {
+fn options_follow_the_one_table_with_the_own_read() {
     let p = prog(None);
     assert_eq!(verdict(&p, nr::SETSOCKOPT, IN, [0, 6, 1, 0, 0, 0]), ALLOW);
-    assert_eq!(verdict(&p, nr::SETSOCKOPT, IN, [0, 1, 66, 0, 0, 0]), ALLOW);
-    assert_eq!(verdict(&p, nr::SETSOCKOPT, IN, [0, 1, 67, 0, 0, 0]), ALLOW);
+    for timeout in [66, 67] {
+        assert_eq!(
+            verdict(&p, nr::SETSOCKOPT, IN, [0, 1, timeout, 0, 0, 0]),
+            KILL_PROCESS
+        );
+    }
     assert_eq!(verdict(&p, nr::GETSOCKOPT, IN, [0, 1, 17, 0, 0, 0]), ALLOW);
     assert_eq!(
         verdict(&p, nr::SETSOCKOPT, IN, [0, 1, 17, 0, 0, 0]),
@@ -326,7 +330,7 @@ fn options_follow_the_one_table_with_the_own_sets_and_read() {
         .iter()
         .map(|(_, n)| n.len())
         .sum();
-    assert_eq!((sets, gets), (117, 116));
+    assert_eq!((sets, gets), (115, 116));
 }
 
 #[test]

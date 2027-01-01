@@ -129,6 +129,8 @@ struct Tally {
     /// When each create began, in seconds since the load did, and how long it took in ms.
     creates: Mutex<Vec<(f64, f64)>>,
     failures: Mutex<BTreeMap<String, u64>>,
+    /// What the first create that failed was answered.
+    refused: std::sync::OnceLock<String>,
     /// The sandboxes whose delete failed. A paused one has no deadline: nothing else ends it.
     to_end: Mutex<Vec<SandboxId>>,
     leaked: Mutex<Vec<Vec<u8>>>,
@@ -159,6 +161,7 @@ pub fn churn() -> Outcome {
         lives: AtomicU64::new(0),
         creates: Mutex::default(),
         failures: Mutex::default(),
+        refused: std::sync::OnceLock::new(),
         to_end: Mutex::default(),
         leaked: Mutex::default(),
     });
@@ -242,6 +245,14 @@ pub fn churn() -> Outcome {
         let text = serde_json::to_string_pretty(&report).ctx("encode the report")?;
         std::fs::write(&path, text).map_err(|error| format!("write {path}: {error}"))?;
     }
+    // Sizes over a load that never ran say nothing.
+    ensure!(
+        lives >= plan.population,
+        "{lives} lives of {} slots: nothing turned over ({failures:?}); the first create that \
+         failed: {:?}",
+        plan.population,
+        tally.refused.get()
+    );
     ensure!(
         grows.is_empty(),
         "after {lives} lives: {}",
@@ -251,11 +262,6 @@ pub fn churn() -> Outcome {
         left.is_empty(),
         "{DRAIN:?} after the end: {}; the steps that failed: {failures:?}",
         left.join("; ")
-    );
-    ensure!(
-        lives >= plan.population,
-        "{lives} lives of {} slots: nothing turned over ({failures:?})",
-        plan.population
     );
     let failed: u64 = failures.values().sum();
     ensure!(
@@ -334,6 +340,9 @@ async fn live_once(clients: &[Client; 2], turn: u64, plan: &Plan, tally: &Tally)
     }
     let began = Instant::now();
     let created = client.create_sandbox(&request).await;
+    if let Err(error) = &created {
+        tally.refused.get_or_init(|| error.to_string());
+    }
     let id = match created.as_ref().map_err(code_of).and_then(id_of) {
         Ok(id) => id,
         Err(why) => {
@@ -417,12 +426,12 @@ async fn fork(client: &Client, id: &SandboxId) -> Result<Vec<SandboxId>, String>
 /// short run cannot tell from a leak there, the end of the load does.
 fn sizes_now(cell: &Cell, plan: &Plan) -> Result<BTreeMap<String, (Rule, f64)>, String> {
     let slack = Rule::Count(4.0);
-    let of_a_node = Rule::Count(4.0 + plan.population as f64 / 2.0);
+    let of_a_node = 4.0 + plan.population as f64 / 2.0;
     let mut sizes = BTreeMap::new();
     let text = crate::cell::scrape() + &cell.nodes[0].metrics()?.0;
     for (name, value) in counts_of(&parse(&text)) {
         let rule = match rule_of(&name) {
-            Rule::Count(_) => of_a_node,
+            Rule::Count(_) => Rule::Count(of_a_node * taken_by_one(&name)),
             other => other,
         };
         sizes.insert(name, (rule, value));
@@ -445,8 +454,21 @@ fn sizes_now(cell: &Cell, plan: &Plan) -> Result<BTreeMap<String, (Rule, f64)>, 
     }
     // A sandbox whose caller left lives on for its `LEFT_TTL_SECS`, and a fork has four children:
     // the VMMs of a short run breathe by as many. None may be left at the end.
-    sizes.insert("VMMs".to_owned(), (of_a_node, cell.live_vmms() as f64));
+    let vmms = cell.live_vmms() as f64;
+    sizes.insert("VMMs".to_owned(), (Rule::Count(of_a_node), vmms));
     Ok(sizes)
+}
+
+/// How many of what the gauge `name` counts one guest takes, at most. A start commits its host
+/// objects all at once and its end lets them all go: the VMM processes among them are one for each
+/// guest, and tell a start whose room stays taken.
+fn taken_by_one(name: &str) -> f64 {
+    const DESCRIPTORS: f64 = 8.0;
+    if name.starts_with("agentrun_launch_committed{") && !name.contains("vmm_processes") {
+        DESCRIPTORS
+    } else {
+        1.0
+    }
 }
 
 /// What is still above its size before the load once everything had the time to end.

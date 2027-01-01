@@ -21,6 +21,7 @@ WARM = "managed-cell-warm-acceptance.sh"
 BURST = "managed-cell-burst-acceptance.sh"
 REPLICA = "replica-acceptance.sh"
 FAULT = "managed-cell-fault-acceptance.sh"
+DENSITY = "density-populations.sh"
 TEMPLATE = "managed-template-acceptance.sh"
 
 # What every case starts from. A wait asks a few times and never sleeps.
@@ -495,12 +496,13 @@ printf 'torn' > "${T}/node/vms/vm-1/torn.json"
     # -- the devices that a killed remote process leaves
 
     def devices(self, stubs, body):
-        for name in ("device-stock", "memory-backings/a", "root-backings/b/c", "dev"):
+        for name in ("device-stock", "run/started-disks", "run/shared/memory/a", "run/shared/images/b", "run/shared/disks/c", "dev"):
             os.makedirs(os.path.join(self.dir.name, "sys", name), exist_ok=True)
         self.write("sys/device-stock/3", "mark\n")
-        self.write("sys/memory-backings/a/device.json", json.dumps({"device_id": 4, "mark": 9}))
-        self.write("sys/root-backings/b/c/device.json", json.dumps({"device_id": 5, "mark": 9}))
-        self.write("sys/root-backings/b/c/worker.lowers.json", json.dumps({"lowers": [{"device_id": 6}, {"device_id": 7}]}))
+        self.write("sys/run/shared/memory/a/device.json", json.dumps({"device_id": 4, "mark": 9}))
+        self.write("sys/run/shared/images/b/device.json", json.dumps({"device_id": 5, "mark": 9}))
+        self.write("sys/run/shared/disks/c/device.json", json.dumps({"device_id": 7, "mark": 9}))
+        self.write("sys/run/started-disks/6", json.dumps({"mark": 9, "state": "waiting"}))
         # The device 7 went, and its record is a leftover that names none of this host.
         for number in (3, 4, 5, 6):
             self.write(f"sys/dev/ublkc{number}", "")
@@ -508,6 +510,7 @@ printf 'torn' > "${T}/node/vms/vm-1/torn.json"
 ACC_DEV_DIR="${T}/sys/dev"
 rm -rf "${T}/run" "${T}/started"
 mkdir -p "${T}/run"
+cp -R "${T}/sys/run/." "${T}/run/"
 printf '%s\\n' node log agentrund node.toml 0 > "${T}/run/.acc-remote-start"
 alive=0
 acc_alive() { (( alive )); }
@@ -526,7 +529,7 @@ check "the backings are closed" acc_close_backings "${T}/run"
 check "another process was started" grep -qx "node log agentrund node.toml 0" "${T}/started"
 """
         self.sound(self.devices("", body))
-        self.broken(self.devices("acc_remote_ask() { :; }", body), "left devices: 3 device-stock/3; 4 memory-backings/a/device.json; 5 ")
+        self.broken(self.devices("acc_remote_ask() { :; }", body), "left devices: 3 device-stock/3; 4 shared/memory/a/device.json; 5 ")
         self.broken(self.devices("acc_remote_ask() { echo busy; return 1; }", body), "did not close its backings: busy")
         self.broken(self.devices("acc_wait_remote() { echo ended; return 1; }", body), "takes back the devices that node's left: ended")
 
@@ -545,6 +548,72 @@ check "no other process was started" test ! -e "${T}/started"
         body = 'acc_expect "left" "1 4 " "$(acc_ublk_left "${T}/before.tsv" 200 "${T}/after.tsv" 2> "${T}/others" | tr "\\n" " ")"\n'
         body += 'acc_expect "named" 2 "$(grep -c "not this run" "${T}/others")"\n'
         self.sound(self.verdicts("acceptance-lib.sh", ["acc_ublk_left"], "", body))
+
+    def test_a_node_that_reached_a_memory_limit_fails_its_drill(self):
+        calm = "low 0\nhigh 3\nmax 41\noom 0\noom_kill 0\noom_group_kill 0\n"
+        body = 'ACC_REPORT_DIR="${T}"\n_acc_memory_kills "${T}" node-1\n'
+        body += 'check "the counters are kept" cmp -s "${T}/memory.events" "${T}/memory-events-node-1.txt"'
+        judged = lambda stubs="": self.verdicts("acceptance-lib.sh", ["_acc_memory_kills"], stubs, body)
+        self.write("memory.events", calm)
+        self.sound(judged())
+        self.write("memory.events", calm.replace("oom 0", "oom 2").replace("oom_kill 0", "oom_kill 1"))
+        self.broken(judged(), "node node-1 reached a memory limit of its cgroup tree: oom 2, oom_kill 1")
+        self.sound(judged("ACC_MEMORY_KILLS_EXPECTED=1"))
+
+    def test_a_drill_that_leaves_a_device_fails(self):
+        heading = "device\\tmade_s\\tholders\\n"
+        for left, judge in (("1\\t250\\t-\\n", self.broken), ("1\\t250\\t42\\n", None)):
+            self.write("ublk-before.tsv", "device\tmade_s\tholders\n")
+            stubs = f'acc_ublk_devices() {{ printf "{heading}{left}"; }}\nACC_REPORT_DIR="${{T}}"\nACC_UBLK_SINCE=200'
+            lines = self.verdicts("acceptance-lib.sh", ["acc_ublk_left", "_acc_ublk_end"], stubs, "_acc_ublk_end")
+            if judge:
+                judge(lines, "that this run made and nobody holds: 1 ")
+            else:
+                self.assertEqual(lines, [])
+
+    # -- the ladder of a dense host
+
+    def density(self, *options):
+        """The density script's own refusal of a request, before it touches the host."""
+        given = {"--image": "i", "--mount": "/m", "--aio": "/kit", "--firecracker": "/fc", "--kernel": "/k",
+                 "--tools": "/t", "--probe-v4": "a:1", "--probe-v6": "[::]:1", "--dns-resolver": "a:53"}
+        words = [word for pair in given.items() for word in pair]
+        return subprocess.run(["bash", os.path.join(SCRIPTS, DENSITY), *words, *options], capture_output=True,
+                              text=True, check=False)
+
+    def test_a_density_run_that_is_not_described_is_refused(self):
+        os.mkdir(f"{self.dir.name}/report")
+        self.write("report/ladder.tsv", "run\n")
+        for options, why in (
+            (["--steps", "10,many"], "--steps 10,many is no list of numbers"),
+            (["--node-setting", "overcommit=16"], "--node-setting overcommit=16 is no TABLE.KEY=VALUE"),
+            (["--cache", "warm"], "--cache warm"),
+            (["--cloud-hypervisor", "/ch"], "a run measures one VMM"),
+            (["--report-dir", f"{self.dir.name}/report"], "holds a run already"),
+        ):
+            done = self.density(*options)
+            self.assertEqual(done.returncode, 2, done.stderr)
+            self.assertIn(why, done.stderr)
+
+    def test_a_line_of_the_ladder_says_what_the_run_was(self):
+        report = {
+            "burst": {"asked": 10, "created": 10, "usable": 9, "wrong_template": 0, "usable_us": {"p50": 7, "p99": 8}},
+            "windows": [
+                {"kind": "idle", "cost": {"host_mib": 40.04, "leaf_mib": 34, "available_percent": 61.26}},
+                {"kind": "work", "cost": {"leaf_mib": 100}}, {"kind": "work", "cost": {"leaf_mib": 121}},
+                {"kind": "quiet", "cost": {"leaf_mib": 90}},
+            ],
+            "climb": {"steady": "steady"},
+        }
+        self.write("r.json", json.dumps(report))
+        body = 'for run in a b; do ladder_line "${run}" spread cold "${T}/r.json"; done'
+        self.verdicts(DENSITY, ["ladder_line"], "alone=no", body)
+        with open(f"{self.dir.name}/ladder.tsv") as text:
+            heading, *lines = [line.rstrip("\n").split("\t") for line in text]
+        self.assertEqual([line[0] for line in lines], ["a", "b"])
+        line = dict(zip(heading, lines[0]))
+        self.assertEqual((line["alone"], line["steady"], line["usable"], line["create_p50_us"]), ("no", "steady", "9", "-"))
+        self.assertEqual((line["idle_available_percent"], line["work_leaf_mib"], line["usable_p99_us"]), ("61.3", "121", "8"))
 
     def test_a_stopped_process_goes_on_however_its_drill_ends(self):
         for drill, name, setup in (
@@ -826,6 +895,51 @@ acc_unported() {{ :; }}
         listed = [line.split("\t") for line in source("unported-steps.tsv").splitlines()]
         listed = {fields[1] for fields in listed if fields[0] == "linux-suites"}
         self.assertEqual({row[0] for row in rows if row[1] == "-"}, listed)
+
+    # -- whether an Android guest is whole
+
+    ANDROID = r"""
+completed=1 services="SurfaceFlinger input activity" picture=48211 tapped=""
+ticks="120 60" lost=0 refused=0
+android() { # <sandbox> <command line>
+  local s
+  case "$2" in
+    "getprop sys.boot_completed") echo "${completed}" ;;
+    *"service check"*) for s in SurfaceFlinger input activity; do
+        [[ " ${services} " == *" ${s} "* ]] && echo "Service ${s}: found" || echo "Service ${s}: not found"
+      done ;;
+    screencap*) echo "${picture}" ;;
+    "input tap"*) [[ -z "${tapped}" ]] || echo "${tapped}"; echo "ended 0" ;;
+    "logcat -d") echo "a line of Android's log" ;;
+    cut*) echo "${ticks}" ;;
+    logcat*) echo "${lost}" ;;
+    dmesg*) echo "${refused}" ;;
+  esac
+}
+"""
+
+    def android(self, broken, ask='acc_android_whole android sbx "after a fork" "a: "'):
+        names = ["acc_android_whole", "acc_android_booted_clean"]
+        return self.verdicts("acceptance-lib.sh", names, self.ANDROID, f"{broken}\n{ask}")
+
+    def test_an_android_guest_is_whole_only_with_its_services_its_picture_and_its_touch(self):
+        self.sound(self.android(":"))
+        self.assertFalse(os.path.exists(os.path.join(self.dir.name, "android-sbx.log")))
+        self.broken(self.android("completed="), "reports its boot completed after a fork")
+        # The tools end with 0 in each of these.
+        self.broken(self.android('services="input activity"'), "answer after a fork: expected 3, got 2")
+        self.broken(self.android('tapped="Error: Could not access the Input Manager"'), "a tap is taken")
+        self.broken(self.android("picture=0"), "no picture after a fork: 0 bytes")
+        with open(os.path.join(self.dir.name, "android-sbx.log")) as log:
+            self.assertIn("a line of Android's log", log.read(), "its log is kept")
+
+    def test_a_boot_that_compiled_shaders_or_lost_a_process_is_not_clean(self):
+        ask = 'acc_android_booted_clean android sbx "a: "'
+        self.sound(self.android(":", ask))
+        self.broken(self.android('ticks="700 160"', ask), "the composer took 700 160 ticks")
+        self.broken(self.android("ticks=", ask), "an unread number")
+        self.broken(self.android("lost=1", ask), "OpenGL driver")
+        self.broken(self.android("refused=2", ask), "refused no freeze")
 
     # -- what a drill's node keeps ready
 

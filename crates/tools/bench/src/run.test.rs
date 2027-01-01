@@ -49,6 +49,19 @@ fn a_test_build_is_not_authoritative() {
     assert_eq!(report.build.profile, "debug");
     assert_eq!(report.build.allocator, agentrun_allocator::NAME);
     assert_eq!(report.results.len(), 1);
-    assert_eq!(report.results[0].cells.len(), 3);
+    let measured: Vec<_> = report.results[0]
+        .cells
+        .iter()
+        .map(|cell| cell.operation)
+        .collect();
+    assert_eq!(
+        measured,
+        [
+            "crc32c",
+            "crc32c-instruction",
+            "lz4 compress",
+            "lz4 decompress"
+        ]
+    );
     assert!(report.failures.is_empty());
 }

@@ -70,7 +70,7 @@ fn ready(artifact: ArtifactId) -> internal::AuthorizedArtifactDescriptor {
         tenant_id: tenant().to_string(),
         compatibility_fingerprint: "f".to_owned(),
         cpu_template: "T2".to_owned(),
-        restore_format: internal::RestoreFormat::default(),
+        restore_format: internal::RestoreFormat::new("hardware".to_owned(), 1),
         agent_wire: "1.3".to_owned(),
         memory_base: None,
         boot_fingerprint: "b".to_owned(),
@@ -91,13 +91,17 @@ fn ready(artifact: ArtifactId) -> internal::AuthorizedArtifactDescriptor {
 
 fn resolver() -> (Arc<Asked>, PublishedResolver) {
     let asked = Arc::new(Asked::default());
+    let own = internal::RestoreFormat::new("hardware".to_owned(), 2);
     let reader = Arc::new(PublishedReader::new(
         Arc::clone(&asked) as Arc<dyn PublicationReads>
     ));
     let resolver =
-        PublishedResolver::new(reader).with_node(&["1.0".to_owned(), "2.1".to_owned()], "T2");
+        PublishedResolver::new(reader).with_node(&["1.0".to_owned(), "2.1".to_owned()], "T2", own);
     (asked, resolver)
 }
+
+/// A restore of the memory.
+const MEMORY: internal::ResumeMode = internal::ResumeMode::MemoryRestore;
 
 fn code(error: &BoxError) -> StatusCode {
     error.status_code()
@@ -116,7 +120,7 @@ fn a_ready_descriptor_reads_the_root_its_location_names() {
     let (asked, resolver) = resolver();
     let artifact = ArtifactId::new_v7(false, tenant());
     let error = resolver
-        .checkpoint(&ready(artifact), sandbox(), u64::MAX)
+        .checkpoint(&ready(artifact), sandbox(), MEMORY, u64::MAX)
         .unwrap_err();
     // The origin holds no root: the artifact is unavailable, not a fault of the node.
     assert_eq!(
@@ -145,16 +149,51 @@ fn a_descriptor_the_node_cannot_restore_is_refused_before_any_read() {
     if let Some(ready) = wire.ready.as_mut() {
         ready.agent_wire = "3.0".to_owned();
     }
-    let error = resolver.checkpoint(&wire, sandbox(), u64::MAX).unwrap_err();
+    let error = resolver
+        .checkpoint(&wire, sandbox(), MEMORY, u64::MAX)
+        .unwrap_err();
     assert_eq!(code(&error), StatusCode::Internal(InternalCode::Infeasible));
 
     let mut cpu = ready(artifact);
     if let Some(ready) = cpu.ready.as_mut() {
         ready.cpu_template = "T1".to_owned();
     }
-    let error = resolver.checkpoint(&cpu, sandbox(), u64::MAX).unwrap_err();
+    let error = resolver
+        .checkpoint(&cpu, sandbox(), MEMORY, u64::MAX)
+        .unwrap_err();
     assert_eq!(code(&error), StatusCode::Internal(InternalCode::Infeasible));
+
+    let mut format = ready(artifact);
+    for (family, revision) in [("pvm", 1), ("hardware", 3)] {
+        if let Some(ready) = format.ready.as_mut() {
+            ready.restore_format = internal::RestoreFormat::new(family.to_owned(), revision);
+        }
+        let error = resolver.checkpoint(&format, sandbox(), MEMORY, u64::MAX);
+        assert_eq!(
+            code(&error.unwrap_err()),
+            StatusCode::Internal(InternalCode::Infeasible)
+        );
+    }
     assert!(asked.reads.lock().is_empty());
+}
+
+#[test]
+fn a_cold_boot_takes_the_disks_of_any_node() {
+    let (asked, resolver) = resolver();
+    let mut other = ready(ArtifactId::new_v7(false, tenant()));
+    if let Some(ready) = other.ready.as_mut() {
+        ready.agent_wire = "3.0".to_owned();
+        ready.cpu_template = "T1".to_owned();
+        ready.restore_format = internal::RestoreFormat::new("pvm".to_owned(), 9);
+    }
+    let boot = internal::ResumeMode::ColdBoot;
+    let error = resolver.checkpoint(&other, sandbox(), boot, u64::MAX);
+    // It is read: only the origin, which holds no root, stops it.
+    assert_eq!(
+        code(&error.unwrap_err()),
+        StatusCode::Internal(InternalCode::ArtifactUnavailable)
+    );
+    assert_eq!(asked.reads.lock().len(), 1);
 }
 
 #[test]
@@ -169,6 +208,7 @@ fn a_held_descriptor_reads_the_root_its_hold_imported_and_never_an_origin() {
         manifest_digest: format!("sha256:{}", "ab".repeat(32)),
         tenant_id: tenant().to_string(),
         cpu_template: "T2".to_owned(),
+        restore_format: internal::RestoreFormat::new("hardware".to_owned(), 2),
         agent_wire: "1.3".to_owned(),
         vcpus: 2,
         mem_mib: 512,
@@ -177,7 +217,9 @@ fn a_held_descriptor_reads_the_root_its_hold_imported_and_never_an_origin() {
         ..internal::HeldArtifactDescriptor::default()
     });
     // The resolver's reader keeps no store: nothing was imported, and no origin is asked.
-    let error = resolver.checkpoint(&held, sandbox(), u64::MAX).unwrap_err();
+    let error = resolver
+        .checkpoint(&held, sandbox(), MEMORY, u64::MAX)
+        .unwrap_err();
     assert_eq!(
         code(&error),
         StatusCode::Internal(InternalCode::ArtifactUnavailable)
@@ -188,7 +230,9 @@ fn a_held_descriptor_reads_the_root_its_hold_imported_and_never_an_origin() {
     if let Some(descriptor) = held.held.as_mut() {
         descriptor.cpu_template = "T1".to_owned();
     }
-    let error = resolver.checkpoint(&held, sandbox(), u64::MAX).unwrap_err();
+    let error = resolver
+        .checkpoint(&held, sandbox(), MEMORY, u64::MAX)
+        .unwrap_err();
     assert_eq!(code(&error), StatusCode::Internal(InternalCode::Infeasible));
 }
 
@@ -200,14 +244,14 @@ fn sealed_and_empty_descriptors_are_refused_by_kind() {
         internal::AuthorizedArtifactDescriptor::new(internal::AuthorizedArtifactKind::Sealed);
     sealed.sealed = Some(internal::SealedArtifactDescriptor::default());
     let error = resolver
-        .checkpoint(&sealed, sandbox(), u64::MAX)
+        .checkpoint(&sealed, sandbox(), MEMORY, u64::MAX)
         .unwrap_err();
     assert_eq!(code(&error), StatusCode::Internal(InternalCode::NotHeld));
 
     let empty =
         internal::AuthorizedArtifactDescriptor::new(internal::AuthorizedArtifactKind::Ready);
     let error = resolver
-        .checkpoint(&empty, sandbox(), u64::MAX)
+        .checkpoint(&empty, sandbox(), MEMORY, u64::MAX)
         .unwrap_err();
     assert_eq!(
         code(&error),

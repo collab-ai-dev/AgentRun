@@ -135,6 +135,8 @@ memory_per_guest_gib_mib = 16
 memory_per_vcpu_mib = 4
 memory_remote_mib = 15
 cpu_millicores = 0
+pvm_shadow_limit_per_guest_gib_mib = 41
+pvm_shadow_charge_per_guest_gib_mib = 21
 
 [capacity.components.control]
 memory_mib = 256
@@ -229,7 +231,8 @@ templates = ["/etc/agentrun/cpu/baseline.json", "/etc/agentrun/cpu/hide-rdseed.j
 
 [remote]
 startup_floor = 0
-fill_floor = 0
+memory_fill_floor = 0
+disk_fill_floor = 0
 publish_floor = 0
 startup_floor_follows = true
 floor_window_ms = 5000
@@ -241,15 +244,16 @@ demand_ceiling = 1024
 background_budget = 128
 window_budget_mib = 512
 decoded_cache_mib = 128
-response_piece_mib = 2
 device_ring_threads = 64
 device_io_threads = 64
 device_read_threads = 64
 metrics_listen = "127.0.0.1:2677"
 memory_read_ahead_kib = 128
+image_read_ahead_kib = 4096
 
 [remote_block]
 sparse_cache_dir = "/var/lib/agentrun/sparse-chunks"
+sparse_cache_max_bytes = 0
 playback_budget_mib = 0
 playback = "on"
 realizations = ["served", "assembled"]
@@ -268,6 +272,7 @@ queues = 4
 queue_depth = 64
 max_io_bytes = 262144
 worker_stall_secs = 120
+worker_recovery = "on"
 
 [remote_block.range_provider]
 enabled = true
@@ -306,6 +311,7 @@ refill_concurrency = 16
 
 [pool.ublk]
 high_watermark = 4096
+cachestat = "off"
 
 [pool.ublk.disk]
 low_watermark = 128
@@ -360,7 +366,7 @@ listen = "0.0.0.0:8443"
 advertise = "node-a-01.cell-a.example.net:8443"
 transport = "tls"
 max_node_connections = 65536
-max_sandbox_connections = 1024
+max_sandbox_connections = 959
 handshake_timeout_ms = 5000
 response_header_timeout_ms = 30000
 stream_idle_timeout_secs = 610
@@ -652,7 +658,7 @@ tools_drive = "/opt/agentrun/tools/tools-2.6.0.erofs"
 [vmm.cloud_hv]
 binary = "/opt/agentrun/bin/cloud-hypervisor-7a8b9c"
 kernel = "/opt/agentrun/kernels/vmlinux-6.6"
-guest_boot_timeout_secs = 60
+api_ready_timeout_ms = 9000
 
 [snapshot]
 mode = "anon"
@@ -677,7 +683,7 @@ fn a_standalone_cloud_hypervisor_file_parses_and_lists_its_tenants() {
         c.api.listen,
         Some(Listen::Unix("/run/agentrun/control.sock".into()))
     );
-    assert_eq!(c.vmm.cloud_hv.guest_boot_timeout_secs, 60);
+    assert_eq!(c.vmm.cloud_hv.api_ready_timeout_ms, 9_000);
     let tenants = c.tenants();
     assert_eq!(tenants.len(), 2);
     assert_eq!(tenants[0].id.as_str(), "acme0001");

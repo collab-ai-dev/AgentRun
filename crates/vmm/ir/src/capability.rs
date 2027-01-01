@@ -145,7 +145,8 @@ pub enum CpuBaseline {
 pub enum GuestBlockSizes {
     /// 4096 on every drive.
     Always4096,
-    /// 4096 on the tools drive; the root image's manifest geometry (512 or 4096) on the root.
+    /// 4096 on every drive of a guest that boots the node's kernel. For one that boots firmware,
+    /// the sectors its root's runtime names (512 or 4096) on the root, and 512 on the agent disk.
     RootFromManifest,
 }
 
@@ -214,7 +215,7 @@ pub struct CapabilityMatrix {
     /// Hotplug of filesystem devices (`attach_fs`, `detach_fs`).
     pub hotplug: Feature,
     pub network: NetworkForm,
-    /// A restored Linux guest's clock continues from its saved value.
+    /// A restored guest's clock continues from its saved value, where its profile asks for it.
     pub restored_clock_continues: bool,
     pub adoption: Adoption,
     pub cpu_baseline: CpuBaseline,
@@ -339,7 +340,7 @@ impl CapabilityMatrix {
             adoption: Adoption::No,
             cpu_baseline: CpuBaseline::Host,
             cpu_template_catalog: false,
-            guest_block_sizes: GuestBlockSizes::Always4096,
+            guest_block_sizes: GuestBlockSizes::RootFromManifest,
             virtio_transport: VirtioTransport::None,
             max_virtio_devices: None,
             layout_tag: "sim-v1".to_string(),

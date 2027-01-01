@@ -303,6 +303,13 @@ pub struct ConditionalCreate {
 /// The smallest S3 part.
 pub const S3_PART_MIN_BYTES: u64 = 5 * MIB;
 
+/// The headers by which the known stores refuse to overwrite an object.
+const CONDITIONAL_HEADERS: [&str; 3] = [
+    "if-none-match",
+    "x-oss-forbid-overwrite",
+    "x-tos-forbid-overwrite",
+];
+
 impl ArtifactStorageSettings {
     pub(crate) fn check(&self, check: &mut Check) {
         if let Some(root) = &self.root {
@@ -349,10 +356,16 @@ impl ArtifactStorageSettings {
                     Credentials::Static { .. } | Credentials::Environment {} => {}
                 }
                 if let Some(conditional) = &s3.conditional_create {
-                    check.not_empty(
-                        "artifact_storage.origin.conditional_create.header",
-                        &conditional.header,
-                    );
+                    // A misspelled header would switch the refusal off without a sign.
+                    let known = CONDITIONAL_HEADERS
+                        .iter()
+                        .any(|name| conditional.header.eq_ignore_ascii_case(name));
+                    if !known {
+                        check.fail(
+                            "artifact_storage.origin.conditional_create.header",
+                            format!("is none of {}", CONDITIONAL_HEADERS.join(", ")),
+                        );
+                    }
                 }
             }
         }

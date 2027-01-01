@@ -11,6 +11,7 @@
 //! - [`dirty_set`]: the dirty set file of a dirty page round.
 //! - [`file`]: delta files on disk: the header, the rebuilt writer map, the sealed map loaded
 //!   page by page, the creation, seal and unseal of a writer no engine holds, the writer's lock.
+//! - [`probe`](fn@probe): whether a file system can hold deltas at all.
 //! - [`engine`]: the engine a VMM runs over a writer ([`CowEngine`]), its requests
 //!   ([`EngineRequest`]), its drive updates, and allocate-ahead ([`AllocateAhead`]).
 //!
@@ -27,6 +28,8 @@ pub mod device;
 pub mod dirty_set;
 pub mod engine;
 pub mod file;
+mod page_set;
+mod probe;
 pub mod run_table;
 #[cfg(test)]
 #[path = "testkit.test.rs"]
@@ -44,4 +47,6 @@ pub use engine::{
     FileRole, IoFactory, PositionalFactory, PositionalIo, UpdateOutcome,
 };
 pub use error::{Format, FormatError, Result};
+pub use page_set::PageSet;
+pub use probe::probe;
 pub use run_table::{Run, RunSource, RunTable};

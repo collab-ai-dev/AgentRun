@@ -1,5 +1,5 @@
 use agentrun_guest_wire::operations::RootfsTransport;
-use agentrun_guest_wire::{LowerExpectation, ReadyExpectation, RootExpectation};
+use agentrun_guest_wire::{LowerExpectation, ReadyExpectation, RootExpectation, VolumeExpectation};
 use agentrun_identity::ObjectDigest;
 use agentrun_vmm_ir::test_support::linux_spec;
 use agentrun_vmm_ir::{
@@ -27,6 +27,7 @@ fn a_kernel_guest_expects_its_overlay_root_on_the_drives_its_layout_gives() {
                 root: Some(RootExpectation {
                     transport: RootfsTransport::Block,
                     device: Some("vdb".into()),
+                    volume: None,
                     writable: Some(true),
                     dax: false,
                     lower: LowerExpectation::Present {
@@ -36,6 +37,7 @@ fn a_kernel_guest_expects_its_overlay_root_on_the_drives_its_layout_gives() {
                     },
                 }),
                 generation_device: true,
+                restored: None,
             },
             "{backend:?}"
         );
@@ -103,16 +105,27 @@ fn a_whole_disk_guest_names_its_own_volume_and_macos_has_no_generation_device() 
         expected.root.unwrap(),
         RootExpectation {
             transport: RootfsTransport::WholeDisk,
-            device: None,
+            device: Some("C:".into()),
+            volume: Some(VolumeExpectation {
+                filesystem: "NTFS",
+                source_prefix: r"\\?\Volume{",
+            }),
             writable: Some(true),
             dax: false,
             lower: LowerExpectation::Absent,
         }
     );
     spec.runtime.os = GuestOs::Macos;
-    spec.runtime.architecture = GuestArch::Aarch64;
     let macos = VmDescription::new(spec).unwrap();
-    assert!(!ready_expectation(&macos, Backend::CloudHypervisor).generation_device);
+    let expected = ready_expectation(&macos, Backend::CloudHypervisor);
+    assert!(!expected.generation_device);
+    let root = expected.root.unwrap();
+    assert_eq!(root.device.as_deref(), Some("/System/Volumes/Data"));
+    let volume = root.volume.unwrap();
+    assert_eq!(
+        (volume.filesystem, volume.source_prefix),
+        ("apfs", "/dev/disk")
+    );
 }
 
 #[test]
@@ -122,4 +135,34 @@ fn the_simulated_backend_boots_no_guest_kernel_and_is_held_to_nothing() {
         ready_expectation(&description, Backend::Simulated),
         ReadyExpectation::default()
     );
+}
+
+#[tokio::test]
+async fn a_cancel_and_an_exit_each_end_the_wait_of_a_call_at_once() {
+    use std::time::Duration;
+
+    use agentrun_vmm_driver::{ExitSignal, ExitStatus};
+
+    use super::CancelFlag;
+    let soon = |flag: CancelFlag| async move {
+        tokio::time::timeout(Duration::from_secs(5), flag.ended())
+            .await
+            .is_ok()
+    };
+    let (vmm, watch) = ExitSignal::new();
+    let attempt = CancelFlag::new();
+    let call = attempt.or_exit(watch);
+    let waiting = tokio::spawn(soon(call.clone()));
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished());
+    // The VMM's exit ends the call and not the attempt.
+    vmm.fire(ExitStatus::Exited(0));
+    assert!(waiting.await.unwrap());
+    assert!(!attempt.is_cancelled());
+    let waiting = tokio::spawn(soon(attempt.clone()));
+    tokio::task::yield_now().await;
+    attempt.cancel();
+    assert!(waiting.await.unwrap());
+    // One that is set already waits for nothing.
+    assert!(soon(attempt).await);
 }

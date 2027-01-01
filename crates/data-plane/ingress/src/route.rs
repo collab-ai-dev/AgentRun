@@ -15,15 +15,16 @@
 //! daemon's port; the SDK origin refuses a `cap` query. None forwards a `.` or `..` path segment, so a path can
 //! never leave the ingress route on the owner.
 
+use agentrun_http_server::check_segments;
 use agentrun_identity::SandboxId;
 use agentrun_ticket::ForwardedScheme;
 use http::header::COOKIE;
 use http::{HeaderMap, Method};
 
-use crate::error::RequestError;
-
 /// The query parameter of the path origin's first request.
-pub const CAP_QUERY: &str = "cap";
+pub use agentrun_ticket::CAP_QUERY;
+
+use crate::error::RequestError;
 
 /// The cookie that carries the ticket on the path origin after its first request.
 pub const CAP_COOKIE: &str = "__Secure-agentrun-cap";
@@ -171,18 +172,6 @@ fn decode_percent(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Refuses a `.` or `..` segment, spelled plainly or percent-encoded.
-fn check_segments(path: &str) -> Result<(), RequestError> {
-    for segment in path.split('/') {
-        let lower = segment.to_ascii_lowercase();
-        let decoded = lower.replace("%2e", ".");
-        if decoded == "." || decoded == ".." {
-            return Err(malformed("a path names a dot segment"));
-        }
-    }
-    Ok(())
-}
-
 /// Splits a query into its `cap` values and the rest, in order.
 fn split_query(query: &str) -> (Vec<&str>, Vec<&str>) {
     let mut caps = Vec::new();
@@ -232,7 +221,7 @@ fn parse_host(
     if !path.starts_with('/') {
         return Err(malformed("the path is not absolute"));
     }
-    check_segments(path)?;
+    check_segments(path).map_err(malformed)?;
     let mut guest_path = path.to_owned();
     let mut cap = None;
     if origin == IngressOrigin::Browser {
@@ -275,7 +264,7 @@ fn parse_path(path: &str, query: Option<&str>) -> Result<Route, RequestError> {
     } else {
         remainder.to_owned()
     };
-    check_segments(&guest_path)?;
+    check_segments(&guest_path).map_err(malformed)?;
     let cap = take_cap(query, &mut guest_path)?;
     Ok(Route {
         origin: IngressOrigin::Path,

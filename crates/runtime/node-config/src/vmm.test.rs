@@ -36,10 +36,7 @@ fn the_defaults_are_the_documented_ones() {
         ),
         (4, 1_024, 10, false)
     );
-    assert_eq!(
-        (c.api_ready_timeout_ms, c.guest_boot_timeout_secs),
-        (15_000, 30)
-    );
+    assert_eq!(c.api_ready_timeout_ms, 15_000);
 }
 
 #[test]
@@ -50,6 +47,22 @@ fn the_backend_is_required() {
         ..VmmSettings::default()
     };
     assert!(keys(&simulated).is_empty());
+}
+
+#[test]
+fn a_capture_through_the_page_cache_is_refused_where_the_vmm_writes_none() {
+    let buffered = |backend| VmmSettings {
+        backend: Some(backend),
+        capture_writes: CaptureWrites::Buffered,
+        ..VmmSettings::default()
+    };
+    let refused = |backend| {
+        let keys = keys(&buffered(backend));
+        keys.iter().any(|key| key == "vmm.capture_writes")
+    };
+    assert!(refused(Backend::CloudHv));
+    assert!(!refused(Backend::Firecracker));
+    assert!(!refused(Backend::Simulated));
 }
 
 #[test]
@@ -84,16 +97,11 @@ fn disk_queues_and_timeouts_are_bounded() {
         backend: Some(Backend::Simulated),
         ..VmmSettings::default()
     };
-    for (queues, ok) in [(0, false), (1, true), (31, true), (32, false)] {
+    for (queues, refused) in [(0, 2), (1, 0), (30, 0), (31, 1), (32, 2)] {
         let mut v = base.clone();
         v.firecracker.disk_queues = queues;
         v.cloud_hv.disk_queues = queues;
-        assert_eq!(keys(&v).len(), if ok { 0 } else { 2 }, "{queues}");
-    }
-    for (secs, ok) in [(0, false), (1, true), (3_600, true), (3_601, false)] {
-        let mut v = base.clone();
-        v.cloud_hv.guest_boot_timeout_secs = secs;
-        assert_eq!(keys(&v).is_empty(), ok, "{secs}");
+        assert_eq!(keys(&v).len(), refused, "{queues}");
     }
     let mut v = base;
     v.virtiofsd = Some("virtiofsd".into());
@@ -228,6 +236,27 @@ fn uefi(os: GuestOs) -> VmmSettings {
         },
     };
     vmm
+}
+
+#[test]
+fn a_firmware_guest_s_boot_has_a_limit_and_another_has_none() {
+    use std::time::Duration;
+    const KEY: &str = "vmm.cloud_hv.guest_boot_timeout_secs";
+    for (os, secs) in [(GuestOs::Windows, 300), (GuestOs::Macos, 600)] {
+        let mut vmm = uefi(os);
+        let limit = |vmm: &VmmSettings| vmm.cloud_hv.guest_boot_timeout();
+        assert_eq!(limit(&vmm), Some(Duration::from_secs(secs)));
+        for (named, taken) in [(119, false), (120, true), (3_600, true), (3_601, false)] {
+            vmm.cloud_hv.guest_boot_timeout_secs = Some(named);
+            assert_eq!(!keys(&vmm).contains(&KEY.to_owned()), taken, "{named}");
+            assert_eq!(limit(&vmm), Some(Duration::from_secs(named)));
+        }
+    }
+    let mut kernel = uefi(GuestOs::Windows);
+    kernel.cloud_hv.runtime = RuntimeSettings::default();
+    assert_eq!(kernel.cloud_hv.guest_boot_timeout(), None);
+    kernel.cloud_hv.guest_boot_timeout_secs = Some(300);
+    assert!(keys(&kernel).contains(&KEY.to_owned()));
 }
 
 #[test]
@@ -366,7 +395,7 @@ fn macos_names_its_one_shape_and_the_machine_s_default_is_it() {
 }
 
 #[test]
-fn firecracker_boots_linux_and_android_on_the_host_s_architecture_alone() {
+fn firecracker_boots_linux_on_the_host_s_architecture_and_android_on_x86_64() {
     let mut vmm = VmmSettings {
         backend: Some(Backend::Firecracker),
         ..VmmSettings::default()
@@ -376,7 +405,12 @@ fn firecracker_boots_linux_and_android_on_the_host_s_architecture_alone() {
     assert!(keys(&vmm).is_empty());
     vmm.firecracker.runtime.platform.os = GuestOs::Android;
     vmm.firecracker.runtime.boot.kind = "linux_kernel".into();
-    assert!(keys(&vmm).is_empty());
+    assert!(vmm.boots_android());
+    let architecture = "vmm.firecracker.runtime.platform.architecture";
+    match HOST_ARCHITECTURE {
+        "x86_64" => assert!(keys(&vmm).is_empty()),
+        _ => assert_eq!(keys(&vmm), [architecture]),
+    }
     let refused = |change: &dyn Fn(&mut VmmSettings), key: &str| {
         let mut changed = vmm.clone();
         change(&mut changed);

@@ -3,26 +3,31 @@
 //! chain heads, and the retirement of objects nothing names. Publication comes last because
 //! what a consumer is owed is the chain the node settled on.
 //!
-//! - **Export** of a `captured` cut: the held chain encoded into the publication store (over
-//!   the chain the node was told its base is, whose layers the head references and does not
-//!   own, else over its base image), its objects recorded as reclamation candidates, then in
-//!   one transaction the head installed by
-//!   compare-and-set in reserved-revision order and the cut moved to `releasing`; then the hold
-//!   and its owner removed and the cut `sealed`. Encoding holds no sandbox lock. A miss is tried
-//!   again at the next pass; a cut whose sandbox left its execution can never install and is
-//!   released and abandoned.
+//! - **Export** of a `captured` cut, whatever became of its sandbox: the held chain encoded into
+//!   the publication store (over the chain the node was told its base is, whose layers the result
+//!   references and does not own, else over its base image), its objects recorded as reclamation
+//!   candidates, then in one transaction the result written to the cut's row, the cut moved to
+//!   `releasing` and, while the sandbox is at the captured execution, the head installed; then the
+//!   hold and its owner removed and the cut `encoded`. Encoding holds no sandbox lock. The cuts of
+//!   one sandbox go in their order: a miss ends the sandbox's turn, and is tried again at the next
+//!   pass. A cut whose hold is damaged for good is released and `lost`.
+//! - **Storing** of each result in the origin: see [`crate::entry::rootfs_result`].
 //! - **Compaction** of a head whose layers plus a reserve of [`COMPACTION_RESERVE`] reach its
 //!   ceiling, only while its sandbox runs at the head's execution with no cut unfinished: the
 //!   newest run of layers the store holds whole (at most [`WINDOW_LAYERS`] layers and
 //!   [`WINDOW_BYTES`] encoded) rewritten into one, spliced, installed at the next revision.
-//! - **Publication** of each head the origin does not hold at its revision: every object it owns
-//!   checked at its encoded size and stored under a fresh copy, the document last, then the copies
-//!   recorded by compare-and-set on the same revision.
+//! - **Publication** of each head that a compaction made and the origin does not hold at its
+//!   revision: every object it owns checked at its encoded size and stored under a fresh copy
+//!   where the origin has none, the document last, then the copies recorded by compare-and-set on
+//!   the same revision. The head of a sandbox that is gone is dropped.
 //! - **Retirement** of candidates older than `lifecycle.orphan_age_guard_secs` that no owner of
 //!   the publication store names and no unfinished cut still owns, whatever their names: each
 //!   leaves the store, and an object named by its content that no other served store holds is
-//!   forgotten by the held index. Before it, each entry of the encode cache older than
-//!   [`CACHE_KEPT`] records its object as a candidate and goes; younger, it is kept for a reuse.
+//!   forgotten by the held index. Before it, each entry of the encode cache that nobody used for
+//!   [`CACHE_KEPT`] records its object as a candidate and goes, and so does one whose object is
+//!   gone; another is kept for a reuse, and so is one whose object an owner names. A layer that an
+//!   encode named, and no index entry after it, is a candidate too: what an encode that failed or
+//!   died left behind. What a writer left half made for [`HALF_MADE_KEPT`] goes at once.
 //!
 //! An export and a compaction are background jobs of the maintenance ledger, refused where the
 //! publication store's filesystem has no room for them now and tried again at the next pass: an
@@ -49,17 +54,21 @@ use agentrun_publication::disk::{
 use agentrun_publication::store::{PublicationStore, StoredObject};
 use agentrun_publication::{Compression, Stop};
 use agentrun_vmm_driver::Driver;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::{Access, Core, Engine};
-use crate::entry::owners::{Except, Gathered, object_path};
-use crate::entry::publish_template::file_digest;
+use crate::entry::owners::{Except, Gathered, Owners, object_path};
 use crate::entry::rootfs_cut::{
-    HeldBase, RootfsRow, abandon, phase, put_row, release_hold, rows_in, rows_of,
+    HeldBase, RootfsRow, phase, put_row, release_hold, rows_in, rows_of,
+};
+use crate::entry::rootfs_result::{
+    CutResult, damage_of_hold, known_copies, object_key, referenced_copies, refuses_head,
 };
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu};
 use crate::ledger::{Charge, Need};
+use crate::metrics::ReclaimWait;
 use crate::subsystems::chain_documents;
 
 /// The table a head's record is encoded for.
@@ -80,26 +89,29 @@ pub const WINDOW_BYTES: u64 = 4 << 30;
 /// The most reclamation candidates one pass reads.
 const RETIRE_BATCH: usize = 256;
 
-/// How long an entry of the encode cache is kept for a reuse; past it, the object it names is a
-/// reclamation candidate and the entry goes.
+/// How long an entry of the encode cache is kept for its next use; past it, the object it names
+/// is a reclamation candidate and the entry goes.
 pub const CACHE_KEPT: Duration = Duration::from_secs(3600);
 
+/// How long a file that a writer of the publication store left half made is kept: longer than any
+/// encode runs.
+pub const HALF_MADE_KEPT: Duration = Duration::from_secs(24 * 3600);
+
 /// The bound of one object's upload.
-const STORE_BOUND: Duration = Duration::from_secs(600);
+pub(crate) const STORE_BOUND: Duration = Duration::from_secs(600);
 
 /// The directory of the publication store under the artifact root.
 const PUBLISHED_DIR: &str = "published";
 
 /// Where a head's objects are stored: the durable origin, through the remote process.
 pub trait HeadStore: Send + Sync {
-    /// Stores the file at `path` (`size` bytes whose SHA-256 is `digest`, `sha256:<hex>`) under
-    /// `key`, within `bound`.
+    /// Stores the file at `path`, `size` bytes, as the physical copy that `key` names, within
+    /// `bound`. What uploads it checks it against a content name.
     fn store(
         &self,
         key: &str,
         path: &Path,
         size: u64,
-        digest: &str,
         bound: Duration,
     ) -> std::result::Result<(), BoxError>;
 }
@@ -110,10 +122,9 @@ impl HeadStore for crate::subsystems::RemoteChannel {
         key: &str,
         path: &Path,
         size: u64,
-        digest: &str,
         bound: Duration,
     ) -> std::result::Result<(), BoxError> {
-        self.store_file(key, path, size, digest, bound)
+        self.store_copy(key, path, size, bound)
             .map(drop)
             .map_err(BoxError::new)
     }
@@ -188,7 +199,7 @@ impl HeadRecord {
         })
     }
 
-    fn row(
+    pub(crate) fn row(
         &self,
         sandbox: SandboxId,
         execution: ExecutionId,
@@ -219,12 +230,12 @@ struct CandidateRecord {
 /// What one maintenance pass did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MaintenanceReport {
-    /// Cuts whose head was installed.
+    /// Cuts whose result was encoded.
     pub exported: usize,
     /// Cuts whose hold was released.
     pub released: usize,
-    /// Cuts that can never install, released and abandoned.
-    pub abandoned: usize,
+    /// Accepted cuts whose hold or result is damaged for good.
+    pub lost: usize,
     /// Cuts whose export failed or waits for its turn; tried again at the next pass.
     pub waiting: usize,
     /// Chains compacted.
@@ -236,13 +247,15 @@ pub struct MaintenanceReport {
     pub deferred: usize,
     /// Compactions refused or failed.
     pub refused: usize,
-    /// Heads stored in the origin.
+    /// Results of cuts stored in the origin.
+    pub stored: usize,
+    /// Compacted heads stored in the origin.
     pub published: usize,
     /// Objects retired from the publication store.
     pub retired: usize,
 }
 
-fn decode_head(row: &RootfsHeadRow) -> Result<HeadRecord> {
+pub(crate) fn decode_head(row: &RootfsHeadRow) -> Result<HeadRecord> {
     row.body.decode::<HeadRecord>(HEADS).context(StoreSnafu)
 }
 
@@ -327,18 +340,21 @@ impl<D: Driver + 'static> Engine<D> {
             tenant,
             producer,
             stop,
+            reserve: 0,
         }
     }
 
     /// One pass of the maintenance loop: the mend of captures cut short, the export of due cuts,
-    /// the release of installed ones, the compaction of chains near their ceiling, the publication
-    /// of heads where `heads` stores them, and the retirement of objects nothing names.
+    /// the release of their holds, the compaction of chains near their ceiling, the storing of
+    /// results and of compacted heads where `heads` stores them, and the retirement of objects
+    /// nothing names.
     pub fn maintain(&self, heads: Option<&dyn HeadStore>) -> MaintenanceReport {
         let mut report = MaintenanceReport::default();
         if self.core.check_alive().is_err() {
             return report;
         }
-        self.mend_rootfs_cuts(true);
+        self.mend_rootfs_cuts(None, true);
+        self.sample_host_bytes();
         let store = match self.publication_store() {
             Ok(store) => store,
             Err(error) => {
@@ -347,9 +363,11 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         self.export_due(&store, &mut report);
-        self.release_installed(&mut report);
+        self.release_exported(&mut report);
+        self.drop_left_heads();
         self.compact_heads(&store, &mut report);
         if let Some(heads) = heads {
+            self.store_results(&store, heads, &mut report);
             self.publish_heads(&store, heads, &mut report);
         }
         self.retire_objects(&store, &mut report);
@@ -364,21 +382,41 @@ impl<D: Driver + 'static> Engine<D> {
                 return;
             }
         };
-        rows.sort_by_key(|row| (row.sandbox, row.capture.installs_revision));
+        // Execution IDs are ordered by the time they were made, as text too.
+        rows.sort_by_cached_key(|row| {
+            let capture = &row.capture;
+            (
+                row.sandbox,
+                capture.execution_id.clone(),
+                capture.installs_revision,
+            )
+        });
+        let mut behind = BTreeSet::new();
         for row in rows {
+            let sandbox = row.sandbox;
+            // Behind a cut that waits, so that no head is older than the one before it.
+            if behind.contains(&sandbox) {
+                report.waiting += 1;
+                continue;
+            }
             match self.export_cut(store, row) {
-                Ok(Export::Installed) => report.exported += 1,
-                Ok(Export::Abandoned) => report.abandoned += 1,
-                Ok(Export::Waiting) => report.waiting += 1,
+                Ok(Export::Encoded) => report.exported += 1,
+                Ok(Export::Lost) => report.lost += 1,
+                Ok(Export::Waiting) => {
+                    report.waiting += 1;
+                    behind.insert(sandbox);
+                }
                 Err((operation, error)) => {
                     report.waiting += 1;
+                    behind.insert(sandbox);
                     tracing::warn!(%operation, %error, "a root-disk checkpoint's export failed; tried again at the next pass");
                 }
             }
         }
     }
 
-    /// Exports one captured cut: encode, record its objects, install its head.
+    /// Exports one captured cut: encode, record its objects, keep its result, and install its
+    /// head where the sandbox is still at the captured execution.
     fn export_cut(
         &self,
         store: &PublicationStore,
@@ -389,13 +427,6 @@ impl<D: Driver + 'static> Engine<D> {
         let fail = |error: EngineError| (operation, error);
         let execution = ExecutionId::parse(&row.capture.execution_id)
             .map_err(|_| fail(EngineError::invalid("a cut row names no execution")))?;
-        if !at_execution(core, row.sandbox, execution) {
-            if let Err(error) = release_hold(core, operation) {
-                return Err(fail(error));
-            }
-            abandon(core, &mut row, "the sandbox left the captured execution");
-            return Ok(Export::Abandoned);
-        }
         // Held shared across the encode and the head's install: reclamation waits for both.
         let Some(_activity) = store
             .encoding()
@@ -404,8 +435,16 @@ impl<D: Driver + 'static> Engine<D> {
         else {
             return Ok(Export::Waiting);
         };
-        let Some((disk, _charge)) = self.encode_hold(store, &row).map_err(fail)? else {
-            return Ok(Export::Waiting);
+        let (disk, _charge) = match self.encode_hold(store, &row) {
+            Ok(Some(encoded)) => encoded,
+            Ok(None) => return Ok(Export::Waiting),
+            Err(error) => {
+                let Some(damage) = damage_of_hold(core, &row) else {
+                    return Err(fail(error));
+                };
+                self.lose_cut(&mut row, damage).map_err(fail)?;
+                return Ok(Export::Lost);
+            }
         };
         let head = HeadRecord::of(operation, &disk).map_err(fail)?;
         record_candidates(
@@ -417,14 +456,37 @@ impl<D: Driver + 'static> Engine<D> {
         .map_err(fail)?;
         let revision = row.capture.installs_revision;
         let head_row = head.row(row.sandbox, execution, revision).map_err(fail)?;
+        let referenced = referenced_copies(core, &row);
+        // The sandbox does not leave its execution before the head is told of it.
         let _lock = core.lock(row.sandbox, Access::Mutate).map_err(fail)?;
-        if !at_execution(core, row.sandbox, execution) {
-            return Ok(Export::Waiting);
-        }
-        let mut releasing = row.clone();
-        releasing.phase = phase::RELEASING.to_owned();
-        let releasing_row = releasing.encode().map_err(fail)?;
-        let installed = core
+        let left = !at_execution(core, row.sandbox, execution);
+        let current = core
+            .store
+            .node()
+            .read(|view| view.rootfs_head(&row.sandbox))
+            .context(StoreSnafu)
+            .map_err(fail)?;
+        let refused = refuses_head(current.as_ref(), execution, revision, left);
+        // What the head before it owned alone is nobody's from here on.
+        let replaced = match &current {
+            Some(current) if refused.is_none() => {
+                let before = decode_head(current).map_err(fail)?.objects.into_iter();
+                let mut alone = before.map(|object| object.name).collect::<BTreeSet<_>>();
+                for object in &head.objects {
+                    alone.remove(&object.name);
+                }
+                alone
+            }
+            _ => BTreeSet::new(),
+        };
+        let replaced = candidate_rows(row.sandbox, operation, core.now_ms(), replaced.into_iter())
+            .map_err(fail)?;
+        let mut result = CutResult::of(&head, referenced);
+        result.no_head = refused.map(str::to_owned);
+        row.capture.result = Some(result);
+        row.moves_to(phase::RELEASING, core.now_ms());
+        let releasing_row = row.encode().map_err(fail)?;
+        let kept = core
             .store
             .node()
             .write(WriterUse::DiskRecords, |txn| {
@@ -434,37 +496,35 @@ impl<D: Driver + 'static> Engine<D> {
                 if !still {
                     return Ok(false);
                 }
-                let current = txn.rootfs_head(&row.sandbox)?;
-                let swapped = if revision == 1 {
-                    match current {
+                let stands = refused.is_some()
+                    || match &current {
                         None => txn.insert_rootfs_head(&head_row)?,
-                        Some(current) if current.execution_id < execution => txn.swap_rootfs_head(
+                        Some(current) => txn.swap_rootfs_head(
                             (&current.execution_id, current.revision),
                             &head_row,
                         )?,
-                        Some(_) => false,
-                    }
-                } else {
-                    txn.swap_rootfs_head((&execution, revision - 1), &head_row)?
-                };
-                if swapped {
+                    };
+                if stands {
                     txn.put_rootfs_cut(&releasing_row)?;
+                    for candidate in &replaced {
+                        txn.put_rootfs_object(candidate)?;
+                    }
                 }
-                Ok(swapped)
+                Ok(stands)
             })
             .context(StoreSnafu)
             .map_err(fail)?;
-        if !installed {
+        if !kept {
             return Ok(Export::Waiting);
         }
-        tracing::info!(sandbox = %row.sandbox, %operation, revision, "a root-disk checkpoint's head is installed");
-        Ok(Export::Installed)
+        tracing::info!(sandbox = %row.sandbox, %operation, revision, no_head = refused, "a root-disk checkpoint is encoded");
+        Ok(Export::Encoded)
     }
 
     /// Encodes a captured cut's hold into the publication store: over the chain its base is,
     /// referencing that chain's layers, where the hold keeps the chain's document; else over
     /// its base image, encoded as the chain's first layer. Answers none where the maintenance
-    /// ledger has no room for it; the charge it answers is held until the head is installed.
+    /// ledger has no room for it; the charge it answers is held until the result is recorded.
     fn encode_hold(
         &self,
         store: &PublicationStore,
@@ -501,8 +561,8 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let tenant = TenantId::parse(&row.capture.tenant_id)
             .map_err(|_| EngineError::invalid("a cut row names no tenant"))?;
-        let compression =
-            Compression::parse(&row.capture.compression).map_err(EngineError::invalid)?;
+        let compression = Compression::parse(&row.capture.compression)
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
         let producer = producer();
         let stop = Stop::new();
         let mut charge = charge;
@@ -530,8 +590,8 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(Some((disk, charge)))
     }
 
-    /// Releases the hold of each installed cut and records it `sealed`.
-    fn release_installed(&self, report: &mut MaintenanceReport) {
+    /// Releases the hold of each exported cut, and records what the node still owes for it.
+    fn release_exported(&self, report: &mut MaintenanceReport) {
         let core = &self.core;
         let Ok(rows) = rows_in(core, phase::RELEASING) else {
             return;
@@ -541,7 +601,14 @@ impl<D: Driver + 'static> Engine<D> {
                 tracing::warn!(operation = %row.operation, %error, "a hold was not released; tried again at the next pass");
                 continue;
             }
-            row.phase = phase::SEALED.to_owned();
+            let result = row.capture.result.as_ref();
+            let is_stored = result.is_some_and(|result| result.location.is_some());
+            let next = if is_stored {
+                phase::SEALED
+            } else {
+                phase::ENCODED
+            };
+            row.moves_to(next, core.now_ms());
             if let Err(error) = put_row(core, &row) {
                 tracing::warn!(operation = %row.operation, %error, "a released cut was not recorded; tried again at the next pass");
                 continue;
@@ -664,6 +731,8 @@ impl<D: Driver + 'static> Engine<D> {
             .collect();
         objects.append(&mut next.objects);
         next.objects = objects;
+        // The origin's copies of what remains are its copies of the next head too.
+        next.published = record.published.clone();
         record_candidates(
             core,
             sandbox,
@@ -734,6 +803,7 @@ impl<D: Driver + 'static> Engine<D> {
             .as_ref()
             .is_some_and(|published| published.revision == row.revision)
             || unfinished(core, sandbox)?
+            || self.owes_result(sandbox, &record.operation_id)?
         {
             return Ok(false);
         }
@@ -752,11 +822,7 @@ impl<D: Driver + 'static> Engine<D> {
                 "a head's document is not the one it owns",
             ));
         }
-        let earlier = record
-            .published
-            .as_ref()
-            .map(|published| published.copies.clone())
-            .unwrap_or_default();
+        let earlier = known_copies(core, sandbox)?;
         let mut copies = BTreeMap::new();
         let mut location = String::new();
         for object in &record.objects {
@@ -772,11 +838,10 @@ impl<D: Driver + 'static> Engine<D> {
                 Some(copy) => copy.clone(),
                 None => {
                     let path = store.object_path(&name);
-                    let (digest, size) = file_digest(&path)?;
                     let copy = CopyId::new_v7().to_string();
-                    let key = format!("objects/{}.{copy}", object.name);
+                    let key = object_key(&object.name, &copy);
                     heads
-                        .store(&key, &path, size, &digest, STORE_BOUND)
+                        .store(&key, &path, object.size, STORE_BOUND)
                         .map_err(|error| EngineError::Subsystem {
                             subsystem: "remote process",
                             what: "store a head's object",
@@ -786,7 +851,7 @@ impl<D: Driver + 'static> Engine<D> {
                     copy
                 }
             };
-            location = format!("objects/{}.{copy}", object.name);
+            location = object_key(&object.name, &copy);
             copies.insert(object.name.clone(), copy);
         }
         let mut published = record.clone();
@@ -810,15 +875,11 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(swapped)
     }
 
-    /// Whether a retirement would have something to do now: a candidate past the orphan guard or
-    /// an aged entry of the encode cache, and no publication or job whose objects are not named
-    /// yet. It is asked before the store is held, so that an encode waits for no pass that takes
-    /// nothing.
+    /// Whether a retirement would have something to do now: a candidate past the orphan guard, a
+    /// layer that only its encode named or an aged entry of the encode cache. It is asked before the store is held, so that an encode
+    /// waits for no pass that takes nothing.
     fn retirement_is_due(&self, store: &PublicationStore, cutoff: i64) -> Result<bool> {
         let core = &self.core;
-        if !core.ledger.idle() || crate::entry::publish::owes_work(core)? {
-            return Ok(false);
-        }
         let candidates = core
             .store
             .node()
@@ -827,9 +888,21 @@ impl<D: Driver + 'static> Engine<D> {
         if !candidates.is_empty() {
             return Ok(true);
         }
+        let new = store
+            .new_layers()
+            .map_err(publication("list the new layers"))?;
+        if !new.is_empty() {
+            return Ok(true);
+        }
         let entries = agentrun_publication::disk::cache_entries(store)
             .map_err(publication("list the encode cache"))?;
-        Ok(entries.iter().any(is_aged))
+        if entries.iter().any(is_aged) {
+            return Ok(true);
+        }
+        let left = store
+            .left_half_made(HALF_MADE_KEPT)
+            .map_err(publication("list what was left half made"))?;
+        Ok(!left.is_empty())
     }
 
     /// Retires the candidates older than the orphan guard that no owner names, only while the
@@ -840,49 +913,42 @@ impl<D: Driver + 'static> Engine<D> {
         let cutoff = core.now_ms().saturating_sub(
             i64::try_from(core.settings.orphan_age_guard.as_millis()).unwrap_or(i64::MAX),
         );
+        let waits = |on: ReclaimWait, why: &str| core.retirement.waits(core.now_ms(), on, why);
+        let failed = |what: &str, error: &dyn std::fmt::Display| {
+            waits(ReclaimWait::Failed, &format!("{what}: {error}"));
+        };
         match self.retirement_is_due(store, cutoff) {
             Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                tracing::warn!(%error, "whether objects are to be retired was not read");
-                return;
-            }
+            Ok(false) => return core.retirement.waits_no_more(),
+            Err(error) => return failed("whether objects are to be retired", &error),
+        }
+        // Asked before the store is held too: a job of the ledger may run for minutes.
+        if !core.ledger.idle() {
+            return waits(ReclaimWait::Maintenance, "a maintenance job runs");
         }
         // No encoder writes an object it has not named yet while this is held.
         let _activity = match store.reclaiming() {
             Ok(Some(activity)) => activity,
-            Ok(None) => {
-                tracing::debug!("the retirement of objects waits for the store's encoders");
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the store's activity lock was not taken");
-                return;
-            }
+            Ok(None) => return waits(ReclaimWait::Encoding, "an encoder holds the store"),
+            Err(error) => return failed("the store's activity lock", &error),
         };
+        take_half_made(store);
         let owners = match core.gather_owners(Except::Nothing) {
             Ok(Gathered::Owners(owners)) => owners,
-            Ok(Gathered::Waits(why)) => {
-                tracing::debug!(%why, "the retirement of objects waits");
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the owners of the publication store were not gathered");
-                return;
-            }
+            Ok(Gathered::Waits(wait)) => return waits(wait.on, &wait.why),
+            Err(error) => return failed("the owners of the store's objects", &error),
         };
-        self.age_cache(store);
+        self.age_cache(store, &owners);
+        self.take_new_layers(store);
         let candidates = match core
             .store
             .node()
             .read(|view| view.rootfs_objects_before(cutoff, RETIRE_BATCH))
         {
             Ok(candidates) => candidates,
-            Err(error) => {
-                tracing::warn!(%error, "the reclamation candidates were not read");
-                return;
-            }
+            Err(error) => return failed("the candidates", &error),
         };
+        core.retirement.waits_no_more();
         let mut taken = Vec::new();
         for candidate in candidates {
             let path = ObjectName::parse(&candidate.digest)
@@ -919,9 +985,39 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
-    /// Ages the encode cache: each entry older than [`CACHE_KEPT`] records the object it names
-    /// as a candidate (where it is not one already), then goes.
-    fn age_cache(&self, store: &PublicationStore) {
+    /// Records each layer that an encode named, and that no index entry names after it, as a
+    /// candidate, and takes its note away. No encoder runs now, so each is what one left that
+    /// failed or died, or the layer of a compaction, whose head names it.
+    fn take_new_layers(&self, store: &PublicationStore) {
+        let new = match store.new_layers() {
+            Ok(new) if new.is_empty() => return,
+            Ok(new) => new,
+            Err(error) => {
+                tracing::warn!(%error, "the new layers were not listed");
+                return;
+            }
+        };
+        let names = new
+            .iter()
+            .filter(|name| store.object_path(name).exists())
+            .map(ToString::to_string)
+            .collect();
+        if let Err(error) = record_cache_candidates(&self.core, names) {
+            tracing::warn!(%error, "the new layers were not recorded");
+            return;
+        }
+        for name in &new {
+            if let Err(error) = store.forget_new_layer(name) {
+                tracing::warn!(layer = %name, %error, "the note of a new layer stays");
+            }
+        }
+    }
+
+    /// Ages the encode cache: each entry that nobody used for [`CACHE_KEPT`] records the object it
+    /// names as a candidate (where it is not one already), then goes, and so does one whose object
+    /// is gone. One whose object an owner names is kept for as long again: it takes no room of its
+    /// own, and without it the next publication of the same delta would encode and send it again.
+    fn age_cache(&self, store: &PublicationStore, owners: &Owners) {
         let core = &self.core;
         let entries = match agentrun_publication::disk::cache_entries(store) {
             Ok(entries) => entries,
@@ -930,7 +1026,11 @@ impl<D: Driver + 'static> Engine<D> {
                 return;
             }
         };
-        let aged: Vec<_> = entries.into_iter().filter(is_aged).collect();
+        let mut aged: Vec<_> = entries.into_iter().filter(is_aged).collect();
+        aged.retain(|entry| {
+            let owned = (entry.name.as_ref()).is_some_and(|name| owners.names(&object_path(name)));
+            !(entry.held && owned && is_renewed(&entry.path))
+        });
         if aged.is_empty() {
             return;
         }
@@ -952,9 +1052,107 @@ impl<D: Driver + 'static> Engine<D> {
     }
 }
 
-/// Whether an entry of the encode cache was kept for its whole hour.
+/// The retirement that is due and does not come to run: since when, and on what it waits. The
+/// store grows by every encode meanwhile, so it is told of at once where an operator has to act.
+#[derive(Debug, Default)]
+pub(crate) struct Retirement {
+    waiting: Mutex<Option<Waiting>>,
+}
+
+#[derive(Debug)]
+struct Waiting {
+    since_ms: i64,
+    why: String,
+}
+
+impl Retirement {
+    /// A pass at `now_ms` took nothing, since it waits on `on`.
+    fn waits(&self, now_ms: i64, on: ReclaimWait, why: &str) {
+        let mut waiting = self.waiting.lock();
+        let is_told = waiting.as_ref().is_some_and(|waiting| waiting.why == why);
+        let since_ms = waiting.as_ref().map_or(now_ms, |waiting| waiting.since_ms);
+        *waiting = Some(Waiting {
+            since_ms,
+            why: why.to_owned(),
+        });
+        let waited = u64::try_from(now_ms.saturating_sub(since_ms)).unwrap_or_default();
+        for reason in ReclaimWait::ALL {
+            let gauge = crate::metrics::METRICS
+                .object_reclaim_waits_seconds
+                .with(reason);
+            let waited = if reason == on { waited } else { 0 };
+            gauge.set_duration(std::time::Duration::from_millis(waited));
+        }
+        match on {
+            // It passes by itself, by the end of what runs.
+            ReclaimWait::Encoding | ReclaimWait::Maintenance => {
+                tracing::debug!(%why, "the retirement of objects waits");
+            }
+            ReclaimWait::Unreadable | ReclaimWait::Failed if is_told => {}
+            ReclaimWait::Unreadable | ReclaimWait::Failed => {
+                tracing::warn!(%why, "no object of the publication store is deleted until this is mended");
+            }
+        }
+    }
+
+    /// A pass ran, or nothing is due.
+    fn waits_no_more(&self) {
+        if self.waiting.lock().take().is_none() {
+            return;
+        }
+        for reason in ReclaimWait::ALL {
+            crate::metrics::METRICS
+                .object_reclaim_waits_seconds
+                .with(reason)
+                .set_duration(std::time::Duration::ZERO);
+        }
+    }
+}
+
+/// Whether the entry of the encode cache at `path` is as one used just now.
+fn is_renewed(path: &Path) -> bool {
+    let renewed = std::fs::File::options()
+        .write(true)
+        .open(path)
+        .and_then(|entry| entry.set_modified(std::time::SystemTime::now()));
+    if let Err(error) = &renewed {
+        tracing::warn!(path = %path.display(), %error, "an encode cache entry was not renewed");
+    }
+    renewed.is_ok()
+}
+
+/// Removes what writers of `store` left half made more than [`HALF_MADE_KEPT`] ago. No writer runs
+/// while the caller holds the store.
+fn take_half_made(store: &PublicationStore) {
+    let left = match store.left_half_made(HALF_MADE_KEPT) {
+        Ok(left) => left,
+        Err(error) => {
+            tracing::warn!(%error, "what was left half made in the publication store was not listed");
+            return;
+        }
+    };
+    for path in left {
+        let removed = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match removed {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), "a file left half made in the publication store was removed");
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "a file left half made in the publication store was not removed");
+            }
+        }
+    }
+}
+
+/// Whether an entry of the encode cache serves nobody any more: it was kept for its whole hour
+/// with no use, or its object is gone.
 fn is_aged(entry: &agentrun_publication::disk::CacheEntry) -> bool {
-    entry.written.elapsed().is_ok_and(|age| age >= CACHE_KEPT)
+    !entry.held || entry.used.elapsed().is_ok_and(|age| age >= CACHE_KEPT)
 }
 
 /// The names of the objects `heads` hold: each head's own and the lower layers its document
@@ -976,9 +1174,11 @@ pub(crate) fn head_names(heads: &[RootfsHeadRow]) -> Result<BTreeSet<String>> {
 
 /// How an export ended.
 enum Export {
-    Installed,
+    /// The cut has its result.
+    Encoded,
     Waiting,
-    Abandoned,
+    /// Its hold is damaged for good.
+    Lost,
 }
 
 /// How a compaction ended.
@@ -1027,8 +1227,7 @@ fn owned_by_unfinished<D: Driver + 'static>(core: &Core<D>, candidate: &RootfsOb
         .is_some_and(|row| phase::PENDING.contains(&row.phase.as_str()))
 }
 
-/// Records each of `names` as a reclamation candidate of `operation`.
-/// Records each of `names` as a candidate the encode cache left, where it is not one already.
+/// Records each of `names` as a candidate that no cut made, where it is not one already.
 fn record_cache_candidates<D: Driver + 'static>(
     core: &Core<D>,
     names: BTreeSet<String>,
@@ -1052,12 +1251,13 @@ fn record_cache_candidates<D: Driver + 'static>(
         .context(StoreSnafu)
 }
 
-fn record_candidates<D: Driver + 'static>(
-    core: &Core<D>,
+/// The rows that make each of `names` a reclamation candidate of `operation` at `now_ms`.
+pub(crate) fn candidate_rows(
     sandbox: SandboxId,
     operation: OperationId,
+    now_ms: i64,
     names: impl Iterator<Item = String>,
-) -> Result<()> {
+) -> Result<Vec<RootfsObjectRow>> {
     let body = BodyCodec::json(
         OBJECTS,
         &CandidateRecord {
@@ -1066,14 +1266,22 @@ fn record_candidates<D: Driver + 'static>(
         },
     )
     .context(StoreSnafu)?;
-    let now = core.now_ms();
-    let rows: Vec<RootfsObjectRow> = names
-        .map(|digest| RootfsObjectRow {
-            digest,
-            recorded_at_ms: now,
-            body: body.clone(),
-        })
-        .collect();
+    let rows = names.map(|digest| RootfsObjectRow {
+        digest,
+        recorded_at_ms: now_ms,
+        body: body.clone(),
+    });
+    Ok(rows.collect())
+}
+
+/// Records each of `names` as a reclamation candidate of `operation`.
+pub(crate) fn record_candidates<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    operation: OperationId,
+    names: impl Iterator<Item = String>,
+) -> Result<()> {
+    let rows = candidate_rows(sandbox, operation, core.now_ms(), names)?;
     core.store
         .node()
         .write(WriterUse::DiskRecords, |txn| {

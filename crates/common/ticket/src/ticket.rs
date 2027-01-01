@@ -66,6 +66,8 @@ pub enum Access {
     Screen,
     /// A desktop guest's pointer (`connect`).
     Pointer,
+    /// The elements and keys of a desktop guest's applications (`connect`).
+    Accessibility,
     /// HTTP or WebSocket to one port through the ingress (`ingress`, for that port only).
     Ingress(u16),
 }
@@ -157,7 +159,11 @@ impl Ticket {
         match (self.kind, access) {
             (
                 TicketKind::Connect,
-                Access::Agent | Access::PortStream(_) | Access::Screen | Access::Pointer,
+                Access::Agent
+                | Access::PortStream(_)
+                | Access::Screen
+                | Access::Pointer
+                | Access::Accessibility,
             ) => Ok(()),
             (TicketKind::Ingress { port }, Access::Ingress(wanted))
             | (TicketKind::Port { port }, Access::PortStream(wanted)) => {

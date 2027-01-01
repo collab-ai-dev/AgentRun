@@ -2,11 +2,9 @@
 //! framing, at most one `Authorization`, and a WebSocket only as a complete handshake; an upgrade
 //! to another protocol is not taken up.
 
+use agentrun_http_server::check_framing;
 use agentrun_tls::{HEAD_BYTES, HEAD_HEADERS, header_bytes};
-use http::header::{
-    AUTHORIZATION, CONTENT_LENGTH, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION,
-    TRANSFER_ENCODING, UPGRADE,
-};
+use http::header::{AUTHORIZATION, HOST, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE};
 use http::{HeaderMap, Method, Version, request};
 
 use crate::error::RequestError;
@@ -44,45 +42,6 @@ fn one<'a>(headers: &'a HeaderMap, name: &http::HeaderName) -> Result<Option<&'a
         return Err(());
     }
     first.to_str().map(Some).map_err(|_| ())
-}
-
-fn check_framing(parts: &request::Parts) -> Result<(), RequestError> {
-    let lengths: Vec<&str> = parts
-        .headers
-        .get_all(CONTENT_LENGTH)
-        .iter()
-        .map(|v| v.to_str().unwrap_or("x"))
-        .collect();
-    if lengths.len() > 1 {
-        return Err(malformed("Content-Length is given more than once"));
-    }
-    if let Some(length) = lengths.first()
-        && (length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err(malformed("Content-Length is not a decimal length"));
-    }
-    let encodings: Vec<String> = parts
-        .headers
-        .get_all(TRANSFER_ENCODING)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(|t| t.trim().to_ascii_lowercase())
-        .collect();
-    if parts.headers.contains_key(TRANSFER_ENCODING) {
-        if !lengths.is_empty() {
-            return Err(malformed(
-                "Content-Length and Transfer-Encoding are both given",
-            ));
-        }
-        if encodings != ["chunked"] {
-            return Err(malformed("Transfer-Encoding is not exactly chunked"));
-        }
-        if parts.version != Version::HTTP_11 {
-            return Err(malformed("Transfer-Encoding on HTTP/1.0"));
-        }
-    }
-    Ok(())
 }
 
 fn websocket_key(key: &str) -> bool {
@@ -151,7 +110,7 @@ pub fn check(parts: &request::Parts) -> Result<Shape, RequestError> {
     if host.trim().is_empty() {
         return Err(malformed("the request has an empty Host"));
     }
-    check_framing(parts)?;
+    check_framing(parts.version, &parts.headers).map_err(malformed)?;
     if parts.headers.get_all(AUTHORIZATION).iter().count() > 1 {
         return Err(malformed("Authorization is given more than once"));
     }

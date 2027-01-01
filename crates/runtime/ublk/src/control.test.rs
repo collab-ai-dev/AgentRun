@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 
 use super::*;
 use crate::lifecycle::{
-    Clock, add_device, delete_unstarted, recover_device, start_device, teardown,
+    Clock, Recovery, add_device, delete_device, recover_device, start_device, teardown,
 };
 use crate::mark::DeviceMark;
 use crate::shape::{DeviceShape, DiskShape};
@@ -241,9 +241,9 @@ fn a_device_goes_round_add_params_start_stop_delete_as_the_driver_takes_it() {
     client.update_size(0, 4096).unwrap();
     assert_eq!(client.params(0).unwrap().basic.dev_sectors, 4096);
 
-    teardown(&client, &clock(), 0, || Ok(()), || Ok(())).unwrap();
+    teardown(&client, &clock(), 0, || ()).unwrap();
     assert_eq!(client.call_state(0), None);
-    delete_unstarted(&client, 1, || Ok(())).unwrap();
+    delete_device(&client, 1).unwrap();
     let ops = client.call_ops();
     assert_eq!(
         ops[ops.len() - 3..],
@@ -302,21 +302,30 @@ fn a_new_process_takes_a_quiesced_device_back_by_recovery() {
         .refuse
         .push((UBLK_U_CMD_START_USER_RECOVERY, EBUSY));
     let mut armed = false;
-    let report = recover_device(&client, &clock(), info.dev_id, disk.device, 200, || {
+    let recovery = Recovery {
+        dev_id: info.dev_id,
+        expected: disk.device,
+        pid: 200,
+        quiesce: Duration::from_secs(40),
+    };
+    let arm = || {
         armed = true;
         Ok(())
-    })
-    .unwrap();
+    };
+    let report = recover_device(&client, &clock(), recovery, || Ok(()), arm).unwrap();
     assert!(armed);
     assert_eq!(report.busy_retries, 1);
     assert_eq!(client.call_state(info.dev_id), Some((UBLK_S_DEV_LIVE, 200)));
     // Another shape cannot take it.
     client.call.quiesce(info.dev_id);
-    let other = DeviceShape {
-        queues: 3,
-        ..disk.device
+    let other = Recovery {
+        expected: DeviceShape {
+            queues: 3,
+            ..disk.device
+        },
+        ..recovery
     };
-    assert!(recover_device(&client, &clock(), info.dev_id, other, 300, || Ok(())).is_err());
+    assert!(recover_device(&client, &clock(), other, || Ok(()), || Ok(())).is_err());
     assert_eq!(
         client.call_state(info.dev_id).map(|s| s.0),
         Some(UBLK_S_DEV_QUIESCED)
@@ -348,13 +357,26 @@ struct FakeRing {
     /// Every token a poll was queued under.
     polled: Vec<u64>,
     doorbell: UnixStream,
-    /// Pushes refused as a full ring.
+    /// Looks for room that find none.
     full: Arc<AtomicUsize>,
+    /// Enterings that the kernel refuses for now, a command in flight or not.
+    busy: Arc<AtomicUsize>,
     /// A ring that can no longer be entered once a command is in flight.
     broken: Arc<AtomicBool>,
 }
 
+/// Takes one of `count`; false once none is left.
+fn take_one(count: &AtomicUsize) -> bool {
+    count
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
+}
+
 impl ControlRingOps for FakeRing {
+    fn has_room(&mut self) -> bool {
+        !take_one(&self.full)
+    }
+
     fn push(
         &mut self,
         op: u32,
@@ -362,13 +384,6 @@ impl ControlRingOps for FakeRing {
         buffer: Option<Vec<u8>>,
         token: u64,
     ) -> io::Result<()> {
-        if self
-            .full
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
         let (result, buffer) = match self.driver.call(op, cmd, buffer) {
             Ok((result, buffer)) => (result, buffer),
             Err(errno) => (-errno, None),
@@ -388,6 +403,10 @@ impl ControlRingOps for FakeRing {
     }
 
     fn submit_and_wait(&mut self, want: usize) -> io::Result<usize> {
+        if take_one(&self.busy) {
+            let kinds = [io::ErrorKind::ResourceBusy, io::ErrorKind::WouldBlock];
+            return Err(kinds[self.busy.load(Ordering::SeqCst) % 2].into());
+        }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             // A broken ring fails the wait of a command in flight.
@@ -431,37 +450,44 @@ struct Started {
     thread: ControlThread,
     driver: Arc<FakeDriver>,
     full: Arc<AtomicUsize>,
-    broken: Arc<AtomicBool>,
+    busy: Arc<AtomicUsize>,
+    /// The first ring's and the second's.
+    broken: [Arc<AtomicBool>; 2],
 }
 
-/// A control thread over a fake ring: callers write one end of a socket, the ring polls the
-/// other, as one eventfd serves both on Linux.
+/// A control thread over a fake ring, and over a second one once the first broke: callers write
+/// one end of a socket, the ring polls the other, as one eventfd serves both on Linux.
 fn started() -> Started {
     let (notify, poll) = UnixStream::pair().unwrap();
     notify.set_nonblocking(true).unwrap();
     poll.set_nonblocking(true).unwrap();
     let driver = Arc::new(FakeDriver::with_features(UBLK_F_USER_COPY));
     let full = Arc::new(AtomicUsize::new(0));
-    let broken = Arc::new(AtomicBool::new(false));
-    let ring = FakeRing {
+    let busy = Arc::new(AtomicUsize::new(0));
+    let broken = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+    let ring = |broken: &Arc<AtomicBool>| FakeRing {
         driver: Arc::clone(&driver),
         done: VecDeque::new(),
         polls: Vec::new(),
         polled: Vec::new(),
         doorbell: poll.try_clone().unwrap(),
         full: Arc::clone(&full),
-        broken: Arc::clone(&broken),
+        busy: Arc::clone(&busy),
+        broken: Arc::clone(broken),
     };
+    let (first, second) = (ring(&broken[0]), ring(&broken[1]));
     let thread = ControlThread::start(
-        ring,
+        first,
         Arc::new(OwnedFd::from(notify)),
         Arc::new(OwnedFd::from(poll)),
+        move || Ok(second),
     )
     .unwrap();
     Started {
         thread,
         driver,
         full,
+        busy,
         broken,
     }
 }
@@ -493,24 +519,50 @@ fn the_control_thread_carries_each_command_and_its_answer() {
         assert_eq!(caller.join().unwrap(), 4242);
     }
     assert_eq!(thread.info(99), Err(ENODEV));
-    teardown(thread.as_ref(), &clock(), info.dev_id, || Ok(()), || Ok(())).unwrap();
+    teardown(thread.as_ref(), &clock(), info.dev_id, || ()).unwrap();
     assert_eq!(driver.state(info.dev_id), None);
 }
 
 #[test]
-fn a_full_ring_answers_eagain_and_a_broken_one_fails_every_waiter() {
+fn a_ring_that_is_full_or_busy_for_now_fails_no_command() {
     let Started {
-        thread,
-        full,
-        broken,
-        ..
+        thread, full, busy, ..
     } = started();
-    full.store(1, Ordering::SeqCst);
-    assert_eq!(thread.features(), Err(EAGAIN));
+    let thread = Arc::new(thread);
+    for (looks, refusals) in [(1, 0), (0, 3), (5, 5)] {
+        full.store(looks, Ordering::SeqCst);
+        busy.store(refusals, Ordering::SeqCst);
+        let callers: Vec<_> = (0..8)
+            .map(|_| {
+                let thread = Arc::clone(&thread);
+                std::thread::spawn(move || thread.features())
+            })
+            .collect();
+        for caller in callers {
+            assert_eq!(caller.join().unwrap(), Ok(UBLK_F_USER_COPY));
+        }
+        // A few callers may share one entering of the ring: more of them use up the rest.
+        while full.load(Ordering::SeqCst) + busy.load(Ordering::SeqCst) > 0 {
+            assert_eq!(thread.features(), Ok(UBLK_F_USER_COPY));
+        }
+    }
+    assert!(!thread.is_lost());
+}
+
+#[test]
+fn a_broken_ring_is_replaced_once_and_a_second_break_is_told() {
+    let Started { thread, broken, .. } = started();
     assert_eq!(thread.features().unwrap(), UBLK_F_USER_COPY);
-    broken.store(true, Ordering::SeqCst);
+    broken[0].store(true, Ordering::SeqCst);
+    // Whether the command in the broken ring ran is not known; the next ones are carried on.
     assert_eq!(thread.features(), Err(EPROTO));
+    for _ in 0..3 {
+        assert_eq!(thread.features().unwrap(), UBLK_F_USER_COPY);
+    }
+    assert!(!thread.is_lost());
+    broken[1].store(true, Ordering::SeqCst);
+    assert_eq!(thread.features(), Err(EPROTO));
+    assert!(thread.is_lost());
     // The thread is gone: nothing carries a command now.
     assert_eq!(thread.features(), Err(ESHUTDOWN));
-    drop(thread);
 }

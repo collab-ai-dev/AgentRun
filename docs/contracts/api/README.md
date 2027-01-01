@@ -180,3 +180,12 @@ only with the major.
 The Rust SDK (`agentrun-sdk`) is the generated models of the contract plus a thin hand-written layer, and the CLI is built on it; Python and TypeScript models are generated from the same contract but are not maintained SDKs ([implementation/build.md](../../implementation/build.md#code-generation)). The SDK and the CLI each wrap idempotency keys (a fresh key per
 logical call, reused across its retries), retries only retryable codes with `Retry-After`, and treats `create_outcome_ambiguous` by
 deleting the listed `sandbox_ids` or waiting.
+
+What the SDK does with the connection to a guest's agent ([guest-wire.md](../guest-wire.md)):
+
+- **It waits for the agent, not for one connection.** A guest that was restored a moment ago may never answer a connection made before. Each gets 2 s for its
+hello, then another is made after 100 ms, for 10 s in all. The time in which the owner holds the request while a paused sandbox wakes is no part of these 10 s.
+- **A stream that nobody reads stops only itself**: output, input and files each come under credit.
+- **A process outlives its connection.** The run that may be resumed attaches again where its output ended, so nothing is missing or comes twice, and gives up
+once as many connections in a row as the retry policy has attempts brought nothing new. It does not wake a paused sandbox for this: it ends with an error that names the process and where its
+output ended.

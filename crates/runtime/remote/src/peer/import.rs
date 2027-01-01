@@ -4,7 +4,7 @@
 //! A peer answers busy while its view of the members trails the cell (a node that has just
 //! started again asks it) or its share for this node is spent. Where the read has that one peer to
 //! ask, it asks again until its deadline; an import with another holder to try answers busy at
-//! once. Any other answer ends the read.
+//! once. A failed exchange is made again a few times. Any other answer ends the read.
 //!
 //! An import is refused before a worker is admitted where its deadline is not ahead or more
 //! than 30 min ahead, its limits are out of range, or its source names no address or more
@@ -12,15 +12,22 @@
 //! deadline. The worker binds the attempt (`attempts/<attempt>/order.json`; a different request
 //! for the same attempt is refused as invalid), fetches the root, then the chain documents,
 //! links each complete local object and fetches the others 4 at a time from the named peer
-//! alone; after one object fails it starts no other and drives every started one to its end.
+//! alone (`super::objects`); after one object fails it starts no other and drives every started one
+//! to its end. What it fetched whole is in the hydration store then, where the next attempt links
+//! it.
 //! A cancel writes a permanent marker; a busy writer makes the cancel retryable and leaves its
 //! files intact.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agentrun_artifact_format::{ObjectName, PublicationRoot};
+use agentrun_artifact_format::{
+    ChainObject, ChainRef, DiskChainDocument, FormatError, GenerationData, MemoryChainDocument,
+    ObjectName, PublicationRoot,
+};
 use agentrun_identity::{ObjectDigest, OperationId};
 use agentrun_remote_reads::{PeerEndpoint, RequestClass, RequestScheduler};
 use bytes::Bytes;
@@ -29,8 +36,12 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use super::client::{PeerClient, PeerFailure};
-use super::wire::{DocumentRead, RangePriority, RangeRead, RootRead, version};
+use super::client::PeerClient;
+use super::objects::{
+    self, Fetched, Patience, Place, REQUESTS_AT_ONCE, Reads, TRIES_AGAIN, TRIES_AGAIN_OF_MANY,
+    asked, fetch_object,
+};
+use super::wire::{DocumentRead, RootRead, version};
 use crate::clock::{deadline, unix_millis};
 use crate::durable::check_root;
 use crate::error::{RemoteError, Result};
@@ -66,6 +77,7 @@ pub struct PeerImports {
     client: Arc<PeerClient>,
     root: PathBuf,
     object_dirs: Vec<PathBuf>,
+    store: Option<Arc<StoreDirs>>,
     scheduler: RequestScheduler,
     workers: Arc<Semaphore>,
     fetches: Arc<Semaphore>,
@@ -90,22 +102,31 @@ fn hex_digest(digest: &ObjectDigest) -> String {
     hex::encode(digest.as_bytes())
 }
 
+/// The key by which the request scheduler tells one requester from another.
+fn key_of(of: &impl std::hash::Hash) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+    BuildHasherDefault::<DefaultHasher>::default().hash_one(of)
+}
+
 fn blocking_error(error: tokio::task::JoinError) -> RemoteError {
     RemoteError::refused(error.to_string(), true)
 }
 
 impl PeerImports {
-    /// Imports into `root/attempts/`, linking complete objects of `object_dirs`.
+    /// Imports into `root/attempts/`, linking complete objects of `object_dirs` and keeping what
+    /// it fetches in `store` too, where there is one.
     pub fn new(
         client: Arc<PeerClient>,
         root: PathBuf,
         object_dirs: Vec<PathBuf>,
+        store: Option<Arc<StoreDirs>>,
         scheduler: RequestScheduler,
     ) -> Arc<Self> {
         Arc::new(PeerImports {
             client,
             root,
             object_dirs,
+            store,
             scheduler,
             workers: Arc::new(Semaphore::new(IMPORT_WORKERS)),
             fetches: Arc::new(Semaphore::new(PEER_FETCHES)),
@@ -140,7 +161,7 @@ impl PeerImports {
     }
 
     /// Imports the closure `request` names.
-    pub async fn import(&self, request: PeerImport) -> Result<PeerImported> {
+    pub async fn import(self: &Arc<Self>, request: PeerImport) -> Result<PeerImported> {
         if let Some(reason) = request.refusal(unix_millis()) {
             return Err(RemoteError::refused(reason, false));
         }
@@ -180,7 +201,7 @@ impl PeerImports {
     }
 
     async fn run_import(
-        &self,
+        self: &Arc<Self>,
         request: &PeerImport,
         peer: &PeerEndpoint,
         dir: &Path,
@@ -188,12 +209,20 @@ impl PeerImports {
     ) -> Result<PeerImported> {
         self.bind(request, dir).await?;
         let mut fetched_bytes = 0u64;
-        let busy_until = if request.sole_source {
-            until
-        } else {
-            Instant::now()
+        let patience = Patience {
+            busy_until: if request.sole_source {
+                until
+            } else {
+                Instant::now()
+            },
+            again: if request.sole_source {
+                TRIES_AGAIN
+            } else {
+                TRIES_AGAIN_OF_MANY
+            },
+            until,
         };
-        let root = while_busy(busy_until, "a closure's root", || {
+        let root = asked(patience, "a closure's root", || {
             self.client.root(
                 peer,
                 RootRead {
@@ -232,11 +261,10 @@ impl PeerImports {
                     false,
                 ));
             }
-            let document = self
-                .document(peer, &digest, left, until, busy_until)
-                .await?;
+            let document = self.document(peer, &digest, left, patience).await?;
             fetched_bytes += document.len() as u64;
             document_bytes += document.len() as u64;
+            agrees(chain, &document)?;
             write_file(dir.join("documents").join(hex_digest(&digest)), document).await?;
         }
         let mut objects: BTreeMap<ObjectDigest, u64> = BTreeMap::new();
@@ -253,15 +281,10 @@ impl PeerImports {
         for blob in &decoded.manifest.document().blobs {
             objects.insert(blob.digest, blob.size);
         }
-        if let Some(base) = &decoded.rootfs_base
-            && let ObjectName::Content(digest) = base.image.name
-        {
-            objects.insert(digest, base.image.size);
-        }
-        if let Some(tools) = &decoded.tools
-            && let ObjectName::Content(digest) = tools.name
-        {
-            objects.insert(digest, tools.size);
+        for named in [&decoded.tools, &decoded.image_reads].into_iter().flatten() {
+            if let ObjectName::Content(digest) = named.name {
+                objects.insert(digest, named.size);
+            }
         }
         let count = objects.len() as u64;
         let bytes: u64 = objects.values().sum();
@@ -276,15 +299,29 @@ impl PeerImports {
             .into_iter()
             .map(|(digest, size)| SizedDigest { digest, size })
             .collect();
-        let (held, fetched) = self
-            .gather(peer, &wanted, &objects_dir, until, Some(dir), Linking::Link)
-            .await?;
+        let started = Instant::now();
+        let to_fetch = {
+            let imports = Arc::clone(self);
+            let (wanted, attempt, into) = (wanted.clone(), dir.to_path_buf(), objects_dir.clone());
+            objects::blocking(move || imports.link_or_place(&wanted, &attempt, &into)).await?
+        };
+        let linked = wanted.len() - to_fetch.len();
+        let reads = self.reads(peer, Gather::Import, key_of(&request.attempt), patience);
+        let (fetched_objects, fetched, failure) = self.gather(&reads, to_fetch, Some(dir)).await;
         fetched_bytes += fetched;
-        if held.len() != wanted.len() {
-            return Err(RemoteError::refused(
-                "an object of the closure was not imported",
-                true,
-            ));
+        tracing::info!(
+            attempt = %request.attempt,
+            artifact = %request.artifact,
+            linked,
+            fetched = fetched_objects.len(),
+            fetched_bytes,
+            bytes,
+            took_ms = started.elapsed().as_millis(),
+            whole = failure.is_none(),
+            "the objects of a closure were gathered from a peer"
+        );
+        if let Some(failure) = failure {
+            return Err(failure);
         }
         let check = objects_dir.clone();
         let sizes: Vec<SizedDigest> = wanted.clone();
@@ -369,17 +406,15 @@ impl PeerImports {
         Ok(())
     }
 
-    /// Reads one document from `peer`, asking again while it answers busy until `busy_until`
-    /// (an instant already past asks once).
+    /// Reads one document from `peer`, repeated as `patience` says.
     async fn document(
         &self,
         peer: &PeerEndpoint,
         digest: &ObjectDigest,
         maximum: u64,
-        until: Instant,
-        busy_until: Instant,
+        patience: Patience,
     ) -> Result<Bytes> {
-        let document = while_busy(busy_until, "a document", || {
+        let document = asked(patience, "a document", || {
             self.client.document(
                 peer,
                 DocumentRead {
@@ -389,7 +424,7 @@ impl PeerImports {
                     ends: Some(self.client.ends(peer)),
                     maximum_bytes: maximum.clamp(1, 16 << 20),
                 },
-                until,
+                patience.until,
             )
         })
         .await
@@ -416,8 +451,8 @@ impl PeerImports {
         let _turn = tokio::time::timeout_at(until, Arc::clone(&self.fetches).acquire_owned())
             .await
             .map_err(|_| RemoteError::refused("the fetch's deadline passed", true))?;
-        // A round's fetch has no other holder to try.
-        self.document(&peer, &request.digest, request.maximum_bytes, until, until)
+        let patience = Patience::of_the_only_holder(until);
+        self.document(&peer, &request.digest, request.maximum_bytes, patience)
             .await
     }
 
@@ -445,68 +480,56 @@ impl PeerImports {
                 .is_some()
             {
                 held.push(*object);
-            } else {
-                missing.push(*object);
+                continue;
             }
+            let Some(dir) = store.place(&ObjectName::Content(object.digest), object.size) else {
+                return Err(RemoteError::refused("the store has no directory", false));
+            };
+            missing.push((*object, Placed::Store(Place::in_store(&dir, object))));
         }
-        let Some(dir) = store.place(missing.iter().map(|o| o.size).sum()) else {
-            return Err(RemoteError::refused("the store has no directory", false));
-        };
-        let (fetched, fetched_bytes) = self
-            .gather(&peer, &missing, &dir, until, None, Linking::None)
-            .await
-            .unwrap_or_else(|_| (Vec::new(), 0));
+        let reads = self.reads(
+            &peer,
+            Gather::Ahead,
+            key_of(&request.manifest),
+            Patience::of_the_only_holder(until),
+        );
+        let (fetched, fetched_bytes, failure) = self.gather(&reads, missing, None).await;
         held.extend(fetched);
         Ok(PeerFetched {
             objects: held.iter().map(|o| o.digest).collect(),
             bytes: held.iter().map(|o| o.size).sum(),
             fetched_bytes,
+            failure: failure.map(|error| error.to_string()),
         })
     }
 
-    /// Brings `objects` into `into`: complete local objects linked where `linking` allows, the
-    /// others fetched 4 at a time from `peer`. After one fails no other starts; the started
-    /// ones run to their end. Answers the objects now in `into` and the bytes fetched.
+    /// The reads of one gathering from `peer`.
+    fn reads(&self, peer: &PeerEndpoint, gather: Gather, key: u64, patience: Patience) -> Reads {
+        Reads {
+            client: Arc::clone(&self.client),
+            peer: peer.clone(),
+            scheduler: self.scheduler.clone(),
+            class: gather.class(),
+            key,
+            places: Arc::new(Semaphore::new(REQUESTS_AT_ONCE)),
+            patience,
+        }
+    }
+
+    /// Fetches each of `objects` to its place, [`OBJECTS_AT_ONCE`] at a time. After one fails no
+    /// other starts; the started ones run to their end. Answers the objects now at their
+    /// places, the bytes the peer sent, and the first failure.
     async fn gather(
         &self,
-        peer: &PeerEndpoint,
-        objects: &[SizedDigest],
-        into: &Path,
-        until: Instant,
+        reads: &Reads,
+        objects: Vec<(SizedDigest, Placed)>,
         attempt: Option<&Path>,
-        linking: Linking,
-    ) -> Result<(Vec<SizedDigest>, u64)> {
-        let into = into.to_path_buf();
-        let make = into.clone();
-        tokio::task::spawn_blocking(move || std::fs::create_dir_all(&make))
-            .await
-            .map_err(blocking_error)?
-            .map_err(|e| RemoteError::refused(e.to_string(), true))?;
+    ) -> (Vec<SizedDigest>, u64, Option<RemoteError>) {
         let mut done = Vec::new();
-        let mut to_fetch = Vec::new();
-        for object in objects {
-            let target = into.join(ObjectName::Content(object.digest).to_string());
-            let linked = match linking {
-                Linking::Link => {
-                    let dirs = self.object_dirs.clone();
-                    let object = *object;
-                    let target = target.clone();
-                    tokio::task::spawn_blocking(move || link_held(&dirs, &object, &target))
-                        .await
-                        .map_err(blocking_error)?
-                }
-                Linking::None => false,
-            };
-            if linked {
-                done.push(*object);
-            } else {
-                to_fetch.push((*object, target));
-            }
-        }
         let mut fetched_bytes = 0u64;
         let mut failure: Option<RemoteError> = None;
         let mut tasks = tokio::task::JoinSet::new();
-        let mut queue = to_fetch.into_iter();
+        let mut queue = objects.into_iter();
         loop {
             while failure.is_none() && tasks.len() < OBJECTS_AT_ONCE {
                 if let Some(dir) = attempt
@@ -515,24 +538,21 @@ impl PeerImports {
                     failure = Some(RemoteError::refused("the import was cancelled", false));
                     break;
                 }
-                let Some((object, target)) = queue.next() else {
+                let Some((object, placed)) = queue.next() else {
                     break;
                 };
-                let client = Arc::clone(&self.client);
-                let peer = peer.clone();
-                let scheduler = self.scheduler.clone();
+                let reads = reads.clone();
                 tasks.spawn(async move {
-                    fetch_object(&client, &peer, &scheduler, object, &target, until)
-                        .await
-                        .map(|()| object)
+                    let fetched = placed.fetch(&reads, object).await?;
+                    Ok::<_, RemoteError>((object, fetched))
                 });
             }
             let Some(joined) = tasks.join_next().await else {
                 break;
             };
             match joined {
-                Ok(Ok(object)) => {
-                    fetched_bytes += object.size;
+                Ok(Ok((object, fetched))) => {
+                    fetched_bytes += fetched;
                     done.push(object);
                 }
                 Ok(Err(error)) => {
@@ -543,60 +563,108 @@ impl PeerImports {
                 }
             }
         }
-        match failure {
-            Some(error) if attempt.is_some() => Err(error),
-            _ => Ok((done, fetched_bytes)),
+        (done, fetched_bytes, failure)
+    }
+
+    /// Links into `objects_dir` what the node holds of `wanted`, and answers where each of the
+    /// others is to be fetched to. Blocking.
+    fn link_or_place(
+        &self,
+        wanted: &[SizedDigest],
+        attempt: &Path,
+        objects_dir: &Path,
+    ) -> std::io::Result<Vec<(SizedDigest, Placed)>> {
+        std::fs::create_dir_all(objects_dir)?;
+        // A store on another filesystem would hold a second copy of every object: the import
+        // keeps its own only.
+        let here = std::fs::metadata(objects_dir)?.dev();
+        let beside = |dir: &PathBuf| std::fs::metadata(dir).is_ok_and(|held| held.dev() == here);
+        let mut to_fetch = Vec::new();
+        for object in wanted {
+            let name = ObjectName::Content(object.digest);
+            let target = objects_dir.join(name.to_string());
+            if link_held(&self.object_dirs, object, &target) {
+                continue;
+            }
+            let store = (self.store.as_ref())
+                .and_then(|store| store.place(&name, object.size))
+                .filter(beside);
+            to_fetch.push((
+                *object,
+                Placed::Import {
+                    store: store.map(|dir| Place::in_store(&dir, object)),
+                    own: Place {
+                        staging: attempt.join("staging").join(object.digest.to_string()),
+                        target,
+                    },
+                },
+            ));
+        }
+        Ok(to_fetch)
+    }
+}
+
+/// Where an object is fetched to.
+#[derive(Clone, Debug)]
+enum Placed {
+    /// Into a store, for whoever reads it there.
+    Store(Place),
+    /// Into an import's attempt. It goes through the store first, where the node has one beside
+    /// the attempts: an import that fails then leaves what it fetched to the next one. Where
+    /// another writer has the store's file, which may be a fill that nobody waits for, the import
+    /// fetches a file of its own.
+    Import { store: Option<Place>, own: Place },
+}
+
+impl Placed {
+    /// Brings `object` here; answers the bytes the peer sent.
+    async fn fetch(self, reads: &Reads, object: SizedDigest) -> Result<u64> {
+        let (store, own) = match self {
+            Placed::Store(place) => {
+                return match fetch_object(reads, object, &place, true).await? {
+                    Fetched::Whole(bytes) => Ok(bytes),
+                    Fetched::Elsewhere => Ok(0),
+                };
+            }
+            Placed::Import { store, own } => (store, own),
+        };
+        let mut fetched = 0;
+        if let Some(store) = store
+            && let Fetched::Whole(bytes) = fetch_object(reads, object, &store, false).await?
+        {
+            fetched = bytes;
+            let (from, to) = (store.target, own.target.clone());
+            let linked = objects::blocking(move || Ok(link_file(&from, &object, &to))).await?;
+            if linked {
+                return Ok(fetched);
+            }
+            // The store let it go already.
+        }
+        match fetch_object(reads, object, &own, true).await? {
+            Fetched::Whole(bytes) => Ok(fetched + bytes),
+            Fetched::Elsewhere => Ok(fetched),
         }
     }
 }
 
+/// Who waits for the objects that are gathered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Linking {
-    Link,
-    None,
+enum Gather {
+    /// An import: a guest that stands still, or a start, waits for the whole closure. What the
+    /// node holds already is linked.
+    Import,
+    /// The objects of a round, fetched ahead while their guest runs.
+    Ahead,
 }
 
-/// The first pause of a read answered busy before it asks again.
-const BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// The longest pause between two asks of a read answered busy.
-const BUSY_PAUSE_MOST: std::time::Duration = std::time::Duration::from_millis(500);
-
-/// Runs `read` again while the peer answers busy, the pause doubling from [`BUSY_PAUSE`] to
-/// [`BUSY_PAUSE_MOST`], as long as the next ask would start before `until`: a busy answer (the
-/// peer's view of the members trails the cell, or its share for this consumer is spent) can be
-/// answered later. Any other answer is the read's. A read that met one logs once, with how many.
-async fn while_busy<T, F, Fut>(
-    until: Instant,
-    what: &str,
-    mut read: F,
-) -> std::result::Result<T, PeerFailure>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = std::result::Result<T, PeerFailure>>,
-{
-    let started = Instant::now();
-    let mut pause = BUSY_PAUSE;
-    let mut busy = 0u32;
-    loop {
-        let answer = read().await;
-        let is_busy = matches!(answer, Err(PeerFailure::Busy));
-        busy += u32::from(is_busy);
-        if is_busy && Instant::now() + pause < until {
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(BUSY_PAUSE_MOST);
-            continue;
+impl Gather {
+    /// The class its requests wait in. A fill's floor is what the guests of this node leave it, so
+    /// a stopped guest's last objects would come one at a time behind other sandboxes' fills.
+    fn class(self) -> RequestClass {
+        match self {
+            Gather::Import => RequestClass::Startup,
+            Gather::Ahead => RequestClass::MemoryFill,
         }
-        if busy > 0 {
-            tracing::info!(
-                what,
-                busy,
-                waited_ms = started.elapsed().as_millis(),
-                answered = !is_busy,
-                "a peer answered busy"
-            );
-        }
-        return answer;
     }
 }
 
@@ -604,105 +672,97 @@ where
 /// filesystems; `false` where the node holds none.
 fn link_held(dirs: &[PathBuf], object: &SizedDigest, target: &Path) -> bool {
     let name = ObjectName::Content(object.digest).to_string();
-    for dir in dirs {
-        let source = dir.join(&name);
-        let Ok(meta) = std::fs::metadata(&source) else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() != object.size {
-            continue;
-        }
-        let _ = std::fs::remove_file(target);
-        if std::fs::hard_link(&source, target).is_ok()
-            || std::fs::copy(&source, target).is_ok_and(|n| n == object.size)
-        {
-            return true;
-        }
-    }
-    false
+    dirs.iter()
+        .any(|dir| link_file(&dir.join(&name), object, target))
 }
 
-async fn fetch_object(
-    client: &Arc<PeerClient>,
-    peer: &PeerEndpoint,
-    scheduler: &RequestScheduler,
-    object: SizedDigest,
-    target: &Path,
-    until: Instant,
-) -> Result<()> {
-    let staging = target.with_extension("part");
-    let create = staging.clone();
-    let file = tokio::task::spawn_blocking(move || std::fs::File::create(&create))
-        .await
-        .map_err(blocking_error)?
-        .map_err(|e| RemoteError::refused(e.to_string(), true))?;
-    let file = Arc::new(file);
-    let mut hasher = Sha256::new();
-    let mut offset = 0;
-    while offset < object.size {
-        let length = (object.size - offset).min(PEER_EXTENT);
-        let span_start = offset / agentrun_remote_reads::CHUNK;
-        let span_end = (offset + length).div_ceil(agentrun_remote_reads::CHUNK);
-        let read = || RangeRead {
-            version: version(),
-            request_id: PeerClient::request_id(),
-            artifact_id: String::new(),
-            manifest_digest: vec![0; 32],
-            blob: String::new(),
-            object_digest: object.digest.as_bytes().to_vec(),
-            object_size: object.size,
-            first_chunk: span_start,
-            chunk_count: span_end - span_start,
-            offset,
-            length,
-            tenant_id: String::new(),
-            ends: Some(client.ends(peer)),
-            max_returned_bytes: length,
-            deadline_ms: u64::try_from(until.saturating_duration_since(Instant::now()).as_millis())
-                .unwrap_or(u64::MAX),
-            priority: RangePriority::Foreground as i32,
-        };
-        // A pause holds no place among the node's requests.
-        let asked = while_busy(until, "an object", || async {
-            let _turn = scheduler.acquire(RequestClass::Fill, 0, false, false).await;
-            client.range(peer, read(), until).await
-        });
-        let bytes = match asked.await {
-            Ok(bytes) => bytes,
-            Err(failure) => {
-                let _ = std::fs::remove_file(&staging);
-                return Err(RemoteError::from(failure));
+/// Refuses a chain's `document` that names an object, or a size of one, that the root's entry of
+/// the chain does not: the closure would lack it, and its guest find that out.
+fn agrees(chain: &ChainRef, document: &[u8]) -> Result<()> {
+    let refused = |what: String| Err(RemoteError::refused(what, false));
+    let named = match objects_of(document) {
+        Ok(named) => named,
+        Err(error) => return refused(format!("a chain's document is refused: {error}")),
+    };
+    let listed: BTreeMap<ObjectName, u64> = (chain.objects.iter())
+        .map(|object| (object.name, object.size))
+        .collect();
+    match (named.iter()).find(|(name, size)| listed.get(name) != Some(size)) {
+        Some((name, size)) => refused(format!(
+            "the root's list of a chain does not name {name} of {size} bytes, which the chain needs"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// What a memory or a disk chain's `document` names.
+fn objects_of(document: &[u8]) -> std::result::Result<Vec<(ObjectName, u64)>, FormatError> {
+    let sized = |object: &ChainObject| (object.name, object.size);
+    let memory = match MemoryChainDocument::decode(document) {
+        Ok(memory) => memory,
+        Err(_) => {
+            let disk = DiskChainDocument::decode(document)?;
+            return Ok((disk.document().lowers.iter())
+                .map(|layer| (layer.name, layer.encoded_size))
+                .collect());
+        }
+    };
+    let memory = memory.document();
+    let mut named = vec![sized(&memory.state)];
+    for generation in &memory.generations {
+        named.extend([sized(&generation.owned), sized(&generation.zero)]);
+        match &generation.data {
+            GenerationData::Empty => {}
+            GenerationData::Raw { object } => named.push(sized(object)),
+            GenerationData::Zfile { object, index, .. } => {
+                named.extend([sized(object), sized(index)]);
+            }
+        }
+    }
+    Ok(named)
+}
+
+/// Links the file at `source` at `target` where it is `object` whole. Across filesystems it is
+/// copied, and the copy checked: a full disk or a bad sector would leave one of the right size.
+fn link_file(source: &Path, object: &SizedDigest, target: &Path) -> bool {
+    let whole = std::fs::metadata(source).is_ok_and(|m| m.is_file() && m.len() == object.size);
+    if !whole {
+        return false;
+    }
+    let _ = std::fs::remove_file(target);
+    std::fs::hard_link(source, target).is_ok()
+        || copy_whole(source, object, target).unwrap_or(false)
+}
+
+/// Copies `source` to `target` and answers whether its bytes were `object`'s; a copy that is not is
+/// removed.
+fn copy_whole(source: &Path, object: &SizedDigest, target: &Path) -> std::io::Result<bool> {
+    let mut from = std::fs::File::open(source)?;
+    let mut into = std::fs::File::create(target)?;
+    let mut hash = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => {
+                let _ = std::fs::remove_file(target);
+                return Err(error);
             }
         };
-        hasher.update(&bytes);
-        let writer = Arc::clone(&file);
-        let at = offset;
-        let piece = bytes.clone();
-        tokio::task::spawn_blocking(move || {
-            std::os::unix::fs::FileExt::write_all_at(writer.as_ref(), &piece, at)
-        })
-        .await
-        .map_err(blocking_error)?
-        .map_err(|e| RemoteError::refused(e.to_string(), true))?;
-        offset += bytes.len() as u64;
+        let bytes = buffer.get(..read).unwrap_or_default();
+        hash.update(bytes);
+        if let Err(error) = into.write_all(bytes) {
+            let _ = std::fs::remove_file(target);
+            return Err(error);
+        }
     }
-    drop(file);
-    let hashed: [u8; 32] = hasher.finalize().into();
-    if hashed != *object.digest.as_bytes() {
-        let _ = std::fs::remove_file(&staging);
-        return Err(RemoteError::refused(
-            format!(
-                "{} from the peer does not hash to its digest",
-                object.digest
-            ),
-            false,
-        ));
+    let is_whole = hash.finalize().as_slice() == object.digest.as_bytes();
+    if !is_whole {
+        let _ = std::fs::remove_file(target);
     }
-    let target = target.to_path_buf();
-    tokio::task::spawn_blocking(move || std::fs::rename(&staging, &target))
-        .await
-        .map_err(blocking_error)?
-        .map_err(|e| RemoteError::refused(e.to_string(), true))
+    Ok(is_whole)
 }
 
 async fn write_file(path: PathBuf, bytes: Bytes) -> Result<()> {

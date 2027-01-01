@@ -39,15 +39,6 @@ pub enum ReadError {
         location: Location,
     },
 
-    #[snafu(display("a local read of {object} failed"))]
-    Local {
-        object: String,
-        #[snafu(source)]
-        error: std::io::Error,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("a source of {object} failed"))]
     Source {
         object: String,
@@ -90,7 +81,6 @@ impl ErrorExt for ReadError {
             ReadError::Unavailable { .. } | ReadError::DeadlineExceeded { .. } => {
                 StatusCode::Internal(InternalCode::RemoteUnavailable)
             }
-            ReadError::Local { .. } => StatusCode::Internal(InternalCode::BackingFailed),
             ReadError::Source { source, .. } => source.status_code(),
             ReadError::OnRuntimeThread { .. }
             | ReadError::RuntimeGone { .. }

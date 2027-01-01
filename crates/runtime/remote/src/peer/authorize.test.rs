@@ -75,3 +75,42 @@ fn an_allow_list_admits_its_keys_only() {
     assert_eq!(authorization.judge("a", "anything", 0), Verdict::Admit);
     assert_eq!(authorization.judge("b", "anything", 0), Verdict::Refuse);
 }
+
+fn entry(key: &str, node_instance: &str, expires_at: u64) -> (String, Member) {
+    (
+        key.to_owned(),
+        Member {
+            node_instance: node_instance.into(),
+            expires_at,
+        },
+    )
+}
+
+/// A key that two nodes state says nothing of who asks with it: neither is served, whichever the
+/// view names first. Two incarnations of one node are a node that started again, and the entry that
+/// holds longer counts.
+#[test]
+fn a_key_of_two_nodes_admits_neither() {
+    let view = MemberView::new();
+    let authorization = Authorization::Membership(Arc::clone(&view));
+    let copied = [entry("k", "n1/i1", 1_100), entry("k", "n2/i1", 1_100)];
+    for order in [[0, 1], [1, 0]] {
+        view.replace(order.map(|i| copied[i].clone()), 1_000);
+        for instance in ["n1/i1", "n2/i1"] {
+            assert_eq!(authorization.judge("k", instance, 1_000), Verdict::Busy);
+        }
+    }
+    // An entry that is over says nothing beside one that holds.
+    view.replace(
+        [entry("k", "n1/i1", 1_100), entry("k", "n2/i1", 1_000)],
+        1_000,
+    );
+    assert_eq!(authorization.judge("k", "n1/i1", 1_000), Verdict::Admit);
+
+    let again = [entry("k", "n1/i1", 1_050), entry("k", "n1/i2", 1_110)];
+    for order in [[0, 1], [1, 0]] {
+        view.replace(order.map(|i| again[i].clone()), 1_000);
+        assert_eq!(authorization.judge("k", "n1/i2", 1_000), Verdict::Admit);
+        assert_eq!(authorization.judge("k", "n1/i1", 1_000), Verdict::Busy);
+    }
+}

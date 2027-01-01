@@ -2,9 +2,17 @@
 //! chord as a virtual key with its modifiers held. The helper posts one stroke (its key down and
 //! key up) per interval.
 //!
+//! A typed character carries its own key's code beside its text: a terminal, a game or a dialog
+//! that waits for Return reads the code and not the text.
+//!
 //! A chord's character maps to its key on the ANSI layout where it has one, so a shortcut such as
 //! Command-C reaches the application as that key; any other character goes as a Unicode event
 //! with the chord's modifiers.
+//!
+//! **An event says every flag it has, also when it has none.** The system makes a new event with
+//! the flags of the last one that any program posted: after an arrow without its flags said, a
+//! Command-A would be another shortcut, and a text after a Command-A a row of shortcuts. So a key
+//! goes down with the chord's modifiers and the marks of its own, and up with none.
 
 use agentrun_desktop_protocol::{Chord, Key, Modifier, NamedKey};
 
@@ -37,8 +45,18 @@ impl Modifiers {
 pub enum StrokeKey {
     /// A virtual key code.
     Code(u16),
-    /// One character's UTF-16 units, posted as a Unicode key event.
-    Text(Vec<u16>),
+    /// One character's UTF-16 units, posted as a Unicode key event on the key of `code`. The
+    /// units say what is typed, so an uppercase letter holds no Shift.
+    Text { code: u16, units: Vec<u16> },
+}
+
+/// The marks that a key's own events carry, beside the modifiers held.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Marks {
+    /// The key belongs to the keypad's group, as the arrows do.
+    pub keypad: bool,
+    /// The key is a function key.
+    pub function: bool,
 }
 
 /// One key down and up.
@@ -48,17 +66,68 @@ pub struct Stroke {
     pub modifiers: Modifiers,
 }
 
+impl Stroke {
+    /// The flags of the stroke's event `down` or up.
+    pub fn flags(&self, down: bool) -> (Modifiers, Marks) {
+        if !down {
+            return (Modifiers::default(), Marks::default());
+        }
+        let marks = match self.key {
+            StrokeKey::Code(code) => marks(code),
+            StrokeKey::Text { .. } => Marks::default(),
+        };
+        (self.modifiers, marks)
+    }
+}
+
+/// The marks of the key of `code`.
+fn marks(code: u16) -> Marks {
+    let is = |keys: &[NamedKey]| keys.iter().any(|key| named_code(*key) == code);
+    let keypad = is(&[
+        NamedKey::Left,
+        NamedKey::Right,
+        NamedKey::Down,
+        NamedKey::Up,
+    ]);
+    let function = keypad
+        || is(&[
+            NamedKey::Home,
+            NamedKey::End,
+            NamedKey::PageUp,
+            NamedKey::PageDown,
+            NamedKey::ForwardDelete,
+        ]);
+    Marks { keypad, function }
+}
+
 /// The strokes of a `keys` request, in order: each character of `text`, then each chord.
 pub fn plan(text: &str, chords: &[Chord]) -> Vec<Stroke> {
     let mut strokes: Vec<Stroke> = text
         .chars()
         .map(|character| Stroke {
-            key: StrokeKey::Text(character.encode_utf16(&mut [0u16; 2]).to_vec()),
+            key: text_key(character),
             modifiers: Modifiers::default(),
         })
         .collect();
     strokes.extend(chords.iter().map(chord));
     strokes
+}
+
+fn text_key(character: char) -> StrokeKey {
+    StrokeKey::Text {
+        code: typed_code(character),
+        units: character.encode_utf16(&mut [0u16; 2]).to_vec(),
+    }
+}
+
+/// The code of the key that types `character` on the ANSI layout; 0 where no single key does.
+fn typed_code(character: char) -> u16 {
+    match character {
+        '\n' | '\r' => named_code(NamedKey::Return),
+        '\t' => named_code(NamedKey::Tab),
+        ' ' => named_code(NamedKey::Space),
+        _ => character_code(character).map_or(0, |(code, _)| code),
+    }
 }
 
 fn chord(chord: &Chord) -> Stroke {
@@ -70,7 +139,7 @@ fn chord(chord: &Chord) -> Stroke {
                 modifiers.shift |= shifted;
                 StrokeKey::Code(code)
             }
-            None => StrokeKey::Text(key.character.encode_utf16(&mut [0u16; 2]).to_vec()),
+            None => text_key(key.character),
         },
     };
     Stroke { key, modifiers }

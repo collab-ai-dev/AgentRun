@@ -213,8 +213,9 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         HubThreads, NetNamespace, NfSocket, TapQueue, apply_alone, ensure_hub,
     };
     use agentrun_net::{
-        FragmentLimits, GuestLink, HostNames, HubLimits, HubPlan, HubSettings, HubTables, Ipam,
-        IpamSettings, MarkRange, SlotElements, host_gate,
+        DeleteMulticastRoute, FragmentLimits, GuestLink, HostNames, HubLimits, HubPlan,
+        HubSettings, HubTables, IfName, Ipam, IpamSettings, MarkRange, SlotElements, TapSettings,
+        host_gate, no_route,
     };
     use agentrun_network_policy::Cidr;
     use agentrun_rtnl::NetlinkSocket;
@@ -250,6 +251,7 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         ipv6,
         pools,
         fragments: FragmentLimits::default(),
+        solicited: false,
     };
     let tables = HubTables::new(HubSettings {
         names: names.clone(),
@@ -291,14 +293,55 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         rtnl.link_index(hub_names.uplink_root().as_str())
             .expect("the uplink's root end is in the host's namespace");
         let threads = HubThreads::new(Arc::clone(&hub));
+        let tap_settings = plan.tap();
         // A slot's build: its TAP in the hub, then its elements in one transaction.
         let tap = hub_names.stock_tap("hub-test");
         let made = tap.clone();
         let queue = threads
-            .run(move || TapQueue::create(&made, 1_500))
+            .run(move || TapQueue::create(&made, tap_settings))
             .unwrap()
             .unwrap();
         assert_eq!(queue.name(), &tap);
+        // Its packets go to the VMM's queue with no queue of the kernel's before it.
+        let shown = tap.clone();
+        let link = threads
+            .run(move || {
+                std::process::Command::new("ip")
+                    .args(["-o", "link", "show", "dev", shown.as_str()])
+                    .output()
+            })
+            .unwrap()
+            .unwrap();
+        let link = String::from_utf8(link.stdout).unwrap();
+        assert!(link.contains(" qdisc noqueue "), "{link}");
+        // It has lost the multicast route that the kernel gave it, which a TAP of guests that
+        // solicit a router keeps. To take one that is gone is told apart from a failure.
+        assert!(tap_settings.without_multicast_route);
+        let keeps = hub_names.stock_tap("hub-solicits");
+        let settings = TapSettings::alone(1_500);
+        let keeping = threads
+            .run(move || TapQueue::create(&keeps, settings))
+            .unwrap()
+            .unwrap();
+        let routes = threads
+            .run(|| {
+                std::process::Command::new("ip")
+                    .args(["-6", "route", "show", "table", "local", "ff00::/8"])
+                    .output()
+            })
+            .unwrap()
+            .unwrap();
+        let routes = String::from_utf8(routes.stdout).unwrap();
+        let of = |tap: &IfName| routes.contains(&format!(" dev {tap} "));
+        assert!(of(keeping.name()) && !of(&tap), "{routes}");
+        let gone = DeleteMulticastRoute {
+            index: queue.index(),
+        };
+        let again = threads
+            .run(move || NetlinkSocket::open().unwrap().execute(&gone))
+            .unwrap();
+        assert!(no_route(&again.unwrap_err()));
+        threads.run(move || keeping.destroy()).unwrap().unwrap();
         let slot = SlotElements {
             tap: tap.clone(),
             index: queue.index(),
@@ -310,7 +353,7 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         let again = tap.clone();
         assert!(
             threads
-                .run(move || TapQueue::create(&again, 1_500))
+                .run(move || TapQueue::create(&again, tap_settings))
                 .unwrap()
                 .is_err()
         );
@@ -359,8 +402,8 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         drop(lent);
         apply_alone(
             &mut hub_tables,
-            &tables.unbind(generation.mark()),
-            "an unbind",
+            &tables.rebind(generation.mark(), false, true),
+            "another profile",
         )
         .unwrap();
         apply_alone(&mut hub_tables, &tables.destroy_slot(&slot), "a destroy").unwrap();
@@ -489,8 +532,8 @@ fn a_live_update_stages_commits_reads_its_evidence_back_and_closes() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_queue_of_another_tap_is_not_taken_back() {
-    use agentrun_net::IfName;
     use agentrun_net::sys::{NetNamespace, TapQueue};
+    use agentrun_net::{IfName, TapSettings};
 
     if !rustix::process::geteuid().is_root() {
         eprintln!("skipped: the kernel test needs root");
@@ -501,8 +544,8 @@ fn a_queue_of_another_tap_is_not_taken_back() {
     let result = namespace.run(|| {
         let first = IfName::new("artback0").unwrap();
         let second = IfName::new("artback1").unwrap();
-        let a = TapQueue::create(&first, 1_500).unwrap();
-        let b = TapQueue::create(&second, 1_500).unwrap();
+        let a = TapQueue::create(&first, TapSettings::alone(1_500)).unwrap();
+        let b = TapQueue::create(&second, TapSettings::alone(1_500)).unwrap();
         let refused = TapQueue::taken_back(&first, a.index(), b.lend().unwrap()).unwrap_err();
         assert!(
             matches!(refused, agentrun_net::NetError::Channel { .. }),
@@ -837,6 +880,7 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
         ipv6: None,
         pools: vec![pool],
         fragments: FragmentLimits::default(),
+        solicited: false,
     };
     let tables = HubTables::new(HubSettings {
         names: names.clone(),
@@ -855,6 +899,7 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
         // A second start over a living hub: the sets, the counters and the rules are there.
         drop(ensure_hub(&plan, &tables).unwrap());
         let threads = HubThreads::new(Arc::clone(&hub));
+        let tap_settings = plan.tap();
         let mut hub_tables = NfSocket::hub(hub_path.clone(), hub.identity());
         let mut next_tables = NfSocket::hub(hub_path.clone(), hub.identity());
         let hub_rules = tables.clone();
@@ -864,7 +909,7 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
             let generation = ipam.allocate(Instant::now()).unwrap();
             let tap: IfName = hub_names.stock_tap(name);
             let queue = threads
-                .run(move || TapQueue::create(&tap, 1_500))
+                .run(move || TapQueue::create(&tap, tap_settings))
                 .unwrap()
                 .unwrap();
             let elements = SlotElements {
@@ -1018,6 +1063,227 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
         for queue in [a, b, c] {
             threads.run(move || queue.destroy()).unwrap().unwrap();
         }
+    });
+    for path in [
+        format!("/run/netns/{}", names.hub()),
+        format!("/run/netns/{scratch_name}"),
+    ] {
+        let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
+        let _ = std::fs::remove_file(&path);
+    }
+    result.unwrap();
+}
+
+/// Needs Linux (a TUN driver, network namespaces, nf_tables 6.3 or later) and root: a guest asks
+/// for the hub's addresses in the name of neighbours it made up, announces them, and sends to as
+/// many. The kernel's neighbour table is one for the whole host, so the hub must learn none.
+/// Skipped where not root.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_guest_s_made_up_neighbours_reach_no_table_of_the_host() {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use agentrun_identity::NodeId;
+    use agentrun_net::sys::{
+        HubThreads, NetNamespace, NfSocket, TapQueue, apply_alone, ensure_hub,
+    };
+    use agentrun_net::{
+        FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, HostNames, HubLimits, HubPlan,
+        HubSettings, HubTables, IfName, Ipam, IpamSettings, LISTENER4, LISTENER6, MarkRange,
+        SlotElements,
+    };
+    use agentrun_network_policy::Cidr;
+
+    /// More than the kernel holds for a host whose limits nobody raised.
+    const MADE_UP: u16 = 2_000;
+
+    fn ethernet(to: [u8; 6], kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 12];
+        out.extend_from_slice(&to);
+        out.extend_from_slice(&GUEST_MAC);
+        out.extend_from_slice(&kind.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+    /// An ARP packet: `from` asks for `to` (1), or tells that it has its address (2).
+    fn arp(operation: u16, from: Ipv4Addr, to: Ipv4Addr) -> Vec<u8> {
+        let mut packet = vec![0, 1, 8, 0, 6, 4];
+        packet.extend_from_slice(&operation.to_be_bytes());
+        packet.extend_from_slice(&GUEST_MAC);
+        packet.extend_from_slice(&from.octets());
+        packet.extend_from_slice(&[0; 6]);
+        packet.extend_from_slice(&to.octets());
+        ethernet([0xff; 6], 0x0806, &packet)
+    }
+    fn sum(parts: &[&[u8]]) -> [u8; 2] {
+        let mut total = 0u32;
+        for part in parts {
+            for pair in part.chunks(2) {
+                let low = pair.get(1).copied().unwrap_or(0);
+                total += u32::from(u16::from_be_bytes([pair[0], low]));
+            }
+        }
+        while total > 0xffff {
+            total = (total & 0xffff) + (total >> 16);
+        }
+        (!(total as u16)).to_be_bytes()
+    }
+    /// A neighbour message of `from` about `target`: a solicitation (135) or an advertisement
+    /// (136) that overrides, with the guest's link address.
+    fn discovery(kind: u8, from: Ipv6Addr, to: Ipv6Addr, target: Ipv6Addr) -> Vec<u8> {
+        let (flags, option) = if kind == 136 { (0x20, 2) } else { (0, 1) };
+        let mut message = vec![kind, 0, 0, 0, flags, 0, 0, 0];
+        message.extend_from_slice(&target.octets());
+        message.extend_from_slice(&[option, 1]);
+        message.extend_from_slice(&GUEST_MAC);
+        let length = (message.len() as u16).to_be_bytes();
+        let pseudo = [
+            &from.octets()[..],
+            &to.octets(),
+            &[0, 0],
+            &length,
+            &[0, 0, 0, 58],
+        ]
+        .concat();
+        let check = sum(&[&pseudo, &message]);
+        message[2..4].copy_from_slice(&check);
+        let mut packet = vec![0x60, 0, 0, 0];
+        packet.extend_from_slice(&length);
+        packet.extend_from_slice(&[58, 255]);
+        packet.extend_from_slice(&from.octets());
+        packet.extend_from_slice(&to.octets());
+        packet.extend_from_slice(&message);
+        ethernet(GATEWAY_MAC, 0x86dd, &packet)
+    }
+    /// A datagram of the guest to `to`.
+    fn datagram(from: Ipv4Addr, to: Ipv4Addr) -> Vec<u8> {
+        let mut packet = vec![0x45, 0, 0, 29, 0, 0, 0x40, 0, 64, 17, 0, 0];
+        packet.extend_from_slice(&from.octets());
+        packet.extend_from_slice(&to.octets());
+        let check = sum(&[&packet]);
+        packet[10..12].copy_from_slice(&check);
+        // No checksum of its own, which IPv4 allows.
+        packet.extend_from_slice(&[0x23, 0x28, 0, 53, 0, 9, 0, 0, b'x']);
+        ethernet(GATEWAY_MAC, 0x0800, &packet)
+    }
+    /// The entries of the calling thread's namespace, permanent ones and those that failed too.
+    fn neighbours() -> Vec<String> {
+        let mut entries = Vec::new();
+        for family in ["-4", "-6"] {
+            let shown = std::process::Command::new("ip")
+                .args([family, "neigh", "show", "nud", "all"])
+                .output()
+                .unwrap();
+            assert!(shown.status.success(), "{shown:?}");
+            let text = String::from_utf8(shown.stdout).unwrap();
+            entries.extend(text.lines().map(str::to_owned));
+        }
+        entries
+    }
+
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: the neighbour test needs root");
+        return;
+    }
+    let pid = std::process::id();
+    let scratch_name = format!("artest-neigh-{pid}");
+    let scratch = NetNamespace::create(&scratch_name).unwrap();
+    let names = HostNames::new(NodeId::parse(&format!("neightest{pid}")).unwrap());
+    let hub_path = format!("/run/netns/{}", names.hub());
+    let pools = vec![
+        Cidr::parse("10.240.0.0/16").unwrap(),
+        Cidr::parse("fd42:7362:6e61::/48").unwrap(),
+    ];
+    let mut ipam = Ipam::new(&IpamSettings {
+        ipv4_pool: Some(pools[0]),
+        ipv6_pool: Some(pools[1]),
+        max_network_slots: 8,
+        pooled_jails: 0,
+        reuse_delay: Duration::from_secs(30),
+    })
+    .unwrap();
+    let ipv4 = Some(GuestLink::of(Cidr::parse("169.254.0.20/30").unwrap()).unwrap());
+    let ipv6 = Some(GuestLink::of(Cidr::parse("fd42:7362:6e62:ffff::/126").unwrap()).unwrap());
+    let plan = HubPlan {
+        names: names.clone(),
+        mtu: 1_500,
+        uplink: ipam.uplink(),
+        ipv4,
+        ipv6,
+        pools,
+        fragments: FragmentLimits::default(),
+        solicited: false,
+    };
+    let tables = HubTables::new(HubSettings {
+        names: names.clone(),
+        ipv4,
+        ipv6,
+        marks: MarkRange::DEFAULT,
+        limits: HubLimits::default(),
+    });
+    let hub_names = names.clone();
+    let result = scratch.run(move || {
+        let hub = Arc::new(ensure_hub(&plan, &tables).unwrap());
+        let threads = HubThreads::new(Arc::clone(&hub));
+        let tap_settings = plan.tap();
+        let mut hub_tables = NfSocket::hub(hub_path.clone(), hub.identity());
+        let generation = ipam.allocate(Instant::now()).unwrap();
+        let tap: IfName = hub_names.stock_tap("neigh");
+        let queue = threads
+            .run(move || TapQueue::create(&tap, tap_settings))
+            .unwrap()
+            .unwrap();
+        let elements = SlotElements {
+            tap: queue.name().clone(),
+            index: queue.index(),
+            generation,
+        };
+        let mark = generation.mark();
+        let admission = MarkRange::DEFAULT.mark(1).unwrap();
+        for (batch, what) in [
+            (tables.build(&elements), "a build"),
+            (tables.bind(mark, false), "a bind"),
+            (tables.open(admission, mark, None), "the gates"),
+        ] {
+            apply_alone(&mut hub_tables, &batch, what).unwrap();
+        }
+        let of_hub = || {
+            let mut entries = threads.run(neighbours).unwrap();
+            entries.sort();
+            entries
+        };
+        let (hub_before, host_before) = (of_hub(), neighbours());
+        assert!(
+            !hub_before.is_empty(),
+            "the uplink's and the steer device's"
+        );
+        let send = |frame: &[u8]| {
+            assert_eq!(rustix::io::write(queue.fd(), frame).unwrap(), frame.len());
+        };
+        let guest4 = Ipv4Addr::new(169, 254, 0, 21);
+        let gateway4 = Ipv4Addr::new(169, 254, 0, 22);
+        let gateway6: Ipv6Addr = "fd42:7362:6e62:ffff::2".parse().unwrap();
+        for at in 0..MADE_UP {
+            let [high, low] = at.to_be_bytes();
+            let made4 = Ipv4Addr::new(169, 254, 64 + high, low);
+            let made6 = Ipv6Addr::new(0xfd42, 0x7362, 0x6e62, 0xffff, 0, 0, 1, at);
+            for to in [gateway4, LISTENER4] {
+                send(&arp(1, made4, to));
+                send(&arp(2, made4, to));
+            }
+            // An announcement of itself, which names no other.
+            send(&arp(1, made4, made4));
+            for to in [gateway6, LISTENER6] {
+                send(&discovery(135, made6, to, to));
+                send(&discovery(136, made6, to, made6));
+            }
+            send(&datagram(guest4, made4));
+        }
+        assert_eq!(of_hub(), hub_before);
+        assert_eq!(neighbours(), host_before);
+        threads.run(move || queue.destroy()).unwrap().unwrap();
     });
     for path in [
         format!("/run/netns/{}", names.hub()),

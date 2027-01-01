@@ -82,7 +82,7 @@ another shard, and nothing moves between shards.
 | A writer cannot store a write or a zero | The guest gets an I/O error; the block keeps its owner |
 | A served base fails for good | The VM is ended; acknowledged writes are in the local writer |
 | A realization decode fails | The image stays unrealized; starts use a served root |
-| A host reset | Every realization is discarded and decoded again once the node holds the objects |
+| A host reset | No file the node wrote is trusted: every store is emptied at the first start ([roots.md](roots.md#data-directories)). A realization is decoded again once the node holds the objects; a checkpoint with no stored publication is lost |
 | A filesystem above `refuse_above` | Admissions that add bytes there are refused; running guests continue |
 | A data directory's filesystem is above `refuse_above` | No new VM, template, closure or part goes there while another shard has room; a start tied to it is refused (`root_full`, retryable) |
 | A data disk is lost | The templates and checkpoints homed on it are lost; the other shards serve on. The system directory's disk fails as the whole node |
@@ -95,12 +95,13 @@ another shard, and nothing moves between shards.
 | `capacity.disk.usage_refresh_secs` | 5 | How often the control and remote processes measure each data directory's filesystem |
 | `local_cow.allocate_ahead_kib` | 32 | Chunk allocated at a writer's first write into it: a power of two from 8 to 1024, or 0 |
 | `local_cow.settle_wait_ms` | 150 | The bound of the drain at a cut of a running Cloud Hypervisor drive; Firecracker's is a constant of the VMM, 150 ms |
-| `local_cow.fold_fanin`, `hold_most` | 4, 16 | Fold tiers and the deepest hold |
-| `remote_block.serve_held_images` | `false` | Keep every start on a served root |
+| `local_cow.fold_fanin`, `hold_most` | 4, 16 | Fold tiers (2 to 30) and the deepest hold (1 to 30) |
+| `remote_block.serve_held_images` | `false` | Keep every start on a served root: not built, and `true` is refused |
 | `remote_block.lower_dax` | `auto` | Attach overlay images as DAX pmem |
 | `remote_block.lower_device.max_devices` | 256 | Shared image devices at once |
 | `remote_block.device.worker_stall_secs` | 120 | The hang bound of a backing |
-| `remote_block.playback` | `on` | Play back the prefetch hint of a chain |
+| `remote_block.playback` | `on` | Play back the first reads recorded of a disk, and of its images, where a start founds their devices |
+| `remote_block.playback_budget_mib` | 0 (1 GiB) | The most played back of one disk or image |
 | `capacity.disk.evict_above`, `high_above`, `refuse_above`, `evict_to` | 0.85, 0.90, 0.95, 0.75 | Disk watermarks |
 | `capacity.disk.node_reserve_mib` | operations guide | What the guest volume keeps out of what it sells |
 

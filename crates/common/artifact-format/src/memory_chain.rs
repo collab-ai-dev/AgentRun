@@ -8,7 +8,7 @@ use crate::disk_chain::{CHAIN_MAJOR, MAX_CHAIN_DOCUMENT_BYTES};
 use crate::error::{IdentitySnafu, Result, VersionSnafu, check_limit, invalid};
 use crate::frozen::Frozen;
 use crate::json::{Reader, Writer};
-use crate::names::{ChainObject, MAX_SHORT_TEXT, check_printable, check_text, read_uint};
+use crate::names::{ChainObject, MAX_SHORT_TEXT, check_printable, read_uint};
 
 /// The only page size.
 pub const PAGE_SIZE: u64 = 4096;
@@ -38,6 +38,28 @@ pub struct VmmIdentity {
     pub backend: String,
     pub snapshot_format: String,
     pub cpu_template: String,
+}
+
+/// What the chain of a running handoff's round names in every field of its VMM.
+const ROUNDS: &str = "rounds";
+
+impl VmmIdentity {
+    /// The VMM of a round's chain: none. A round holds pages of a guest that still runs, so no
+    /// saved state of a VMM belongs to them, the state of the checkpoint they lie over least of
+    /// all. The chain of the stop, over the last round, names the VMM and its state.
+    pub fn rounds() -> Self {
+        VmmIdentity {
+            backend: ROUNDS.to_owned(),
+            snapshot_format: ROUNDS.to_owned(),
+            cpu_template: ROUNDS.to_owned(),
+        }
+    }
+
+    /// Whether this is [`VmmIdentity::rounds`]: a chain of it is a parent of further
+    /// generations and no guest is restored from it.
+    pub fn is_rounds(&self) -> bool {
+        self.backend == ROUNDS
+    }
 }
 
 /// The codec of a compressed generation.
@@ -229,13 +251,13 @@ impl MemoryChainDocument {
         if total == 0 || total > MAX_GUEST_MEMORY {
             return invalid("a memory geometry", "1 byte to 2 TiB of memory in all");
         }
-        check_text("a VMM backend", &self.vmm.backend, MAX_SHORT_TEXT)?;
-        check_text(
+        check_printable("a VMM backend", &self.vmm.backend, MAX_SHORT_TEXT)?;
+        check_printable(
             "a snapshot format",
             &self.vmm.snapshot_format,
             MAX_SHORT_TEXT,
         )?;
-        check_text("a CPU template", &self.vmm.cpu_template, MAX_SHORT_TEXT)?;
+        check_printable("a CPU template", &self.vmm.cpu_template, MAX_SHORT_TEXT)?;
         let depth = usize::from(self.max_generation_depth).min(MAX_GENERATIONS);
         if self.max_generation_depth == 0
             || self.generations.is_empty()
@@ -252,6 +274,12 @@ impl MemoryChainDocument {
         }
         self.state.validate()?;
         check_limit("the VMM state", self.state.size, MAX_STATE_BYTES)?;
+        if (self.state.size == 0) != self.vmm.is_rounds() {
+            return invalid(
+                "the VMM state",
+                "empty for a VMM, or a state for a round, which has none",
+            );
+        }
         check_printable("a producer", &self.producer, MAX_SHORT_TEXT)?;
         if self.prefetch.len() > MAX_MEMORY_PREFETCH {
             return invalid("a memory chain document", "more than 16,384 prefetch runs");
@@ -456,6 +484,9 @@ fn validate_generation(generation: &Generation, pages: u64, base: bool) -> Resul
     if base && generation.owned_pages != pages {
         return invalid("a generation", "a base that does not own every page");
     }
+    if generation.owned_pages == 0 {
+        return invalid("a generation", "no owned page");
+    }
     let data_bytes = generation.data_pages() * PAGE_SIZE;
     match &generation.data {
         GenerationData::Empty => {
@@ -465,8 +496,11 @@ fn validate_generation(generation: &Generation, pages: u64, base: bool) -> Resul
         }
         GenerationData::Raw { object } => {
             object.validate()?;
-            if object.size != data_bytes {
-                return invalid("a generation", "raw data that is not its pages' size");
+            if object.size != data_bytes || data_bytes == 0 {
+                return invalid(
+                    "a generation",
+                    "raw data that is not its pages' size, or of no page",
+                );
             }
         }
         GenerationData::Zfile { object, index, .. } => {
@@ -481,6 +515,10 @@ fn validate_generation(generation: &Generation, pages: u64, base: bool) -> Resul
                     "a generation",
                     "a frame index that is not 1,024 + 4 bytes per frame",
                 );
+            }
+            // Its two records, and of each frame its entry, its checksum and a byte at least.
+            if object.size < 1024 + 9 * frames {
+                return invalid("a generation", "compressed data shorter than its framing");
             }
         }
     }

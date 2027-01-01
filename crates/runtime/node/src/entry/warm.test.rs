@@ -12,9 +12,14 @@ use super::{TakeRequest, WarmKillOutcome, warm_request};
 use crate::kp::{Point, hook};
 use crate::subsystems::{HookPoint, MountPlane as _, TemplateHooks};
 use crate::testing::{FakeFault, FakeNode, mutation, sandbox, tenant};
-use crate::{EngineError, LifecyclePolicy, SnapshotRequest};
+use crate::{EngineError, LifecyclePolicy, SnapshotRequest, StockClaim};
 
 const KEY: &str = "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited";
+
+/// The end of a probe round that has all the time it needs.
+fn soon() -> std::time::Instant {
+    std::time::Instant::now() + Duration::from_secs(60)
+}
 
 fn take(key: &str) -> TakeRequest {
     TakeRequest {
@@ -265,7 +270,7 @@ fn a_failed_probe_destroys_stock_and_a_silent_vmm_is_never_taken() {
     let silent = build(&node);
     let backend = engine.get(silent).unwrap().backend_id().unwrap();
     node.host.set_silent(backend, true);
-    let report = engine.probe_warm(16);
+    let report = engine.probe_warm(16, soon());
     assert_eq!(report.answered, 1);
     assert_eq!(report.destroyed, 1);
     assert_eq!(engine.get(silent).unwrap().state(), NodeState::Ended);
@@ -440,6 +445,21 @@ fn a_profile_refills_its_stock() {
     assert_eq!(engine.refill_warm().len(), 1, "a take is replaced");
 }
 
+#[test]
+fn a_refill_builds_nothing_beside_stock_that_a_probe_asks() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    engine.set_warm_profiles(vec![profile(&node, 1, 0)]);
+    let built = engine.refill_warm().remove(0).unwrap();
+    let stock = engine.warm_index();
+    stock.claim(&built, StockClaim::Probe).unwrap();
+    assert!(engine.refill_warm().is_empty(), "the probe gives it back");
+    stock.probed(&built, 1);
+    assert!(engine.refill_warm().is_empty(), "the profile is full");
+    stock.claim(&built, StockClaim::Kill).unwrap();
+    assert_eq!(engine.refill_warm().len(), 1, "what a kill ends is missed");
+}
+
 /// A profile deleted while its refill builds: the deletion finds no stock to end, so the build
 /// that completes after it is retired by the refill, not left idle with no profile.
 #[test]
@@ -587,7 +607,10 @@ fn a_frozen_build_enters_the_index_paused_and_charges_no_running_shape() {
     assert_eq!(stock.len(), 1);
     assert!(stock[0].frozen);
     // Frozen stock is never probed and serves no offer.
-    assert_eq!(engine.probe_warm(16), super::WarmProbeReport::default());
+    assert_eq!(
+        engine.probe_warm(16, soon()),
+        super::WarmProbeReport::default()
+    );
     assert!(
         engine
             .warm_index()
@@ -600,6 +623,26 @@ fn a_frozen_build_enters_the_index_paused_and_charges_no_running_shape() {
         0,
         "the paused row keeps its disk alone"
     );
+}
+
+#[test]
+fn a_frozen_build_whose_checkpoint_is_not_kept_ends_with_nothing_left() {
+    let node = FakeNode::local();
+    let id = sandbox();
+    // No hold can be made: a file is where their directory stands.
+    let holds = node.local.as_ref().unwrap().delta_root().holds();
+    std::fs::remove_dir_all(&holds).unwrap();
+    std::fs::write(&holds, b"in the way").unwrap();
+    node.engine()
+        .build_frozen(warm_request(node.boot_request(id), FROZEN))
+        .unwrap_err();
+    assert!(node.host.calls().contains(&"checkpoint"));
+    assert!(node.engine().warm_index().list().is_empty());
+    assert!(node.host.live().is_empty(), "the build's VM ended");
+    let left: Vec<_> = std::fs::read_dir(node.engine().core.settings.snapshots_dir())
+        .map(|found| found.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]
@@ -643,6 +686,74 @@ fn a_take_of_frozen_stock_restores_it_and_runs_the_owed_hook() {
     let again = engine.take(request).unwrap();
     assert!(again.replayed);
     assert_eq!(again.sandbox.sandbox_id(), id);
+}
+
+#[test]
+fn a_frozen_build_s_guest_prepares_before_its_capture() {
+    let hooks = TemplateHooks {
+        before_checkpoint: true,
+        ..TemplateHooks::default()
+    };
+    let node = FakeNode::with(hooks, |_| {});
+    let id = build_frozen(&node);
+    let asked = |id| {
+        let script = node.guest.script.lock();
+        let of = script.hooks.iter().filter(|(sandbox, ..)| *sandbox == id);
+        of.map(|(_, point, _)| *point).collect::<Vec<_>>()
+    };
+    assert_eq!(
+        asked(id),
+        [HookPoint::BeforeCheckpoint],
+        "once, and nothing runs on"
+    );
+    let steps = node.host.journal.take();
+    let hook = (steps.iter()).position(|step| *step == "guest: before_checkpoint");
+    let captured = steps.iter().position(|step| *step == "checkpoint");
+    assert!(hook.is_some() && hook < captured, "{steps:?}");
+
+    // A hook that aborts ends the build, with no checkpoint and no stock.
+    let id = sandbox();
+    node.guest.script.lock().abort_before_checkpoint.push(id);
+    let error = (node.engine())
+        .build_frozen(warm_request(node.boot_request(id), FROZEN))
+        .unwrap_err();
+    assert!(matches!(error, EngineError::HookAborted { .. }), "{error}");
+    assert_eq!(asked(id), [HookPoint::BeforeCheckpoint]);
+    assert!(node.host.live_of(id).is_empty());
+    assert_eq!(node.engine().warm_index().list().len(), 1);
+}
+
+#[test]
+fn stock_whose_guest_fails_is_built_again_later_each_time() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    engine.set_warm_profiles(vec![profile(&node, 0, 1)]);
+    let builds = |fails: bool| {
+        if fails {
+            node.host.inject(FakeFault::GuestSilent);
+        }
+        let built = engine.refill_warm();
+        assert!(
+            built.iter().all(|built| built.is_err() == fails),
+            "{built:?}"
+        );
+        engine.run_chores();
+        built.len()
+    };
+    let mut wait = 10_000;
+    for _ in 0..8 {
+        assert_eq!(builds(true), 1);
+        node.clock.advance(wait - 1);
+        assert!(engine.refill_warm().is_empty(), "{wait} ms are not over");
+        node.clock.advance(1);
+        wait = (wait * 2).min(600_000);
+    }
+    // One that comes up ends the row of failures.
+    assert_eq!(builds(false), 1);
+    engine.take(take(FROZEN)).unwrap();
+    assert_eq!(builds(true), 1);
+    node.clock.advance(10_000);
+    assert_eq!(builds(false), 1);
 }
 
 #[test]
@@ -1080,7 +1191,7 @@ fn stock_whose_end_is_not_proven_is_quarantined_and_a_take_says_so() {
     node.host.set_silent(backend, true);
     node.host.inject(FakeFault::KillSurvives);
     node.clock.advance(3_600_000);
-    assert_eq!(node.engine().probe_warm(8).destroyed, 0);
+    assert_eq!(node.engine().probe_warm(8, soon()).destroyed, 0);
     for stock in [killed, probed] {
         assert_eq!(
             node.engine().get(stock).unwrap().state(),
@@ -1218,7 +1329,8 @@ fn the_steps_of_a_take_with_a_live_mount_keep_their_order() {
     provider.journal.set(journal.clone()).unwrap();
     build(&node);
     build_frozen(&node);
-    for (key, volume, before, after) in [
+    // The network of restored stock is there before its VM: its guest runs on at once.
+    for (key, volume, restored, after) in [
         (KEY, "vol-a", &[][..], &[][..]),
         (
             FROZEN,
@@ -1235,14 +1347,10 @@ fn the_steps_of_a_take_with_a_live_mount_keep_their_order() {
         };
         journal.take();
         node.engine().take_with(request, options).unwrap();
-        let bound = [
-            "server: start",
-            "network: admit",
-            "network: open",
-            "network: served",
-            "guest: mount",
-        ];
-        assert_eq!(journal.take(), [before, &bound, after].concat(), "{key}");
+        let admitted = ["server: start", "network: admit"];
+        let bound = ["network: open", "network: served", "guest: mount"];
+        let steps = [&admitted[..], restored, &bound, after].concat();
+        assert_eq!(journal.take(), steps, "{key}");
     }
 }
 
@@ -1287,6 +1395,89 @@ fn a_take_that_names_none_of_them_leaves_the_stock_as_built() {
             .guards
             .iter()
             .any(|(guarded, _)| *guarded == id)
+    );
+}
+
+fn resting(after_secs: u32) -> crate::StartOptions {
+    crate::StartOptions {
+        idle_reclaim: agentrun_domain::IdleReclaimAsk::checked(after_secs, None, None).unwrap(),
+        ..crate::StartOptions::default()
+    }
+}
+
+#[test]
+fn a_take_tells_the_guest_when_to_give_its_caches_back_only_where_it_asks() {
+    let node = FakeNode::new();
+    build(&node);
+    build(&node);
+    let plain = (node.engine())
+        .take_with(take(KEY), crate::StartOptions::default())
+        .unwrap();
+    assert_eq!(plain.sandbox.entry().record.idle_reclaim, None);
+    assert!(node.guest.script.lock().told.is_empty());
+    let request = take(KEY);
+    let asked = node
+        .engine()
+        .take_with(request.clone(), resting(60))
+        .unwrap();
+    let id = asked.sandbox.sandbox_id();
+    assert_eq!(
+        asked.sandbox.entry().record.idle_reclaim,
+        resting(60).idle_reclaim
+    );
+    assert!(
+        node.engine()
+            .take_with(request, resting(60))
+            .unwrap()
+            .replayed
+    );
+    let script = node.guest.script.lock();
+    let [(told, settings)] = script.told[..] else {
+        panic!("{:?}", script.told);
+    };
+    assert_eq!(told, id);
+    // Its interval it has since it was built.
+    assert_eq!(settings.trim_free_lists_secs, None);
+    let idle = settings.idle_reclaim.unwrap();
+    assert_eq!(
+        [
+            idle.after_secs,
+            idle.min_growth_mib,
+            idle.max_cpu_millicores
+        ],
+        [60, 32, 50]
+    );
+}
+
+#[test]
+fn a_take_whose_guest_cannot_give_its_caches_back_hands_nothing_over() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    node.guest.script.lock().refuses_settings = true;
+    let error = node.engine().take_with(take(KEY), resting(60)).unwrap_err();
+    assert!(
+        error.to_string().contains("reclaims from no cgroup"),
+        "{error}"
+    );
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+}
+
+/// The restore of the stock says it: the guest of a take is asked nothing more.
+#[test]
+fn frozen_stock_is_told_by_the_restore_of_its_take() {
+    let node = FakeNode::new();
+    build_frozen(&node);
+    let taken = node.engine().take_with(take(FROZEN), resting(60)).unwrap();
+    let id = taken.sandbox.sandbox_id();
+    let script = node.guest.script.lock();
+    assert!(script.told.is_empty(), "{:?}", script.told);
+    let (_, settings) = (script.settings.iter().rev())
+        .find(|(told, _)| *told == id)
+        .unwrap();
+    assert_eq!(settings.idle_reclaim.unwrap().after_secs, 60);
+    assert_eq!(
+        taken.sandbox.entry().record.idle_reclaim,
+        resting(60).idle_reclaim
     );
 }
 
@@ -1399,6 +1590,39 @@ fn a_take_of_frozen_stock_with_no_room_for_its_mounts_leaves_it_frozen() {
     assert_eq!(taken.sandbox.sandbox_id(), frozen);
 }
 
+/// The take's network is there before the stock's VM: one that is refused costs neither a VM nor
+/// the stock.
+#[test]
+fn a_frozen_take_whose_network_is_refused_starts_no_vm_and_gives_the_stock_back() {
+    use std::sync::atomic::Ordering;
+    const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::live_mounts(dir.path(), 2);
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    let frozen = build_frozen(&node);
+    let options = crate::StartOptions {
+        network: crate::testing::networked(DIGEST).network,
+        ..crate::testing::mounted(vec![crate::testing::live_mount("data", "/data", "vol-a")])
+    };
+    node.network.refuse_admit.store(true, Ordering::SeqCst);
+    let error = node
+        .engine()
+        .take_with(take(FROZEN), options.clone())
+        .unwrap_err();
+    assert!(error.to_string().contains("was refused"), "{error}");
+    assert!(!node.host.calls().contains(&"restore"), "no VM was started");
+    assert_eq!(
+        node.engine().get(frozen).unwrap().state(),
+        NodeState::Paused
+    );
+    assert!(node.network.open_of(frozen).is_empty());
+    assert!(adapter.holders().is_empty(), "{:?}", adapter.holders());
+    node.network.refuse_admit.store(false, Ordering::SeqCst);
+    let taken = node.engine().take_with(take(FROZEN), options).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), frozen);
+    assert_eq!(node.network.open_of(frozen).len(), 1);
+}
+
 /// Its guest may hold the volume of whoever asked, and the next take is another's.
 #[test]
 fn stock_whose_take_died_with_its_mounts_acquired_is_not_kept() {
@@ -1474,4 +1698,148 @@ fn a_crash_at_every_point_of_a_take_leaves_no_server_without_its_sandbox() {
         index += 1;
     }
     assert!(index > 3 && left.len() > 1, "{index} points: {left:?}");
+}
+
+#[test]
+fn stock_that_an_offer_holds_is_neither_asked_nor_ended() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.warm_probe_period = Duration::ZERO;
+    });
+    let engine = node.engine();
+    let id = build(&node);
+    let backend = engine.get(id).unwrap().backend_id().unwrap();
+    node.host.set_silent(backend, true);
+    let offer = OperationId::new_create();
+    assert_eq!(
+        engine.warm_index().hold_for_offer(tenant(), KEY, offer),
+        Some(id)
+    );
+    assert_eq!(
+        engine.probe_warm(16, soon()),
+        super::WarmProbeReport::default(),
+        "it is promised"
+    );
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Warm);
+    // The offer lapsed: the silent guest is found.
+    engine.warm_index().release_offer(&offer);
+    assert_eq!(engine.probe_warm(16, soon()).destroyed, 1);
+}
+
+#[test]
+fn a_round_whose_time_is_over_asks_one_guest_and_leaves_the_rest() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.warm_probe_period = Duration::ZERO;
+    });
+    for _ in 0..3 {
+        build(&node);
+    }
+    let report = node
+        .engine()
+        .probe_warm(16, std::time::Instant::now() - Duration::from_secs(1));
+    assert_eq!(report.asked, 1);
+}
+
+#[test]
+fn only_a_take_that_waits_for_a_guest_counts_as_a_start() {
+    let node = FakeNode::new();
+    build(&node);
+    let engine = node.engine();
+    assert!(!engine.take_starts_a_guest(&take(KEY)));
+    assert!(!engine.take_starts_a_guest(&take("no stock of it")));
+    let mut again = take(KEY);
+    again.restart_application = true;
+    assert!(engine.take_starts_a_guest(&again));
+    build_frozen(&node);
+    assert!(engine.take_starts_a_guest(&take(FROZEN)));
+}
+
+const HOOK: &str = "guest: after_restore";
+const RESTART: &str = "guest: restart the application";
+/// The guest's hook runs once, under what the caller of the take gave: the take's intent is
+/// recorded before anything of the guest changes, and its own application starts last.
+#[test]
+fn a_take_changes_its_guest_in_one_order_behind_its_intent() {
+    let hooks = TemplateHooks {
+        after_restore: true,
+        ..TemplateHooks::default()
+    };
+    for (restart, environment, steps) in [
+        (true, true, &["guest: environment", HOOK, RESTART][..]),
+        (false, true, &["guest: environment", HOOK][..]),
+        (true, false, &[HOOK, RESTART][..]),
+        (false, false, &[HOOK][..]),
+    ] {
+        let node = FakeNode::with(hooks, |_| {});
+        let id = build_frozen(&node);
+        let core = std::sync::Arc::clone(&node.engine().core);
+        let intended = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&intended);
+        node.guest.script.lock().during_hook =
+            Some(crate::testing::GuestStep(std::sync::Arc::new(move || {
+                let row = core.row(&id).unwrap();
+                seen.lock().push(row.record.application.is_some());
+            })));
+        node.host.journal.take();
+        let mut request = take(FROZEN);
+        request.restart_application = restart;
+        let mut options = crate::StartOptions {
+            early_kill: Some(true),
+            ..crate::StartOptions::default()
+        };
+        if environment {
+            let token = ("TOKEN".to_owned(), "new".to_owned());
+            options.environment.extend([token]);
+        }
+        let taken = node.engine().take_with(request, options).unwrap();
+        assert!(taken.sandbox.entry().record.application.is_none());
+        let label = format!("restart {restart}, environment {environment}");
+        let asked: Vec<_> = (node.host.journal.take().into_iter())
+            .filter(|step| step.starts_with("guest: "))
+            .collect();
+        assert_eq!(
+            asked,
+            [&["guest: memory guard"][..], steps].concat(),
+            "{label}"
+        );
+        assert_eq!(*intended.lock(), [true], "{label}");
+    }
+}
+
+/// The node dies while the guest runs its hook: the guest ran it once, and no other take gets it.
+#[test]
+fn stock_whose_node_died_during_its_hook_is_ended() {
+    let hooks = TemplateHooks {
+        after_restore: true,
+        ..TemplateHooks::default()
+    };
+    let mut node = FakeNode::with(hooks, |_| {});
+    let remote = node.publish_remote();
+    let stock = sandbox();
+    let build = super::StockBuild {
+        key: KEY.to_owned(),
+        network_open: false,
+        frozen: false,
+    };
+    node.engine()
+        .build_stock_from_published(
+            node.remote_request(stock, &remote),
+            build,
+            remote.clone(),
+            Vec::new(),
+            crate::StartOptions::default(),
+        )
+        .unwrap();
+    node.guest.script.lock().during_hook =
+        Some(crate::testing::GuestStep(std::sync::Arc::new(|| {
+            std::panic::panic_any(crate::kp::Crash)
+        })));
+    let died = catch_unwind(AssertUnwindSafe(|| node.engine().take(take(KEY))));
+    assert!(died.is_err());
+    node.guest.script.lock().during_hook = None;
+    node.crash();
+    node.boot();
+    let row = node.engine().core.row_any(&stock).unwrap().unwrap();
+    assert_eq!(row.state, NodeState::Ended);
+    assert_eq!(row.record.end_reason.as_deref(), Some("take_interrupted"));
+    assert!(node.engine().warm_index().list().is_empty());
 }

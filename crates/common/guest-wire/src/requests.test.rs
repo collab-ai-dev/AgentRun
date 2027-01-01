@@ -12,11 +12,11 @@ fn the_table_names_every_operation_of_the_schema_once_in_its_order() {
 #[test]
 fn the_classes_follow_the_wire() {
     let class = |name| rules_of(name).unwrap().class;
-    assert_eq!(class("session_input"), RequestClass::Reader);
     assert_eq!(class("resize_pty"), RequestClass::Reader);
     assert_eq!(class("close_session"), RequestClass::Control);
     assert_eq!(class("thaw_guest"), RequestClass::Recovery);
     assert_eq!(class("execute"), RequestClass::Ordinary);
+    assert_eq!(class("run_hook"), RequestClass::Hook);
     for rules in &OPERATIONS {
         if rules.class == RequestClass::Lifecycle {
             assert!(!rules.remembered, "{} is a lifecycle request", rules.name);
@@ -35,6 +35,7 @@ fn the_classes_follow_the_wire() {
     assert!(rules_of("reboot").is_none());
     assert_eq!(RequestClass::Lifecycle.as_str(), "lifecycle");
     assert_eq!(RequestClass::WriteBack.as_str(), "write_back");
+    assert_eq!(RequestClass::Hook.as_str(), "hook");
 }
 
 #[test]
@@ -124,10 +125,54 @@ fn a_cached_mount_s_bounds_and_replaced_servers_need_wire_1_4() {
     let root = AgentRequest::WriteBackBlock(crate::operations::WriteBackBlockRequest::default());
     assert_eq!(root.required_wire(), six);
     assert!(five.require(six, "write_back_block").is_err());
-    assert_eq!(six, GuestWireVersion::CURRENT);
+    assert!(six < GuestWireVersion::CURRENT);
     assert!(
         GuestWireVersion { major: 1, minor: 3 }
             .require(four, "mount_nfs")
             .is_err()
+    );
+}
+
+#[test]
+fn a_window_and_an_exit_alone_need_the_wire_that_has_them() {
+    let wire = |operation: &str, payload: serde_json::Value| {
+        let request = serde_json::json!({"operation": operation, "payload": payload});
+        serde_json::from_value::<AgentRequest>(request)
+            .unwrap()
+            .required_wire()
+    };
+    let first = GuestWireVersion { major: 1, minor: 0 };
+    for (operation, plain, more) in [
+        (
+            "execute",
+            serde_json::json!({"argv": ["x"]}),
+            "output_window",
+        ),
+        (
+            "create_session",
+            serde_json::json!({"argv": ["x"], "kind": "pty"}),
+            "output_window",
+        ),
+        (
+            "attach",
+            serde_json::json!({"kind": "execution", "id": 1}),
+            "output_window",
+        ),
+    ] {
+        assert_eq!(wire(operation, plain.clone()), first, "{operation}");
+        let mut asks = plain;
+        asks[more] = 1.into();
+        assert_eq!(
+            wire(operation, asks),
+            GuestWireVersion::PROCESS_CREDIT,
+            "{operation}"
+        );
+    }
+    assert_eq!(
+        wire(
+            "attach",
+            serde_json::json!({"kind": "execution", "id": 1, "exit_only": true})
+        ),
+        GuestWireVersion::PROCESS_CREDIT
     );
 }

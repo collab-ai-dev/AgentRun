@@ -29,7 +29,6 @@
 //! that starts them keeps the count.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -37,7 +36,7 @@ use agentrun_artifact_format::{DiskChainDocument, Manifest, RootRole};
 use agentrun_chains::{DataDirectory, DiskChain, Pin};
 use agentrun_cow::delta::ParentKind;
 use agentrun_error::{BoxError, Disposition};
-use agentrun_identity::{ArtifactId, CopyId, OperationId, SandboxId};
+use agentrun_identity::{ArtifactId, CopyId, ExecutionGeneration, OperationId, SandboxId};
 use agentrun_image_builder::{
     ContentStore, EncodeOptions, EncodedImage, ImageRole, NextLayer, NextVersion,
     ObjectCompression, Recipe, RemoteImage,
@@ -46,16 +45,15 @@ use agentrun_internal_api::models as internal;
 use agentrun_node_store::{BodyCodec, RootfsCutRow, WriterUse};
 use agentrun_vmm_driver::{Driver, RootCut};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use snafu::ResultExt;
 
 use crate::engine::{
-    Access, Core, Engine, ErrorRecord, ObjectRead, OperationRequest, OriginRead, applied, begin,
-    failed,
+    Access, Core, Engine, ErrorRecord, ObjectRead, OperationRequest, OriginRead, SandboxGuard,
+    applied, begin, failed,
 };
-use crate::entry::registered::{RegisteredRoot, decoded_path};
+use crate::entry::registered::{RegisteredRoot, decoded_path, held_path};
 use crate::entry::rootfs_cut::read_descriptor;
-use crate::entry::{Command, Mutation, check_accepts, check_run, live_row};
+use crate::entry::{Command, Mutation, check_accepts, check_run, decoded, live_row, pull};
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu, SubsystemSnafu};
 use crate::kp;
 use crate::subsystems::{GuestTarget, chain_documents};
@@ -174,14 +172,13 @@ pub trait PublishTools: Send + Sync {
         time: i64,
     ) -> std::result::Result<(), BoxError>;
 
-    /// Stores the file at `path` (`size` bytes whose SHA-256 is `digest`, `sha256:<hex>`) in the
-    /// durable origin under `key`, within `bound`.
+    /// Stores the file at `path`, `size` bytes, in the durable origin as the physical copy that
+    /// `key` names, within `bound`. What uploads it checks it against a content name.
     fn store(
         &self,
         key: &str,
         path: &Path,
         size: u64,
-        digest: &str,
         bound: Duration,
     ) -> std::result::Result<(), BoxError>;
 }
@@ -201,7 +198,8 @@ pub struct TemplateOrder {
     pub version: ArtifactId,
     /// The version the sandbox booted: its documents and what its reference names.
     pub source: RegisteredRoot,
-    /// The version's startup checkpoint is a capture of the sandbox itself, with its memory.
+    /// The version's startup checkpoint is a capture of the sandbox itself, with its memory: the
+    /// version is of the images the sandbox runs over, and the caller captures it next.
     pub source_memory: bool,
     /// When the publication gives up.
     pub deadline: Instant,
@@ -216,6 +214,8 @@ struct PinnedCut {
     /// The chain of the served device the encode reads, which may outlive the sandbox it was cut
     /// from.
     reading: Option<OriginRead>,
+    /// That device, kept so long too.
+    device: Option<crate::subsystems::KeptDevice>,
 }
 
 impl Drop for PinnedCut {
@@ -295,25 +295,6 @@ fn tooling(what: &'static str) -> impl FnOnce(BoxError) -> EngineError {
     }
 }
 
-/// The SHA-256 of a file, `sha256:<hex>`, and its size.
-pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
-    let mut file = std::fs::File::open(path).map_err(io("open an image object", path))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1 << 20];
-    let mut size = 0u64;
-    loop {
-        let read = file
-            .read(&mut buffer)
-            .map_err(io("read an image object", path))?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-        size += read as u64;
-    }
-    Ok((format!("sha256:{:x}", hasher.finalize()), size))
-}
-
 fn decode_document(bytes: &[u8]) -> Result<DiskChainDocument> {
     DiskChainDocument::decode(bytes)
         .map(|frozen| frozen.into_parts().0)
@@ -337,8 +318,9 @@ fn booted(record: &agentrun_node_store::SandboxRecord, source: &RegisteredRoot) 
         == Some(root.as_str())
 }
 
-/// The source's root as its documents name it, and where the node holds each layer decoded.
-fn source_root(data_dir: &Path, source: &RegisteredRoot) -> Result<SourceRoot> {
+/// The source's root as its documents name it, and where one of the data directories `shards`
+/// holds each layer decoded.
+fn source_root(shards: &[PathBuf], source: &RegisteredRoot) -> Result<SourceRoot> {
     let root = decode_document(&source.root)?;
     let RootRole::OverlayUpper {
         layers,
@@ -363,13 +345,12 @@ fn source_root(data_dir: &Path, source: &RegisteredRoot) -> Result<SourceRoot> {
     let mut paths = Vec::with_capacity(source.images.len());
     for bytes in &source.images {
         let document = decode_document(bytes)?;
-        let path = decoded_path(data_dir, &document);
-        if !path.is_file() {
-            return Err(unavailable(format!(
+        let path = held_path(shards, &document).ok_or_else(|| {
+            unavailable(format!(
                 "the source's image {} is not decoded on this node",
                 document.subject
-            )));
-        }
+            ))
+        })?;
         paths.push(path);
     }
     let layer_paths = paths.split_off(skip);
@@ -385,8 +366,9 @@ fn source_root(data_dir: &Path, source: &RegisteredRoot) -> Result<SourceRoot> {
 
 impl<D: Driver + 'static> Engine<D> {
     /// Publishes the running sandbox `order` names as a template version's images: the frozen
-    /// cut, the encode of its change, the images built and uploaded. Answers the version as the
-    /// cell registers it, with no startup checkpoint. The outcome is journaled by
+    /// cut, the encode of its change, the images built and uploaded; for a version with its
+    /// source's memory, the images that the sandbox runs over, and no cut. Answers the version as
+    /// the cell registers it, with no startup checkpoint. The outcome is journaled by
     /// [`Engine::record_publication`].
     pub fn publish_template(
         &self,
@@ -395,10 +377,11 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<internal::NodeTemplatePublished> {
         let core = &self.core;
         core.check_alive()?;
+        core.admit_operation(agentrun_artifact_format::GuestOperation::DiskSnapshot)?;
         let sandbox = order.sandbox;
         let operation = order.mutation.operation_id;
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Snapshot)?;
+        check_accepts(core, &entry, Command::Snapshot)?;
         check_run(&entry, order.mutation.run)?;
         if !booted(&entry.record, &order.source) {
             return Err(EngineError::invalid(format!(
@@ -431,7 +414,15 @@ impl<D: Driver + 'static> Engine<D> {
                 "a publication with its source's memory of a sandbox with a scratch disk",
             ));
         }
-        let source = source_root(&core.settings.data_dir, &order.source)?;
+        if order.source_memory {
+            return crate::entry::publish_memory::version_of_source(core, order);
+        }
+        // A sandbox restored over served images may run on a node that holds none of them. They
+        // are read while its guest runs, before anything is cut.
+        let data_dir = &core.settings.data_dir;
+        let shards = core.settings.shard_dirs();
+        pull::hold_registered_images(core, &shards, &order.source, order.deadline)?;
+        let source = source_root(&shards, &order.source)?;
         let compression = ObjectCompression::parse(&order.compression.to_string(), ZFILE_BLOCK_KIB)
             .map_err(builder("read the object compression"))?;
         let work = core
@@ -447,6 +438,8 @@ impl<D: Driver + 'static> Engine<D> {
                 "a template publication on this node, which cannot build the version's writable disk: {error}"
             ))
         })?;
+        // Every sandbox of the version stands on this layer for as long as the version lives.
+        crate::entry::trim::trim_whole_before_capture(core, sandbox, operation);
         let cut = self.frozen_cut(sandbox, operation, &source)?;
         kp::kp_tp4(&operation);
         let layer = work.join("layer.tar");
@@ -494,6 +487,7 @@ impl<D: Driver + 'static> Engine<D> {
         let mut layer_digests = Vec::with_capacity(next.layers.len());
         let mut lower_manifests: Vec<serde_json::Value> = Vec::new();
         let mut published_images = Vec::new();
+        let mut built = Vec::new();
         let encode_options = options.clone();
         let encode = |path: &Path, role: RootRole| -> Result<EncodedImage> {
             let profile = RemoteImage::profile(path).map_err(builder("read an image's profile"))?;
@@ -544,6 +538,7 @@ impl<D: Driver + 'static> Engine<D> {
                         Some(order.compression),
                     ));
                     layer_digests.push(digest);
+                    built.push((image.path.as_path(), encoded));
                 }
             }
         }
@@ -574,6 +569,11 @@ impl<D: Driver + 'static> Engine<D> {
             },
         )?;
         let root_copy = uploads.put(&root)?;
+        for (image, encoded) in &built {
+            uploads.adopt(data_dir, image, encoded);
+        }
+        uploads.adopt(data_dir, &next.metadata.path, &metadata);
+        uploads.adopt(data_dir, &upper, &root);
         published_images.push(published_image(
             internal::PublishedImageRole::Upper,
             &root.manifest.digest().to_string(),
@@ -609,6 +609,7 @@ impl<D: Driver + 'static> Engine<D> {
             ),
             virtual_size: source.virtual_size,
             startup: None,
+            source_disk_swept: None,
         })
     }
 
@@ -621,9 +622,9 @@ impl<D: Driver + 'static> Engine<D> {
         source: &SourceRoot,
     ) -> Result<PinnedCut> {
         let core = &self.core;
-        let _lock = core.lock(sandbox, Access::Mutate)?;
+        let lock = core.lock(sandbox, Access::Mutate)?;
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Snapshot)?;
+        check_accepts(core, &entry, Command::Snapshot)?;
         let Some((backend, generation)) = core.live.filed(&sandbox) else {
             return Err(EngineError::recovering(format!(
                 "sandbox {sandbox}: the node does not hold its VM"
@@ -656,13 +657,16 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let cut = switched.cut?;
         index_cut(core, sandbox, operation);
-        drop(_lock);
-        self.pin_cut(operation, &cut, source)
+        self.pin_cut(&lock, (sandbox, generation), operation, &cut, source)
     }
 
-    /// Links the cut's chain and its base under a pin, and the encode's plan over them.
+    /// Links the cut's chain and its base under a pin, and the encode's plan over them. The
+    /// sandbox's lock is held until every name is linked: the next capture's fold, a rollback
+    /// or a kill takes names of the chain away.
     fn pin_cut(
         &self,
+        _held: &SandboxGuard,
+        (sandbox, generation): (SandboxId, ExecutionGeneration),
         operation: OperationId,
         cut: &RootCut,
         source: &SourceRoot,
@@ -695,6 +699,7 @@ impl<D: Driver + 'static> Engine<D> {
             size: 0,
             pin: Some(pin),
             reading: None,
+            device: None,
         };
         let chain = DiskChain::from_head(dir, &head).context(ChainSnafu {
             what: "walk the cut's chain",
@@ -716,6 +721,7 @@ impl<D: Driver + 'static> Engine<D> {
                 let descriptor = read_descriptor(&dir.join(&base))?;
                 let image =
                     chain_documents::decoded_image(&core.settings.data_dir, &descriptor.content);
+                crate::entry::image_uses::uses(&image);
                 std::fs::metadata(&image)
                     .is_ok_and(|meta| meta.is_file() && meta.len() == descriptor.size)
                     .then_some(image)
@@ -746,6 +752,8 @@ impl<D: Driver + 'static> Engine<D> {
                 let layers = chain.iter().flat_map(|chain| &chain.lowers);
                 let objects = layers.map(|layer| ObjectRead::of_key(&layer.name.to_string()));
                 pinned.reading = Some(core.reads.admit(objects.collect())?);
+                // The sandbox may end while the encode reads.
+                pinned.device = core.assembly.keep_device(sandbox, generation);
                 pin.keep_device(dir, &base).context(ChainSnafu {
                     what: "keep the cut's served device",
                 })?
@@ -810,8 +818,13 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Resumes and thaws every guest a frozen cut left owed, and drops each row: a start runs it
     /// after the inventory, before the guests are asked. A row whose VM the node does not hold
-    /// any more owes nothing.
+    /// any more owes nothing; one whose VM it does not hold yet waits for that.
     pub(crate) fn mend_cuts(&self) {
+        self.mend_cuts_of(None);
+    }
+
+    /// [`Engine::mend_cuts`] of `only`, whose lock the caller holds, or of every sandbox.
+    pub(crate) fn mend_cuts_of(&self, only: Option<SandboxId>) {
         let core = &self.core;
         let rows = match core
             .store
@@ -825,6 +838,9 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         for row in rows {
+            if only.is_some_and(|only| only != row.sandbox_id) {
+                continue;
+            }
             let Ok(record) = row.body.decode::<CutRecord>(CUTS) else {
                 tracing::warn!(operation = %row.operation_id, "a cut row does not decode; it is dropped");
                 discharge(core, row.operation_id);
@@ -834,6 +850,9 @@ impl<D: Driver + 'static> Engine<D> {
                 continue;
             }
             let sandbox = row.sandbox_id;
+            if core.is_unheld(&sandbox) {
+                continue;
+            }
             let held = core
                 .live
                 .filed(&sandbox)
@@ -859,7 +878,7 @@ impl<D: Driver + 'static> Engine<D> {
             tracing::info!(%sandbox, operation = %row.operation_id, "a guest a frozen cut left owed is resumed and thawed");
             discharge(core, row.operation_id);
         }
-        self.mend_rootfs_cuts(false);
+        self.mend_rootfs_cuts(only, false);
     }
 }
 
@@ -1087,12 +1106,9 @@ impl<'a> Uploads<'a> {
         if let Some((copy, _)) = self.copies.get(name) {
             return Ok(copy.clone());
         }
-        let (digest, size) = file_digest(path)?;
-        if digest != name {
-            return Err(EngineError::invalid(format!(
-                "an encoded object reads as {digest}, not {name}"
-            )));
-        }
+        let size = std::fs::metadata(path)
+            .map_err(io("stat an image object", path))?
+            .len();
         let copy = CopyId::new_v7().to_string();
         let key = format!("objects/{name}.{copy}");
         let bound = self
@@ -1106,10 +1122,33 @@ impl<'a> Uploads<'a> {
             });
         }
         self.tools
-            .store(&key, path, size, &digest, bound)
+            .store(&key, path, size, bound)
             .map_err(tooling("store an image object"))?;
         self.copies.insert(name.to_owned(), (copy.clone(), true));
         Ok(copy)
+    }
+
+    /// Moves the built `image` into the decoded store of `data_dir`, as what its uploaded document
+    /// decodes to: the start that builds the version's checkpoint, and each after it on this node,
+    /// does not read it from the origin. Where it cannot be moved, that start decodes it.
+    fn adopt(&self, data_dir: &Path, image: &Path, encoded: &EncodedImage) {
+        let copies = self.copies.iter();
+        let copies: BTreeMap<String, String> = copies
+            .map(|(name, (copy, _))| (name.clone(), copy.clone()))
+            .collect();
+        let held = chain_documents::HeldAt {
+            origin: &self.order.origin,
+            copies: &copies,
+        };
+        chain_documents::tell_or_warn(data_dir, encoded.document.bytes(), held);
+        let document = encoded.document.document();
+        let (path, size) = (decoded_path(data_dir, document), document.virtual_size);
+        let placed = decoded::hold(&path, size, Some(self.order.deadline), || {
+            decoded::place(image, &path, size)
+        });
+        if let Err(error) = placed {
+            tracing::warn!(image = %image.display(), %error, "a built image is not kept decoded; the version's first start fetches it");
+        }
     }
 
     fn copies(&self) -> Vec<internal::ObjectCopyRef> {

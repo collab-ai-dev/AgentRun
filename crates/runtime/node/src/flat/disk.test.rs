@@ -28,7 +28,7 @@ fn bed() -> (tempfile::TempDir, PathBuf, Arc<FlatCatalog>, Arc<PartStore>) {
     write_image(&root, image_id(2), chain("y", 1), 4);
     let catalog = FlatCatalog::open(std::slice::from_ref(&data)).unwrap();
     catalog.reconcile();
-    let parts = PartStore::open(&data).unwrap();
+    let parts = PartStore::open(std::slice::from_ref(&data)).unwrap();
     (dir, root, catalog, parts)
 }
 
@@ -96,7 +96,7 @@ fn a_node_whose_disks_are_not_measured_evicts_nothing() {
 #[test]
 fn idle_filled_parts_go_once_the_idle_images_were_not_enough() {
     let (_dir, _root, catalog, parts) = bed();
-    let staged = parts.stage();
+    let staged = PartStore::stage_in(&parts.roots()[0]);
     fs::write(&staged, vec![1u8; 64 << 10]).unwrap();
     let part = parts
         .install(&staged, crate::flat::fixture::chain_id("p"), 1, 1)
@@ -110,4 +110,54 @@ fn idle_filled_parts_go_once_the_idle_images_were_not_enough() {
     let report = guard(&catalog, &parts, &meter, DiskWatermarks::default());
     assert_eq!((report.evicted, report.parts_evicted), (2, 1));
     assert!(!part.path.exists());
+}
+
+#[test]
+fn a_filesystem_has_room_up_to_the_mark_and_none_where_it_cannot_be_measured() {
+    let meter = Arc::new(Scripted(Mutex::new(None)));
+    let room = DiskRoom::new(Arc::clone(&meter) as Arc<dyn DiskMeter>, 950_000);
+    let dir = std::path::Path::new("/d0");
+    for (used, has_room, refused) in [
+        (Some(94), true, false),
+        (Some(95), true, false),
+        (Some(96), false, true),
+        // What is tied to it may still go there, and fails there with the disk's own error.
+        (None, false, false),
+    ] {
+        *meter.0.lock() = used.map(|used| DiskReading {
+            size: 100,
+            available: 100 - used,
+        });
+        assert_eq!(room.has_room(dir), has_room, "{used:?}");
+        assert_eq!(room.refusal("a start", dir).is_some(), refused, "{used:?}");
+    }
+}
+
+/// What is placed asks the last reading: a filesystem that does not answer holds up only the
+/// thread that measures.
+#[test]
+fn a_directory_is_judged_by_its_last_reading() {
+    let meter = Arc::new(Scripted(Mutex::new(None)));
+    let set = |used: u64| {
+        *meter.0.lock() = Some(DiskReading {
+            size: 100,
+            available: 100 - used,
+        });
+    };
+    set(50);
+    let dirs = [std::path::PathBuf::from("/d0"), "/d1".into()];
+    let readings = Arc::new(DiskReadings::new(
+        Arc::clone(&meter) as Arc<dyn DiskMeter>,
+        &dirs,
+    ));
+    let room = DiskRoom::new(Arc::clone(&readings) as Arc<dyn DiskMeter>, 950_000);
+    set(99);
+    // The filesystem is held as it would be by a call that waits: no question reaches it.
+    let waits = meter.0.lock();
+    assert!(dirs.iter().all(|dir| room.has_room(dir)));
+    drop(waits);
+    // No directory of the node is measured as it is asked for.
+    assert!(!room.has_room(std::path::Path::new("/elsewhere")));
+    readings.refresh();
+    assert!(dirs.iter().all(|dir| !room.has_room(dir)));
 }

@@ -167,6 +167,32 @@ fn a_slow_add_holds_the_refills() {
 }
 
 #[test]
+fn the_slow_adds_of_a_burst_do_not_become_usual() {
+    let now = Instant::now();
+    let mut s = stock(8);
+    for (n, millis) in [1000, 900, 5, 5].into_iter().enumerate() {
+        s.added(SHAPE, n as u32, Duration::from_millis(millis), now);
+    }
+    s.counted();
+    assert_eq!(s.refill(SHAPE, &ctx(now)), RefillDecision::Add);
+    s.added(SHAPE, 9, Duration::from_millis(300), now);
+    assert_eq!(
+        s.refill(SHAPE, &ctx(now)),
+        RefillDecision::Wait(Duration::from_millis(300))
+    );
+    // A host that got slower for good is followed.
+    let mut t = stock(200);
+    t.added(SHAPE, 1, Duration::from_millis(5), now);
+    for n in 0..64 {
+        t.added(SHAPE, n, Duration::from_millis(60), now);
+    }
+    t.counted();
+    let later = now + Duration::from_millis(60);
+    t.added(SHAPE, 99, Duration::from_millis(60), later);
+    assert_eq!(t.refill(SHAPE, &ctx(later)), RefillDecision::Add);
+}
+
+#[test]
 fn a_failed_add_backs_off_doubling() {
     let now = Instant::now();
     let mut s = stock(2);

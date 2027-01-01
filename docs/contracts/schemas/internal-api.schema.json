@@ -3280,6 +3280,11 @@
       "string",
       "null"
      ]
+    },
+    "sealed_at": {
+     "type": "integer",
+     "format": "int64",
+     "description": "Of a fork: when its coordinator recorded the seal, Unix milliseconds. Its children have their time from then on."
     }
    }
   },
@@ -5709,6 +5714,7 @@
     "source",
     "artifact_id",
     "manifest_digest",
+    "restore_format",
     "mode",
     "expires_at_ms",
     "expiry_action",
@@ -5734,6 +5740,10 @@
     },
     "manifest_digest": {
      "$ref": "#/$defs/ManifestDigest"
+    },
+    "restore_format": {
+     "$ref": "#/$defs/RestoreFormat",
+     "description": "The format of the state that the checkpoint holds; the next attempt goes to a node that reads it."
     },
     "mode": {
      "$ref": "#/$defs/HandoffExpiryMode"
@@ -5885,6 +5895,11 @@
     },
     "rootfs_base": {
      "$ref": "#/$defs/RootfsChainBase"
+    },
+    "rootfs_drive": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 0
     }
    }
   },
@@ -6443,6 +6458,7 @@
     "not_here",
     "attempt_cancelled",
     "attempt_expired",
+    "sandbox_not_ready",
     "snapshot_not_ready",
     "snapshot_not_restorable",
     "no_warm",
@@ -7746,6 +7762,11 @@
     },
     "rootfs_base": {
      "$ref": "#/$defs/RootfsChainBase"
+    },
+    "rootfs_drive": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 0
     }
    }
   },
@@ -8681,6 +8702,11 @@
      "minimum": 100,
      "maximum": 600000
     },
+    "not_after_ms": {
+     "type": "integer",
+     "format": "int64",
+     "description": "Unix milliseconds. Past it nobody waits for the capture: a node that did not begin it runs no hook and captures nothing."
+    },
     "drop_page_cache": {
      "type": "boolean",
      "default": false
@@ -8980,6 +9006,12 @@
     },
     "limits": {
      "$ref": "#/$defs/SandboxLimits"
+    },
+    "memory_guard": {
+     "$ref": "#/$defs/SandboxMemoryGuardRequest"
+    },
+    "idle_reclaim": {
+     "$ref": "#/$defs/SandboxIdleReclaimRequest"
     },
     "effective_lifecycle": {
      "$ref": "#/$defs/LifecyclePolicy"
@@ -9719,6 +9751,11 @@
      "type": "integer",
      "format": "int64",
      "minimum": 1
+    },
+    "tenant_delay": {
+     "type": "boolean",
+     "default": false,
+     "description": "`archive_after_secs` is the tenant's delay, which the caller did not ask for: a guest that no archive can hold rests on its node without it. One that the caller asked for is refused there."
     },
     "archive_target": {
      "$ref": "#/$defs/ArchiveTarget"
@@ -11191,6 +11228,9 @@
     "memory_guard": {
      "$ref": "#/$defs/SandboxMemoryGuardRequest"
     },
+    "idle_reclaim": {
+     "$ref": "#/$defs/SandboxIdleReclaimRequest"
+    },
     "labels": {
      "type": "object",
      "additionalProperties": {
@@ -11432,6 +11472,9 @@
     "memory_guard": {
      "$ref": "#/$defs/SandboxMemoryGuardRequest"
     },
+    "idle_reclaim": {
+     "$ref": "#/$defs/SandboxIdleReclaimRequest"
+    },
     "mounts": {
      "type": "array",
      "maxItems": 16,
@@ -11654,6 +11697,10 @@
     },
     "startup": {
      "$ref": "#/$defs/SealedArtifactDescriptor"
+    },
+    "source_disk_swept": {
+     "description": "Stated where the startup checkpoint is a capture of the source. Whether its guest discarded every block it had freed before the capture; where false, the checkpoint's disk may hold blocks of files that were deleted.",
+     "type": "boolean"
     }
    }
   },
@@ -12184,6 +12231,9 @@
     },
     "memory_guard": {
      "$ref": "#/$defs/SandboxMemoryGuardRequest"
+    },
+    "idle_reclaim": {
+     "$ref": "#/$defs/SandboxIdleReclaimRequest"
     },
     "remote_memory": {
      "description": "The memory backends the start accepts; none where the create's source policy keeps it local.",
@@ -13657,8 +13707,14 @@
     "tools": {
      "$ref": "#/$defs/ToolsImage"
     },
-    "kernel": {
-     "$ref": "#/$defs/ToolsKernel"
+    "kernels": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 2,
+     "description": "The kernels the version pins, at most one for each kind of node; a boot takes the one of its node's kind, and a restore none.",
+     "items": {
+      "$ref": "#/$defs/ToolsKernel"
+     }
     },
     "mount_slots": {
      "type": "array",
@@ -13915,6 +13971,11 @@
     },
     "virt": {
      "$ref": "#/$defs/Virt"
+    },
+    "guest_link": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{16}$",
+     "description": "The name of the network link the node gives its guests, or that a saved guest holds in its memory. A saved guest that holds one is restored only on a node of the same one."
     }
    }
   },
@@ -14487,6 +14548,37 @@
     }
    }
   },
+  "SandboxIdleReclaimRequest": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "after_secs"
+   ],
+   "description": "When a Linux guest that rests gives back what its kernel caches for the workload: file names, inodes and clean pages. Absent, or after_secs 0, it never does. The next command that walks many files reads them again, which takes some 0.1 to 0.4 s longer for 100,000 files. A pause, a resume, a move and a fork keep the setting; a sandbox created from a snapshot has its own create's.",
+   "properties": {
+    "after_secs": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 0,
+     "maximum": 86400,
+     "description": "How long the workload rests before its caches go, and the least time between two reclaims. 0 is never."
+    },
+    "min_growth_mib": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 1048576,
+     "description": "How far the caches must have grown since the guest started, was restored or last gave back. Absent: 32."
+    },
+    "max_cpu_millicores": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 1,
+     "maximum": 1000000,
+     "description": "The most CPU that a resting workload uses, over each look: 10 s, or after_secs where that is less. Absent: 50."
+    }
+   }
+  },
   "SandboxLimits": {
    "type": "object",
    "additionalProperties": false,
@@ -14711,6 +14803,12 @@
     },
     "diagnostics": {
      "$ref": "#/$defs/SandboxDiagnosticsRequest"
+    },
+    "memory_guard": {
+     "$ref": "#/$defs/SandboxMemoryGuardRequest"
+    },
+    "idle_reclaim": {
+     "$ref": "#/$defs/SandboxIdleReclaimRequest"
     }
    }
   },
@@ -16333,6 +16431,34 @@
     }
    }
   },
+  "TemplatePrimeCommand": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "A command of a startup build. One that does not exit with 0 within its time fails the build.",
+   "required": [
+    "argv",
+    "timeout_ms"
+   ],
+   "properties": {
+    "argv": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 256,
+     "items": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+     }
+    },
+    "timeout_ms": {
+     "type": "integer",
+     "format": "int32",
+     "minimum": 100,
+     "maximum": 600000,
+     "description": "The most that the commands of one start name together is 600000."
+    }
+   }
+  },
   "TemplateReadiness": {
    "type": "object",
    "additionalProperties": false,
@@ -16524,6 +16650,15 @@
     },
     "hooks": {
      "$ref": "#/$defs/TemplateHooks"
+    },
+    "prime": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 32,
+     "description": "Commands that a startup build runs once its guest is ready, so that what they leave in memory and what they read are in the checkpoint. They run as the application does, in this order, twice in a build; no other start runs them.",
+     "items": {
+      "$ref": "#/$defs/TemplatePrimeCommand"
+     }
     }
    }
   },
@@ -16703,6 +16838,7 @@
      "enum": [
       "origin_not_read",
       "backend_not_linked",
+      "kernel_not_pinned",
       "duplicate",
       "disks_not_served"
      ]
@@ -16723,8 +16859,14 @@
     "image": {
      "$ref": "#/$defs/ToolsImage"
     },
-    "kernel": {
-     "$ref": "#/$defs/ToolsKernel"
+    "kernels": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 2,
+     "description": "The kernels that a boot of the version takes one of, at most one for each kind of node; a version runs on no node of a kind it pins none for. Absent where the guest boots no kernel of the release.",
+     "items": {
+      "$ref": "#/$defs/ToolsKernel"
+     }
     }
    }
   },
@@ -17207,6 +17349,7 @@
    "required": [
     "architecture",
     "backend",
+    "virt",
     "digest",
     "size_bytes",
     "release"
@@ -17225,6 +17368,10 @@
       "firecracker",
       "cloud-hv"
      ]
+    },
+    "virt": {
+     "$ref": "#/$defs/Virt",
+     "description": "The kind of node the kernel boots on. A kernel for `pvm` nodes is of Firecracker and of x86_64."
     },
     "digest": {
      "$ref": "#/$defs/NodeImageDigest"

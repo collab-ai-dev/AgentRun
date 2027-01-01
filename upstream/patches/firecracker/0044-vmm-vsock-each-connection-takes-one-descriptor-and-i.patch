@@ -1,0 +1,1712 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Fri, 1 Jan 2027 00:20:00 +0800
+Subject: [PATCH] vmm: vsock: each connection takes one descriptor and its
+ failures end it
+
+The device told the VMM's loop of its descriptors through copies of them, so
+each connection took two descriptors and a connection that was over could
+keep one until the end of the turn. A descriptor that the loop refused was
+only logged: its connection stayed, and nobody read it again.
+
+The loop now watches the descriptors themselves. The muxer hands over what it
+is done with, which the device closes once the loop has let go of it, and at
+once where the loop never had it. A descriptor that the loop refuses ends
+what it belongs to in the same turn: the guest gets a reset, and the host an
+end of file.
+
+The host's side is bounded as well. A stream that sent a part of its CONNECT
+line is kept until the rest comes, at most 64 such streams are held, and the
+oldest goes for a new one. A failed accept is tried again after a second, or
+once a descriptor was closed, in place of a turn of the loop each time.
+
+Connections whose shutdown timed out are swept at the turns that had vsock
+work, so an idle VMM is not woken for them.
+
+A turn that left the device nothing costs one load. The vCPU threads' filter
+no longer names epoll_ctl, which only the VMM's thread calls.
+---
+ .../seccomp/aarch64-unknown-linux-musl.json   |   4 -
+ .../seccomp/x86_64-unknown-linux-musl.json    |   4 -
+ src/vmm/src/device_manager/turn_end.rs        |  53 +-
+ .../src/devices/virtio/vsock/event_loop.rs    | 277 ++++-----
+ src/vmm/src/devices/virtio/vsock/mod.rs       |  12 +
+ .../src/devices/virtio/vsock/restore_reset.rs |  14 +
+ .../virtio/vsock/unix/loop_interest.rs        | 298 ++++++++--
+ src/vmm/src/devices/virtio/vsock/unix/mod.rs  |   4 +-
+ .../src/devices/virtio/vsock/unix/muxer.rs    |  86 +--
+ .../devices/virtio/vsock/unix/muxer/dials.rs  | 542 ++++++++++++++++++
+ 10 files changed, 1054 insertions(+), 240 deletions(-)
+ create mode 100644 src/vmm/src/devices/virtio/vsock/unix/muxer/dials.rs
+
+diff --git a/resources/seccomp/aarch64-unknown-linux-musl.json b/resources/seccomp/aarch64-unknown-linux-musl.json
+index 1b44462..0251b84 100644
+--- a/resources/seccomp/aarch64-unknown-linux-musl.json
++++ b/resources/seccomp/aarch64-unknown-linux-musl.json
+@@ -1397,10 +1397,6 @@
+                 "syscall": "io_uring_enter",
+                 "comment": "Needed to drain the async block IO engine's io_uring when the device is reset by the guest (from the vCPU thread)"
+             },
+-            {
+-                "syscall": "epoll_ctl",
+-                "comment": "Needed to remove the vsock muxer's connection and listener epoll listeners when the device is reset by the guest (from the vCPU thread)"
+-            },
+             {
+                 "syscall": "fstat",
+                 "comment": "Used for reading the local timezone from /etc/localtime"
+diff --git a/resources/seccomp/x86_64-unknown-linux-musl.json b/resources/seccomp/x86_64-unknown-linux-musl.json
+index 14381c7..5c297da 100644
+--- a/resources/seccomp/x86_64-unknown-linux-musl.json
++++ b/resources/seccomp/x86_64-unknown-linux-musl.json
+@@ -1400,10 +1400,6 @@
+                 "syscall": "io_uring_enter",
+                 "comment": "Needed to drain the async block IO engine's io_uring when the device is reset by the guest (from the vCPU thread)"
+             },
+-            {
+-                "syscall": "epoll_ctl",
+-                "comment": "Needed to remove the vsock muxer's connection and listener epoll listeners when the device is reset by the guest (from the vCPU thread)"
+-            },
+             {
+                 "syscall": "fstat",
+                 "comment": "Used for reading the local timezone from /etc/localtime"
+diff --git a/src/vmm/src/device_manager/turn_end.rs b/src/vmm/src/device_manager/turn_end.rs
+index 627791d..70f829c 100644
+--- a/src/vmm/src/device_manager/turn_end.rs
++++ b/src/vmm/src/device_manager/turn_end.rs
+@@ -12,7 +12,7 @@ use event_manager::{SubscriberId, SubscriberOps};
+ 
+ use super::{DeviceManager, VirtioDevices};
+ use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
+-use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
++use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend, turn_is_owed};
+ use crate::{EventManager, Vmm};
+ 
+ impl DeviceManager {
+@@ -63,8 +63,55 @@ impl DeviceManager {
+ }
+ 
+ impl Vmm {
+-    /// The loop's turn ended: the devices that batch their work serve it now.
++    /// The loop's turn ended: the devices that batch their work serve it now, where the turn left
++    /// them any.
+     pub fn end_turn(&self, event_manager: &mut EventManager) {
+-        self.device_manager.end_turn(event_manager);
++        if turn_is_owed() {
++            self.device_manager.end_turn(event_manager);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use vmm_sys_util::tempdir::TempDir;
++
++    use super::*;
++    use crate::builder::tests::{
++        default_kernel_cmdline, default_vmm, default_vmm_with_pci, insert_vsock_device,
++    };
++    use crate::vmm_config::vsock::VsockDeviceConfig;
++
++    /// Whether the device of `vmm` serves its queues at turn ends.
++    fn takes_turns(vmm: &Vmm) -> bool {
++        let mut takers = vmm.device_manager.turn_takers();
++        assert_eq!(takers.len(), 1);
++        let (device, _) = takers.remove(0);
++        let mut device = device.lock().unwrap();
++        device
++            .as_mut_any()
++            .downcast_mut::<Vsock<VsockUnixBackend>>()
++            .unwrap()
++            .takes_turns()
++    }
++
++    #[test]
++    fn test_the_vsock_device_is_told_on_both_transports() {
++        for mut vmm in [default_vmm(), default_vmm_with_pci()] {
++            let dir = TempDir::new().unwrap();
++            let path = dir.as_path().join("v.sock");
++            let config = VsockDeviceConfig {
++                vsock_id: None,
++                guest_cid: 3,
++                uds_path: path.to_str().unwrap().to_string(),
++                dmb_size_mib: None,
++            };
++            let mut event_manager = EventManager::new().unwrap();
++            let mut cmdline = default_kernel_cmdline();
++            insert_vsock_device(&mut vmm, &mut cmdline, &mut event_manager, config);
++            assert!(!takes_turns(&vmm));
++            vmm.device_manager.end_turn(&mut event_manager);
++            assert!(takes_turns(&vmm));
++        }
+     }
+ }
+diff --git a/src/vmm/src/devices/virtio/vsock/event_loop.rs b/src/vmm/src/devices/virtio/vsock/event_loop.rs
+index df45f80..d0cfdb8 100644
+--- a/src/vmm/src/devices/virtio/vsock/event_loop.rs
++++ b/src/vmm/src/devices/virtio/vsock/event_loop.rs
+@@ -5,52 +5,84 @@
+ //!
+ //! A backend that owns no epoll ([`super::unix::LoopInterest`]) notes each descriptor whose wanted
+ //! events changed; the device brings the VMM's event loop to what the backend wants: removals
+-//! first, then one add or modify per difference, an equal one making no call. The loop watches a
+-//! duplicate of each descriptor the device owns, so a descriptor the backend is done with stays
+-//! open until the loop has forgotten it (the loop maps events by descriptor number). A callback of
+-//! a backend descriptor forwards only the events the backend still wants (and errors and
+-//! hang-ups). A descriptor the loop refuses ends its connection: the backend gets an error on it,
+-//! and the guest the connection's reset.
++//! first, then one add or modify per difference, an equal one making no call. The loop watches the
++//! backend's own descriptors, which stay open until the loop has forgotten them (the loop maps
++//! events by descriptor number): a connection costs the VMM one descriptor. A callback of a
++//! backend descriptor forwards only the events the backend still wants (and errors and hang-ups).
++//! A descriptor the loop refuses ends its connection in the same turn: the guest gets the
++//! connection's reset, and the host reads the end of its stream.
+ //!
+ //! Once the loop has told the device of a turn's end, the device serves its queues, interrupts the
+ //! guest and updates the loop once per turn, after the backend's events of the turn. The VMM's
+-//! loops tell the device after every turn, before any request acts on the VM, so a pause or a
+-//! snapshot finds no unserved event. A device no turn end reaches serves its queues in each
+-//! callback.
++//! loops tell the device after every turn that had work for it, before any request acts on the VM,
++//! so a pause or a snapshot finds no unserved event. A device no turn end reaches serves its
++//! queues in each callback.
+ 
+ use std::collections::HashMap;
+ use std::fmt::Debug;
+-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
++use std::os::fd::RawFd;
++use std::sync::atomic::{AtomicBool, Ordering};
+ 
+ use event_manager::{EventOps, Events};
+ use vmm_sys_util::epoll::EventSet;
+ 
+ use super::VsockBackend;
+ use super::device::{RXQ_INDEX, TXQ_INDEX, Vsock};
++use super::unix::Poller;
+ use crate::devices::virtio::device::VirtioDevice;
+ use crate::logger::{error, warn};
+ 
++/// The event data of a backend descriptor in the loop.
++const BACKEND_FD: u32 = 5;
++
++/// Whether the device had an event since the last turn's end. A VMM has one vsock device at most,
++/// and the loop's thread alone writes this.
++static OWED: Owed = Owed(AtomicBool::new(false));
++
++/// Whether a turn that ends now has work for the vsock device, which is then looked for: a turn of
++/// another device costs one load.
++pub(crate) fn turn_is_owed() -> bool {
++    OWED.take()
++}
++
++#[derive(Debug)]
++struct Owed(AtomicBool);
++
++impl Owed {
++    fn owe(&self) {
++        self.0.store(true, Ordering::Relaxed);
++    }
++
++    fn take(&self) -> bool {
++        self.0.load(Ordering::Relaxed) && self.0.swap(false, Ordering::Relaxed)
++    }
++}
++
+ /// The device's side of the backend's descriptors in the loop.
+ #[derive(Debug, Default)]
+ pub struct LoopState {
+-    /// The duplicate the loop watches for each backend descriptor, and its events.
+-    by_fd: HashMap<RawFd, (OwnedFd, EventSet)>,
+-    /// The backend descriptor of each duplicate.
+-    by_dup: HashMap<RawFd, RawFd>,
++    /// What the loop watches for the backend.
++    registered: HashMap<RawFd, EventSet>,
+     /// Turn ends reach the device.
+     turns: bool,
+     /// The backend took events this turn: the turn's end serves the queues.
+     pending: bool,
+ }
+ 
+-fn duplicate(fd: RawFd) -> std::io::Result<OwnedFd> {
+-    // SAFETY: F_DUPFD_CLOEXEC on a descriptor the backend holds open.
+-    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+-    if dup < 0 {
+-        return Err(std::io::Error::last_os_error());
++impl Poller for EventOps<'_> {
++    fn add(&mut self, fd: RawFd, evset: EventSet) -> Result<(), String> {
++        EventOps::add(self, Events::with_data_raw(fd, BACKEND_FD, evset))
++            .map_err(|err| err.to_string())
++    }
++
++    fn modify(&mut self, fd: RawFd, evset: EventSet) -> Result<(), String> {
++        EventOps::modify(self, Events::with_data_raw(fd, BACKEND_FD, evset))
++            .map_err(|err| err.to_string())
++    }
++
++    fn remove(&mut self, fd: RawFd) -> Result<(), String> {
++        EventOps::remove(self, Events::empty_raw(fd)).map_err(|err| err.to_string())
+     }
+-    // SAFETY: the descriptor was just made and nothing else owns it.
+-    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
+ }
+ 
+ impl<B> Vsock<B>
+@@ -58,82 +90,49 @@ where
+     B: VsockBackend + Debug + 'static,
+ {
+     /// The event data of a backend descriptor in the loop.
+-    pub(crate) const PROCESS_BACKEND_FD: u32 = 5;
++    pub(crate) const PROCESS_BACKEND_FD: u32 = BACKEND_FD;
+ 
+     /// Whether the backend's descriptors are in the VMM's loop one by one.
+     pub(crate) fn backend_in_loop(&mut self) -> bool {
+         self.backend.loop_interest().is_some()
+     }
+ 
+-    /// Brings the loop to what the backend wants: removals first, then adds and modifies.
++    /// Whether turn ends reach the device.
++    #[cfg(test)]
++    pub(crate) fn takes_turns(&self) -> bool {
++        self.event_loop.turns
++    }
++
++    /// Brings the loop to what the backend wants.
+     pub(crate) fn sync_loop(&mut self, ops: &mut EventOps) {
+-        let Some(interest) = self.backend.loop_interest() else {
+-            return;
+-        };
+-        if !interest.has_changes() {
+-            return;
+-        }
+-        let (removed, changed) = interest.take_changes();
+-        let state = &mut self.event_loop;
+-        for fd in removed {
+-            if let Some((dup, _)) = state.by_fd.remove(&fd) {
+-                state.by_dup.remove(&dup.as_raw_fd());
+-                if let Err(err) = ops.remove(Events::empty_raw(dup.as_raw_fd())) {
+-                    warn!("vsock: cannot remove descriptor {fd} from the event loop: {err}");
+-                }
++        self.settle(ops);
++    }
++
++    /// Brings `poller` to what the backend wants, ends what it refuses, and does so again until
++    /// nothing is left: a reset that the guest takes now ends its connection now.
++    pub(crate) fn settle(&mut self, poller: &mut impl Poller) {
++        while let Some(interest) = self.backend.loop_interest()
++            && interest.has_changes()
++        {
++            let (refused, closed) = interest.sync(&mut self.event_loop.registered, poller);
++            if closed {
++                self.backend.closed();
+             }
+-        }
+-        let mut refused = Vec::new();
+-        for (fd, evset) in changed {
+-            match state.by_fd.get_mut(&fd) {
+-                Some((_, have)) if *have == evset => {}
+-                Some((dup, have)) => {
+-                    let event =
+-                        Events::with_data_raw(dup.as_raw_fd(), Self::PROCESS_BACKEND_FD, evset);
+-                    match ops.modify(event) {
+-                        Ok(()) => *have = evset,
+-                        Err(err) => refused.push((fd, err.to_string())),
+-                    }
+-                }
+-                None => {
+-                    let dup = match duplicate(fd) {
+-                        Ok(dup) => dup,
+-                        Err(err) => {
+-                            refused.push((fd, err.to_string()));
+-                            continue;
+-                        }
+-                    };
+-                    let event =
+-                        Events::with_data_raw(dup.as_raw_fd(), Self::PROCESS_BACKEND_FD, evset);
+-                    match ops.add(event) {
+-                        Ok(()) => {
+-                            state.by_dup.insert(dup.as_raw_fd(), fd);
+-                            state.by_fd.insert(fd, (dup, evset));
+-                        }
+-                        Err(err) => refused.push((fd, err.to_string())),
+-                    }
+-                }
++            if refused.is_empty() {
++                continue;
++            }
++            for fd in refused {
++                self.backend.give_up(fd);
++            }
++            if self.is_activated() && self.backend.has_pending_rx() {
++                let used = self.serve_rx();
++                self.interrupt(&used);
+             }
+         }
+-        if refused.is_empty() {
+-            return;
+-        }
+-        let Some(interest) = self.backend.loop_interest() else {
+-            return;
+-        };
+-        for (fd, err) in &refused {
+-            error!("vsock: the event loop refused descriptor {fd}: {err}; ending its connection");
+-            interest.push_ready(*fd, EventSet::ERROR | EventSet::HANG_UP);
+-        }
+-        self.backend.notify(EventSet::IN);
+-        self.event_loop.pending = true;
+     }
+ 
+-    /// An event of the loop on the duplicate `dup` of a backend descriptor.
+-    pub(crate) fn notify_backend_fd(&mut self, dup: RawFd, evset: EventSet) -> Vec<u16> {
+-        let Some(&fd) = self.event_loop.by_dup.get(&dup) else {
+-            return Vec::new();
+-        };
++    /// An event of the loop on the backend descriptor `fd`.
++    pub(crate) fn notify_backend_fd(&mut self, fd: RawFd, evset: EventSet) -> Vec<u16> {
+         let Some(interest) = self.backend.loop_interest() else {
+             return Vec::new();
+         };
+@@ -163,24 +162,35 @@ where
+             Err(err) => error!("vsock: cannot serve the tx queue: {err:?}"),
+         }
+         if self.backend.has_pending_rx() {
+-            match self.process_rx() {
+-                Ok(true) => used_queues.push(u16::try_from(RXQ_INDEX).unwrap_or(0)),
+-                Ok(false) => {}
+-                Err(err) => error!("vsock: cannot serve the rx queue: {err:?}"),
+-            }
++            used_queues.extend(self.serve_rx());
+         }
+         used_queues
+     }
+ 
++    fn serve_rx(&mut self) -> Vec<u16> {
++        match self.process_rx() {
++            Ok(true) => return vec![u16::try_from(RXQ_INDEX).unwrap_or(0)],
++            Ok(false) => {}
++            Err(err) => error!("vsock: cannot serve the rx queue: {err:?}"),
++        }
++        Vec::new()
++    }
++
++    fn interrupt(&self, used: &[u16]) {
++        if let Err(err) = self.signal_used_queues(used) {
++            error!("vsock: cannot signal the guest: {err:?}");
++        }
++    }
++
+     /// At the end of each callback: a device no turn end reaches brings the loop up to date now.
+     pub(crate) fn after_callback(&mut self, ops: &mut EventOps) {
++        // The first tells the device that turn ends reach it.
++        OWED.owe();
+         if !self.event_loop.turns && self.backend_in_loop() {
+             self.sync_loop(ops);
+             if std::mem::take(&mut self.event_loop.pending) && self.is_activated() {
+                 let used = self.serve_queues();
+-                if let Err(err) = self.signal_used_queues(&used) {
+-                    error!("vsock: cannot signal the guest: {err:?}");
+-                }
++                self.interrupt(&used);
+             }
+         }
+     }
+@@ -188,18 +198,23 @@ where
+     /// The loop's turn ended: serve the queues once, interrupt the guest once, update the loop
+     /// once.
+     pub fn end_turn(&mut self, ops: &mut EventOps) {
++        self.end_turn_of(ops);
++    }
++
++    pub(crate) fn end_turn_of(&mut self, poller: &mut impl Poller) {
+         if !self.backend_in_loop() {
+             return;
+         }
+         self.event_loop.turns = true;
+-        if std::mem::take(&mut self.event_loop.pending) && self.is_activated() {
+-            let used = self.serve_queues();
+-            if let Err(err) = self.signal_used_queues(&used) {
+-                error!("vsock: cannot signal the guest: {err:?}");
++        let mut pending = std::mem::take(&mut self.event_loop.pending);
++        if self.is_activated() {
++            pending |= self.backend.sweep();
++            if pending {
++                let used = self.serve_queues();
++                self.interrupt(&used);
+             }
+         }
+-        self.sync_loop(ops);
+-        // A refusal found by the sync serves the queues at the next turn's end.
++        self.settle(poller);
+     }
+ 
+     /// After a reset: wake the receive queue so the descriptors the backend retired close at the
+@@ -213,10 +228,10 @@ where
+ 
+ #[cfg(test)]
+ mod tests {
+-    use std::os::unix::net::{UnixListener, UnixStream};
++    use std::os::unix::net::UnixStream;
++    use std::sync::{Arc, Mutex};
+ 
+     use event_manager::{EventManager, SubscriberOps};
+-    use std::sync::{Arc, Mutex};
+ 
+     use super::*;
+     use crate::devices::virtio::vsock::VsockUnixBackend;
+@@ -230,36 +245,31 @@ mod tests {
+         let mut device = Vsock::new(3, backend).unwrap();
+         assert!(device.backend_in_loop());
+ 
+-        // Activated, the backend wants its host socket watched: the loop gets a duplicate of it.
++        // Activated, the backend wants its host socket watched, and the timer of a blocked one.
+         let mut event_manager = EventManager::new().unwrap();
+         device.backend.activate().unwrap();
+         let device = Arc::new(Mutex::new(device));
+         let id = event_manager.add_subscriber(device.clone());
+-        {
+-            let mut ops = event_manager.event_ops(id).unwrap();
+-            let mut device = device.lock().unwrap();
+-            device.sync_loop(&mut ops);
+-            assert_eq!(device.event_loop.by_fd.len(), 1);
+-            let (dup, evset) = device.event_loop.by_fd.values().next().unwrap();
+-            assert_eq!(*evset, EventSet::IN);
+-            let dup = dup.as_raw_fd();
+-            assert_eq!(device.event_loop.by_dup.len(), 1);
+-
+-            // A host connection makes the duplicate readable; the event reaches the backend.
+-            let _client = UnixStream::connect(&path).unwrap();
+-            let used = device.notify_backend_fd(dup, EventSet::IN);
++        let mut ops = event_manager.event_ops(id).unwrap();
++        let mut device = device.lock().unwrap();
++        device.sync_loop(&mut ops);
++        let watched: Vec<RawFd> = device.event_loop.registered.keys().copied().collect();
++        assert_eq!(watched.len(), 2);
++
++        // A host connection makes the socket readable; the event reaches the backend, which
++        // wants the accepted stream: the next sync adds it, itself and no copy.
++        let _client = UnixStream::connect(&path).unwrap();
++        for fd in watched {
++            let used = device.notify_backend_fd(fd, EventSet::IN);
+             assert!(used.is_empty());
+-            // The accepted stream is wanted now; the next sync adds it.
+-            device.sync_loop(&mut ops);
+-            assert_eq!(device.event_loop.by_fd.len(), 2);
+-
+-            // A reset forgets every descriptor at the next sync.
+-            device.backend.reset();
+-            device.sync_loop(&mut ops);
+-            assert!(device.event_loop.by_fd.is_empty());
+-            assert!(device.event_loop.by_dup.is_empty());
+         }
+-        let _ = UnixListener::bind(dir.as_path().join("unused"));
++        device.sync_loop(&mut ops);
++        assert_eq!(device.event_loop.registered.len(), 3);
++
++        // A reset forgets every descriptor at the next sync.
++        device.backend.reset();
++        device.sync_loop(&mut ops);
++        assert!(device.event_loop.registered.is_empty());
+     }
+ 
+     #[test]
+@@ -280,9 +290,20 @@ mod tests {
+         let id = event_manager.add_subscriber(device.clone());
+         let mut ops = event_manager.event_ops(id).unwrap();
+         let mut device = device.lock().unwrap();
++        assert!(!device.takes_turns());
+         device.end_turn(&mut ops);
+-        assert!(device.event_loop.turns);
+-        // The turn's end brought the loop up to the backend's host socket.
+-        assert_eq!(device.event_loop.by_fd.len(), 1);
++        assert!(device.takes_turns());
++        // The turn's end brought the loop up to the backend's host socket and its timer.
++        assert_eq!(device.event_loop.registered.len(), 2);
++    }
++
++    #[test]
++    fn test_a_turn_is_owed_once() {
++        let owed = Owed(AtomicBool::new(false));
++        assert!(!owed.take());
++        owed.owe();
++        owed.owe();
++        assert!(owed.take());
++        assert!(!owed.take());
+     }
+ }
+diff --git a/src/vmm/src/devices/virtio/vsock/mod.rs b/src/vmm/src/devices/virtio/vsock/mod.rs
+index 53564a6..715996b 100644
+--- a/src/vmm/src/devices/virtio/vsock/mod.rs
++++ b/src/vmm/src/devices/virtio/vsock/mod.rs
+@@ -29,6 +29,7 @@ use vmm_sys_util::epoll::EventSet;
+ 
+ pub use self::defs::VSOCK_DEV_ID;
+ pub use self::device::Vsock;
++pub(crate) use self::event_loop::turn_is_owed;
+ use self::packet::{VsockPacketRx, VsockPacketTx};
+ pub use self::unix::{VsockUnixBackend, VsockUnixBackendError};
+ use super::iov_deque::IovDequeError;
+@@ -204,4 +205,15 @@ pub trait VsockBackend: VsockChannel + VsockEpollListener + Send {
+     fn loop_interest(&mut self) -> Option<&mut unix::LoopInterest> {
+         None
+     }
++
++    /// The loop does not watch the descriptor `fd`: what it belongs to ends.
++    fn give_up(&mut self, _fd: std::os::fd::RawFd) {}
++
++    /// Descriptors the backend was done with are closed.
++    fn closed(&mut self) {}
++
++    /// Ends what is past its time, and answers whether the guest is to hear of it.
++    fn sweep(&mut self) -> bool {
++        false
++    }
+ }
+diff --git a/src/vmm/src/devices/virtio/vsock/restore_reset.rs b/src/vmm/src/devices/virtio/vsock/restore_reset.rs
+index 522dbac..9539abc 100644
+--- a/src/vmm/src/devices/virtio/vsock/restore_reset.rs
++++ b/src/vmm/src/devices/virtio/vsock/restore_reset.rs
+@@ -48,6 +48,20 @@ mod tests {
+         ctx.device.queues[EVQ_INDEX] = ctx.guest_evvq.create_queue();
+     }
+ 
++    /// A device that was saved before the guest activated it again owes no reset, and still waits
++    /// for the answer to the one it sent.
++    #[test]
++    fn test_an_inactive_device_with_an_unanswered_reset_sends_none() {
++        let test_ctx = TestContext::new();
++        let mut ctx = test_ctx.create_event_handler_context();
++        ctx.device.pending_event_ack = true;
++        ctx.device.arm_reset_on_activate(false);
++        publish_evq_descriptor(&mut ctx);
++        ctx.mock_activate(test_ctx.mem.clone(), test_ctx.interrupt.clone());
++        assert_eq!(ctx.guest_evvq.used.idx.get(), 0);
++        assert!(ctx.device.pending_event_ack);
++    }
++
+     #[test]
+     fn test_save_sends_no_reset() {
+         let test_ctx = TestContext::new();
+diff --git a/src/vmm/src/devices/virtio/vsock/unix/loop_interest.rs b/src/vmm/src/devices/virtio/vsock/unix/loop_interest.rs
+index 5205236..0bbd268 100644
+--- a/src/vmm/src/devices/virtio/vsock/unix/loop_interest.rs
++++ b/src/vmm/src/devices/virtio/vsock/unix/loop_interest.rs
+@@ -9,22 +9,42 @@
+ //! wanted events changed, and the device brings the VMM's event loop to what the backend wants.
+ //! The device hands the backend the events the loop reported, which the backend takes as it took
+ //! the events of its epoll.
++//!
++//! The loop watches the backend's own descriptors and knows each by its number. So the backend
++//! closes none that the loop may still watch: it hands the owner over, which is closed once the
++//! loop has forgotten the number. A number therefore never changes its owner within a turn, and
++//! wanting it again within one costs no call where the loop has it as it is wanted.
+ 
+ use std::collections::VecDeque;
+ use std::collections::hash_map::HashMap;
++use std::fmt::Debug;
+ use std::io;
+ use std::os::unix::io::RawFd;
+ 
+ use vmm_sys_util::epoll::{ControlOperation, EpollEvent, EventSet};
+ 
++use crate::logger::{error, warn};
++
++/// The loop that watches the descriptors.
++pub trait Poller {
++    /// Watches `fd` for `evset`.
++    fn add(&mut self, fd: RawFd, evset: EventSet) -> Result<(), String>;
++    /// Watches `fd`, which it knows, for `evset`.
++    fn modify(&mut self, fd: RawFd, evset: EventSet) -> Result<(), String>;
++    /// Forgets `fd`.
++    fn remove(&mut self, fd: RawFd) -> Result<(), String>;
++}
++
+ /// The descriptors a backend wants watched, and the events the loop reported on them.
+ #[derive(Debug, Default)]
+ pub struct LoopInterest {
+     wanted: HashMap<RawFd, EventSet>,
+-    /// Descriptors removed since the last sync, in order: the loop forgets their registration.
+-    removed: Vec<RawFd>,
+-    /// Descriptors added or modified since the last sync, in order.
++    /// Descriptors whose wanted events may differ from what the loop has.
+     changed: Vec<RawFd>,
++    /// The owners of descriptors that the backend is done with.
++    retired: Vec<Box<dyn Debug + Send>>,
++    /// A loop was brought to what is wanted, and may watch any of it.
++    watched: bool,
+     ready: VecDeque<(RawFd, EventSet)>,
+ }
+ 
+@@ -55,13 +75,26 @@ impl LoopInterest {
+                 if self.wanted.remove(&fd).is_none() {
+                     return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                 }
+-                self.removed.push(fd);
++                self.changed.push(fd);
+                 self.ready.retain(|(ready, _)| *ready != fd);
+             }
+         }
+         Ok(())
+     }
+ 
++    /// Wants `fd` no more, whether it was wanted or not.
++    pub fn forget(&mut self, fd: RawFd) {
++        let _ = self.ctl(ControlOperation::Delete, fd, EpollEvent::default());
++    }
++
++    /// Keeps the owner of a descriptor open until the loop has forgotten its number. Before there
++    /// is a loop nothing knows it, and it is closed at once.
++    pub fn retire(&mut self, owner: impl Debug + Send + 'static) {
++        if self.watched {
++            self.retired.push(Box::new(owner));
++        }
++    }
++
+     /// The events the loop reported, as `epoll_wait` would answer them.
+     pub fn wait(&mut self, _timeout: i32, events: &mut [EpollEvent]) -> io::Result<usize> {
+         #[cfg(test)]
+@@ -94,24 +127,60 @@ impl LoopInterest {
+         self.ready.push_back((fd, evset));
+     }
+ 
+-    /// The changes since the last call: the descriptors to forget, then each descriptor whose
+-    /// wanted events changed, with what is wanted now.
+-    pub fn take_changes(&mut self) -> (Vec<RawFd>, Vec<(RawFd, EventSet)>) {
+-        let mut removed = std::mem::take(&mut self.removed);
+-        let mut seen = std::collections::HashSet::new();
+-        removed.retain(|fd| seen.insert(*fd));
+-        let mut seen = std::collections::HashSet::new();
+-        let changed = std::mem::take(&mut self.changed)
+-            .into_iter()
+-            .filter(|fd| seen.insert(*fd))
+-            .filter_map(|fd| self.wanted.get(&fd).map(|evset| (fd, *evset)))
+-            .collect();
+-        (removed, changed)
++    /// Whether the loop may have to change, or an owner waits to be closed.
++    pub fn has_changes(&self) -> bool {
++        !self.changed.is_empty() || !self.retired.is_empty()
+     }
+ 
+-    /// Whether changes wait for a sync.
+-    pub fn has_changes(&self) -> bool {
+-        !self.removed.is_empty() || !self.changed.is_empty()
++    /// Brings `poller`, which has the descriptors of `registered`, to what is wanted: removals
++    /// first, then one call for each difference. Then it closes what was handed over. Answers
++    /// the descriptors the loop refused, which it does not watch, and whether any was closed.
++    pub fn sync(
++        &mut self,
++        registered: &mut HashMap<RawFd, EventSet>,
++        poller: &mut impl Poller,
++    ) -> (Vec<RawFd>, bool) {
++        self.watched = true;
++        let mut changed = std::mem::take(&mut self.changed);
++        changed.sort_unstable();
++        changed.dedup();
++        for fd in &changed {
++            if !self.wanted.contains_key(fd)
++                && registered.remove(fd).is_some()
++                && let Err(err) = poller.remove(*fd)
++            {
++                warn!("vsock: cannot remove descriptor {fd} from the event loop: {err}");
++            }
++        }
++        let mut refused = Vec::new();
++        for fd in &changed {
++            let Some(want) = self.wanted.get(fd) else {
++                continue;
++            };
++            let taken = match registered.get(fd) {
++                Some(have) if have == want => continue,
++                Some(_) => poller.modify(*fd, *want),
++                None => poller.add(*fd, *want),
++            };
++            match taken {
++                Ok(()) => {
++                    registered.insert(*fd, *want);
++                }
++                Err(err) => {
++                    error!("vsock: the event loop refused descriptor {fd}: {err}");
++                    if registered.remove(fd).is_some() {
++                        let _ = poller.remove(*fd);
++                    }
++                    refused.push(*fd);
++                }
++            }
++        }
++        // Its room is used again: a turn allocates nothing.
++        changed.clear();
++        self.changed = changed;
++        let closed = !self.retired.is_empty();
++        self.retired.clear();
++        (refused, closed)
+     }
+ 
+     /// Without a loop (a backend driven alone in a test), the readiness of each wanted descriptor.
+@@ -138,58 +207,197 @@ impl LoopInterest {
+     }
+ }
+ 
++/// A loop of a test.
++#[cfg(test)]
++pub(crate) mod fake {
++    use super::*;
++
++    /// What a loop was asked.
++    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
++    pub(crate) enum Call {
++        Add(RawFd, EventSet),
++        Modify(RawFd, EventSet),
++        Remove(RawFd),
++    }
++
++    /// A loop that records its calls and refuses as many of the next adds as it is told.
++    #[derive(Debug, Default)]
++    pub(crate) struct FakeLoop {
++        pub(crate) calls: Vec<Call>,
++        pub(crate) refuse: usize,
++    }
++
++    impl FakeLoop {
++        /// The calls since the last ask.
++        pub(crate) fn take(&mut self) -> Vec<Call> {
++            std::mem::take(&mut self.calls)
++        }
++    }
++
++    impl Poller for FakeLoop {
++        fn add(&mut self, fd: RawFd, evset: EventSet) -> Result<(), String> {
++            self.calls.push(Call::Add(fd, evset));
++            if self.refuse > 0 {
++                self.refuse -= 1;
++                return Err("refused by the test".to_string());
++            }
++            Ok(())
++        }
++
++        fn modify(&mut self, fd: RawFd, evset: EventSet) -> Result<(), String> {
++            self.calls.push(Call::Modify(fd, evset));
++            Ok(())
++        }
++
++        fn remove(&mut self, fd: RawFd) -> Result<(), String> {
++            self.calls.push(Call::Remove(fd));
++            Ok(())
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
++    use std::io::Read;
++    use std::os::fd::AsRawFd;
++    use std::os::unix::net::UnixStream;
++
++    use super::fake::{Call, FakeLoop};
+     use super::*;
+ 
+     fn event(evset: EventSet) -> EpollEvent {
+         EpollEvent::new(evset, 0)
+     }
+ 
++    fn ctl(interest: &mut LoopInterest, op: ControlOperation, fd: RawFd, evset: EventSet) {
++        interest.ctl(op, fd, event(evset)).unwrap();
++    }
++
+     #[test]
+-    fn test_changes_in_order() {
++    fn test_one_call_for_each_difference() {
+         let mut interest = LoopInterest::new().unwrap();
+-        interest
+-            .ctl(ControlOperation::Add, 7, event(EventSet::IN))
+-            .unwrap();
++        let mut registered = HashMap::new();
++        let mut poller = FakeLoop::default();
++        let both = EventSet::IN | EventSet::OUT;
++        ctl(&mut interest, ControlOperation::Add, 7, EventSet::IN);
+         interest
+             .ctl(ControlOperation::Add, 7, event(EventSet::IN))
+             .unwrap_err();
+-        interest
+-            .ctl(
+-                ControlOperation::Modify,
+-                7,
+-                event(EventSet::IN | EventSet::OUT),
+-            )
+-            .unwrap();
++        ctl(&mut interest, ControlOperation::Modify, 7, both);
+         interest
+             .ctl(ControlOperation::Modify, 8, event(EventSet::IN))
+             .unwrap_err();
++        assert!(interest.has_changes());
++        assert_eq!(interest.sync(&mut registered, &mut poller), (vec![], false));
++        assert_eq!(poller.take(), [Call::Add(7, both)]);
++        assert!(!interest.has_changes());
++
++        ctl(&mut interest, ControlOperation::Modify, 7, EventSet::IN);
++        ctl(&mut interest, ControlOperation::Add, 9, EventSet::IN);
++        interest.sync(&mut registered, &mut poller);
+         assert_eq!(
+-            interest.take_changes(),
+-            (vec![], vec![(7, EventSet::IN | EventSet::OUT)])
++            poller.take(),
++            [Call::Modify(7, EventSet::IN), Call::Add(9, EventSet::IN)]
+         );
+-        assert!(!interest.has_changes());
++        ctl(
++            &mut interest,
++            ControlOperation::Delete,
++            9,
++            EventSet::empty(),
++        );
++        interest.sync(&mut registered, &mut poller);
++        assert_eq!(poller.take(), [Call::Remove(9)]);
++        assert_eq!(registered, HashMap::from([(7, EventSet::IN)]));
++    }
++
++    /// A connection wants nothing while its data waits for a guest buffer, and its data again
++    /// once it is delivered: within one turn that is no change of the loop.
++    #[test]
++    fn test_wanted_again_within_a_turn_costs_no_call() {
++        let mut interest = LoopInterest::new().unwrap();
++        let mut registered = HashMap::new();
++        let mut poller = FakeLoop::default();
++        ctl(&mut interest, ControlOperation::Add, 7, EventSet::IN);
++        interest.sync(&mut registered, &mut poller);
++        poller.take();
+ 
+-        // A removal then an add of one number: the loop forgets the old registration first.
+         interest.push_ready(7, EventSet::IN);
+-        interest
+-            .ctl(ControlOperation::Delete, 7, event(EventSet::empty()))
+-            .unwrap();
+-        interest
+-            .ctl(ControlOperation::Add, 7, event(EventSet::OUT))
+-            .unwrap();
+-        assert_eq!(interest.take_changes(), (vec![7], vec![(7, EventSet::OUT)]));
+-        // A removed descriptor's events were dropped.
++        ctl(
++            &mut interest,
++            ControlOperation::Delete,
++            7,
++            EventSet::empty(),
++        );
++        // The events of a descriptor that is wanted no more are gone.
++        assert!(interest.ready.is_empty());
++        ctl(&mut interest, ControlOperation::Add, 7, EventSet::IN);
++        interest.sync(&mut registered, &mut poller);
++        assert_eq!(poller.take(), []);
++
++        ctl(
++            &mut interest,
++            ControlOperation::Delete,
++            7,
++            EventSet::empty(),
++        );
++        ctl(&mut interest, ControlOperation::Add, 7, EventSet::OUT);
++        interest.sync(&mut registered, &mut poller);
++        assert_eq!(poller.take(), [Call::Modify(7, EventSet::OUT)]);
++
++        // The events reach the backend as those of an epoll.
+         let mut events = [event(EventSet::empty()); 4];
+-        interest.ready.retain(|_| false);
+-        assert_eq!(interest.ready.len(), 0);
+         interest.push_ready(7, EventSet::OUT);
+         assert_eq!(interest.wait(0, &mut events).unwrap(), 1);
+         assert_eq!(events[0].fd(), 7);
+         assert_eq!(events[0].event_set(), EventSet::OUT);
+     }
+ 
++    #[test]
++    fn test_a_refused_descriptor_is_named_and_not_registered() {
++        let mut interest = LoopInterest::new().unwrap();
++        let mut registered = HashMap::new();
++        let mut poller = FakeLoop {
++            refuse: 1,
++            ..FakeLoop::default()
++        };
++        // Noted twice, it is asked for once: a second add would be taken.
++        ctl(&mut interest, ControlOperation::Add, 7, EventSet::IN);
++        ctl(&mut interest, ControlOperation::Modify, 7, EventSet::OUT);
++        assert_eq!(
++            interest.sync(&mut registered, &mut poller),
++            (vec![7], false)
++        );
++        assert!(registered.is_empty());
++        interest.forget(7);
++        interest.sync(&mut registered, &mut poller);
++        assert_eq!(poller.take(), [Call::Add(7, EventSet::OUT)]);
++        // The next owner of the number is a new one.
++        ctl(&mut interest, ControlOperation::Add, 7, EventSet::IN);
++        interest.sync(&mut registered, &mut poller);
++        assert_eq!(poller.take(), [Call::Add(7, EventSet::IN)]);
++    }
++
++    #[test]
++    fn test_an_owner_is_closed_once_the_loop_forgot_it() {
++        let mut interest = LoopInterest::new().unwrap();
++        let mut registered = HashMap::new();
++        let mut poller = FakeLoop::default();
++        let (ours, mut theirs) = UnixStream::pair().unwrap();
++        theirs.set_nonblocking(true).unwrap();
++        let fd = ours.as_raw_fd();
++        ctl(&mut interest, ControlOperation::Add, fd, EventSet::IN);
++        interest.sync(&mut registered, &mut poller);
++        interest.forget(fd);
++        interest.retire(ours);
++        // Open, and so its number is nobody else's.
++        let mut byte = [0u8; 1];
++        let err = theirs.read(&mut byte).unwrap_err();
++        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
++        assert_eq!(interest.sync(&mut registered, &mut poller), (vec![], true));
++        assert_eq!(theirs.read(&mut byte).unwrap(), 0);
++        assert!(!interest.has_changes());
++    }
++
+     #[test]
+     fn test_removed_without_interest_is_refused() {
+         let mut interest = LoopInterest::new().unwrap();
+diff --git a/src/vmm/src/devices/virtio/vsock/unix/mod.rs b/src/vmm/src/devices/virtio/vsock/unix/mod.rs
+index 94e63d9..4f66030 100644
+--- a/src/vmm/src/devices/virtio/vsock/unix/mod.rs
++++ b/src/vmm/src/devices/virtio/vsock/unix/mod.rs
+@@ -12,7 +12,9 @@ mod muxer;
+ mod muxer_killq;
+ mod muxer_rxq;
+ 
+-pub use loop_interest::LoopInterest;
++pub use loop_interest::{LoopInterest, Poller};
++#[cfg(test)]
++pub(crate) use loop_interest::fake::FakeLoop;
+ pub use muxer::VsockMuxer as VsockUnixBackend;
+ 
+ use crate::devices::virtio::vsock::csm::VsockConnectionBackend;
+diff --git a/src/vmm/src/devices/virtio/vsock/unix/muxer.rs b/src/vmm/src/devices/virtio/vsock/unix/muxer.rs
+index 78563ce..ca14c65 100644
+--- a/src/vmm/src/devices/virtio/vsock/unix/muxer.rs
++++ b/src/vmm/src/devices/virtio/vsock/unix/muxer.rs
+@@ -50,6 +50,8 @@ use crate::devices::virtio::vsock::packet::{VsockPacketRx, VsockPacketTx};
+ use crate::logger::{IncMetric, debug, error, info, warn};
+ use crate::vstate::memory::GuestMemoryMmap;
+ 
++mod dials;
++
+ const HOST_PORT_RANGE_START: u32 = 1 << 30;
+ const HOST_PORT_RANGE_END: u32 = 1 << 31;
+ 
+@@ -82,6 +84,8 @@ enum EpollListener {
+     /// A listener interested in reading host `connect <port>` commands from a freshly
+     /// connected host socket.
+     LocalStream(UnixStream),
++    /// The timer after which a host socket that could not accept is watched again.
++    AcceptTimer,
+ }
+ 
+ /// The vsock connection multiplexer.
+@@ -107,6 +111,8 @@ pub struct VsockMuxer {
+     pub(crate) host_sock_path: String,
+     /// What the muxer wants of the VMM's event loop, which watches each of its descriptors.
+     epoll: LoopInterest,
++    /// The host's streams that have named no port yet, and what a failed accept waits for.
++    dials: dials::Dials,
+     /// A hash set used to keep track of used host-side (local) ports, in order to assign local
+     /// ports to host-initiated connections.
+     local_port_set: HashSet<u32>,
+@@ -289,7 +295,7 @@ impl VsockEpollListener for VsockMuxer {
+ 
+     /// Notify the muxer about a pending event having occurred under its nested epoll FD.
+     fn notify(&mut self, _: EventSet) {
+-        let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
++        let mut epoll_events = [EpollEvent::new(EventSet::empty(), 0); 32];
+         match self.epoll.wait(0, epoll_events.as_mut_slice()) {
+             Ok(ev_cnt) => {
+                 for ev in &epoll_events[0..ev_cnt] {
+@@ -312,6 +318,7 @@ impl VsockEpollListener for VsockMuxer {
+ 
+ impl VsockBackend for VsockMuxer {
+     fn activate(&mut self) -> Result<(), VsockError> {
++        self.watch_accept_timer();
+         // Listen on the host-initiated socket, for incoming connections.
+         self.add_listener(self.host_sock.as_raw_fd(), EpollListener::HostSock)
+             .map_err(VsockError::VsockUdsBackend)
+@@ -326,8 +333,9 @@ impl VsockBackend for VsockMuxer {
+ 
+         let fds: Vec<RawFd> = self.listener_map.keys().copied().collect();
+         for fd in fds {
+-            self.remove_listener(fd);
++            self.retire_listener(fd);
+         }
++        self.dials.reset();
+ 
+         self.rxq = MuxerRxQ::new();
+         self.killq = MuxerKillQ::new();
+@@ -338,6 +346,18 @@ impl VsockBackend for VsockMuxer {
+     fn loop_interest(&mut self) -> Option<&mut LoopInterest> {
+         Some(&mut self.epoll)
+     }
++
++    fn give_up(&mut self, fd: RawFd) {
++        self.end_unwatched(fd);
++    }
++
++    fn closed(&mut self) {
++        self.accept_again();
++    }
++
++    fn sweep(&mut self) -> bool {
++        self.end_expired()
++    }
+ }
+ 
+ impl VsockMuxer {
+@@ -354,6 +374,7 @@ impl VsockMuxer {
+             host_sock,
+             host_sock_path,
+             epoll: LoopInterest::new().map_err(VsockUnixBackendError::EpollFdCreate)?,
++            dials: dials::Dials::new(),
+             rxq: MuxerRxQ::new(),
+             conn_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
+             listener_map: HashMap::with_capacity(defs::MAX_CONNECTIONS + 1),
+@@ -392,61 +413,13 @@ impl VsockMuxer {
+             }
+ 
+             // A new host-initiated connection is ready to be accepted.
+-            Some(EpollListener::HostSock) => {
+-                if self.conn_map.len() == defs::MAX_CONNECTIONS {
+-                    // If we're already maxed-out on connections, we'll just accept and
+-                    // immediately discard this potentially new one.
+-                    warn!("vsock: connection limit reached; refusing new host connection");
+-                    self.host_sock.accept().map(|_| 0).unwrap_or(0);
+-                    return;
+-                }
+-                self.host_sock
+-                    .accept()
+-                    .map_err(VsockUnixBackendError::UnixAccept)
+-                    .and_then(|(stream, _)| {
+-                        stream
+-                            .set_nonblocking(true)
+-                            .map(|_| stream)
+-                            .map_err(VsockUnixBackendError::UnixAccept)
+-                    })
+-                    .and_then(|stream| {
+-                        // Before forwarding this connection to a listening AF_VSOCK socket on
+-                        // the guest side, we need to know the destination port. We'll read
+-                        // that port from a "connect" command received on this socket, so the
+-                        // next step is to ask to be notified the moment we can read from it.
+-                        self.add_listener(stream.as_raw_fd(), EpollListener::LocalStream(stream))
+-                    })
+-                    .unwrap_or_else(|err| {
+-                        warn!("vsock: unable to accept local connection: {:?}", err);
+-                    });
+-            }
++            Some(EpollListener::HostSock) => self.accept_dial(),
++
++            Some(EpollListener::AcceptTimer) => self.accept_timer_fired(),
+ 
+             // Data is ready to be read from a host-initiated connection. That would be the
+             // "connect" command that we're expecting.
+-            Some(EpollListener::LocalStream(_)) => {
+-                if let Some(EpollListener::LocalStream(mut stream)) = self.remove_listener(fd) {
+-                    Self::read_local_stream_port(&mut stream)
+-                        .map(|peer_port| (self.allocate_local_port(), peer_port))
+-                        .and_then(|(local_port, peer_port)| {
+-                            self.add_connection(
+-                                ConnMapKey {
+-                                    local_port,
+-                                    peer_port,
+-                                },
+-                                MuxerConnection::new_local_init(
+-                                    stream,
+-                                    uapi::VSOCK_HOST_CID,
+-                                    self.cid,
+-                                    local_port,
+-                                    peer_port,
+-                                ),
+-                            )
+-                        })
+-                        .unwrap_or_else(|err| {
+-                            info!("vsock: error adding local-init connection: {:?}", err);
+-                        })
+-                }
+-            }
++            Some(EpollListener::LocalStream(_)) => self.read_dial(fd),
+ 
+             _ => {
+                 info!(
+@@ -459,7 +432,7 @@ impl VsockMuxer {
+     }
+ 
+     /// Parse a host "connect" command, and extract the destination vsock port.
+-    fn read_local_stream_port(stream: &mut UnixStream) -> Result<u32, VsockUnixBackendError> {
++    fn read_local_stream_port(stream: &mut impl Read) -> Result<u32, VsockUnixBackendError> {
+         let mut buf = [0u8; 32];
+ 
+         // This is the minimum number of bytes that we should be able to read, when parsing a
+@@ -525,6 +498,7 @@ impl VsockMuxer {
+                 "vsock: muxer connection limit reached ({})",
+                 defs::MAX_CONNECTIONS
+             );
++            self.epoll.retire(conn);
+             return Err(VsockUnixBackendError::TooManyConnections);
+         }
+ 
+@@ -551,6 +525,7 @@ impl VsockMuxer {
+     fn remove_connection(&mut self, key: ConnMapKey) {
+         if let Some(conn) = self.conn_map.remove(&key) {
+             self.remove_listener(conn.as_raw_fd());
++            self.epoll.retire(conn);
+             METRICS.conns_removed.inc();
+         }
+         self.free_local_port(key.local_port);
+@@ -587,6 +562,7 @@ impl VsockMuxer {
+             EpollListener::Connection { evset, .. } => evset,
+             EpollListener::LocalStream(_) => EventSet::IN,
+             EpollListener::HostSock => EventSet::IN,
++            EpollListener::AcceptTimer => EventSet::IN,
+         };
+ 
+         self.epoll
+diff --git a/src/vmm/src/devices/virtio/vsock/unix/muxer/dials.rs b/src/vmm/src/devices/virtio/vsock/unix/muxer/dials.rs
+new file mode 100644
+index 0000000..730758f
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/vsock/unix/muxer/dials.rs
+@@ -0,0 +1,542 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! The host's streams until each has named a port, and what ends a connection the loop does not
++//! watch.
++//!
++//! - A stream that has named no port is counted with the connections, and of those that say nothing
++//!   the oldest gives way: the descriptors of a VMM stay below its limit whatever its host does.
++//!   Its line may come in pieces.
++//! - An accept that fails for want of a descriptor or of memory leaves its connection in the
++//!   backlog, which would raise the same event without end. The host socket is left alone until a
++//!   descriptor was closed, or for a second.
++//! - A descriptor the loop refuses would hold a connection that hears nothing again: it ends.
++//! - The timeouts of connections are looked at when a turn of the loop had work for the device:
++//!   they are lower bounds, and an idle VMM does not wake for them.
++
++use std::io::{ErrorKind, Read};
++use std::os::unix::io::{AsRawFd, RawFd};
++use std::os::unix::net::UnixStream;
++use std::time::Duration;
++
++use utils::time::TimerFd;
++
++use super::{ConnMapKey, EpollListener, VsockMuxer};
++use crate::devices::virtio::vsock::VsockChannel;
++use crate::devices::virtio::vsock::defs::uapi;
++use crate::devices::virtio::vsock::metrics::METRICS;
++use crate::devices::virtio::vsock::unix::{MuxerConnection, VsockUnixBackendError, defs};
++use crate::logger::{IncMetric, error, info, warn};
++
++/// The most streams that have named no port.
++const SILENT: usize = 64;
++/// How long a host socket that could not accept is left alone where nothing is closed before.
++const ACCEPT_AGAIN: Duration = Duration::from_secs(1);
++/// The most bytes of the line that names a port.
++const LINE: usize = 32;
++/// The bytes of the shortest line, `connect 0`: no more of one are read at once, since what follows
++/// a line is the guest's.
++const SHORTEST_LINE: usize = 10;
++
++/// A stream that has not named its port.
++#[derive(Debug)]
++struct Dial {
++    fd: RawFd,
++    line: [u8; LINE],
++    read: usize,
++}
++
++impl Dial {
++    /// Reads on in the line, and answers whether it is whole.
++    fn read_line(&mut self, stream: &mut impl Read) -> std::io::Result<bool> {
++        loop {
++            let more = SHORTEST_LINE.saturating_sub(self.read).max(1);
++            match stream.read(&mut self.line[self.read..self.read + more]) {
++                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
++                Ok(read) => self.read += read,
++                Err(err) if err.kind() == ErrorKind::WouldBlock => return Ok(false),
++                Err(err) if err.kind() == ErrorKind::Interrupted => {}
++                Err(err) => return Err(err),
++            }
++            if self.line[self.read - 1] == b'\n' || self.read == LINE {
++                return Ok(true);
++            }
++        }
++    }
++}
++
++/// The streams that have named no port, and the state of the host socket.
++#[derive(Debug)]
++pub(super) struct Dials {
++    /// In the order in which they came.
++    silent: Vec<Dial>,
++    /// The host socket is not watched: its last accept failed.
++    blocked: bool,
++    timer: TimerFd,
++}
++
++impl Dials {
++    pub(super) fn new() -> Dials {
++        Dials {
++            silent: Vec::new(),
++            blocked: false,
++            timer: TimerFd::new(),
++        }
++    }
++
++    /// After every listener is gone.
++    pub(super) fn reset(&mut self) {
++        self.silent.clear();
++        self.blocked = false;
++    }
++}
++
++impl VsockMuxer {
++    /// Has the loop watch the timer of a failed accept.
++    pub(super) fn watch_accept_timer(&mut self) {
++        let fd = self.dials.timer.as_raw_fd();
++        if !self.listener_map.contains_key(&fd)
++            && let Err(err) = self.add_listener(fd, EpollListener::AcceptTimer)
++        {
++            error!("vsock: cannot watch the timer of the host socket: {err:?}");
++        }
++    }
++
++    /// Removes the listener on `fd`; the stream it owns is closed once the loop forgot it.
++    pub(super) fn retire_listener(&mut self, fd: RawFd) {
++        if let Some(EpollListener::LocalStream(stream)) = self.remove_listener(fd) {
++            self.epoll.retire(stream);
++        }
++    }
++
++    /// Accepts a stream of the host, which names its port next.
++    pub(super) fn accept_dial(&mut self) {
++        let stream = match self.host_sock.accept() {
++            Ok((stream, _)) => stream,
++            Err(err) => {
++                // Nobody waits any more, or a signal came.
++                if !matches!(
++                    err.kind(),
++                    ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::ConnectionAborted
++                ) {
++                    warn!("vsock: cannot accept a host connection now: {err}");
++                    self.block_accept();
++                }
++                return;
++            }
++        };
++        if self.conn_map.len() + self.dials.silent.len() >= defs::MAX_CONNECTIONS {
++            warn!("vsock: connection limit reached; refusing new host connection");
++            return;
++        }
++        if let Err(err) = stream.set_nonblocking(true) {
++            warn!("vsock: cannot use a host connection: {err}");
++            return;
++        }
++        if self.dials.silent.len() >= SILENT {
++            let oldest = self.dials.silent.remove(0);
++            info!("vsock: a host connection that named no port gives way");
++            self.retire_listener(oldest.fd);
++        }
++        let fd = stream.as_raw_fd();
++        match self.add_listener(fd, EpollListener::LocalStream(stream)) {
++            Ok(()) => self.dials.silent.push(Dial {
++                fd,
++                line: [0; LINE],
++                read: 0,
++            }),
++            Err(err) => warn!("vsock: unable to accept local connection: {err:?}"),
++        }
++    }
++
++    /// Leaves the host socket alone until a descriptor is closed, or the timer fires.
++    fn block_accept(&mut self) {
++        self.remove_listener(self.host_sock.as_raw_fd());
++        self.dials.blocked = true;
++        self.watch_accept_timer();
++        self.dials.timer.arm(ACCEPT_AGAIN, None);
++    }
++
++    /// Watches the host socket again where a failed accept ended that.
++    pub(super) fn accept_again(&mut self) {
++        if !std::mem::take(&mut self.dials.blocked) {
++            return;
++        }
++        let fd = self.host_sock.as_raw_fd();
++        if let Err(err) = self.add_listener(fd, EpollListener::HostSock) {
++            error!("vsock: cannot watch the host socket: {err:?}");
++        }
++    }
++
++    pub(super) fn accept_timer_fired(&mut self) {
++        self.dials.timer.read();
++        self.accept_again();
++    }
++
++    /// Reads the port that the stream `fd` names, once its line is whole, and asks the guest for a
++    /// connection to it.
++    pub(super) fn read_dial(&mut self, fd: RawFd) {
++        let Some(at) = self.dials.silent.iter().position(|dial| dial.fd == fd) else {
++            return;
++        };
++        let Some(EpollListener::LocalStream(stream)) = self.listener_map.get_mut(&fd) else {
++            return;
++        };
++        let dial = &mut self.dials.silent[at];
++        let port = match dial.read_line(stream) {
++            Ok(false) => return,
++            Ok(true) => Self::read_local_stream_port(&mut &dial.line[..dial.read]),
++            Err(err) => Err(VsockUnixBackendError::UnixRead(err)),
++        };
++        self.dials.silent.remove(at);
++        let Some(EpollListener::LocalStream(stream)) = self.remove_listener(fd) else {
++            return;
++        };
++        let added = match port {
++            Ok(peer_port) => self.dial_guest(stream, peer_port),
++            Err(err) => {
++                self.epoll.retire(stream);
++                Err(err)
++            }
++        };
++        if let Err(err) = added {
++            info!("vsock: error adding local-init connection: {err:?}");
++        }
++    }
++
++    fn dial_guest(
++        &mut self,
++        stream: UnixStream,
++        peer_port: u32,
++    ) -> Result<(), VsockUnixBackendError> {
++        let local_port = self.allocate_local_port();
++        let conn = MuxerConnection::new_local_init(
++            stream,
++            uapi::VSOCK_HOST_CID,
++            self.cid,
++            local_port,
++            peer_port,
++        );
++        let key = ConnMapKey {
++            local_port,
++            peer_port,
++        };
++        self.add_connection(key, conn)
++            .inspect_err(|_| self.free_local_port(local_port))
++    }
++
++    /// Ends what the descriptor `fd`, which the loop does not watch, belongs to.
++    pub(super) fn end_unwatched(&mut self, fd: RawFd) {
++        METRICS.muxer_event_fails.inc();
++        self.epoll.forget(fd);
++        match self.listener_map.remove(&fd) {
++            Some(EpollListener::Connection { key, .. }) => self.kill_connection(key),
++            Some(EpollListener::LocalStream(stream)) => {
++                self.dials.silent.retain(|dial| dial.fd != fd);
++                self.epoll.retire(stream);
++            }
++            Some(EpollListener::HostSock) => self.block_accept(),
++            Some(EpollListener::AcceptTimer) | None => {}
++        }
++    }
++
++    /// Ends the connections past their timeout, and answers whether the guest is to hear of one.
++    pub(super) fn end_expired(&mut self) -> bool {
++        if self.killq.is_empty() && self.killq.is_synced() {
++            return false;
++        }
++        self.sweep_killq();
++        self.has_pending_rx()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::io::Write;
++
++    use vm_memory::{Bytes, GuestAddress};
++    use vmm_sys_util::epoll::EventSet;
++    use vmm_sys_util::tempdir::TempDir;
++
++    use super::*;
++    use crate::devices::virtio::device::VirtioDevice;
++    use crate::devices::virtio::vsock::csm::ConnState;
++    use crate::devices::virtio::vsock::packet::VsockPacketTx;
++    use crate::devices::virtio::vsock::test_utils::{EventHandlerContext, TestContext};
++    use crate::devices::virtio::vsock::unix::FakeLoop;
++    use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
++
++    const GUEST_CID: u64 = 52;
++    const AGENT: u32 = 1024;
++    /// Where the guest's only receive buffer is, and the operation in its header.
++    const RX_OP: GuestAddress = GuestAddress(0x0040_0000 + 30);
++
++    /// An activated device over a host socket, in a loop of the test.
++    struct Host<'a> {
++        device: Vsock<VsockUnixBackend>,
++        guest: EventHandlerContext<'a>,
++        poller: FakeLoop,
++        dir: TempDir,
++    }
++
++    impl<'a> Host<'a> {
++        fn new(ctx: &'a TestContext) -> Host<'a> {
++            let dir = TempDir::new().unwrap();
++            let path = dir.as_path().join("v.sock");
++            let path = path.to_str().unwrap().to_string();
++            let backend = VsockUnixBackend::new(GUEST_CID, path).unwrap();
++            let guest = ctx.create_event_handler_context();
++            let queues = vec![
++                guest.guest_rxvq.create_queue(),
++                guest.guest_txvq.create_queue(),
++                guest.guest_evvq.create_queue(),
++            ];
++            // The guest sent nothing.
++            guest.guest_txvq.avail.idx.set(0);
++            let mut device = Vsock::with_queues(GUEST_CID, backend, queues).unwrap();
++            device
++                .activate(ctx.mem.clone(), ctx.interrupt.clone())
++                .unwrap();
++            let mut host = Host {
++                device,
++                guest,
++                poller: FakeLoop::default(),
++                dir,
++            };
++            host.end_turn();
++            host
++        }
++
++        fn end_turn(&mut self) {
++            self.device.end_turn_of(&mut self.poller);
++        }
++
++        fn muxer(&mut self) -> &mut VsockMuxer {
++            &mut self.device.backend
++        }
++
++        fn dial(&self) -> UnixStream {
++            let stream = UnixStream::connect(self.dir.as_path().join("v.sock")).unwrap();
++            stream.set_nonblocking(true).unwrap();
++            stream
++        }
++
++        /// The host socket is readable.
++        fn accept(&mut self) {
++            let fd = self.muxer().host_sock.as_raw_fd();
++            self.device.notify_backend_fd(fd, EventSet::IN);
++        }
++
++        /// The stream that came last is readable.
++        fn read_last(&mut self) {
++            let fd = self.muxer().dials.silent.last().unwrap().fd;
++            self.device.notify_backend_fd(fd, EventSet::IN);
++        }
++
++        /// The guest gives its receive buffer once more.
++        fn give_buffer(&mut self) {
++            let next = self.guest.guest_rxvq.avail.idx.get();
++            self.guest.guest_rxvq.avail.ring[usize::from(next)].set(0);
++            self.guest.guest_rxvq.avail.idx.set(next + 1);
++        }
++
++        /// The guest takes the connection that it was asked for last.
++        fn take(&mut self) -> ConnMapKey {
++            let key = ConnMapKey {
++                local_port: self.muxer().local_port_last,
++                peer_port: AGENT,
++            };
++            let mut packet = VsockPacketTx::default();
++            packet
++                .hdr
++                .set_type(uapi::VSOCK_TYPE_STREAM)
++                .set_op(uapi::VSOCK_OP_RESPONSE)
++                .set_src_cid(GUEST_CID)
++                .set_dst_cid(uapi::VSOCK_HOST_CID)
++                .set_src_port(key.peer_port)
++                .set_dst_port(key.local_port)
++                .set_buf_alloc(64 * 1024);
++            self.muxer().send_pkt(&packet);
++            key
++        }
++    }
++
++    fn read(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
++        let mut buf = [0u8; 64];
++        stream.read(&mut buf).map(|read| buf[..read].to_vec())
++    }
++
++    fn nothing_yet(stream: &mut UnixStream) {
++        assert_eq!(read(stream).unwrap_err().kind(), ErrorKind::WouldBlock);
++    }
++
++    fn op(ctx: &TestContext) -> u16 {
++        ctx.mem.read_obj(RX_OP).unwrap()
++    }
++
++    #[test]
++    fn test_a_connection_the_loop_refuses_ends_in_the_same_turn() {
++        let ctx = TestContext::new();
++        let mut host = Host::new(&ctx);
++        let mut client = host.dial();
++        host.accept();
++        host.end_turn();
++        client.write_all(b"CONNECT 1024\n").unwrap();
++        host.read_last();
++        host.end_turn();
++        assert_eq!(op(&ctx), uapi::VSOCK_OP_REQUEST);
++        host.give_buffer();
++        let key = host.take();
++        assert_eq!(host.muxer().conn_map[&key].state(), ConnState::Established);
++        let fails = METRICS.muxer_event_fails.count();
++        host.poller.refuse = 1;
++        host.end_turn();
++
++        assert_eq!(op(&ctx), uapi::VSOCK_OP_RST);
++        assert!(host.muxer().conn_map.is_empty());
++        assert_eq!(METRICS.muxer_event_fails.count(), fails + 1);
++        let said = read(&mut client).unwrap();
++        assert_eq!(said, format!("OK {}\n", key.local_port).as_bytes());
++        assert_eq!(read(&mut client).unwrap(), b"", "the end of the stream");
++
++        // The next stream, which may have the same number, is watched.
++        let mut next = host.dial();
++        host.accept();
++        host.end_turn();
++        next.write_all(b"CONNECT 1024\n").unwrap();
++        host.read_last();
++        assert_eq!(host.muxer().conn_map.len(), 1);
++    }
++
++    #[test]
++    fn test_a_silent_stream_the_loop_refuses_reads_its_end() {
++        let ctx = TestContext::new();
++        let mut host = Host::new(&ctx);
++        let mut client = host.dial();
++        host.accept();
++        host.poller.refuse = 1;
++        host.end_turn();
++        assert_eq!(read(&mut client).unwrap(), b"");
++        assert!(host.muxer().dials.silent.is_empty());
++    }
++
++    /// The loop's refusal of the host socket, like an accept that found no descriptor, leaves the
++    /// guest unreachable for a second and no longer.
++    #[test]
++    fn test_a_host_socket_that_is_not_watched_is_tried_again() {
++        let ctx = TestContext::new();
++        let mut host = Host::new(&ctx);
++        host.muxer().block_accept();
++        host.end_turn();
++        let fd = host.muxer().host_sock.as_raw_fd();
++        assert_eq!(host.muxer().epoll.wanted(fd), None);
++        std::thread::sleep(ACCEPT_AGAIN + Duration::from_millis(50));
++        host.poller.refuse = 1;
++        let timer = host.muxer().dials.timer.as_raw_fd();
++        host.device.notify_backend_fd(timer, EventSet::IN);
++        host.end_turn();
++        assert_eq!(host.muxer().epoll.wanted(fd), None, "refused");
++        assert!(host.muxer().dials.timer.is_armed());
++
++        // A descriptor that is closed is one the socket can use at once.
++        let (ours, _theirs) = UnixStream::pair().unwrap();
++        host.muxer().epoll.retire(ours);
++        host.end_turn();
++        assert_eq!(host.muxer().epoll.wanted(fd), Some(EventSet::IN));
++        let mut client = host.dial();
++        host.accept();
++        nothing_yet(&mut client);
++        assert_eq!(host.muxer().dials.silent.len(), 1);
++    }
++
++    #[test]
++    fn test_a_line_in_pieces_names_its_port() {
++        let ctx = TestContext::new();
++        let mut host = Host::new(&ctx);
++        let mut client = host.dial();
++        host.accept();
++        host.read_last();
++        for piece in ["CONN", "ECT 10", "24", "\n"] {
++            assert!(host.muxer().conn_map.is_empty());
++            client.write_all(piece.as_bytes()).unwrap();
++            host.read_last();
++            host.end_turn();
++        }
++        let key = host.take();
++        host.end_turn();
++        let said = read(&mut client).unwrap();
++        assert_eq!(said, format!("OK {}\n", key.local_port).as_bytes());
++
++        let mut wrong = host.dial();
++        host.accept();
++        wrong.write_all(b"CONNECT nowhere\n").unwrap();
++        host.read_last();
++        host.end_turn();
++        assert_eq!(read(&mut wrong).unwrap(), b"");
++    }
++
++    #[test]
++    fn test_of_too_many_silent_streams_the_oldest_gives_way() {
++        let ctx = TestContext::new();
++        let mut host = Host::new(&ctx);
++        let mut clients: Vec<UnixStream> = (0..SILENT)
++            .map(|_| {
++                let client = host.dial();
++                host.accept();
++                client
++            })
++            .collect();
++        host.end_turn();
++        nothing_yet(&mut clients[0]);
++        clients.push(host.dial());
++        host.accept();
++        host.end_turn();
++        assert_eq!(read(&mut clients[0]).unwrap(), b"");
++        nothing_yet(&mut clients[1]);
++        clients[SILENT].write_all(b"CONNECT 1024\n").unwrap();
++        host.read_last();
++        assert_eq!(host.muxer().conn_map.len(), 1);
++    }
++
++    /// A stream that ends within a turn keeps its number for the turn: an event that the loop
++    /// reported of it does not reach the stream that was accepted after.
++    #[test]
++    fn test_a_number_changes_its_owner_between_turns_alone() {
++        let ctx = TestContext::new();
++        let mut host = Host::new(&ctx);
++        let mut client = host.dial();
++        host.accept();
++        host.end_turn();
++        client.write_all(b"CONNECT 1024\n").unwrap();
++        let first = host.muxer().dials.silent[0].fd;
++        host.read_last();
++        let key = host.take();
++        host.end_turn();
++        host.muxer().remove_connection(key);
++        let _next = host.dial();
++        host.accept();
++        assert_ne!(host.muxer().dials.silent[0].fd, first);
++        host.device
++            .notify_backend_fd(first, EventSet::IN | EventSet::HANG_UP);
++        assert_eq!(host.muxer().dials.silent.len(), 1);
++    }
++
++    #[test]
++    fn test_a_turn_ends_what_is_past_its_time() {
++        let ctx = TestContext::new();
++        let mut host = Host::new(&ctx);
++        let mut client = host.dial();
++        host.accept();
++        client.write_all(b"CONNECT 1024\n").unwrap();
++        host.read_last();
++        host.end_turn();
++        assert_eq!(op(&ctx), uapi::VSOCK_OP_REQUEST);
++        host.give_buffer();
++        // The guest does not answer. A turn with any work of the device ends the connection.
++        std::thread::sleep(Duration::from_millis(2_050));
++        host.end_turn();
++        assert_eq!(op(&ctx), uapi::VSOCK_OP_RST);
++        assert!(host.muxer().conn_map.is_empty());
++        assert_eq!(read(&mut client).unwrap(), b"");
++    }
++}

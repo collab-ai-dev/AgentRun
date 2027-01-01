@@ -81,6 +81,8 @@ pub struct NodeEntry {
     pub peer: Option<StatedPeer>,
     /// The restore format it reads, where it stated one: its family and revision.
     pub restore_format: Option<(String, u64)>,
+    /// The name of the network link it gives its guests, where it gives one.
+    pub guest_link: Option<String>,
     /// The kind of virtualization its restore format names, where it names one.
     pub kind: Option<NodeKind>,
     /// The CPU templates it presents: its current one first, then the others it qualifies for.
@@ -89,6 +91,8 @@ pub struct NodeEntry {
     pub memory_bytes: u64,
     /// Whether it takes the disk of a guest that runs on, apart from its memory.
     pub captures_disks: bool,
+    /// What its guests are: which operations they take.
+    pub guests: &'static agentrun_artifact_format::GuestProfile,
     /// Whether it builds toolkit images.
     pub builds_toolkits: bool,
 }
@@ -120,6 +124,7 @@ impl NodeEntry {
                 .restore_format
                 .as_ref()
                 .map(|f| (f.family.clone(), f.revision)),
+            guest_link: (record.restore_format.as_ref()).and_then(|f| f.guest_link.clone()),
             kind: record
                 .restore_format
                 .as_ref()
@@ -135,6 +140,7 @@ impl NodeEntry {
                 )
                 .collect(),
             memory_bytes: record.allocatable.get("memory").copied().unwrap_or(0),
+            guests: crate::guests::profile_among(&record.capabilities),
             captures_disks: record
                 .capabilities
                 .contains(&NodeCapability::DiskCapture.to_string()),

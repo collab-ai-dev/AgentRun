@@ -207,11 +207,25 @@ impl FormatError {
     }
 }
 
+impl FormatError {
+    /// Whether the bytes are damaged: another copy of the object may be sound. Every other
+    /// refusal is of what the writer wrote, and every copy says the same.
+    pub fn is_damage(&self) -> bool {
+        matches!(
+            self.refusal(),
+            Refusal::Crc | Refusal::Length | Refusal::BundleLength | Refusal::BitsPastEnd
+        )
+    }
+}
+
 impl ErrorExt for FormatError {
     fn status_code(&self) -> StatusCode {
-        // Bytes that do not decode leave the artifact unreadable; a fetch of a sound copy may
-        // succeed, so the answer is the retryable one of an unavailable artifact.
-        StatusCode::Internal(InternalCode::ArtifactUnavailable)
+        StatusCode::Internal(match self {
+            // A node of another build may read it.
+            FormatError::Version { .. } => InternalCode::NodeInfeasible,
+            _ if self.is_damage() => InternalCode::ArtifactUnavailable,
+            _ => InternalCode::Unsupported,
+        })
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -243,3 +257,7 @@ pub(crate) fn check_limit(what: &'static str, actual: u64, limit: u64) -> Result
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "error.test.rs"]
+mod tests;

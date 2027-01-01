@@ -65,7 +65,13 @@ fn a_tablet_reports_absolute_axes_buttons_and_touch() {
     let kind = InputKind::Tablet;
     assert_eq!(
         bits(&config(kind, CFG_EV_BITS, EV_KEY).1),
-        [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_TOUCH]
+        [
+            BTN_LEFT,
+            BTN_RIGHT,
+            BTN_MIDDLE,
+            BTN_TOOL_FINGER,
+            BTN_TOUCH
+        ]
     );
     assert_eq!(bits(&config(kind, CFG_EV_BITS, EV_ABS).1), [ABS_X, ABS_Y]);
     for event_type in [EV_SYN, EV_REL, 4, 0x11, 0x1f] {
@@ -132,37 +138,36 @@ fn device(path: &Path, kind: InputKind) -> Input {
 }
 
 #[test]
-fn a_stale_socket_is_replaced_and_another_file_is_kept() {
+fn a_device_binds_where_nothing_is_and_leaves_what_is_there() {
     let dir = socket_dir();
-    let path = dir.as_path().join("pointer.sock");
-    let stale = UnixDatagram::bind(&path).unwrap();
+    let path = dir.as_path().join("tablet.sock");
     let input = device(&path, InputKind::Tablet);
-
-    // The new socket is bound at the path, the stale one is not.
     let sender = UnixDatagram::unbound().unwrap();
     sender.send_to(&[0; 8], &path).unwrap();
     let mut buf = [0u8; 16];
     assert_eq!(input.socket.recv(&mut buf).unwrap(), 8);
-    stale.set_nonblocking(true).unwrap();
-    assert_eq!(
-        stale.recv(&mut buf).unwrap_err().kind(),
-        ErrorKind::WouldBlock
-    );
 
     let file = dir.as_path().join("file");
     File::create(&file).unwrap();
-    assert!(matches!(
-        Input::new(
+    for taken in [&path, &file] {
+        let error = Input::new(
             "pointer1".to_string(),
             InputKind::Mouse,
-            &file,
+            taken,
             false,
             SeccompAction::Allow,
             EventFd::new(EFD_NONBLOCK).unwrap(),
             None,
-        ),
-        Err(Error::NotASocket(_))
-    ));
+        )
+        .err();
+        assert!(
+            matches!(&error, Some(Error::Bind(_, e)) if e.kind() == ErrorKind::AddrInUse),
+            "{error:?}"
+        );
+    }
+    // The first device still has its socket.
+    sender.send_to(&[0; 8], &path).unwrap();
+    assert_eq!(input.socket.recv(&mut buf).unwrap(), 8);
     assert!(file.exists());
 }
 

@@ -10,7 +10,7 @@ milestone: M8
 
 ## Summary
 
-Since issue 0086, a tenant's pause and snapshot, and so a fork's source, trim the guest before the sandbox lock. Two parts of 0086 are still open: - A node's own pauses (expiry and idle) do not trim. They run from the lifecycle sweep, which takes the sandbox lock first, and the design trims with no lock held. - No scenario bounds a served disk's delta growth between captures. The design's bound is at most 1/10 of a workload written and deleted.
+Since issue 0086, a tenant's pause and snapshot, and so a fork's source, trim the guest before the sandbox lock. Two parts of 0086 were still open: - A node's own pauses (expiry and idle) did not trim. Since 2e87bbb2 they do: the sweep has the guest trim before it takes the sandbox's lock, and a test counts the trims (`the_nodes_own_pauses_trim_the_guest_first`). - No scenario bounds a served disk's delta growth between captures. This part stays open. The design's bound is at most 1/10 of a workload written and deleted.
 
 ## Motivation
 
@@ -18,7 +18,7 @@ The design describes the capability and a scenario or a release depends on it; w
 
 ## Current behavior
 
-A node's own pauses (expiry, idle) do not trim the guest first, and no check bounds a served disk's delta growth.
+No check bounds a served disk's delta growth. A node's own pauses trim the guest first.
 
 ## Proposed solution
 

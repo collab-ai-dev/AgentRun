@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use agentrun_identity::ObjectDigest;
 use agentrun_internal_api::models as internal;
 use agentrun_node::pushed_tools::{Evicted, KEEP_UNNAMED};
-use agentrun_node::{Engine, PoolPin, ToolkitImageRef};
+use agentrun_node::{Engine, PoolPin, ToolkitImageRef, boots_kernel_of};
 use agentrun_vmm_driver::Driver;
 use parking_lot::{Condvar, Mutex};
 
@@ -196,14 +196,15 @@ impl PushedFiles {
         }
     }
 
-    /// What the owner of a node whose guests are of `architecture` (none boots no pushed tools)
-    /// and whose backend is `backend` holds and keeps of these files and of the pins of the
-    /// accepted `templates`.
+    /// What the owner of a node of the kind `virt` whose guests are of `architecture` (none boots
+    /// no pushed tools) and whose backend is `backend` holds and keeps of these files and of the
+    /// pins of the accepted `templates`.
     pub fn set(
         &self,
         templates: &[internal::RegisteredTemplateRef],
         architecture: Option<GuestArchitecture>,
         backend: internal::NodeBackend,
+        virt: Option<internal::Virt>,
     ) -> PushedSet {
         let mut set = PushedSet::default();
         let images = self.tools.iter().flatten().chain(
@@ -223,11 +224,12 @@ impl PushedFiles {
         let kernels = self.kernels.iter().flatten().chain(
             templates
                 .iter()
-                .filter_map(|template| template.kernel.as_ref()),
+                .flat_map(|template| template.kernels.iter().flatten()),
         );
         for kernel in kernels {
             let boots = architecture.is_some_and(|arch| arch.boots_kernel(kernel.architecture))
-                && backend_boots(backend, kernel.backend);
+                && backend_boots(backend, kernel.backend)
+                && boots_kernel_of(virt, kernel.virt);
             hold_pool(
                 &mut set,
                 pin_of(&kernel.digest, kernel.size_bytes, kernel.copy.as_ref()),
@@ -267,7 +269,7 @@ impl PushedFiles {
                         .tools
                         .iter()
                         .map(|image| image.digest.as_str())
-                        .chain(template.kernel.iter().map(|kernel| kernel.digest.as_str()))
+                        .chain((template.kernels.iter().flatten()).map(|k| k.digest.as_str()))
                 }));
             let mut keep: Vec<ObjectDigest> = Vec::new();
             for digest in named {

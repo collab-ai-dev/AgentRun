@@ -32,9 +32,18 @@ fn changed(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> SqlRe
     Ok(conn.prepare_cached(sql)?.execute(params)? > 0)
 }
 
-/// Forgets every sandbox record, as the first open after a host reboot does.
+/// Forgets every sandbox record, as the first open of another incarnation does.
 pub(crate) fn forget_sandboxes(conn: &Connection) -> SqlResult<()> {
     conn.execute_batch(schema::FORGET_SANDBOXES)
+}
+
+/// Forgets every file the node held, as the first open after a host reboot does at `now_ms`:
+/// a publication that is not stored ends, and one that is keeps its row.
+pub(crate) fn forget_files(conn: &Connection, now_ms: i64) -> SqlResult<()> {
+    conn.execute_batch(schema::FORGET_FILES)?;
+    conn.execute(schema::END_PUBLICATIONS, [now_ms])?;
+    conn.execute(schema::PUBLICATIONS_NOT_HELD, [])?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------- artifacts
@@ -611,6 +620,20 @@ pub(crate) fn each_intent_in_phase(
     let mut statement =
         conn.prepare_cached(&format!("{INTENT} WHERE phase = ?1 ORDER BY artifact_id"))?;
     for row in statement.query_map([phase], intent)? {
+        if !each(row?) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// As [`each_intent_in_phase`], over every intent.
+pub(crate) fn every_intent(
+    conn: &Connection,
+    mut each: impl FnMut(PublicationIntentRow) -> bool,
+) -> SqlResult<()> {
+    let mut statement = conn.prepare_cached(&format!("{INTENT} ORDER BY artifact_id"))?;
+    for row in statement.query_map([], intent)? {
         if !each(row?) {
             break;
         }

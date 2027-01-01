@@ -15,7 +15,6 @@
 //!   with the stock of pre-spawned processes, and [`spawn`] the spawn plan and its executor
 //!   (`clone3` into the cgroup leaf, Landlock, `close_range`, the VMM account), which runs only on
 //!   Linux.
-//! - [`slow_steps`]: the watch of slow restore steps.
 //! - [`hinting`]: the free page hinting run that sheds a booted guest's free pages.
 //! - [`proofs`], [`rounds_proof`]: the start-up proofs a node asks of its binary: the data runs of
 //!   a load, the discard of an `Async` drive, the direct I/O of a host block device and the read
@@ -42,7 +41,6 @@ pub mod process;
 pub mod proofs;
 pub mod rounds;
 pub mod rounds_proof;
-pub mod slow_steps;
 pub mod spawn;
 pub mod start_proofs;
 pub mod vcpu_proof;
@@ -52,4 +50,4 @@ pub mod written;
 pub use capture::{MEMORY_WRITER, image_bytes};
 pub use driver::{FirecrackerDriver, OWNER_MANIFEST_VERSION, helper_body, make_device_node};
 pub use error::FirecrackerError;
-pub use vm::{FirecrackerVm, HeldCapture, Phase, SealedDrive};
+pub use vm::{FirecrackerVm, HeldCapture, Phase};

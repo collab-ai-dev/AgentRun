@@ -332,7 +332,7 @@ impl<D: Driver + 'static> Engine<D> {
         core.check_alive()?;
         let mutation = update.mutation;
         let operation = mutation.operation_id;
-        let _lock = core.lock(sandbox, Access::Mutate)?;
+        let _lock = core.lock(sandbox, Access::Beside)?;
         if let Some(journaled) = core.operation(&sandbox, &operation)? {
             if journaled.record.digest != Some(mutation.digest) {
                 return Err(EngineError::IdempotencyConflict {

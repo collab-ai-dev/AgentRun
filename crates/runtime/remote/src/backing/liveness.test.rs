@@ -91,3 +91,26 @@ fn a_replacement_counts_on_from_its_predecessor() {
     liveness.add(0);
     assert_eq!(liveness.count(), 42);
 }
+
+/// A request answered between the writer's look at the count and its wait wakes it all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_request_is_lost_between_the_writer_s_look_and_its_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker.progress.json");
+    let liveness = Liveness::new();
+    let writer = tokio::spawn(
+        liveness
+            .clone()
+            .write_loop(path.clone(), Duration::from_micros(50)),
+    );
+    for count in 1..=200u64 {
+        liveness.add(1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while load::<Progress>(&path).record().map(|p| p.count) != Some(count) {
+            assert!(std::time::Instant::now() < deadline, "request {count}");
+            tokio::task::yield_now().await;
+        }
+    }
+    liveness.end();
+    writer.await.unwrap();
+}

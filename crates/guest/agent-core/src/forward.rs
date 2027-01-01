@@ -6,9 +6,11 @@
 //! The agent dials `127.0.0.1` first, then `::1`, 2.2 s each, with `TCP_NODELAY`. The refusal
 //! is `guest_port_timeout` if either dial timed out, else `guest_port_unreachable` if either was
 //! unreachable, else `guest_port_refused` only if both were refused, else
-//! `guest_port_unavailable`. With a wait, a port that refuses is tried again every 2 ms until the
-//! wait (at most 60 s) ends. At the agent's bound of forwards it waits a second for the prelude,
-//! then answers `forward_exhausted`.
+//! `guest_port_unavailable`. With a wait, a port that refuses is tried again, with pauses that
+//! grow with the wait, until it (at most 60 s) ends. At the agent's bound of forwards it waits a
+//! second for the prelude, then answers `forward_exhausted`. A forward that waits holds none of
+//! those places but one of its own kind: ports that nothing serves take no place of one that
+//! answers.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -16,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_guest_wire::forward::{
-    DIAL_TIMEOUT, DialFailure, MAX_PRELUDE_BYTES, PRELUDE_WAIT_AT_BOUND, RETRY_EVERY,
+    DIAL_TIMEOUT, DialFailure, MAX_PRELUDE_BYTES, PRELUDE_WAIT_AT_BOUND, retry_pause,
 };
 use agentrun_guest_wire::{ForwardPrelude, ForwardRefusal, ForwardReply};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -53,8 +55,6 @@ pub async fn read_prelude<R: AsyncRead + Unpin>(
 pub struct ForwardTimings {
     /// One dial's bound.
     pub dial: Duration,
-    /// The pause between dials of a port that refuses, while a wait lasts.
-    pub retry_every: Duration,
     /// How long a prelude may take.
     pub prelude: Duration,
     /// How long the agent waits for a prelude at its bound before it refuses.
@@ -65,7 +65,6 @@ impl Default for ForwardTimings {
     fn default() -> ForwardTimings {
         ForwardTimings {
             dial: DIAL_TIMEOUT,
-            retry_every: RETRY_EVERY,
             prelude: Duration::from_secs(10),
             exhausted: PRELUDE_WAIT_AT_BOUND,
         }
@@ -103,26 +102,66 @@ pub async fn dial(
     wait: Option<Duration>,
     timings: ForwardTimings,
 ) -> Result<TcpStream, ForwardRefusal> {
-    let deadline = wait.map(|wait| Instant::now() + wait);
+    let began = Instant::now();
+    match (dial_once(port, timings).await, wait) {
+        (Err(ForwardRefusal::GuestPortRefused), Some(wait)) => {
+            dial_again(port, began, wait, timings).await
+        }
+        (answer, _) => answer,
+    }
+}
+
+/// One round of dials: `127.0.0.1`, then `::1`.
+async fn dial_once(port: u16, timings: ForwardTimings) -> Result<TcpStream, ForwardRefusal> {
+    let v4 = match dial_one(IpAddr::V4(Ipv4Addr::LOCALHOST), port, timings.dial).await {
+        Ok(stream) => return Ok(stream),
+        Err(failure) => failure,
+    };
+    match dial_one(IpAddr::V6(Ipv6Addr::LOCALHOST), port, timings.dial).await {
+        Ok(stream) => Ok(stream),
+        Err(v6) => Err(ForwardRefusal::of_failed_dials(v4, v6)),
+    }
+}
+
+/// The later rounds for a port that refused the first, until `wait` from `began` is over.
+async fn dial_again(
+    port: u16,
+    began: Instant,
+    wait: Duration,
+    timings: ForwardTimings,
+) -> Result<TcpStream, ForwardRefusal> {
     loop {
-        let v4 = match dial_one(IpAddr::V4(Ipv4Addr::LOCALHOST), port, timings.dial).await {
-            Ok(stream) => return Ok(stream),
-            Err(failure) => failure,
-        };
-        let v6 = match dial_one(IpAddr::V6(Ipv6Addr::LOCALHOST), port, timings.dial).await {
-            Ok(stream) => return Ok(stream),
-            Err(failure) => failure,
-        };
-        let refusal = ForwardRefusal::of_failed_dials(v4, v6);
-        match deadline {
-            Some(deadline)
-                if refusal == ForwardRefusal::GuestPortRefused && Instant::now() < deadline =>
-            {
-                sleep(timings.retry_every).await;
-            }
-            _ => return Err(refusal),
+        let waited = began.elapsed();
+        if waited >= wait {
+            return Err(ForwardRefusal::GuestPortRefused);
+        }
+        sleep(retry_pause(waited)).await;
+        match dial_once(port, timings).await {
+            Err(ForwardRefusal::GuestPortRefused) => {}
+            answer => return answer,
         }
     }
+}
+
+/// A connection to the loopback's `port` for a question of the agent's own (a health check, a
+/// hook's request), within the time its caller gives: `127.0.0.1`, then `::1`, as a forward
+/// dials, so a program that serves one family alone is asked where a client reaches it. The
+/// error is the first address's.
+pub async fn connect_loopback(port: u16) -> io::Result<TcpStream> {
+    match TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await {
+        Ok(stream) => Ok(stream),
+        Err(error) => TcpStream::connect((Ipv6Addr::LOCALHOST, port))
+            .await
+            .map_err(|_| error),
+    }
+}
+
+/// The `Host` of a request over a connection of [`connect_loopback`].
+pub fn loopback_host(stream: &TcpStream, port: u16) -> String {
+    stream.peer_addr().map_or_else(
+        |_| format!("127.0.0.1:{port}"),
+        |address| address.to_string(),
+    )
 }
 
 async fn refuse<S: AsyncWrite + Unpin>(stream: &mut S, refusal: ForwardRefusal) {
@@ -131,62 +170,37 @@ async fn refuse<S: AsyncWrite + Unpin>(stream: &mut S, refusal: ForwardRefusal) 
     let _ = stream.shutdown().await;
 }
 
-/// Serves one forward connection. Without a slot (`None`), the agent is at its bound: it waits
-/// for the prelude, then refuses. One to the port of a daemon that `rest` holds wakes it before
-/// the dial, and keeps it awake to its end.
-pub async fn serve_forward<S>(
-    mut stream: S,
-    slot: Option<OwnedSemaphorePermit>,
+/// Refuses a forward once its prelude came: a peer that still writes when the connection closes
+/// may lose the answer.
+async fn refuse_prelude<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    refusal: ForwardRefusal,
     timings: ForwardTimings,
-    rest: Option<&Arc<Rest>>,
-) where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    if slot.is_none() {
-        let _ = timeout(timings.exhausted, read_prelude(&mut stream)).await;
-        refuse(&mut stream, ForwardRefusal::ForwardExhausted).await;
-        return;
-    }
-    let (prelude, leftover) = match timeout(timings.prelude, read_prelude(&mut stream)).await {
-        Ok(Ok(read)) => read,
-        Ok(Err(refusal)) => return refuse(&mut stream, refusal).await,
-        Err(_) => return refuse(&mut stream, ForwardRefusal::InvalidPrelude).await,
-    };
-    let _talk = rest.and_then(|rest| rest.talk(prelude.port));
-    let wait = prelude
-        .wait_ms
-        .map(|ms| Duration::from_millis(u64::from(ms)));
-    let mut guest = match dial(prelude.port, wait, timings).await {
-        Ok(guest) => guest,
-        Err(refusal) => return refuse(&mut stream, refusal).await,
-    };
-    if stream
-        .write_all(ForwardReply::Ok.line().as_bytes())
-        .await
-        .is_err()
-    {
-        return;
-    }
-    if !leftover.is_empty() && guest.write_all(&leftover).await.is_err() {
-        return;
-    }
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut guest).await;
-    drop(slot);
+) {
+    let _ = timeout(timings.exhausted, read_prelude(stream)).await;
+    refuse(stream, refusal).await;
 }
+
+/// The most forwards that wait for a port at once, beside the ones that are open.
+pub const WAITING_FORWARDS: usize = 64;
 
 /// The forwards of one agent, held to their bound.
 #[derive(Clone, Debug)]
 pub struct Forwarder {
     slots: Arc<Semaphore>,
+    /// The places of the forwards that wait for a port.
+    waits: Arc<Semaphore>,
     timings: ForwardTimings,
     rest: Option<Arc<Rest>>,
 }
 
 impl Forwarder {
-    /// Forwards at most `bound` connections at once.
+    /// Forwards at most `bound` connections at once, and lets [`WAITING_FORWARDS`] more wait for
+    /// their port.
     pub fn new(bound: usize, timings: ForwardTimings) -> Forwarder {
         Forwarder {
             slots: Arc::new(Semaphore::new(bound)),
+            waits: Arc::new(Semaphore::new(WAITING_FORWARDS)),
             timings,
             rest: None,
         }
@@ -200,10 +214,77 @@ impl Forwarder {
         }
     }
 
-    /// Serves one forward connection.
-    pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(&self, stream: S) {
-        let slot = Arc::clone(&self.slots).try_acquire_owned().ok();
-        serve_forward(stream, slot, self.timings, self.rest.as_ref()).await;
+    /// Refuses one forward connection: the guest is not to be reached now.
+    pub async fn refuse<S: AsyncRead + AsyncWrite + Unpin>(&self, mut stream: S) {
+        refuse_prelude(
+            &mut stream,
+            ForwardRefusal::GuestPortUnavailable,
+            self.timings,
+        )
+        .await;
+    }
+
+    /// Serves one forward connection. At its bound the agent waits for the prelude, then refuses.
+    /// A forward to the port of a daemon that the rest holds wakes it before the dial, and keeps
+    /// it awake to its end.
+    pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(&self, mut stream: S) {
+        let timings = self.timings;
+        let Some(slot) = self.slot() else {
+            return refuse_prelude(&mut stream, ForwardRefusal::ForwardExhausted, timings).await;
+        };
+        let (prelude, leftover) = match timeout(timings.prelude, read_prelude(&mut stream)).await {
+            Ok(Ok(read)) => read,
+            Ok(Err(refusal)) => return refuse(&mut stream, refusal).await,
+            Err(_) => return refuse(&mut stream, ForwardRefusal::InvalidPrelude).await,
+        };
+        let _talk = self.rest.as_ref().and_then(|rest| rest.talk(prelude.port));
+        let (mut guest, _slot) = match self.reach(prelude, slot).await {
+            Ok(reached) => reached,
+            Err(refusal) => return refuse(&mut stream, refusal).await,
+        };
+        if stream
+            .write_all(ForwardReply::Ok.line().as_bytes())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if !leftover.is_empty() && guest.write_all(&leftover).await.is_err() {
+            return;
+        }
+        let _ = tokio::io::copy_bidirectional(&mut stream, &mut guest).await;
+    }
+
+    /// A place of an open forward, if one is free.
+    fn slot(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.slots).try_acquire_owned().ok()
+    }
+
+    /// The connection a prelude asks for, with the place it is open in. A port that refused the
+    /// first round is waited for in a place of the waiting ones: `slot` is another forward's
+    /// meanwhile.
+    async fn reach(
+        &self,
+        prelude: ForwardPrelude,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<(TcpStream, OwnedSemaphorePermit), ForwardRefusal> {
+        let began = Instant::now();
+        let refusal = match dial_once(prelude.port, self.timings).await {
+            Ok(guest) => return Ok((guest, slot)),
+            Err(refusal) => refusal,
+        };
+        let wait = Duration::from_millis(u64::from(prelude.wait_ms.unwrap_or(0)));
+        if refusal != ForwardRefusal::GuestPortRefused || wait.is_zero() {
+            return Err(refusal);
+        }
+        let _place = self
+            .waits
+            .try_acquire()
+            .map_err(|_| ForwardRefusal::ForwardExhausted)?;
+        drop(slot);
+        let guest = dial_again(prelude.port, began, wait, self.timings).await?;
+        let slot = self.slot().ok_or(ForwardRefusal::ForwardExhausted)?;
+        Ok((guest, slot))
     }
 }
 

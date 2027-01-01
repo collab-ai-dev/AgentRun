@@ -44,29 +44,29 @@ pub mod versions;
 pub mod writer;
 
 pub use agentrun_block_sys::ExpectedDevice;
-pub use capture::{
-    Capture, ParentIndex, Rebase, capture_paused, capture_running, ensure_parent_index,
-};
+pub use capture::{ParentIndex, Rebase, Taking, ensure_parent_index, take_into};
 pub use chain::{ChainReader, DiskChain, SealedDelta, WriterEntry, data_blocks};
-pub use claim::{BOOT_FILE, Claimed, claim_for_boot, remove_discarded};
+pub use claim::{
+    BOOT_FILE, Claimed, boot_of, claim_for_boot, claim_in_use, name_boot, remove_discarded,
+};
 pub use content::{ChainContent, Owner, owned_blocks};
-pub use copy::{LinkOutcome, link_or_copy};
+pub use copy::{LinkOutcome, copy_apart, link_or_copy, link_within};
 pub use cut::{
     BaseSource, Cut, Drive, DriveUpdater, PendingCut, Served, Settled, base_link, not_taken,
     served_by_process, served_by_seal, settle,
 };
 pub use device::{
     MEMORY_DEVICE_ALIAS, bind_device, bind_memory_device, device_alias, device_descriptor_name,
-    identify_device,
+    device_stands, identify_device, open_present,
 };
 pub use error::{ChainError, Result};
-pub use fold::{FOLD_FANIN, Fold, FoldPolicy, FoldWindow, fold_apart, place_kept_fold};
-pub use hold::{HOLD_MOST, Hold, Pin, lay_out, lay_out_version};
+pub use fold::{FOLD_FANIN, Fold, FoldPolicy, FoldWindow, Folding, fold_apart, place_kept_fold};
+pub use hold::{HOLD_MOST, Hold, LAY_OUT_MOST, Pin, lay_out};
 pub use index::Owners;
 pub use metrics::{ChainMetrics, METRICS};
 pub use root::{DataDirectory, DeltaRoot, VmDir};
 pub use shards::{Shards, Tie, Unplaced};
-pub use writer::{Writer, WriterOptions};
+pub use writer::{Writer, WriterOptions, make_uncached};
 
 #[cfg(test)]
 #[path = "testing.test.rs"]

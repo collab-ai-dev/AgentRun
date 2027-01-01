@@ -55,14 +55,6 @@ start of the control process, so a control process restarted in the same OS proc
 daemon's simulated backend takes the process-wide host of its system directory (`SimHost::shared`); a development node
 runs one control process per OS process, so nothing else changes.
 
-### A macOS guest's second pointer
-
-[guest/macos.md](../guest/macos.md) gives a macOS launch a tablet and a mouse, and the pointer requests of
-[guest/desktop-services.md](../guest/desktop-services.md#screen-and-pointer) include wheel turns, which only the mouse
-(relative axes and a wheel) carries; the node stages, moves and rewrites one pointer socket. **Meanwhile**: the VMM serves
-`input` entries of both kinds and the driver's model names both, but a create and a restore describe the tablet alone,
-until the pointer service lends the mouse's socket beside the tablet's.
-
 ## Found while building the node's lifecycle verbs
 
 ### What the binding digest of a native admission names
@@ -129,7 +121,7 @@ artifact that cannot be read now to `artifact_unavailable`, while the node answe
 [node/disks/roots.md](../node/disks/roots.md) serves a boot whose template's disk the node does not hold from a device under the
 guest's local writer, keeps every boot there where `remote_block.serve_held_images` is on, and
 [node/disks/README.md](../node/disks/README.md) names the setting. **Meanwhile**: a restore over a published closure is served so, and
-no boot is. Both settings, `serve_held_images` and `serve_overlay_startup_builds`, are read from the node file and used by nothing; a
+no boot is. The node refuses `true` for both settings, `serve_held_images` and `serve_overlay_startup_builds`; a
 boot always lays its delta over a file the node holds, so a template whose disk is not held is pulled before its first boot. **What it
 takes**, in order: the remote process reads the objects of a template the node file configures (a `complete-local` origin, since
 today it reads the hydration and publication stores, peers and the durable origin); the template's record keeps its disk's chain
@@ -180,8 +172,8 @@ kernel for the end of its KVM VM, which every VMM's end takes in turn: the wait 
 The pre-pause reclaim runs each step within `reclaim.step_budget_ms` (500) ([node/memory/README.md](../node/memory/README.md));
 the agent wire bounds `step_budget_ms` to 60,000. The node had sent a capture hook's bound (600 s), which the agent's
 schema check refuses. **Reading taken**: the node sends `reclaim.step_budget_ms`, clamped to the wire's 1 to 60,000, and
-bounds the exchange by the steps' budgets. `reclaim.steps` is not yet read: the node sends `sync`, and `drop_caches`
-where the pause asks.
+bounds the exchange by the steps' budgets. It sends `reclaim.steps` in their order, and `drop_caches` after them where
+the pause asks and they do not name it; with no step left it sends nothing.
 
 ## Found while reviewing the local copy-on-write path
 
@@ -231,9 +223,10 @@ which a sealed file reads as zero; and a map page every folded delta inherits wh
 own boot of the template" and calls a checkpoint sealed on disk when "the manifest exists and decodes", but a pause of the disks alone has
 no VMM to write a manifest, and no page defines the fingerprint. **Reading taken**: the node writes the manifest itself,
 `disk-checkpoint.json` (mode 0400) in the checkpoint directory: the VM's description at the pause (from the driver, else the VM's owner
-manifest), the template reference, and the fingerprint, a SHA-256 of the template's kernel, command line, guest runtime, agent wire and
-network profile. It is staged before the driver ends the VM, so a crash after the end finds a checkpoint whose manifest decodes and
-recovery seals it (ending an adopted VM first), as it does a memory checkpoint. A resume whose fingerprint differs from the node's boot of
+manifest), the template reference, and the fingerprint, a SHA-256 of what the disks depend on: the backend, the template and its content,
+the guest's system and architecture, how the root is attached (layout and block size), its images, and the data disks. The kernel, command line, agent,
+network profile and CPU template are the node's at the resume and no part of it: the data must stay reachable after each of them changed. It is written once the guest is paused and its writers are sealed, and before the VM is ended, so a manifest
+that decodes always stands beside whole disks: recovery retains and records it, then ends an adopted VM, as it does for a memory checkpoint. A resume whose fingerprint differs from the node's boot of
 the template now is refused `artifact_unavailable` and the row stays paused. The disks' bases are linked as `drive-<i>.img` and the
 sealed writers held as a memory pause's are; nothing of memory is written.
 
@@ -619,8 +612,10 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   checkpoint over the device of that chain with no playback, under the build's network binding. Its admission is the node's
   (a slot, a place of the starts lane, the node's memory) and no cell ledger charge, since the build's own sandbox has ended and
   the cell charged the build. The device's founder records the page runs of every read, in first-read order, each page once,
-  at most 16,384 runs; the node reads the record every 250 ms from the restore's readiness until it settles (growth of at most
-  1/64 over 2 s, or 30 s). The runs become the prefetch list of a chain document of their own over the seed's objects, which the
+  at most 16,384 runs. The restored guest answers its agent before its services touched their memory, so the node first runs the
+  template's readiness check again, within its own timeout, and then the commands of its `prime`; a check that does not pass and a
+  command that fails end the record. The node reads the record
+  every 250 ms from then on until it settles (growth of at most 1/64 over 2 s, or 30 s). The runs become the prefetch list of a chain document of their own over the seed's objects, which the
   node keeps by the artifact; the publication takes that chain as the checkpoint's sealed chain where the store still holds it
   whole, else encodes the image again with no order. A recording that fails is logged and costs only the order. Only a build the
   cell asked records: a node-configured template's startup checkpoint is never published. Measured on Firecracker (nested
@@ -638,7 +633,7 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   drive cost every recorded build an encode of the drive and one more device for a record empty by construction. A reclaim step
   that drops the guest's caches before the capture would make the drive record something, but every restore would then read it
   back. A build that boots over a served root (the node holds no realization of the template's disk, or
-  `remote_block.serve_overlay_startup_builds` is on; no boot is served yet,
+  `remote_block.serve_overlay_startup_builds` is on, which the node refuses while no boot is served,
   [above](#a-boot-over-a-served-root)) keeps its served drive with its hold above it, and its capture carries the
   boot's record as any cut does (below). Nothing records the images' first reads
   ([open-questions.md](open-questions.md#first-reads-of-overlay-images)). **Reading taken** on a cut: the seal of a capture of a
@@ -663,8 +658,8 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   again, and a laid-out disk serves the node's next restores locally. Only a fetched closure is laid out: one the node
   built keeps its disks as its capture laid them out, a served one with its hold above the device. **Reading taken** on
   the lock: the design names the disk output's own lock; the settle takes the closure's lock instead. A restore's fetch of
-  the same closure takes that lock too, so a fetch and a lay-out of one closure never overlap. A restore that waits for
-  the lock past its budget is refused as retryable; a settle that finds it taken tries again at the next pass. A start that
+  the same closure takes that lock too, so a fetch and a lay-out of one closure never overlap. A restore waits for
+  it until the closure is held, not until its disks are laid out, and past its budget is refused as retryable; a settle that finds it taken tries again at the next pass. A start that
   read `served.json` before a settle rewrote it opens the device bare: a held chain is laid out over a device only where it
   stands on a device descriptor, which a settle's chain, over the image, never does. A held checkpoint whose disk is laid
   out is ready once its memory form is, reports `flat_disk`, and makes no disk hydration job. The API asks `flat_disk` by
@@ -683,7 +678,7 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
 - **Playback.** Built for memory devices: a device a restore founds plays back the plan its spec names over the chain (the
   recorded order, the newest generation's data, or the first where it holds runs, cut at the spec's budget); a recorder's device
   and one a replacement takes back play nothing back. **Reading taken**: the prefault reads the plan through the block device
-  once the device is up, buffered 1 MiB reads at most `remote.prefault_threads` (8) of one device at once and under the
+  once the device is up, buffered 1 MiB reads at most 8 of one device at once and under the
   device's half of its tags, and 32 of the node, each waited on in arrival order, so the guest's faults find the pages in the
   device's page cache. The restore does not wait for it: a restore settles when its guest is ready, not when its prefault ends,
   and a prefault that fails ends with a warning, the guest faulting in what it did not read.
@@ -773,7 +768,8 @@ that digest to a chain document. **Reading taken**:
   that assembly). It is written where the node is told a chain whose layers the durable origin holds: a pull that decodes a
   chain into the decoded store, and a restore that stands a disk on a device the remote process serves. A template registered
   from a local directory is not recorded, since the origin does not hold its layers. A lost entry costs a capture its
-  reference, never its correctness. A served restore's descriptor names the assembly digest of the chain, as the design says;
+  reference, never its correctness. A pull also records, by origin, the copy of each layer (`<assembly>.copies`), without which no
+  other node could read a layer that a publication only names. A served restore's descriptor names the assembly digest of the chain, as the design says;
   the code named the document's digest before.
 - **The capture.** The root's base is resolved before the guest is touched. A file base is told where its canonical path is a
   decoded-store realization (`decoded/sha256-<hex>.img`) whose assembly the map holds at the chain's size. A device base is
@@ -798,9 +794,7 @@ that digest to a chain document. **Reading taken**:
 - The chain's room is not checked before the freeze when the node cannot walk the root's current writer. The driver's cut
   then refuses before it changes the disk, and the guest is resumed and thawed. A frozen guest is the cost, not a broken
   chain.
-- The guest is not trimmed before the lock: the frozen cut owns no trim step yet.
-- A capture whose sandbox left the captured execution before its export can never install its head. It is released and
-  recorded `abandoned` with that reason, rather than retried forever as a capacity miss.
+- A capture whose sandbox left the captured execution before its export is still encoded and stored; it becomes no head.
 - `rootfs_heads` revision 1 replaces a head of a lower execution by comparing execution IDs (UUIDv7, so time-ordered).
 - The backing's read record does not become the manifest's prefetch yet: the parent's hint stays (an image base has none).
 - Exports and compactions are background jobs of the maintenance ledger, and run one at a time on the maintenance thread. An
@@ -830,8 +824,8 @@ that digest to a chain document. **Reading taken**:
 
 ### A take's recording and protection
 
-[contracts/node-control.md](../contracts/node-control.md) gives a take `diagnostics`, `memory_guard` and
-`replica_period_secs`. **Reading taken**: a take with a memory guard tells the guest after the owed
+[contracts/node-control.md](../contracts/node-control.md) gives a take `diagnostics`, `memory_guard`, `idle_reclaim` and
+`replica_period_secs`. **Reading taken**: a take with a memory guard or an idle reclaim tells the guest after the owed
 `after_restore` hook and before an application restart; its replica period and its recording bind on the `running` commit, so the
 replica rounds and the diagnostics drain pick the run up as they do a create's. A row keeps no class, so a taken run's recording names
 `latency_sensitive`.
@@ -856,10 +850,10 @@ sweep probes again. Only an I/O or space failure degrades the store.
 
 ### A seal failure under a store that refuses its commit
 
-When a pause's seal cannot be prepared, the run ends, its VMM gone ([lifecycle/pause-resume.md](../lifecycle/pause-resume.md)). Where the
-store is truly degraded, the failure's own commit is refused too, and the row stays `pausing` with no VMM until a restart's inventory
-ends it. **Meanwhile**: as built. The inventory settles the row. A design answer would say whether such a row is ended in memory at
-once or waits for the inventory.
+When a pause's checkpoint cannot be retained or recorded, the guest runs on
+([lifecycle/pause-resume.md](../lifecycle/pause-resume.md)). Where the store refuses the shard commit that follows the end of the VMM, the
+row stays `pausing` with its checkpoint whole, held and recorded. **Meanwhile**: as built. A restart commits the row, and nothing the
+guest wrote is lost. A design answer would say whether the running node also tries that commit again once the store takes writes.
 
 ### A create a restart ended in `creating`
 
@@ -879,8 +873,7 @@ the seal kept its layout is read as the directory lies.
 ### A held capture refused by its rounds' record
 
 V12 (d) refuses the capture whose rounds' record names another checkpoint. **Reading taken**: this refusal is a seal failure like any
-other. The VM ends, the run ends and the migration does not commit. The guest does not run on, because the capture was taken and
-nothing names it.
+other. The checkpoint is taken back, the guest runs on where its pages and disks can be given back, and the migration does not commit.
 
 ### Flat memory images
 
@@ -906,10 +899,10 @@ holds the filled part of the newer generations. The prefix form needs layered me
 chains and the build decodes whole chains for it. A restore of a prefix links the image as its base and the part beside it,
 derives the run table of the two in the VM's directory, and stands its next capture's writer over the part. Such a restore maps
 one page cache of the image with every other chain over it.
-- A filled part is `<chain>-<first>-<last>.m.cow` in `memory-parts/` of the first data directory, its chain's 64 hex digits
-first; a build makes it in `memory-parts/staging/` and renames it in whole, so a name in the store is a complete, sealed part.
+- A filled part is `<chain>-<first>-<last>.m.cow` in `memory-parts/` of the data directory of the image it lies over, its chain's
+64 hex digits first; a build makes it in `memory-parts/staging/` there and renames it in whole, so a name in the store is a complete, sealed part.
 The run links it as `part.<chain>.<first>-<last>.m.cow`, the name a remote part's descriptor takes, since a chain reads the two
-alike. The store holds one part of each (chain, first, last): a second build of it keeps the first.
+alike. The store holds one part of each (chain, first, last) in a data directory: a second build of it keeps the first.
 - The build fills a part instead of decoding the whole chain whenever an image of a prefix is offered and the node lays parts: it
 writes only the newer generations' pages, where a whole decode would write every page again. Its charge of the maintenance
 ledger is the newer generations' data bytes. A part a build left unfinished goes at the build's first pass, with the staged
@@ -918,7 +911,7 @@ images.
 is gone at the lease fails the start retryable, as before. A restart takes an image's lease again from the run's link name but
 takes no part's lease: the part a VM's directory links has a second name, which the guard never evicts, so an adopted VMM's part
 stays without a lease.
-- The disk guard evicts idle filled parts after the idle images of the same filesystem, the least recently modified first, and
+- The disk guard evicts idle filled parts after the idle images of the same filesystem, the least recently leased first, and
 never one a lease holds or another name links. A part is a serving form, as an image is: its removal invalidates nothing.
 - `into` of a flatten (which no design page details) is read as: the node makes the empty writer and names the chain it expects,
 and the remote process fills the generations `onto` names into the writer's payload, marks the pages they own data or zero in its
@@ -1006,7 +999,7 @@ the restore's path, which [node/disks/roots.md](../node/disks/roots.md#lower-ima
 snapshot maps an image the node has not decoded from the remote process's shared read-only device of that image. **Reading
 narrowed**: where the node serves roots, the start allows `served` and the VMM maps the node's image transport over a served
 device, the restore holds only the tools image the template pins before it starts, names each image's chain and the copies
-of its layers in the closure it stands on, and the template's pull runs in the background (within a background pull's
+of its layers in the closure it stands on, and the hydration loop pulls the template later (within a background pull's
 budget, joined by any other start of the template); later starts map the decoded files. Elsewhere the pull lands first, as
 read above.
 
@@ -1136,21 +1129,21 @@ decoded on every node whatever its level asked.
 ### What a hot fill warms, and how the ledger measures its entries
 
 [node/remote-process.md](../node/remote-process.md#hot-data) has a hot fill warm "the blocks of its disk chain that its read
-record names, and the pages a restore of its memory chain plays back", cut at `hydration.hot_cap_bytes`, and the ledger lose an
+record names, and the pages a restore of its memory chain plays back", each cut at its cap, and the ledger lose an
 entry "that holds less than half of what it brought in". **Readings taken**:
 
 - **The plan.** A memory job's plan is a restore's `recorded_or_newest` plan: the manifest's prefetch list, else the newest
   generation's data runs. A disk job's plan is the job's hint, else the chain's own prefetch list. The cap counts the plan's
   own bytes (pages or blocks), not the object bytes that hold them, and truncates the last piece.
 - **The outcome.** `held_bytes` counts the bytes of the warmed ranges the cache held before the warm, and `fetched_bytes`
-  counts the bytes the warm fetched. A warm ends only once each run it fetched is written to the cache, waiting at most 30 s
-  for each, so the outcome never names a range that is still in flight.
+  counts the bytes the warm fetched. A request of a warm ends only once each run it fetched is written to the cache, so the
+  outcome never names a range that is still in flight, also where the warm was cancelled or a request of it failed.
 - **Loss.** What an entry "brought in" is the bytes of its ranges after its last fill. A finished hot job counts as held for an
   hour, so the next fill measures what the cache still holds: when that fill finds less than half held, the entry is lost. A
   lost entry leaves the ledger without a withdrawal: the cache's own eviction already took most of it.
 - **Idleness.** "Its template has not started" counts a start on this node of the template (a boot or a startup restore) or
-  of the checkpoint itself. Where neither has started since the control process's first pass, the span counts from that pass,
-  so a restart keeps the node's hot data for `hydration.hot_idle_days`.
+  of the checkpoint itself. Where neither has started since the entry's first fill, the span counts from that fill, which a
+  later fill does not renew: a template pushed to a process that is weeks old has the whole of `hydration.hot_idle_days`.
 - **Room.** A key the ledger does not hold is allowed only when the ledger's bytes plus the job's cap fit
   `hydration.hot_budget_bytes`. Each pass that leaves a hot job waiting for room counts one in
   `agentrun_hot_skipped_for_budget_total`.
@@ -1212,9 +1205,9 @@ the node holds. **Readings taken**:
   most 64. A tenant is required for any interest that is not a blob document's, so an interest read for no tenant is kept
   but not posted. An interest the hints answer with a holder is no longer posted. **Reading taken** (issue 0049) on
   roots, documents and artifacts. A read of a publication root (`ReadRoot`) and of a chain document a content name names
-  (`FetchDocument`) asks a hinted holder first: at most two holders, each for at most 5 s within the read's deadline. It
-  checks a root against its name and the artifact and manifest it must bind, and a document against its digest. Then it
-  asks the origin. A read that finds no holder hinted notes an interest of its kind. A root's names the artifact and the
+  (`FetchDocument`) asks the origin, in one request, and a hinted holder at once; the first answer that hashes to the
+  name is the read's. A second holder is asked once the first failed, each for at most 5 s. A root is then checked
+  against the artifact and manifest it must bind. A read that finds no holder hinted notes an interest of its kind. A root's names the artifact and the
   tenant of the read, and its blob is `roots/<digest>`. A document's names neither, and its blob is the document's object
   name. One read of a key in flight is shared by every reader, so a holder is asked once for it. A backing and a fill name
   the artifact they read for, so their interests and their range reads name it. A backing's is the checkpoint its served
@@ -1255,8 +1248,8 @@ the node holds. **Readings taken**:
     bound, and a stale `importing` or `cancelling` row it cancels likewise. An adopted release keeps the files.
   - A `deleted` or `abandoned` release takes a linked name only while it is still one inode with the attempt's file, and
     not one a publication's copies, a handoff's kept root or a rootfs head names. A name another import in custody holds
-    as the same inode passes to that import's row. A release that would take names waits while a publication owes work
-    or a maintenance job runs. Objects no hydration directory holds go for good: they leave the import's kept entry and
+    as the same inode passes to that import's row. A release that would take names waits while an encoder holds the
+    publication store or a maintenance job runs. Objects no hydration directory holds go for good: they leave the import's kept entry and
     the held index.
   - A release clears the attempt's directory but for the cancel marker, which stays with the released row; the row is
     dropped after `lifecycle.terminal_retention_secs`, with what is left of the attempt.
@@ -1266,9 +1259,10 @@ the node holds. **Readings taken**:
   (a handoff's export record included, but a record whose files were reclaimed), each rootfs head's objects and the lower
   layers its document references, the served closure of each artifact row (the objects its grants name, and each chain
   document it serves with the objects that document names), the names each import in custody linked, and each import's
-  kept entry. An unfinished cut's objects are kept by their candidate record. A gathering waits while a publication owes
-  work or a maintenance job runs, since neither names yet what it holds, and stops at a served closure whose record does
-  not read. The names hold in both stores the node writes: the publication store (`<artifact root>/published`) and the
+  kept entry. An unfinished cut's objects are kept by their candidate record. A publication that owes work is named
+  with the chains its encode reads and the objects its encode committed; what an encoder has not committed yet the
+  activity lock covers. A gathering waits while a maintenance job runs, whose output no row names yet, and stops at a
+  record that does not read. The names hold in both stores the node writes: the publication store (`<artifact root>/published`) and the
   store imports install into (`<data>/published`).
 - **Reclaiming the publication store.** **Reading taken** (issue 0051):
   - The activity lock is taken by every disk encoder across its encode and its commit: a publication's encode, a round's
@@ -1277,10 +1271,9 @@ the node holds. **Readings taken**:
     waits for its next pass; a publication's encode and a round's wait up to 10 s for it first (then the step fails
     retryably). A reclaim that finds it held waits for its next pass, and takes it only where something is due.
   - The retirement runs in the maintenance pass and in each lifecycle sweep. An entry of the encode cache is kept for a
-    reuse for an hour; past it, the object it names is recorded as a candidate (where it is not one) and the entry goes.
+    reuse for an hour after its last use; past it, the object it names is recorded as a candidate and the entry goes.
     A candidate older than `lifecycle.orphan_age_guard_secs` that no owner names leaves the store, whatever its name.
-    So an unnamed object leaves an hour and the guard after its encode, and the cache keeps its whole hour of reuse.
-    `.disk-folds` names no cache the node writes; nothing ages it.
+    So an unnamed object leaves an hour and the guard after its last use. `.disk-folds` ages in the same way.
   - A publication's files are reclaimed as one: the objects its copies and its encoded record name and the root it keeps,
     where no other owner names them, then its laid-out closure and the store's records of it. Its manifest leaves the
     held index whole, and its record is marked reclaimed: no gathering names it and no start learns it again.

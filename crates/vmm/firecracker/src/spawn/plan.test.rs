@@ -39,6 +39,7 @@ fn inputs<'a>(
         tap_queues: taps,
         vcpu_cgroup: vcpu,
         direct_io: true,
+        given_back_huge_pages: true,
     }
 }
 
@@ -71,6 +72,7 @@ fn a_plan_names_every_flag_and_an_empty_environment() {
             "--create-vm-ahead",
             "--threads-ahead",
             "--direct-io-block-devices",
+            "--given-back-huge-pages",
             "--vcpu-cgroup-fd",
             "4",
         ]

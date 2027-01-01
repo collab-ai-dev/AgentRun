@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_channel::{ContractVersion, encode_frame, frame_length};
-use agentrun_node_store::RowObserver;
+use agentrun_node_store::{NodeState, RowObserver};
 use prost::Message;
 
 use super::{KeptLink, NetConnection, NetPlane};
@@ -186,13 +186,14 @@ fn a_connection_states_everything_first_takes_beats_and_answers_resume_asks() {
     let connection = NetConnection::connect(
         &socket,
         &plane,
-        Box::new(|ask: &wire::Resume| {
-            wire::resumed::Outcome::Refused(wire::ResumeRefused {
+        Arc::new(|ask: wire::Resume, reply: crate::subsystems::ResumeReply| {
+            reply.send(wire::resumed::Outcome::Refused(wire::ResumeRefused {
                 reason: format!("{} runs", ask.sandbox_id),
                 retry_after_ms: None,
                 explicit_resume_required: false,
-            })
+            }));
         }),
+        None,
     )
     .unwrap();
     let until = Instant::now() + Duration::from_secs(5);
@@ -200,6 +201,8 @@ fn a_connection_states_everything_first_takes_beats_and_answers_resume_asks() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(plane.has_open_session(id), "the beat reached the plane");
+    assert!(connection.served());
+    assert_eq!(connection.refusal(), None);
     std::thread::sleep(Duration::from_millis(100));
     drop(connection);
     plane.relink(Arc::new(KeptLink::default()));
@@ -212,6 +215,63 @@ fn a_connection_states_everything_first_takes_beats_and_answers_resume_asks() {
         &message.message,
         Some(wire::to_net::Message::Resumed(resumed)) if resumed.ask == 9
     )));
+}
+
+/// What is stated first has every guest's credential.
+#[cfg(target_os = "linux")] // The user behind a socket is asked of Linux alone.
+#[test]
+fn a_socket_that_another_user_serves_is_told_nothing() {
+    let own = rustix::process::getuid().as_raw();
+    let dir = tempfile::Builder::new().prefix("nu").tempdir().unwrap();
+    let plane = Arc::new(NetPlane::new(dir.path(), Arc::new(KeptLink::default())));
+    let socket = dir.path().join("net.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let connect = |account| {
+        let resume: crate::subsystems::ResumeAnswer = Arc::new(|_, _| {});
+        NetConnection::connect(&socket, &plane, resume, Some(account))
+    };
+    connect(own).unwrap().end();
+    let refused = connect(own + 1);
+    if own == 0 {
+        // Root reads everything anyway.
+        refused.unwrap().end();
+        return;
+    }
+    let error = refused.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    listener.accept().unwrap();
+    let (mut second, _) = listener.accept().unwrap();
+    let mut told = Vec::new();
+    std::io::Read::read_to_end(&mut second, &mut told).unwrap();
+    assert!(told.is_empty(), "{} bytes", told.len());
+}
+
+#[test]
+fn a_guest_without_its_mounts_takes_no_new_session_until_every_holder_let_go() {
+    let link = Arc::new(KeptLink::default());
+    let node = FakeNode::new();
+    let plane = NetPlane::new(node.dir.path(), Arc::clone(&link) as _);
+    let id = crate::testing::sandbox();
+    node.engine().create(node.boot_request(id)).unwrap();
+    let row = Arc::new(node.engine().get(id).unwrap().entry().clone());
+    plane.seed(&[row]);
+    let now = || plane.route(&id).unwrap().data_plane;
+    let (open, held) = (wire::DataPlane::Open as i32, wire::DataPlane::Held as i32);
+    plane.hold_sessions(id);
+    plane.hold_sessions(id);
+    assert_eq!(last_route(&link.take()).data_plane, held);
+    // The end of another hold does not end these, nor these another.
+    plane.open_egress(id).unwrap();
+    plane.let_sessions(id);
+    assert_eq!(now(), held);
+    plane.close_egress(id).unwrap();
+    plane.let_sessions(id);
+    assert_eq!(now(), held);
+    plane.open_egress(id).unwrap();
+    assert_eq!(now(), open);
+    // One too many changes nothing.
+    plane.let_sessions(id);
+    assert_eq!(now(), open);
 }
 
 fn admission(
@@ -519,4 +579,100 @@ fn a_watched_network_process_that_stops_beating_is_unserved_after_its_grace() {
     // A watch started again (a link dialled again) keeps the last proof.
     plane.watch_link();
     assert!(!plane.unserved_at(watched + super::NET_GRACE + Duration::from_millis(10)));
+}
+
+#[test]
+fn a_route_says_what_the_row_says_and_asks_no_file() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let row = node.engine().store().row(&id).unwrap();
+    let guests = |profile| super::Guests::new("/nowhere", profile);
+    let nowhere = &guests(&agentrun_artifact_format::profile::LINUX);
+    let route = super::route_of(nowhere, &row, false).unwrap();
+    assert_eq!(route.desktop, None);
+    assert_eq!(route.desktop_system(), wire::DesktopSystem::Unspecified);
+    // Whose desktop it is, the route of a paused sandbox says too.
+    let mut rests = (*row).clone();
+    rests.state = NodeState::Paused;
+    for (profile, system) in [
+        (
+            &agentrun_artifact_format::profile::MACOS,
+            wire::DesktopSystem::Macos,
+        ),
+        (
+            &agentrun_artifact_format::profile::ANDROID,
+            wire::DesktopSystem::Android,
+        ),
+        // A Windows desktop is a service of the guest's network.
+        (
+            &agentrun_artifact_format::profile::WINDOWS,
+            wire::DesktopSystem::Unspecified,
+        ),
+    ] {
+        let route = super::route_of(&guests(profile), &rests, false).unwrap();
+        assert_eq!(route.desktop_system(), system, "{}", profile.name);
+    }
+    let mut shows = (*row).clone();
+    shows.record.display = true;
+    let desktop = super::route_of(nowhere, &shows, false).unwrap().desktop;
+    let backend = row.record.backend_id.unwrap();
+    let framebuffer = format!("/nowhere/vms/{backend}/framebuffer");
+    assert_eq!(desktop.unwrap().framebuffer, framebuffer.into_bytes());
+}
+
+#[test]
+fn a_run_whose_vmm_named_a_framebuffer_is_routed_with_its_display() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let backend = node.engine().get(id).unwrap().backend_id().unwrap();
+    let core = &node.engine().core;
+    assert!(!core.shows_display(backend));
+    let run_dir = agentrun_vmm_driver::jail::run_dir::RunDir::new(node.dir.path(), backend);
+    std::fs::create_dir_all(run_dir.path()).unwrap();
+    std::fs::write(run_dir.framebuffer(), b"").unwrap();
+    assert!(core.shows_display(backend));
+}
+
+#[test]
+fn a_link_replaced_between_commits_misses_no_route() {
+    const LINKS: usize = 200;
+    let node = FakeNode::new();
+    let plane = Arc::new(NetPlane::new(
+        node.dir.path(),
+        Arc::new(KeptLink::default()) as _,
+    ));
+    node.engine()
+        .store()
+        .observe(Arc::clone(&plane) as Arc<dyn RowObserver>);
+    let id = node.create();
+    let row = node.engine().store().row(&id).unwrap();
+    let mut last = Arc::new(KeptLink::default());
+    std::thread::scope(|scope| {
+        let commits = scope.spawn(|| {
+            for at in 0..LINKS * 5 {
+                let mut next = (*row).clone();
+                next.record.lifecycle.auto_resume = at % 2 == 0;
+                plane.committed(&agentrun_node_store::RowChange {
+                    shard: 0,
+                    sandbox_id: id,
+                    before: None,
+                    after: Some(Arc::new(next)),
+                });
+            }
+        });
+        for _ in 0..LINKS {
+            last = Arc::new(KeptLink::default());
+            plane.relink(Arc::clone(&last) as _);
+        }
+        commits.join().unwrap();
+    });
+    let told = routes(&last.take())
+        .into_iter()
+        .rev()
+        .find_map(|message| match message {
+            wire::to_net::Message::Route(change) => change.route,
+            wire::to_net::Message::State(state) => state.routes.into_iter().next(),
+            _ => None,
+        });
+    assert_eq!(told, plane.route(&id));
 }

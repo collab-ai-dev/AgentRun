@@ -13,13 +13,16 @@ fn the_families_encode() {
     LOCAL.stock_take(false);
     LOCAL.enomem_retries(2);
     LOCAL.host_room(10, 8192);
-    LOCAL.held(3);
+    LOCAL.device_taken();
+    LOCAL.device_taken();
+    LOCAL.device_left();
     LOCAL.refill_failed();
     assert_eq!(LOCAL.hits(), 1);
     let text = TextEncoder::encode_to_string(&REGISTRY);
     assert!(text.contains("agentrun_remote_device_stock_hits_total 1\n"));
     assert!(text.contains("agentrun_remote_ublk_start_enomem_retries_total 2\n"));
     assert!(text.contains("agentrun_remote_ublk_host_device_limit 8192\n"));
+    assert!(text.contains("agentrun_remote_ublk_devices_held 1\n"));
 }
 
 #[test]

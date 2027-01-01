@@ -9,13 +9,17 @@
 //! 2. Validate: MTU 1,280 to 65,535, a family at least, the gateway MAC as six two-hex-digit
 //!    octets (lowercased), prefixes 1 to 32 and 1 to 128, addresses that parse.
 //! 3. Commands, in order; a command fails on a non-zero status or `** Error` in its output, and
-//!    `scutil` on any output at all. Every failure is retryable "not yet".
+//!    `scutil` on any output at all. Every failure is retryable "not yet". Early in a boot the MTU
+//!    is refused until configd has named the interface, and `arp -S` until the link's route is there:
+//!    those two are tried again here, for [`SETTLE`] in all, so that the node need not send the
+//!    network once more and have all of it set from the start.
 //! 4. On a resume onto another network, first forget the old neighbours and the agent's own
 //!    service (those failures are logged and ignored), and after the commands flush the
 //!    resolver's caches.
 
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::time::{Duration, Instant};
 
 use agentrun_guest_wire::AgentError;
 use agentrun_guest_wire::operations::{GuestAddress, GuestNativeNetwork};
@@ -35,6 +39,12 @@ pub const KILLALL: &str = "/usr/bin/killall";
 
 /// The agent's own configd service.
 pub const OWN_SERVICE: &str = "State:/Network/Service/agentrun-native";
+
+/// How long one application waits, in all, for what its commands are refused for early in a boot.
+/// With the commands themselves it stays below what the node gives one exchange.
+pub const SETTLE: Duration = Duration::from_secs(2);
+/// The time from such a refusal to the next try.
+const SETTLE_PACE: Duration = Duration::from_millis(20);
 
 /// A network service and its device.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,6 +225,8 @@ pub fn validate(network: &GuestNativeNetwork) -> Result<NetworkPlan, AgentError>
 pub enum Judge {
     /// Fails on a non-zero status or `** Error` in its output.
     Status,
+    /// As [`Judge::Status`], and early in a boot a refusal passes soon.
+    Settles,
     /// `scutil`: fails on a non-zero status or any output at all.
     Silent,
     /// Failures are logged and ignored.
@@ -258,8 +270,10 @@ pub struct Outcome {
 /// Whether `outcome` is a failure by `judge`.
 pub fn failed(judge: Judge, outcome: &Outcome) -> bool {
     match judge {
-        Judge::Status | Judge::Ignored => !outcome.success || outcome.stdout.contains("** Error"),
-        Judge::Silent => !outcome.success || !outcome.stdout.is_empty(),
+        Judge::Status | Judge::Settles | Judge::Ignored => {
+            !outcome.success || outcome.stdout.contains("** Error")
+        }
+        Judge::Silent => !outcome.success || !outcome.stdout.trim().is_empty(),
     }
 }
 
@@ -277,7 +291,7 @@ pub fn apply_steps(plan: &NetworkPlan, service: &NetworkService) -> Vec<Step> {
         Step::new(
             NETWORKSETUP,
             &["-setMTU", dev, &plan.mtu.to_string()],
-            Judge::Status,
+            Judge::Settles,
         ),
     ];
     match plan.ipv4 {
@@ -294,7 +308,7 @@ pub fn apply_steps(plan: &NetworkPlan, service: &NetworkService) -> Vec<Step> {
                 ],
                 Judge::Status,
             ));
-            steps.push(Step::new(ARP, &["-S", &gateway, mac], Judge::Status));
+            steps.push(Step::new(ARP, &["-S", &gateway, mac], Judge::Settles));
         }
         None => steps.push(Step::new(NETWORKSETUP, &["-setv4off", svc], Judge::Status)),
     }
@@ -477,6 +491,18 @@ pub fn apply(
     resume: bool,
     note: &dyn Fn(&str),
 ) -> Result<NetworkService, AgentError> {
+    apply_within(runner, network, previous, resume, SETTLE, note)
+}
+
+/// [`apply`], waiting for `settle` in all.
+fn apply_within(
+    runner: &dyn CommandRunner,
+    network: &GuestNativeNetwork,
+    previous: Option<&GuestNativeNetwork>,
+    resume: bool,
+    settle: Duration,
+    note: &dyn Fn(&str),
+) -> Result<NetworkService, AgentError> {
     let plan = validate(network)?;
     let order = runner
         .run(&Step::new(
@@ -497,8 +523,18 @@ pub fn apply(
     if resume {
         steps.extend(flush_steps());
     }
+    let mut left = settle;
     for step in &steps {
-        run_step(runner, step, note)?;
+        let began = Instant::now();
+        let mut outcome = run_step(runner, step, note);
+        if step.judge == Judge::Settles && outcome.is_err() {
+            while outcome.is_err() && began.elapsed() < left {
+                std::thread::sleep(SETTLE_PACE);
+                outcome = run_step(runner, step, note);
+            }
+            left = left.saturating_sub(began.elapsed());
+        }
+        outcome?;
     }
     Ok(service)
 }

@@ -67,3 +67,56 @@ fn tokens_carry_slot_and_tag() {
     let token = command_token(70_000, 4095);
     assert_eq!(split_token(token), (70_000, 4095));
 }
+
+/// The list and the counts say what a look at every tag says, whatever the order of requests,
+/// answers and ends.
+#[test]
+fn the_queue_s_answers_are_those_of_a_look_at_every_tag() {
+    let begun = Instant::now();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |most: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % most
+    };
+    for depth in [1u16, 2, 7, 64] {
+        let mut q = QueueState::new(0, depth);
+        q.arm();
+        for step in 0..2_000u64 {
+            let now = begun + Duration::from_nanos(step);
+            let tag = next(u64::from(depth) + 1) as u16;
+            match next(100) {
+                0 => {
+                    q.complete(tag, UBLK_IO_RES_ABORT, now);
+                }
+                1 => {
+                    q.complete(tag, -5, now);
+                }
+                2 => q.never_fetched(tag),
+                3..50 => {
+                    q.answered(tag);
+                }
+                // What a commit gives back a completion may answer at once.
+                _ if q.tag(tag) == Some(TagState::Fetching) => {
+                    q.complete(tag, UBLK_IO_RES_OK, now);
+                }
+                _ => {}
+            }
+            let since = |tag| match q.tag(tag) {
+                Some(TagState::Serving { since }) => Some((since, tag)),
+                _ => None,
+            };
+            let oldest = (0..depth).filter_map(since).min();
+            assert_eq!(q.oldest_serving(), oldest.map(|(since, _)| since));
+            assert_eq!(q.stalled(now, Duration::ZERO), oldest.map(|(_, tag)| tag));
+            assert_eq!(q.serving(), (0..depth).filter_map(since).count());
+            let has_ended = (0..depth).all(|tag| q.tag(tag) == Some(TagState::Ended));
+            assert_eq!(q.is_ended(), has_ended);
+            if has_ended {
+                q = QueueState::new(0, depth);
+                q.arm();
+            }
+        }
+    }
+}

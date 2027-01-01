@@ -189,6 +189,7 @@ fi
 # with its ignored tests included, built as the calling user and run as root.
 named_suites=(
     "native network|-p agentrun-net --test kernel|--test-threads 4"
+    "native network start|-p agentrun-net --test hub_start|--test-threads 4"
     "native admission|-p agentrun-egress --test interception|--test-threads 2"
     "native flow transfer|-p agentrun-daemon --test connections a_live_update|--test-threads 1"
     "guest network init|-p agentrun-linux-agent --lib net::|--test-threads 1"
@@ -202,7 +203,7 @@ named_suites=(
     "artifact-range|-p agentrun-remote-reads|--test-threads 32"
     "node pager|-|the remote process opens no userfaultfd memory backing (the pager is built and off; a memory backing needs a memory device), so no backing is armed for the VMM it names"
     "pager takeover|-|with no userfaultfd memory backing, no replacement remote process takes a guest's fault descriptor over from its VMM"
-    "memory device|-p agentrun-daemon --test remote_reads restore|--test-threads 1"
+    "memory device|-p agentrun-daemon --test remote_reads restore|a_memory_device --test-threads 1"
     "rootfs backing|-p agentrun-remote --test restart|--test-threads 4"
     "publication|-p agentrun-publication --test publish|--test-threads 4"
     "fill|-p agentrun-daemon --test remote_reads the_node_stores_fills_and_flattens_through_the_remote_process|--test-threads 4"

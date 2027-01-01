@@ -3,14 +3,17 @@
 use std::sync::Arc;
 
 use agentrun_error::{Disposition, ErrorExt, InternalCode, StatusCode};
+use agentrun_identity::{ArtifactId, SandboxId};
 use agentrun_net::AdmissionPhase;
+use agentrun_node_store::{NodeState, RowChange, RowObserver};
 
 use super::admission_of;
 use crate::subsystems::TemplateHooks;
 use crate::testing::{
-    FakeFault, FakeNode, live_mount, live_mounts, mounted, mutation, networked, sandbox,
+    FakeFault, FakeNetwork, FakeNode, live_mount, live_mounts, mounted, mutation, networked,
+    sandbox,
 };
-use crate::{PauseRequest, TakeRequest};
+use crate::{EngineError, PauseRequest, TakeRequest};
 
 const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
 const OTHER: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000002";
@@ -25,7 +28,7 @@ fn pause() -> PauseRequest {
     }
 }
 
-fn phase(node: &FakeNode, id: agentrun_identity::SandboxId) -> Option<AdmissionPhase> {
+fn phase(node: &FakeNode, id: SandboxId) -> Option<AdmissionPhase> {
     admission_of(&node.engine().core, &id)
         .unwrap()
         .map(|(phase, _, _, _)| phase)
@@ -466,6 +469,113 @@ fn a_refused_open_fails_the_create_and_closes_its_admission() {
     assert_eq!(phase(&node, again), Some(AdmissionPhase::Open));
 }
 
+/// A sandbox under a network and a checkpoint of it.
+fn captured(node: &FakeNode) -> (SandboxId, ArtifactId) {
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), networked(DIGEST))
+        .unwrap();
+    let request = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let taken = node.engine().snapshot(id, request).unwrap();
+    (id, taken.artifact_id)
+}
+
+/// A restored guest sends its first packet before anybody could open a gate for it, so the gates
+/// are open before its VM is there. A refusal is the start's and costs no VM.
+#[test]
+fn a_restored_guest_has_its_network_before_its_vm() {
+    let node = FakeNode::new();
+    let (_, artifact_id) = captured(&node);
+    let restore = |id| {
+        let mut request = node.boot_request(id);
+        request.source = crate::StartSource::Checkpoint { artifact_id };
+        node.engine()
+            .create_with_options(request, networked(DIGEST))
+    };
+    let journal = &node.host.journal;
+    journal.take();
+    let id = sandbox();
+    restore(id).unwrap();
+    assert_eq!(
+        journal.take(),
+        ["network: admit", "restore", "resume_restored"]
+    );
+    assert_eq!(phase(&node, id), Some(AdmissionPhase::Open));
+
+    node.network
+        .refuse_admit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = sandbox();
+    restore(refused).unwrap_err();
+    assert!(!journal.take().contains(&"restore"));
+    assert_eq!(phase(&node, refused), None);
+}
+
+/// Each commit of a row, with the admissions of its sandbox that were open at it.
+struct SeenCommits {
+    network: Arc<FakeNetwork>,
+    commits: parking_lot::Mutex<Vec<(SandboxId, NodeState, usize)>>,
+}
+
+impl SeenCommits {
+    fn last_of(&self, sandbox: SandboxId) -> Option<(NodeState, usize)> {
+        let seen = self.commits.lock();
+        let last = seen.iter().rev().find(|(of, ..)| *of == sandbox)?;
+        Some((last.1, last.2))
+    }
+}
+
+impl RowObserver for SeenCommits {
+    fn committed(&self, change: &RowChange) {
+        if let Some(after) = &change.after {
+            let open = self.network.open_of(change.sandbox_id).len();
+            self.commits
+                .lock()
+                .push((change.sandbox_id, after.state, open));
+        }
+    }
+}
+
+/// Whoever watches the rows gives a run's slot back when its row ends or pauses, so the gates are
+/// closed by then: another run on that slot would stand behind them. A run in doubt keeps its
+/// slot, and has no network either.
+#[test]
+fn a_failed_start_closes_its_admission_before_its_row_says_so() {
+    for (disposition, ended) in [
+        (Disposition::NotApplied, NodeState::Ended),
+        (Disposition::Indeterminate, NodeState::Quarantined),
+    ] {
+        let node = FakeNode::new();
+        let (paused, artifact_id) = captured(&node);
+        let restored = sandbox();
+        let seen = Arc::new(SeenCommits {
+            network: Arc::clone(&node.network),
+            commits: parking_lot::Mutex::default(),
+        });
+        let store = &node.engine().core.store;
+        store.observe(Arc::clone(&seen) as Arc<dyn RowObserver>);
+        node.host.inject(FakeFault::RestoreFails(disposition));
+        let mut request = node.boot_request(restored);
+        request.source = crate::StartSource::Checkpoint { artifact_id };
+        node.engine()
+            .create_with_options(request, networked(DIGEST))
+            .unwrap_err();
+        assert_eq!(seen.last_of(restored), Some((ended, 0)), "{disposition:?}");
+
+        node.engine().pause(paused, pause()).unwrap();
+        node.host.inject(FakeFault::RestoreFails(disposition));
+        node.engine().resume(paused, mutation()).unwrap_err();
+        let back = match ended {
+            NodeState::Ended => NodeState::Paused,
+            other => other,
+        };
+        assert_eq!(seen.last_of(paused), Some((back, 0)), "{disposition:?}");
+    }
+}
+
 #[test]
 fn an_admission_the_store_refuses_leaves_no_place_taken() {
     let node = FakeNode::new();
@@ -537,6 +647,7 @@ fn a_start_with_a_nic_claims_a_pooled_process_and_its_slot_before_it_lends() {
     spec.nics = vec![Nic {
         mac: MacAddress::new([0x02, 0, 0, 0, 0, 7]).unwrap(),
         queue_pairs: 1,
+        link: None,
     }];
     // The run takes the process's slot: the start holds the process.
     let claimed = super::claim_pooled(core, &operation, id, 3, &spec).unwrap();
@@ -548,16 +659,31 @@ fn a_start_with_a_nic_claims_a_pooled_process_and_its_slot_before_it_lends() {
     assert_eq!(*node.network.pooled_takes.lock(), [(id, 3, 11)]);
     // The slot counts the process from the claim: it holds the slot's queue before any launch.
     assert_eq!(*node.network.launched.lock(), [(id, 3, backend_id)]);
-    // A start that does not run gives the process back.
+    // A start that does not run gives the process back, and the slot hears that it ended.
+    assert!(node.network.exited.lock().is_empty());
     drop(claimed);
     assert_eq!(node.host.given_back(), [backend_id]);
+    assert_eq!(*node.network.exited.lock(), [(id, 3, backend_id)]);
+
+    // One that a start claimed and left no VM in is the driver's no more: it is told once too.
+    node.host.stock_pooled(&[13]);
+    let claimed = super::claim_pooled(core, &operation, id, 5, &spec).unwrap();
+    let process = claimed.id().unwrap();
+    claimed.left_no_vm();
+    assert_eq!(node.host.given_back(), [backend_id]);
+    assert_eq!(node.network.exited.lock()[1..], [(id, 5, process)]);
 
     // A run that refuses the slot sends the process back, its slot with it.
     node.network
         .refuse_pooled
         .store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(super::claim_pooled(core, &operation, id, 4, &spec).is_none());
-    assert_eq!(node.host.returned_slots(), [12]);
+    assert_eq!(node.host.returned_slots(), [13]);
+    assert_eq!(
+        node.network.launched.lock().len(),
+        2,
+        "it was never the run's"
+    );
     // An empty stock claims nothing.
     assert!(super::claim_pooled(core, &operation, id, 4, &spec).is_none());
 }
@@ -647,9 +773,11 @@ fn a_restart_ends_stock_whose_slot_was_lost_with_the_killed_process() {
                 networked(DIGEST),
             )
             .unwrap();
-        node.network
-            .lost_slots
-            .store(lost, std::sync::atomic::Ordering::SeqCst);
+        let generation = node.engine().get(id).unwrap().generation().0;
+        node.network.lost_slots.store(
+            if lost { generation } else { 0 },
+            std::sync::atomic::Ordering::SeqCst,
+        );
         node.restart();
         assert_eq!(node.engine().get(id).is_err(), lost, "lost: {lost}");
         let taken = node.engine().take_with(
@@ -775,4 +903,198 @@ fn a_run_that_goes_on_unserved_is_asked_for_no_live_mount() {
         node.engine().get(id).unwrap().state(),
         agentrun_node_store::NodeState::Running
     );
+}
+
+/// The shard commits of `call`, in the order made.
+fn commits_of(call: impl FnOnce()) -> usize {
+    use crate::kp::{Point, hook};
+    let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+    let count = std::rc::Rc::clone(&seen);
+    hook::arm(move |point, _| {
+        count.set(count.get() + usize::from(point == Point::AfterCommit));
+        false
+    });
+    call();
+    hook::disarm();
+    seen.get()
+}
+
+#[test]
+fn the_commit_that_ends_or_pauses_a_run_records_its_admissions_end() {
+    let node = FakeNode::new();
+    let (with, without) = (sandbox(), node.create());
+    node.engine()
+        .create_with_options(node.boot_request(with), networked(DIGEST))
+        .unwrap();
+    let pauses = |id| {
+        commits_of(|| {
+            node.engine().pause(id, pause()).unwrap();
+        })
+    };
+    assert_eq!(pauses(with), pauses(without), "a network costs no commit");
+    assert_eq!(phase(&node, with), Some(AdmissionPhase::Retired));
+    let record = |id| {
+        let shard = node.engine().store().shard_for(&id);
+        shard.read(|view| view.admission(&id)).unwrap()
+    };
+    assert_eq!(
+        record(with).unwrap().phase,
+        AdmissionPhase::Retired.as_str()
+    );
+    node.engine().resume(with, mutation()).unwrap();
+    node.engine().resume(without, mutation()).unwrap();
+    assert_eq!(phase(&node, with), Some(AdmissionPhase::Open));
+    let kills = |id| {
+        commits_of(|| {
+            node.engine().kill(id, mutation()).unwrap();
+        })
+    };
+    assert_eq!(kills(with), kills(without));
+    assert_eq!(record(with), None);
+    assert!(node.engine().core.cut_admissions.lock().is_empty());
+}
+
+#[test]
+fn a_kill_cut_short_after_its_cut_closes_the_admission_at_the_restart() {
+    let mut node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), networked(DIGEST))
+        .unwrap();
+    let core = &node.engine().core;
+    let operation = agentrun_identity::OperationId::new_create();
+    assert!(super::cut_admission(core, &operation, id).unwrap());
+    // The record says `open` until the run's end is committed, and the node knows better.
+    let stored = |node: &FakeNode| {
+        let shard = node.engine().store().shard_for(&id);
+        shard.read(|view| view.admission(&id)).unwrap()
+    };
+    assert_eq!(stored(&node).unwrap().phase, AdmissionPhase::Open.as_str());
+    assert_eq!(phase(&node, id), Some(AdmissionPhase::Retired));
+    let backend = node.engine().get(id).unwrap().backend_id().unwrap();
+    node.crash();
+    node.host.crash(backend, false);
+    node.boot();
+    assert_eq!(
+        stored(&node).unwrap().phase,
+        AdmissionPhase::Retired.as_str()
+    );
+    node.engine().kill(id, mutation()).unwrap();
+    assert_eq!(stored(&node), None);
+}
+
+#[test]
+fn a_restore_of_another_guest_link_is_refused_with_the_part_named() {
+    use agentrun_vmm_ir::{MacAddress, Nic, NicAddress, NicLink};
+    let link = NicLink {
+        mtu: 1500,
+        gateway_mac: MacAddress::new([2, 0, 0, 0, 0, 1]).unwrap(),
+        ipv4: Some(NicAddress {
+            address: "169.254.0.21".parse().unwrap(),
+            prefix: 30,
+            gateway: "169.254.0.22".parse().unwrap(),
+        }),
+        ipv6: None,
+    };
+    let nic = |link| Nic {
+        mac: MacAddress::new([2, 0, 0, 0, 0, 2]).unwrap(),
+        queue_pairs: 1,
+        link,
+    };
+    let node = FakeNode::new();
+    let mut spec = agentrun_vmm_ir::test_support::linux_spec("/tmp/link").unwrap();
+    // A node with no native network, and a guest with no NIC, compare nothing.
+    let plane: &dyn crate::subsystems::NetworkPlane = &*node.network;
+    super::check_link(plane, &spec, true).unwrap();
+    *node.network.guest.lock() = Some(nic(Some(link)));
+    super::check_link(plane, &spec, false).unwrap();
+    assert_eq!(super::guest_nics(plane, None, false), []);
+    // Such a guest has no use for a network, and is given none silently.
+    let refused = super::check_link(plane, &spec, true).unwrap_err();
+    assert!(
+        matches!(&refused, EngineError::Unsupported { what, .. } if what.contains("no NIC")),
+        "{refused:?}"
+    );
+
+    spec.nics = vec![nic(Some(link))];
+    super::check_link(plane, &spec, true).unwrap();
+    // A guest that is told its link at every start fits a node of any.
+    spec.nics = vec![nic(None)];
+    super::check_link(plane, &spec, true).unwrap();
+    spec.nics = vec![nic(Some(NicLink { mtu: 1450, ..link }))];
+    let refused = super::check_link(plane, &spec, true).unwrap_err();
+    assert!(
+        matches!(&refused, EngineError::Unsupported { what, .. } if what.contains("the MTU")),
+        "{refused:?}"
+    );
+    // Its saved disks boot with the node's own.
+    super::renew_nic(plane, &mut spec);
+    assert_eq!(spec.nics, [nic(Some(link))]);
+    assert_eq!(node.engine().guest_link(), nic(Some(link)).link_key());
+}
+
+/// The mark ledger's row, as the store holds it.
+fn stored_marks(node: &FakeNode) -> agentrun_node_store::NativeMarks {
+    node.engine().store().shards()[0]
+        .read(|view| view.marks())
+        .unwrap()
+        .unwrap()
+}
+
+fn next_mark(node: &FakeNode) -> u64 {
+    let operation = agentrun_identity::OperationId::new_create();
+    let core = &node.engine().core;
+    let (_, mark) = super::take_mark(core, &operation, super::MarkUse::Admission).unwrap();
+    u64::from(mark & 0x7fff_ffff)
+}
+
+#[test]
+fn the_next_marks_are_reserved_while_half_a_block_is_left_and_nobody_waits_for_it() {
+    let node = FakeNode::new();
+    let block = agentrun_net::RESERVATION_BLOCK;
+    assert_eq!(next_mark(&node), 1);
+    assert_eq!(stored_marks(&node).high_water, block);
+    // While another start records, those with marks left take them.
+    let recording = node.engine().core.marks.recording.lock();
+    let mut last = 1;
+    while last < block {
+        last = next_mark(&node);
+    }
+    assert_eq!(stored_marks(&node).high_water, block);
+    drop(recording);
+    // The block is spent: the next one is recorded before a mark of it goes out.
+    assert_eq!(next_mark(&node), block + 1);
+    assert_eq!(stored_marks(&node).high_water, 2 * block);
+    while last < block + block / 2 + 8 {
+        last = next_mark(&node);
+    }
+    assert_eq!(
+        stored_marks(&node).high_water,
+        3 * block,
+        "ahead of its need"
+    );
+}
+
+#[test]
+fn a_damaged_mark_ledger_gives_out_no_mark() {
+    let lost = [
+        ("DELETE FROM native_marks;", "is gone"),
+        ("UPDATE native_marks SET epoch = 0;", "does not read"),
+    ];
+    for (damage, reason) in lost {
+        let mut node = FakeNode::new();
+        node.engine()
+            .create_with_options(node.boot_request(sandbox()), networked(DIGEST))
+            .unwrap();
+        let path = node.engine().store().shards()[0].path().to_path_buf();
+        agentrun_node_store::testkit::run_beside(&path, damage).unwrap();
+        // The node starts, and a sandbox with no network with it.
+        node.restart();
+        node.create();
+        let refused = node
+            .engine()
+            .create_with_options(node.boot_request(sandbox()), networked(DIGEST))
+            .unwrap_err();
+        assert!(refused.to_string().contains(reason), "{refused}");
+    }
 }

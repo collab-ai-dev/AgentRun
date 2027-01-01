@@ -148,3 +148,66 @@ fn a_want_keeps_the_checkpoint_its_last_restore_named() {
     assert_eq!(beside("pushed"), None);
     assert_eq!(beside("a"), Some(PathBuf::from("/data-2/snapshots/a")));
 }
+
+fn named(generations: &[&str]) -> Vec<GenerationNames> {
+    (generations.iter())
+        .map(|name| GenerationNames {
+            owned: format!("{name}-owned"),
+            zero: format!("{name}-zero"),
+            data: None,
+            index: None,
+        })
+        .collect()
+}
+
+/// A chain that waits for company is not looked at again until it has some.
+#[test]
+fn a_chain_alone_on_its_base_is_due_again_with_an_image_of_it_or_a_push() {
+    let builds = Builds::default();
+    let now = Instant::now();
+    let due = |builds: &Builds| -> Vec<ChainIdentity> {
+        builds.due(now).iter().map(|wanted| wanted.chain).collect()
+    };
+    let (one, two, other) = (chain_id("one"), chain_id("two"), chain_id("other"));
+    builds.note(one, tenant(1));
+    assert_eq!(builds.shared(one, &named(&["t", "a"]), 1), None);
+    builds.ended(one, BuildEnd::Alone, now);
+    builds.note(one, tenant(1));
+    assert!(due(&builds).is_empty());
+
+    // One over another base is no company; one over the same base is.
+    builds.note(other, tenant(1));
+    assert_eq!(builds.shared(other, &named(&["u", "b"]), 1), None);
+    builds.note(two, tenant(1));
+    assert_eq!(builds.shared(two, &named(&["t", "c"]), 1), Some(1));
+    assert_eq!(builds.shared(two, &named(&["t", "c"]), 2), None);
+    builds.ended(other, BuildEnd::Alone, now);
+    builds.image_of(&named(&["t"]));
+    let mut found = due(&builds);
+    found.sort_unstable();
+    let mut expected = vec![one, two];
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+
+    // What a push names may be what it stands on.
+    builds.distributed(&[], tenant(1));
+    assert_eq!(due(&builds).len(), 3);
+    builds.ended(other, BuildEnd::Alone, now);
+    builds.note_whole(other, tenant(1), Path::new("/checkpoint"));
+    assert_eq!(due(&builds).len(), 3);
+}
+
+/// Of several checkpoints of one guest the longest beginning is that guest's own: the fewest
+/// generations that others share are the template's.
+#[test]
+fn what_is_shared_is_the_least_that_a_chain_over_it_shares() {
+    let builds = Builds::default();
+    for (at, generations) in [["t", "a", "b"], ["t", "c", "d"]].iter().enumerate() {
+        let chain = chain_id(&format!("older {at}"));
+        builds.note(chain, tenant(1));
+        builds.shared(chain, &named(generations), 1);
+    }
+    let newer = chain_id("newer");
+    builds.note(newer, tenant(1));
+    assert_eq!(builds.shared(newer, &named(&["t", "a", "e"]), 1), Some(1));
+}

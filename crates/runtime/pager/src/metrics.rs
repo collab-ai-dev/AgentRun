@@ -24,6 +24,8 @@ pub struct PagerMetrics {
     decoded_frames_total: Counter,
     /// Frame reads answered from frames a generation keeps.
     kept_frame_reads_total: Counter,
+    /// Frame reads answered by the decode that another reader of the generation ran.
+    shared_decodes_total: Counter,
 }
 
 impl std::fmt::Debug for PagerMetrics {
@@ -69,6 +71,10 @@ impl PagerMetrics {
 
     pub fn kept_frame_reads(&self, frames: u64) {
         self.kept_frame_reads_total.add(frames);
+    }
+
+    pub fn shared_decodes(&self, frames: u64) {
+        self.shared_decodes_total.add(frames);
     }
 
     /// Frames decoded since the process started.

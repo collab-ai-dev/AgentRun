@@ -7,12 +7,13 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-use agentrun_chains::capture::capture_running;
 use agentrun_chains::cut::{BaseSource, Drive, DriveUpdater, Served};
-use agentrun_chains::{DataDirectory, FoldPolicy, WriterOptions};
+use agentrun_chains::{DataDirectory, FoldPolicy, Taking, WriterOptions};
 use agentrun_cow::delta::MAX_LAYERS;
 use agentrun_cow::{CowEngine, DriveUpdate, EngineOptions};
 use agentrun_error::BoxError;
+
+mod capture;
 
 const BLOCK: u64 = 4096;
 const BLOCKS: u64 = 64;
@@ -81,7 +82,6 @@ fn run(captures: usize) -> Vec<usize> {
     };
     let policy = FoldPolicy::default();
     let mut depths = Vec::new();
-    let mut rebase = false;
     for n in 0..captures {
         let block = (n as u64) % BLOCKS;
         engine
@@ -92,9 +92,9 @@ fn run(captures: usize) -> Vec<usize> {
         let name = format!("ck{n}");
         let owner = checkpoints.join(&name);
         fs::create_dir(&owner).unwrap();
-        let capture = capture_running(&root, &drive, &name, &owner, &mut engine, policy, rebase)
-            .unwrap_or_else(|error| panic!("capture {n}: {error:?}"));
-        rebase = true;
+        let taken = capture::stop(&drive, &name, Taking::Cut, &mut engine)
+            .and_then(|head| capture::hold(&root, &drive, &head, &owner, Taking::Cut, policy));
+        let taken = taken.unwrap_or_else(|error| panic!("capture {n}: {error:?}"));
         assert_eq!(
             engine.read_all(),
             before,
@@ -106,7 +106,7 @@ fn run(captures: usize) -> Vec<usize> {
             "capture {n} left a chain of {depth} sealed deltas"
         );
         depths.push(depth);
-        drop(capture);
+        drop(taken);
     }
     depths
 }

@@ -11,8 +11,8 @@
 //! | `remote-ask --socket PATH serving\|close-backings` | ask a remote process and exit: whether it serves; close every backing, then release the stock |
 //! | `--dev [DIR] [--listen ADDR]` | the development profile on the simulated backend |
 //! | `--check --config FILE` | validate the node file and exit |
-//! | `--doctor [--json] [--config FILE]` | qualify the host, print the report and exit |
-//! | `--setup-host [--config FILE]` | set the host up once, as root, and exit |
+//! | `--doctor [--json] [--no-proofs] [--config FILE]` | qualify the host, print the report and exit |
+//! | `--setup-host [--dry-run] [--config FILE]` | set the host up, as root, and exit |
 //! | `--warm-up-templates [FILE] --warm-up-toolkits [FILE] --config FILE` | hold a cell's pushed set once and exit |
 //! | `claims --config FILE [--delete TABLE/KEY]` | print the rows whose claim on a checkpoint does not read, or delete one, and exit |
 //! | `toolkit-build --operation UUID --out FILE --work DIR [...]` | a confined toolkit build: the source's tar on standard input |
@@ -53,11 +53,15 @@ pub enum Command {
         config: Option<PathBuf>,
         /// Print JSON.
         json: bool,
+        /// Run the proofs a start runs; without them what they decide is told as unproven.
+        proofs: bool,
     },
     /// Set the host up to fit the node file, never lowering a limit, and exit.
     SetupHost {
         /// The node file; its defaults where absent.
         config: Option<PathBuf>,
+        /// Print what it would change, and change nothing.
+        dry: bool,
     },
     /// Run the remote process over a node file.
     Remote {
@@ -278,8 +282,8 @@ pub const USAGE: &str = "usage: agentrund --config <file>
        agentrund claims --config <file> [--delete <table>/<key>]
        agentrund --dev [<dir>] [--listen <addr>]
        agentrund --check --config <file>
-       agentrund --doctor [--json] [--config <file>]
-       agentrund --setup-host [--config <file>]
+       agentrund --doctor [--json] [--no-proofs] [--config <file>]
+       agentrund --setup-host [--dry-run] [--config <file>]
        agentrund --warm-up-templates [<file>] --warm-up-toolkits [<file>] --config <file>
        agentrund toolkit-build --operation <uuid> --out <file> --work <dir> (--unpack tar|tar_gz|zip | --file <name>) [--owner <uid:gid>] [--max-image-bytes <n>] (--netns <path> --user <uid:gid> | --unconfined) [--heap-mib <n>]
        agentrund layer-encode --plan <file> --out <file> --direct-out <file> (--netns <path> --user <uid:gid> | --unconfined) [--heap-mib <n>]";
@@ -331,7 +335,9 @@ pub const CONTROL_FLAGS: &[Flag] = &[
     flag("--check"),
     flag("--doctor"),
     flag("--json"),
+    flag("--no-proofs"),
     flag("--setup-host"),
+    flag("--dry-run"),
     flag("--dev"),
     valued("--listen"),
     optional("--warm-up-templates"),
@@ -561,15 +567,20 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     let words = Words::read(&args, CONTROL_FLAGS, true)?;
     let config = words.path("--config");
     if words.has("--doctor") {
-        words.only("--doctor", &["--doctor", "--json", "--config"])?;
+        words.only(
+            "--doctor",
+            &["--doctor", "--json", "--no-proofs", "--config"],
+        )?;
         return Ok(Command::Doctor {
             config,
             json: words.has("--json"),
+            proofs: !words.has("--no-proofs"),
         });
     }
     if words.has("--setup-host") {
-        words.only("--setup-host", &["--setup-host", "--config"])?;
-        return Ok(Command::SetupHost { config });
+        words.only("--setup-host", &["--setup-host", "--dry-run", "--config"])?;
+        let dry = words.has("--dry-run");
+        return Ok(Command::SetupHost { config, dry });
     }
     if words.has("--check") {
         words.only("--check", &["--check", "--config"])?;

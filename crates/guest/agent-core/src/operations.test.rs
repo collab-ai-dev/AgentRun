@@ -149,7 +149,8 @@ fn sessions_and_their_requests_read() {
         )
         .is_err()
     );
-    assert!(read("session_input", Some(json!({"session_id": 1}))).is_ok());
+    // Input has no JSON form: it comes in frames of its own.
+    assert!(read("session_input", Some(json!({"session_id": 1}))).is_err());
     assert!(read("close_session", Some(json!({"session_id": 1}))).is_ok());
 }
 

@@ -1,6 +1,8 @@
 use std::fs;
 
-use agentrun_artifact_format::DiskChainDocument;
+use agentrun_artifact_format::{
+    Architecture, Boot, DiskChainDocument, Firmware, Os, Platform, Runtime, SectorGeometry,
+};
 use agentrun_identity::TenantId;
 
 use super::*;
@@ -17,6 +19,7 @@ fn encoder<'a>(
         tenant: TenantId::parse(TENANT).unwrap(),
         producer: "agentrun-test 1",
         stop,
+        reserve: 0,
     }
 }
 
@@ -245,6 +248,109 @@ fn a_chain_past_its_bases_depth_folds_its_tail() {
 }
 
 #[test]
+fn a_fold_at_the_ceiling_is_made_once_and_leaves_a_place_for_the_stop() {
+    for content_names in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(root.path());
+        let store = PublicationStore::open(&root.path().join("published")).unwrap();
+        let stop = Stop::new();
+        let base = encoder(&store, Compression::Lz4, &stop)
+            .flat(&checkpoint.base, None)
+            .unwrap();
+        // A round, whose chain is as deep as its base allows: the stop will add a layer.
+        let mut two = base.document.document().clone();
+        two.max_layer_depth = 2;
+        let two = two.freeze().unwrap();
+        let round = DiskEncoder {
+            reserve: 1,
+            ..encoder(&store, Compression::Lz4, &stop)
+        };
+        let older = &checkpoint.deltas[1..];
+        let of_round = round
+            .local_named(LocalBase::Chain(&two), older, content_names)
+            .unwrap();
+        let prepared = of_round.document.lowers.clone();
+        assert_eq!(prepared.len(), 1, "it is folded while the guest runs");
+
+        // The stop, and what comes after it with nothing written since, take that fold.
+        let objects = || fs::read_dir(store.objects()).unwrap().count();
+        let mut stood = None;
+        for _ in 0..3 {
+            let disk = encoder(&store, Compression::Lz4, &stop)
+                .local_named(LocalBase::Chain(&two), &checkpoint.deltas, content_names)
+                .unwrap();
+            let lowers = &disk.document.lowers;
+            assert_eq!(lowers.len(), 2);
+            assert_eq!(lowers[0], prepared[0]);
+            assert_eq!(lowers[1].name.content().is_some(), content_names);
+            assert_eq!(
+                read_disk(disk.document.document(), &from_store(&store)),
+                checkpoint.disk_bytes()
+            );
+            let now = objects();
+            assert_eq!(*stood.get_or_insert(now), now, "nothing is encoded again");
+        }
+
+        // A fold whose object is gone is made again.
+        fs::remove_file(store.object_path(&prepared[0].name)).unwrap();
+        let again = round
+            .local_named(LocalBase::Chain(&two), older, content_names)
+            .unwrap();
+        assert!(store.holds(&again.layers[0].name, again.layers[0].size));
+    }
+}
+
+#[test]
+fn an_image_written_while_it_is_encoded_is_refused_and_not_indexed() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("image");
+    fs::write(&path, vec![1; 64 << 10]).unwrap();
+    let file = File::open(&path).unwrap();
+    let key = crate::store::file_key(&file, &path).unwrap();
+    check_unchanged(&file, &path, &key).unwrap();
+    // Another file under the same name is not the one that is read.
+    let other = root.path().join("other");
+    fs::write(&other, vec![2; 64 << 10]).unwrap();
+    fs::rename(&path, root.path().join("moved")).unwrap();
+    fs::rename(&other, &path).unwrap();
+    check_unchanged(&file, &path, &key).unwrap();
+    let written = File::options()
+        .write(true)
+        .open(root.path().join("moved"))
+        .unwrap();
+    written.set_len(32 << 10).unwrap();
+    let error = check_unchanged(&file, &path, &key).unwrap_err();
+    assert!(error.to_string().contains("written while"), "{error}");
+}
+
+#[test]
+fn an_entry_of_the_encode_cache_lives_on_from_its_use() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let stop = Stop::new();
+    let layer = || image_layer(&store, &checkpoint.base, Compression::Lz4, &stop).unwrap();
+    let encoded = layer();
+    let entry = || cache_entries(&store).unwrap().remove(0);
+    let aged = |age: Duration| {
+        let file = File::open(entry().path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        entry().used
+    };
+    // One used a moment ago is not written again.
+    let young = aged(RENEW_AFTER / 2);
+    layer();
+    assert_eq!(entry().used, young);
+    let old = aged(RENEW_AFTER * 10);
+    assert_eq!(layer(), encoded);
+    assert!(entry().used > old + RENEW_AFTER);
+    // An entry that names nothing is known as such.
+    assert!(entry().held);
+    fs::remove_file(store.object_path(&encoded.name)).unwrap();
+    assert!(!entry().held);
+}
+
+#[test]
 fn a_fold_past_a_layer_the_store_does_not_hold_does_not_fit() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
@@ -349,6 +455,81 @@ fn an_image_that_is_not_ext4_needs_a_base_document() {
 }
 
 #[test]
+fn a_disk_derived_from_a_known_chain_keeps_its_kind_and_reads_no_superblock() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let stop = Stop::new();
+    let encoder = encoder(&store, Compression::Lz4, &stop);
+    let known = |change: &dyn Fn(&mut DiskChainDocument)| {
+        let flat = encoder.flat(&checkpoint.base, None).unwrap();
+        let mut document = flat.document.into_parts().0;
+        change(&mut document);
+        document.freeze().unwrap()
+    };
+    let whole_disk = known(&|document| {
+        document.logical_block_size = 512;
+        document.root = RootRole::WholeDisk {
+            runtime: Runtime {
+                platform: Platform {
+                    os: Os::Windows,
+                    architecture: Architecture::X86_64,
+                },
+                boot: Boot::Uefi {
+                    firmware: Firmware {
+                        sha256: ObjectDigest::of_bytes(b"firmware"),
+                        size_bytes: 4 << 20,
+                    },
+                    disk: SectorGeometry {
+                        logical_sector_bytes: 512,
+                        physical_sector_bytes: 512,
+                    },
+                    vm_shape: None,
+                },
+            },
+        };
+        document.filesystem = FilesystemProfile::WholeDisk {
+            logical_sector_bytes: 512,
+            physical_sector_bytes: 512,
+        };
+    });
+    // The guest's writes took the filesystem away: a probe has nothing to read.
+    let image = root.path().join("no-filesystem.img");
+    let len = fs::metadata(&checkpoint.base).unwrap().len();
+    fs::File::create(&image).unwrap().set_len(len).unwrap();
+    let head = std::slice::from_ref(&checkpoint.deltas[1]);
+    assert!(encoder.local(LocalBase::Image(&image), head).is_err());
+    let derived = encoder
+        .local(LocalBase::Realized(&image, &whole_disk), head)
+        .unwrap();
+    let document = derived.document.document();
+    assert_eq!(document.filesystem, whole_disk.filesystem);
+    assert_eq!(document.root, whole_disk.root);
+    assert_eq!(document.logical_block_size, 512);
+    assert_eq!(
+        document.subject.as_bytes(),
+        whole_disk.identity().as_bytes()
+    );
+    // The chain reads as the delta over the image, and names no layer of the known one.
+    let chain = agentrun_chains::DiskChain::from_head(&checkpoint.hold, "d0.cow").unwrap();
+    let reader = agentrun_chains::ChainReader::open(&chain, &image).unwrap();
+    let mut expected = vec![0u8; len as usize];
+    reader.read(0, &mut expected).unwrap();
+    assert_eq!(read_disk(document, &from_store(&store)), expected);
+    assert!(
+        (document.lowers.iter())
+            .all(|layer| whole_disk.lowers.iter().all(|l| l.name != layer.name))
+    );
+    // A document of another size is not of this disk.
+    let other = known(&|document| document.virtual_size *= 2);
+    assert!(
+        encoder
+            .local(LocalBase::Realized(&image, &other), head)
+            .is_err()
+    );
+}
+
+#[test]
 fn a_stopped_encode_stops() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
@@ -365,17 +546,70 @@ fn a_stopped_encode_stops() {
 }
 
 #[test]
-fn a_zeroed_view_covers_only_whole_zeroed_runs() {
-    use agentrun_layer_codec::SegmentMapping;
+fn a_view_maps_a_range_only_whole_and_as_one_kind() {
     let view = vec![
         SegmentMapping::new(0, 8, 0, true).unwrap(),
         SegmentMapping::new(8, 8, 0, true).unwrap(),
         SegmentMapping::new(16, 8, 0, false).unwrap(),
     ];
-    assert!(zeroed(&view, 0, 16));
-    assert!(zeroed(&view, 4, 12));
-    assert!(!zeroed(&view, 4, 20));
-    assert!(!zeroed(&view, 24, 32));
+    assert!(maps_all(&view, 0, 16, true));
+    assert!(maps_all(&view, 4, 12, true));
+    assert!(!maps_all(&view, 4, 20, true));
+    assert!(!maps_all(&view, 24, 32, true));
+    assert!(maps_all(&view, 16, 24, false));
+    assert!(!maps_all(&view, 12, 24, false));
+    assert!(!maps_all(&view, 16, 25, false));
+    assert!(maps_any(&view, 23, 40));
+    assert!(!maps_any(&view, 24, 40));
+    assert!(!maps_any(&view, 8, 8));
+}
+
+#[test]
+fn a_layer_that_owns_more_or_less_than_its_source_fails_its_check() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let block = |seed: u8| vec![seed; BLOCK as usize];
+    let size = 64 * BLOCK;
+    for compression in [Compression::None, Compression::Lz4] {
+        let layer = write_layer(&store, size, compression, Naming::Content, &mut |sink| {
+            sink.data(4 * BLOCK, &block(1))?;
+            sink.zero(5 * BLOCK, 3 * BLOCK)?;
+            sink.data(20 * BLOCK, &block(2))
+        })
+        .unwrap();
+        let path = store.object_path(&layer.name);
+        assert_eq!(
+            layer.name.content(),
+            Some(hash_file(&path).unwrap()),
+            "a content name is the hash of the object"
+        );
+        let run = |first: u64, blocks: u64, data: Option<u8>| Checked {
+            offset: first * BLOCK,
+            length: blocks * BLOCK,
+            data: data.map(|seed| agentrun_artifact_format::crc32c(&block(seed))),
+        };
+        let fails = |checks: &[Checked], what: &str| {
+            let error = verify_layer(&path, layer.payload.into(), size, checks).unwrap_err();
+            assert!(error.to_string().contains(what), "{error}");
+        };
+        let (first, zeros, last) = (run(4, 1, Some(1)), run(5, 3, None), run(20, 1, Some(2)));
+        verify_layer(&path, layer.payload.into(), size, &[first, zeros, last]).unwrap();
+        // The layer owns what its source did not: before, between and after the source's runs.
+        fails(&[zeros, last], "absent range at 0");
+        fails(&[first, last], "absent range at 20480");
+        fails(&[first, zeros], "absent range at 32768");
+        fails(&[first, run(5, 2, None), last], "absent range at 28672");
+        // It lost a run, a part of one, or holds another byte.
+        fails(&[first, zeros, last, run(30, 1, Some(0))], "data at 122880");
+        fails(&[first, run(5, 4, None), last], "zero at 20480");
+        fails(&[first, zeros, run(20, 1, Some(3))], "data at 81920");
+        // A zero that stands as data, and data of zeros that stands as a zero.
+        fails(&[run(4, 4, None), last], "zero at 16384");
+        fails(
+            &[first, run(5, 1, Some(0)), run(6, 2, None), last],
+            "data at 20480",
+        );
+    }
 }
 
 #[test]
@@ -562,4 +796,144 @@ fn a_recorded_read_replaces_the_bases_hint_and_none_keeps_it() {
         )
         .unwrap();
     assert_eq!(over_image.document.prefetch, recorded.to_vec());
+}
+
+/// What a sector of the model shows: nothing, a zero that a layer owns, or data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Absent,
+    Zero,
+    Data(u8),
+}
+
+#[test]
+fn a_fold_of_any_window_reads_as_a_sector_by_sector_model_does() {
+    const SECTORS: u64 = 1_024;
+    const LAYERS: usize = 9;
+    // A small generator with a fixed start.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    let root = tempfile::tempdir().unwrap();
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let stop = Stop::new();
+    let size = SECTORS * SECTOR;
+    let mut layers = Vec::new();
+    let mut shown = Vec::new();
+    for layer in 0..LAYERS {
+        // Runs of 1 to 12 sectors, a third of them owned zeros; no byte of data is zero.
+        let mut runs = Vec::new();
+        let mut model = vec![Shown::Absent; SECTORS as usize];
+        let mut at = next(20);
+        while at < SECTORS {
+            let length = (1 + next(12)).min(SECTORS - at);
+            let is_zero = next(3) == 0;
+            let bytes: Vec<u8> = (0..length)
+                .map(|sector| ((layer as u64 * 37 + (at + sector) * 5) % 255) as u8 + 1)
+                .collect();
+            for (sector, byte) in (at..).zip(&bytes) {
+                model[sector as usize] = if is_zero {
+                    Shown::Zero
+                } else {
+                    Shown::Data(*byte)
+                };
+            }
+            runs.push((at, is_zero, bytes));
+            at += length + next(20);
+        }
+        let mut feed = |sink: &mut dyn RunSink| {
+            for (at, is_zero, bytes) in &runs {
+                let length = bytes.len() as u64 * SECTOR;
+                if *is_zero {
+                    sink.zero(at * SECTOR, length)?;
+                    continue;
+                }
+                let data: Vec<u8> = (bytes.iter())
+                    .flat_map(|byte| [*byte; SECTOR as usize])
+                    .collect();
+                sink.data(at * SECTOR, &data)?;
+            }
+            Ok(())
+        };
+        let encoded = write_noted_layer(&store, size, Compression::Lz4, Naming::Content, &mut feed);
+        layers.push(encoded.unwrap().disk_layer());
+        shown.push(model);
+    }
+    // The newest layer of `window` that owns a sector shows it.
+    let modelled = |window: std::ops::Range<usize>| {
+        let mut model = vec![Shown::Absent; SECTORS as usize];
+        for layer in &shown[window] {
+            for (over, under) in layer.iter().zip(&mut model) {
+                if *over != Shown::Absent {
+                    *under = *over;
+                }
+            }
+        }
+        model
+    };
+    let read = |layers: &[DiskLayer]| {
+        let opened = layers.iter().map(|layer| open_held(&store, layer).unwrap());
+        let reader = ChainReader::from_layers(size, opened.collect()).unwrap();
+        let mut scratch = ReadScratch::new();
+        let mut read = vec![Shown::Absent; SECTORS as usize];
+        for mapping in reader.view() {
+            for sector in mapping.offset()..mapping.end() {
+                let mut bytes = [0u8; SECTOR as usize];
+                reader
+                    .read(sector * SECTOR, &mut bytes, &mut scratch)
+                    .unwrap();
+                assert!(bytes.iter().all(|byte| *byte == bytes[0]));
+                read[sector as usize] = match mapping.zeroed() {
+                    true => Shown::Zero,
+                    false => Shown::Data(bytes[0]),
+                };
+            }
+        }
+        read
+    };
+    assert_eq!(read(&layers), modelled(0..LAYERS));
+    for window in [0..LAYERS, 0..2, 3..7, 7..LAYERS] {
+        let fold = |naming| {
+            let tail = &layers[window.clone()];
+            fold_layers(&store, tail, size, Compression::Lz4, naming, &stop).unwrap()
+        };
+        let folded = fold(Naming::Content);
+        assert_eq!(
+            folded.name,
+            fold(Naming::Content).name,
+            "{window:?}: the same bytes"
+        );
+        let folded = folded.disk_layer();
+        // Alone it owns what its window owns; in the window's place the chain reads as before.
+        assert_eq!(
+            read(std::slice::from_ref(&folded)),
+            modelled(window.clone()),
+            "{window:?}"
+        );
+        let mut chain = layers[..window.start].to_vec();
+        chain.push(folded);
+        chain.extend_from_slice(&layers[window.end..]);
+        assert_eq!(read(&chain), modelled(0..LAYERS), "{window:?}");
+    }
+}
+
+#[test]
+fn a_disk_over_a_plain_image_names_what_its_first_mount_reads() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let image = root.path().join("disk.img");
+    fs::write(&image, crate::testkit::ext4_filesystem()).unwrap();
+    let stop = Stop::new();
+    let disk = encoder(&store, Compression::Lz4, &stop)
+        .flat(&image, None)
+        .unwrap();
+    let blocks = |first: u64, blocks: u64| Extent {
+        offset: first * 4096,
+        length: blocks * 4096,
+    };
+    assert_eq!(disk.document.prefetch, vec![blocks(0, 5), blocks(6, 2)]);
 }

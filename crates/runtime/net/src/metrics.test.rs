@@ -1,8 +1,9 @@
+use std::time::Duration;
+
 use agentrun_metrics::{Registry, TextEncoder};
 
 use super::*;
 use crate::ipam::IpamCounts;
-use crate::stock::{SlotStock, StockSettings};
 
 #[test]
 fn the_families_encode_with_their_labels() {
@@ -41,8 +42,30 @@ fn the_families_encode_with_their_labels() {
         unserved: 4,
         ..WorkerCounts::default()
     });
-    let stock: SlotStock<u32> = SlotStock::new(StockSettings::default()).unwrap();
-    METRICS.stock(&stock);
+    METRICS.slots(&SlotCounts {
+        ready: 7,
+        held: 3,
+        strays: 2,
+        target: 1_024,
+        waiting: 1,
+        ..SlotCounts::default()
+    });
+    METRICS.slot_supplied(Supplied::Waited);
+    METRICS.slot_doomed(Doom::Late);
+    METRICS.slot_step(
+        SlotStep::OwnBuild,
+        StepEnd::Failed,
+        Duration::from_millis(3),
+    );
+    METRICS.slot_step(SlotStep::Build, StepEnd::Waits, Duration::ZERO);
+    METRICS.sweep_waits(Some(Duration::from_secs(7)));
+    METRICS.swept(Duration::from_millis(3));
+    METRICS.uplink(true);
+    METRICS.early_reuse(2);
+    METRICS.transaction_waited(TableSocket::HubGates, Duration::from_micros(30));
+    METRICS.batch_sent(TableSocket::HubGates, 3, Duration::from_micros(30));
+    METRICS.transaction_ended(TableSocket::Root, TransactionEnd::Refused);
+    METRICS.leader_panicked();
     let text = TextEncoder::encode_to_string(&REGISTRY);
     assert!(text.contains("agentrun_native_admissions 3\n"), "{text}");
     assert!(text.contains("agentrun_native_marks_remaining 1000\n"));
@@ -69,4 +92,28 @@ fn the_families_encode_with_their_labels() {
     assert!(text.contains("agentrun_native_sweep_apart 1\n"));
     assert!(text.contains("agentrun_native_admission_answers_total{outcome=\"admitted\"} 1\n"));
     assert!(text.contains("agentrun_native_slot_stock_target 1024\n"));
+    assert!(text.contains("agentrun_native_slots{place=\"ready\"} 7\n"));
+    assert!(text.contains("agentrun_native_slots{place=\"stray\"} 2\n"));
+    assert!(text.contains("agentrun_native_slot_waits 1\n"));
+    assert!(text.contains("agentrun_native_slots_supplied_total{outcome=\"waited\"} 1\n"));
+    assert!(text.contains("agentrun_native_slots_doomed_total{reason=\"late\"} 1\n"));
+    assert!(
+        text.contains(
+            "agentrun_native_slot_steps_total{step=\"own_build\",outcome=\"failed\"} 1\n"
+        )
+    );
+    assert!(text.contains("agentrun_native_early_reuse_total 2\n"));
+    assert!(
+        text.contains("agentrun_nft_transactions_total{socket=\"root\",outcome=\"refused\"} 1\n")
+    );
+    for (family, bucket) in [
+        ("wait_seconds", "0.00005"),
+        ("send_seconds", "0.00005"),
+        ("batch_transactions", "4"),
+    ] {
+        let line =
+            format!("agentrun_nft_{family}_bucket{{socket=\"hub_gates\",le=\"{bucket}\"}} 1\n");
+        assert!(text.contains(&line), "{line}{text}");
+    }
+    assert!(text.contains("agentrun_nft_leader_panics_total 1\n"));
 }

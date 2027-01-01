@@ -339,6 +339,8 @@ pub struct AdminMetrics {
     pub nodes_without_stream: Gauge<(), 1>,
     /// Admitted nodes whose control token the token file does not hold.
     pub nodes_without_token: Gauge<(), 1>,
+    /// Admitted nodes whose kernel says its CPU is open to Meltdown.
+    pub nodes_open_to_meltdown: Gauge<(), 1>,
     /// Quota rounds that wrote each tenant's counter.
     pub quota_reconciles_total: Counter<(), 1>,
     /// Quota rounds that wrote none, by why.
@@ -386,6 +388,7 @@ impl AdminMetrics {
             &self.templates_not_pushed,
             &self.nodes_without_stream,
             &self.nodes_without_token,
+            &self.nodes_open_to_meltdown,
         ] {
             gauge.set(0);
         }

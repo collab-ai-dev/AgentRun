@@ -93,7 +93,7 @@ fn a_pause_of_the_disks_alone_seals_them_and_a_cold_boot_resumes_over_them() {
     assert_eq!(snapshot.memory_form, FILESYSTEM_ONLY);
     assert!(snapshot.disk_chain.is_some(), "the seal held no disk");
     let calls = node.host.calls();
-    assert!(calls.contains(&"end_keeping_disks"), "{calls:?}");
+    assert!(calls.contains(&"checkpoint_disks"), "{calls:?}");
     assert!(!calls.contains(&"checkpoint"), "{calls:?}");
     assert_eq!(node.guest.script.lock().freezes, vec![(id, true)]);
     // The checkpoint holds its manifest and each disk's base, and no memory.
@@ -134,6 +134,38 @@ fn a_pause_of_the_disks_alone_seals_them_and_a_cold_boot_resumes_over_them() {
     reads_back(&node, id);
 }
 
+/// A new kernel and a new agent know nothing of what the paused guest was told.
+#[test]
+fn a_cold_boot_tells_its_guest_what_the_row_asks() {
+    let node = FakeNode::local();
+    let ask = agentrun_domain::IdleReclaimAsk::checked(60, None, None).unwrap();
+    for (early_kill, idle_reclaim) in [(None, None), (Some(false), ask)] {
+        let id = crate::testing::sandbox();
+        let options = crate::StartOptions {
+            early_kill,
+            idle_reclaim,
+            ..crate::StartOptions::default()
+        };
+        node.engine()
+            .create_with_options(node.boot_request(id), options)
+            .unwrap();
+        node.engine().pause(id, pause_disks()).unwrap();
+        node.engine().run_chores();
+        node.guest.script.lock().guards.clear();
+        node.guest.script.lock().settings.clear();
+        let resumed = node.engine().resume(id, mutation()).unwrap();
+        assert_eq!(resumed.entry().record.early_kill, early_kill);
+        let script = node.guest.script.lock();
+        let guards: Vec<_> = early_kill.map(|early| (id, early)).into_iter().collect();
+        assert_eq!(script.guards, guards);
+        assert_eq!(script.settings.len(), 1);
+        let settings = script.settings[0].1;
+        assert_eq!(settings.trim_free_lists_secs, Some(10));
+        let after = settings.idle_reclaim.map(|idle| idle.after_secs);
+        assert_eq!(after, idle_reclaim.map(|ask| ask.after_secs()));
+    }
+}
+
 #[test]
 fn a_memory_pause_after_a_cold_boot_restores_its_memory() {
     let node = FakeNode::local();
@@ -172,7 +204,41 @@ fn a_guest_that_does_not_freeze_is_synced() {
     node.guest.script.lock().no_freeze.push(id);
     node.engine().pause(id, pause_disks()).unwrap();
     let budget = node.engine().core.settings.reclaim_step_budget;
-    assert_eq!(node.guest.script.lock().sheds, vec![(id, false, budget)]);
+    let sync = agentrun_guest_wire::operations::ReclaimStep::Sync;
+    assert_eq!(
+        node.guest.script.lock().sheds,
+        vec![(id, vec![sync], budget)]
+    );
+}
+
+#[test]
+fn a_pause_with_memory_sheds_with_the_steps_of_the_node_file() {
+    use agentrun_guest_wire::operations::ReclaimStep::{CompactMemory, DropCaches, Sync};
+    for (named, drops, asked) in [
+        (vec![Sync], false, Some(vec![Sync])),
+        (vec![Sync], true, Some(vec![Sync, DropCaches])),
+        (vec![], true, Some(vec![DropCaches])),
+        // The order is the file's, and no step is sent twice.
+        (
+            vec![DropCaches, CompactMemory],
+            true,
+            Some(vec![DropCaches, CompactMemory]),
+        ),
+        (vec![], false, None),
+    ] {
+        let steps = named.clone();
+        let node = FakeNode::local_with(move |settings| settings.reclaim_steps = steps);
+        let id = node.create();
+        let request = PauseRequest {
+            filesystem_only: false,
+            drop_page_cache: drops,
+            ..pause_disks()
+        };
+        node.engine().pause(id, request).unwrap();
+        let sheds = node.guest.script.lock().sheds.clone();
+        let sent: Vec<_> = sheds.into_iter().map(|(_, steps, _)| steps).collect();
+        assert_eq!(sent, asked.into_iter().collect::<Vec<_>>(), "{named:?}");
+    }
 }
 
 /// The VM ends with its memory: a page that only the guest holds is gone for good.
@@ -691,6 +757,73 @@ fn a_cold_boot_hands_over_the_hooks_of_its_boot_record() {
     assert_eq!(script.hooks_set[0].2, hooks);
 }
 
+/// The memory that a restore finds its application in goes with a pause of the disks alone: the
+/// boot after it starts the same again, also where the restore ran on another node than the
+/// captured guest.
+#[test]
+fn a_restored_sandbox_boots_over_its_disks_with_what_its_source_was_started_with() {
+    let node = FakeNode::local();
+    let engine = node.engine();
+    let source = create_with_env(&node);
+    engine.pause(source, pause_disks()).unwrap();
+    let hooks: agentrun_guest_wire::operations::SetHooksRequest =
+        serde_json::from_value(serde_json::json!({
+            "env": {},
+            "after_restore": {
+                "action": {"kind": "exec", "argv": ["reload"]},
+                "mode": "sync",
+                "on_failure": "ignore",
+                "timeout_ms": 1000,
+            },
+        }))
+        .unwrap();
+    let held = hooks.clone();
+    rewrite_boot(&node, source, |boot| {
+        boot.application = Some(application("server"));
+        boot.hooks = Some(held);
+    });
+    engine.run_chores();
+    engine.resume(source, mutation()).unwrap();
+    let remote = node.publish_remote_of(source);
+    let name = crate::entry::carried_start::GUEST_START;
+    assert!(remote.files.iter().any(|file| file.name == name));
+    let mut elsewhere = remote.clone();
+    elsewhere.artifact_id = agentrun_identity::ArtifactId::new_v7(false, crate::testing::tenant());
+
+    // The captured guest's checkpoint on its own node, and the same as another node has it.
+    let held = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let artifact_id = engine.snapshot(source, held).unwrap().artifact_id;
+    let here = sandbox();
+    let mut of_held = node.boot_request(here);
+    of_held.source = crate::StartSource::Checkpoint { artifact_id };
+    engine.create(of_held).unwrap();
+    let there = sandbox();
+    engine
+        .create_from_remote(node.remote_request(there, &elsewhere), elsewhere)
+        .unwrap();
+    for id in [here, there] {
+        let started = |node: &FakeNode| {
+            let script = node.guest.script.lock();
+            let launched = script.launched.iter().filter(|(of, _)| *of == id).count();
+            let handed = script.hooks_set.iter().filter(|(of, ..)| *of == id);
+            (
+                launched,
+                handed
+                    .map(|(_, _, hooks)| hooks.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(started(&node), (0, Vec::new()), "the memory holds both");
+        engine.pause(id, pause_disks()).unwrap();
+        engine.run_chores();
+        engine.resume(id, mutation()).unwrap();
+        assert_eq!(started(&node), (1, vec![hooks.clone()]));
+    }
+}
+
 #[test]
 fn a_cold_boot_whose_application_is_never_ready_stays_paused() {
     let node = FakeNode::local();
@@ -756,7 +889,9 @@ fn a_cold_boot_asked_to_restart_an_application_it_does_not_declare_is_invalid() 
 
 #[test]
 fn a_pause_of_the_disks_alone_is_archived_and_its_archived_resume_boots_it() {
-    let node = FakeNode::local();
+    // A disk the guest wrote to is published with what it wrote: a filesystem the node knows.
+    let base = tempfile::tempdir().unwrap();
+    let node = crate::entry::publish::tests::local_node_over_ext4(base.path());
     let id = create_with_env(&node);
     guest_writes(&node, id);
     let paused = node
@@ -814,4 +949,50 @@ fn a_pause_of_the_disks_alone_is_archived_and_its_archived_resume_boots_it() {
         .unwrap()
         .unwrap();
     assert_eq!(boot.environment, Some(env(&[("TOKEN", "a")])));
+}
+
+/// A node's file and binaries change between a pause of the disks alone and its resume: the disks
+/// depend on none of what the boot brings anew.
+#[test]
+fn the_disks_bind_a_boot_to_their_template_and_not_to_the_node_s_kernel_or_agent() {
+    use agentrun_vmm_ir::{Backend, GuestArch, GuestRuntime, HostPath, Root};
+
+    let node = FakeNode::local();
+    let template = node
+        .engine()
+        .core
+        .assembly
+        .resolve_template(crate::testing::TEMPLATE)
+        .unwrap();
+    let of = |template: &crate::subsystems::ResolvedTemplate| {
+        super::boot_fingerprint(Backend::Firecracker, template).unwrap()
+    };
+    let own = of(&template);
+
+    let mut later = template.clone();
+    later.kernel = Some(HostPath::new("/pool/another-kernel").unwrap());
+    later.boot_args = "console=ttyS0 another=1".to_owned();
+    later.agent_wire += 1;
+    later.network_adapter_profile_version += 1;
+    later.hooks.after_restore = !later.hooks.after_restore;
+    later.spec.free_page_hinting = !later.spec.free_page_hinting;
+    later.spec.cpu_template = agentrun_identity::ObjectDigest::from_bytes([9; 32]);
+    assert_eq!(of(&later), own);
+
+    let on_another = super::boot_fingerprint(Backend::CloudHypervisor, &template).unwrap();
+    assert_ne!(on_another, own);
+    let mut content = template.clone();
+    content.identity = Some(serde_json::json!({ "root": "sha256:another" }));
+    assert_ne!(of(&content), own);
+    let mut other = template.clone();
+    other.reference.push('2');
+    assert_ne!(of(&other), own);
+    let mut arm = template.clone();
+    arm.spec.runtime = GuestRuntime::linux(GuestArch::Aarch64);
+    assert_ne!(of(&arm), own);
+    let mut sectors = template;
+    if let Root::Block { block_size, .. } = &mut sectors.spec.root {
+        *block_size = agentrun_vmm_ir::BlockSize::B512;
+    }
+    assert_ne!(of(&sectors), own);
 }

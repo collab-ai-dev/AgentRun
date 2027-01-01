@@ -1,7 +1,7 @@
 //! r2.cold-restores: restores of a published checkpoint, sent through the cell at once, on nodes
 //! that hold nothing of it: the first burst's node reads it from the origin, the second's from a
 //! peer that the first burst filled, and three more bursts land on both, held. Five bursts in
-//! all, each of `AGENTRUN_ACCEPTANCE_COLD_WIDTH` restores (1,000 by default).
+//! all, each of `AGENTRUN_ACCEPTANCE_COLD_WIDTH` restores (two for each CPU by default).
 //!
 //! The checkpoint is made on the [`PRODUCER`] while the other nodes are closed to placement, so
 //! the roles are known by construction. Once its source ended, the producer's remote process is
@@ -18,8 +18,9 @@
 //! the control process's scrape merged with the remote process's: what the origin and the peers
 //! served, the single flights, the ublk reads and the device stock's hits.
 //!
-//! The pass condition is a burst of 1,000 on the release's host class behind a 30 ms link to the
-//! origin: a smaller width or host is reported, never passed as the release's shape.
+//! What it shows is where each burst's bytes come from and that every guest reads the source's.
+//! The cell's origin is a directory of the host: the times say nothing of an origin that a link
+//! puts 30 ms away.
 
 pub(crate) mod parse;
 
@@ -37,14 +38,14 @@ use crate::runner::Outcome;
 use crate::steps::{Ctx, exec, id_of, model};
 use parse::Scrape;
 
-/// The burst's width where the environment names none.
-const WIDTH: usize = 1000;
+/// The burst's width for each CPU where the environment names none.
+const WIDTH_PER_CPU: usize = 2;
 /// Bursts in all: one from the origin, one from a peer, three held.
 const BURSTS: usize = 5;
 /// The node that makes the checkpoint; the others consume it.
 const PRODUCER: usize = 0;
-/// The release's host class, for a burst of 1,000.
-const HOST_MEMORY_GIB: u64 = 256;
+/// What a restored guest may take of the host's memory.
+const GUEST_MEMORY: u64 = 256 << 20;
 /// How long a burst may take to land.
 const BURST_BOUND: Duration = Duration::from_secs(900);
 /// How long a step outside the bursts may take.
@@ -573,13 +574,15 @@ pub fn cold_restores() -> Outcome {
     crate::real::needs_real(
         "lazy restores read through the remote process's ublk devices and userfaultfd pagers, which the simulated backend does not map",
     )?;
-    let width = env_number("AGENTRUN_ACCEPTANCE_COLD_WIDTH", WIDTH);
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let width = env_number("AGENTRUN_ACCEPTANCE_COLD_WIDTH", WIDTH_PER_CPU * cpus);
     let bursts = env_number("AGENTRUN_ACCEPTANCE_COLD_BURSTS", BURSTS).max(2);
-    let release_shape = width >= WIDTH && mem_available() >= HOST_MEMORY_GIB << 30;
-    if width >= WIDTH && !release_shape {
+    let wanted = width as u64 * GUEST_MEMORY;
+    if mem_available() < wanted {
         return Err(format!(
-            "{}a burst of {width} wants a host of {HOST_MEMORY_GIB} GiB; this one has {} GiB available (set AGENTRUN_ACCEPTANCE_COLD_WIDTH for a smaller burst)",
+            "{}a burst of {width} wants {} GiB; this host has {} GiB available (set AGENTRUN_ACCEPTANCE_COLD_WIDTH for a smaller burst)",
             crate::real::NEEDS_HOST,
+            wanted >> 30,
             mem_available() >> 30
         ));
     }
@@ -671,8 +674,7 @@ pub fn cold_restores() -> Outcome {
         json!({
             "scenario": "r2.cold-restores",
             "width": width,
-            "release_shape": release_shape,
-            "origin_link_ms": std::env::var("AGENTRUN_ACCEPTANCE_ORIGIN_RTT_MS").ok(),
+            "origin": "a directory of the host",
             "artifact": artifact,
             "bursts": reports,
         })

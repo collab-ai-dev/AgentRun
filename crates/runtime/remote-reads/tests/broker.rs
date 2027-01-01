@@ -124,7 +124,7 @@ fn broker(
     sources: Vec<Arc<dyn RemoteSource>>,
     cache_dir: &std::path::Path,
 ) -> RangeBroker {
-    let cache = Arc::new(SparseCache::new(cache_dir).unwrap());
+    let cache = Arc::new(SparseCache::new(cache_dir));
     RangeBroker::new(
         Engine::new(EngineSettings::default()),
         BrokerConfig {
@@ -302,6 +302,7 @@ fn the_durable_origin_is_read_by_the_copy_its_root_names() {
                 copy,
                 size: data.len() as u64,
                 resume: None,
+                minted: true,
             }
             .send(Arc::new(data.clone()), Arc::new(NoPermits)),
         )
@@ -525,7 +526,7 @@ fn many_threads_and_tasks_under_every_fault_kind_answer_their_bytes() {
     assert!(broker.flights_of(&object).is_empty());
     let snapshot = broker.engine().scheduler().snapshot();
     assert_eq!(snapshot.demand_in_flight + snapshot.demand_outside, 0);
-    assert_eq!(snapshot.in_flight, [0, 0, 0]);
+    assert_eq!(snapshot.in_flight, [0; 4]);
     assert_eq!(snapshot.blocked_guests, 0);
     let engine = broker.engine();
     assert_eq!(

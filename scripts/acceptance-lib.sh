@@ -666,7 +666,7 @@ _acc_require_kernel() {
   [[ -x "${builder}" ]] || acc_die "${builder} is missing: this tree cannot say its kernel recipe digest"
   pinned="$(sed -n 's/^AL_TAG=//p' "${builder}" | head -n 1)"
   local -a pins=()
-  if [[ "${tag}" != "${pinned}" ]]; then
+  if [[ "${tag}" != "${pinned}" && "${recipe}" != pvm-* ]]; then
     pins=(--source-tag "${tag}" --source-commit "${commit}" --version "$(sed -E 's/^([0-9]+\.[0-9]+).*/\1/' <<< "${release}")")
   fi
   current="$("${builder}" --recipe "${recipe}" ${pins[@]+"${pins[@]}"} --recipe-digest 2>/dev/null | tail -n 1)"
@@ -679,8 +679,8 @@ _acc_require_kernel() {
 # acc_require_agentrun_runtime <firecracker> <kernel> [android]: verifies and canonicalises the
 # Firecracker and kernel pair, more strictly than the node's own start: a published, read-only
 # binary of this tree's source (by digest), a release of 1.17 or newer with the direct I/O patch,
-# and a kernel of this tree's recipe. Sets ACC_FIRECRACKER and ACC_KERNEL (and
-# ACC_ANDROID_KERNEL), the canonical paths the drill then uses.
+# and a kernel of this tree's recipe. A drill that boots Android alone gives an empty <kernel>. Sets
+# ACC_FIRECRACKER and ACC_KERNEL (and ACC_ANDROID_KERNEL), the canonical paths the drill then uses.
 acc_require_agentrun_runtime() {
   local given="${1:-}" kernel="${2:-}" android="${3:-}" binary
   [[ "$(uname -s)" == Linux ]] || acc_die "the VMM runtime is Linux only"
@@ -708,12 +708,19 @@ acc_require_agentrun_runtime() {
   [[ "${help}" == *--direct-io-block-devices* ]] \
     || acc_die "--firecracker ${binary} lacks --direct-io-block-devices: it is not AgentRun's build"
   ACC_FIRECRACKER="${binary}"
-  _acc_require_kernel --kernel "${kernel}" "firecracker-$(_acc_host_arch)" 6.18 ACC_KERNEL
+  # A PVM host starts the PVM recipe's kernel only, and a hardware host does not start it.
+  if [[ -z "${kernel}" && -n "${android}" ]]; then
+    :
+  elif [[ -d /sys/module/kvm_pvm ]]; then
+    _acc_require_kernel --kernel "${kernel}" pvm-x86_64 6.12 ACC_KERNEL
+  else
+    _acc_require_kernel --kernel "${kernel}" "firecracker-$(_acc_host_arch)" 6.18 ACC_KERNEL
+  fi
   if [[ -n "${android}" ]]; then
     _acc_require_kernel --android-kernel "${android}" android-x86_64 6.18 ACC_ANDROID_KERNEL
     export ACC_ANDROID_KERNEL
   fi
-  export ACC_FIRECRACKER ACC_KERNEL
+  export ACC_FIRECRACKER ACC_KERNEL="${ACC_KERNEL:-}"
 }
 
 # acc_require_cloud_hypervisor <cloud-hypervisor> <kernel>: the same for Cloud Hypervisor, as
@@ -972,6 +979,10 @@ acc_scratch_create_fs() {
   ACC_RUN_DIR="${mount}/run"
   mkdir -p "${ACC_RUN_DIR}"
   export ACC_SCRATCH_MOUNT ACC_MOUNT ACC_RUN_DIR
+  if [[ -n "${ACC_REPORT_DIR:-}" ]]; then
+    acc_ublk_devices > "${ACC_REPORT_DIR}/ublk-before.tsv"
+    ACC_UBLK_SINCE="$(date +%s)"
+  fi
   acc_note "the scratch: ${fs}, ${size}, ${image} at ${mount} ($(findmnt -n -o SOURCE "${mount}"))"
 }
 
@@ -1191,6 +1202,19 @@ acc_scratch_destroy() {
   acc_note "the scratch ${mount} is unmounted and its image removed"
   ACC_SCRATCH_MOUNT=""
   ACC_SCRATCH_IMAGE=""
+  _acc_ublk_end
+}
+
+# A ublk device that the run made and that nobody serves stays until the host's next start: it is
+# this run's fault, found here and not by whoever counts the host's devices next.
+_acc_ublk_end() {
+  local left
+  [[ -n "${ACC_UBLK_SINCE:-}" && -n "${ACC_REPORT_DIR:-}" ]] || return 0
+  acc_ublk_devices > "${ACC_REPORT_DIR}/ublk-after.tsv"
+  left="$(acc_ublk_left "${ACC_REPORT_DIR}/ublk-before.tsv" "${ACC_UBLK_SINCE}" "${ACC_REPORT_DIR}/ublk-after.tsv" \
+    2>> "${ACC_REPORT_DIR}/ublk-others.log" | tr '\n' ' ')"
+  ACC_UBLK_SINCE=""
+  [[ -z "${left}" ]] || acc_fail "the host keeps ublk devices that this run made and nobody holds: ${left}(ublk-after.tsv)"
 }
 
 # acc_stage_tools <tools> <mount>: puts the tools drive and its attestation (<tools>.manifest) on
@@ -1851,53 +1875,39 @@ acc_close_backings() {
   acc_note "the remote process at ${run_dir} closed its backings${out:+: ${out//$'\n'/ }}"
   (( ${#start[@]} > 0 )) && system_dir="$(acc_toml_get "${start[3]}" node system_dir "")"
   [[ -n "${system_dir}" ]] || return 0
-  left="$(acc_recorded_devices "${system_dir}")"
+  left="$(acc_recorded_devices "${system_dir}" "${run_dir}")"
   if [[ -n "${left}" ]]; then
     acc_fail "the remote process at ${run_dir} closed its backings and left devices: ${left//$'\n'/; }"
     return 1
   fi
 }
 
-# acc_recorded_devices <system-dir>: the ublk devices of this host that the records of a node's
-# system directory name, as "<number> <record>".
+# acc_recorded_devices <system-dir> <run-dir>: the ublk devices of this host that the records of
+# a node name, as "<number> <record>": those added ahead of demand, in its system directory, and
+# the started ones, in its run directory.
 acc_recorded_devices() {
-  python3 -I - "$1" "${ACC_DEV_DIR:-/dev}" <<'PY'
+  python3 -I - "$1" "$2" "${ACC_DEV_DIR:-/dev}" <<'PY'
 import json, os, sys
 
-system, devices = sys.argv[1:3]
-
-
-def numbers(value):
-    """The device numbers anywhere in a record."""
-    if isinstance(value, dict):
-        for key, inner in value.items():
-            if key == "device_id" and isinstance(inner, int):
-                yield inner
-            else:
-                yield from numbers(inner)
-    elif isinstance(value, list):
-        for inner in value:
-            yield from numbers(inner)
-
+system, run, devices = sys.argv[1:4]
 
 found = []
-for name in ("device-stock", "started-disks"):
-    path = os.path.join(system, name)
+for top, name in ((system, "device-stock"), (run, "started-disks")):
+    path = os.path.join(top, name)
     for record in os.listdir(path) if os.path.isdir(path) else []:
         if record.isdigit():
             found.append((int(record), os.path.join(name, record)))
-for name in ("memory-backings", "root-backings"):
-    for parent, _, files in os.walk(os.path.join(system, name)):
-        for record in ("device.json", "worker.lowers.json"):
-            if record not in files:
-                continue
-            path = os.path.join(parent, record)
-            try:
-                with open(path) as handle:
-                    named = set(numbers(json.load(handle)))
-            except (OSError, ValueError):
-                continue
-            found.extend((number, os.path.relpath(path, system)) for number in named)
+for parent, _, files in os.walk(os.path.join(run, "shared")):
+    if "device.json" not in files:
+        continue
+    path = os.path.join(parent, "device.json")
+    try:
+        with open(path) as handle:
+            number = json.load(handle)["device_id"]
+    except (OSError, ValueError, KeyError, TypeError):
+        continue
+    if isinstance(number, int):
+        found.append((number, os.path.relpath(path, run)))
 for number, record in sorted(found):
     if os.path.exists(os.path.join(devices, f"ublkc{number}")):
         print(number, record)
@@ -1940,9 +1950,27 @@ _acc_cgroup_group() {
   printf 'agentrun-%s-%s\n' "${node_id}" "$(printf '%s' "${system_dir}" | sha256sum | cut -c1-8)"
 }
 
+# _acc_memory_kills <cgroup> <node id>: whether the kernel ended a process of the tree for its
+# memory limit. Such a kill reads as a lost owner or as a guest that fails now and then, and its
+# counters go with the tree, so they are kept with the report. A drill that provokes one on
+# purpose says so in ACC_MEMORY_KILLS_EXPECTED.
+_acc_memory_kills() {
+  local events="$1/memory.events" node_id="$2" counts
+  [[ -r "${events}" ]] || return 0
+  [[ -z "${ACC_REPORT_DIR:-}" ]] || cp -- "${events}" "${ACC_REPORT_DIR}/memory-events-${node_id}.txt"
+  # The tree's own file counts its descendants too.
+  counts="$(awk '($1 == "oom" || $1 == "oom_kill" || $1 == "oom_group_kill") && $2 > 0 { printf "%s%s %s", sep, $1, $2; sep = ", " }' "${events}")"
+  [[ -n "${counts}" ]] || return 0
+  if [[ -n "${ACC_MEMORY_KILLS_EXPECTED:-}" ]]; then
+    acc_note "node ${node_id} reached a memory limit, as this drill provokes: ${counts}"
+  else
+    acc_fail "node ${node_id} reached a memory limit of its cgroup tree: ${counts}"
+  fi
+}
+
 # acc_cgroup_tree_destroy <log>: removes the cgroup tree named for the node's id and a digest of
 # its system directory, as the log's record names them; whatever still runs in it is this node's
-# and is killed first.
+# and is killed first. A process of it that the kernel ended for its memory limit fails the drill.
 acc_cgroup_tree_destroy() {
   local log="$1" names node_id system_dir root candidate dir waited
   names="$(acc_node_names "${log}")" || { acc_note "no node is recorded for ${log}: no cgroup tree to remove"; return 0; }
@@ -1957,6 +1985,7 @@ acc_cgroup_tree_destroy() {
     fi
   done
   [[ -n "${root}" ]] || return 0
+  _acc_memory_kills "${root}" "${node_id}"
   if [[ -n "$(find "${root}" -name cgroup.procs -exec cat {} + 2>/dev/null)" ]]; then
     if [[ -f "${root}/cgroup.kill" ]]; then
       printf '1\n' > "${root}/cgroup.kill" 2>/dev/null
@@ -2270,7 +2299,7 @@ with open(os.path.join(layout, "oci-layout"), "w") as handle:
 # copied from the cache rather than built again.
 acc_overlay_root() {
   local image="$1" work="${2%/}" bin="${3%/}" size="${4:-}" key="" cache="${AGENTRUN_OVERLAY_CACHE:-}"
-  local tenant="${ACC_OVERLAY_TENANT:-accept01}" built objects report
+  local tenant="${ACC_OVERLAY_TENANT:-accept01}"
   [[ -f "${image}" ]] || { echo "the template image ${image} does not exist" >&2; return 1; }
   [[ ! -e "${work}" ]] || { echo "${work} exists: an overlay root is built into a new directory" >&2; return 1; }
   if [[ -z "${size}" ]]; then
@@ -2287,8 +2316,93 @@ acc_overlay_root() {
   fi
   mkdir -p "${work}" || return 1
   _acc_oci_layout "${image}" "${work}/layout" || return 1
+  _acc_overlay_make "${work}" "${work}/layout" "${size}" "${bin}" "${tenant}" --reference base || return 1
+  rm -rf -- "${work:?}/layout"
+  if [[ -n "${cache}" ]]; then
+    mkdir -p "${cache}"
+    (
+      exec {lock}>>"${cache}/.lock"
+      flock "${lock}"
+      if [[ ! -e "${cache}/${key}" ]]; then
+        cp -a --reflink=auto "${work}" "${cache}/.${key}.$$" && mv -T "${cache}/.${key}.$$" "${cache}/${key}"
+      fi
+    )
+  fi
+  _acc_overlay_found "${work}"
+}
+
+# acc_android_root <OCI layout> <work dir> <bin> [upper size]: as acc_overlay_root, for the one image
+# of a layout that holds Android: its root's document names the Android runtime. The template's disk
+# is checked with e2fsck as well, since Android writes all of its /data to it.
+acc_android_root() {
+  local layout="$1" work="${2%/}" bin="${3%/}" size="${4:-8G}" upper
+  local tenant="${ACC_OVERLAY_TENANT:-accept01}"
+  [[ -f "${layout}/index.json" ]] || { echo "${layout} is no OCI layout" >&2; return 1; }
+  [[ ! -e "${work}" ]] || { echo "${work} exists: an overlay root is built into a new directory" >&2; return 1; }
+  mkdir -p "${work}" || return 1
+  ACC_OVERLAY_RUNTIME='{"platform":{"os":"android","architecture":"x86_64"},"boot":{"kind":"linux_kernel"}}' \
+    _acc_overlay_make "${work}" "${layout}" "${size}" "${bin}" "${tenant}" || return 1
+  upper="${work}/template/$(acc_json "${work}/template.json" upper file)"
+  e2fsck -fn "${upper}" > "${work}/e2fsck.log" 2>&1 \
+    || { echo "e2fsck finds the template's disk damaged: $(tail -n 2 "${work}/e2fsck.log" | tr '\n' ' ')" >&2; return 1; }
+  _acc_overlay_found "${work}"
+}
+
+# acc_android_whole <runner> <sandbox> <when> [prefix]: an Android guest is whole. Asked after each step
+# of its life, a boot as well as a restore: what breaks such a guest comes from outside, a service that
+# went away or was frozen in an application's place, and no step that tries one thing alone sees it.
+# <runner> <sandbox> <command line> runs a line of Android's shell. Android's log of a guest that is not
+# whole is kept in the report directory.
+acc_android_whole() {
+  local run="$1" id="$2" when="$3" prefix="${4:-}" bad=0 found bytes said log
+  acc_expect "${prefix}Android reports its boot completed ${when}" 1 \
+    "$("${run}" "${id}" 'getprop sys.boot_completed' | tr -d '\r' | tail -n 1)" || bad=1
+  # The tool exits with 0 for a service that is not there: what it prints counts.
+  found="$("${run}" "${id}" 'for s in SurfaceFlinger input activity; do service check $s; done' \
+    | tr -d '\r' | grep -c '^Service .*: found$')"
+  acc_expect "${prefix}its composer, its input and its activity service answer ${when}" 3 "${found}" || bad=1
+  bytes="$("${run}" "${id}" 'screencap -p | wc -c' | tr -d ' \r' | tail -n 1)"
+  if [[ "${bytes}" =~ ^[0-9]+$ ]] && (( bytes > 1000 )); then
+    acc_pass "${prefix}a picture is taken ${when} (${bytes} bytes)"
+  else
+    acc_fail "${prefix}no picture ${when}: ${bytes:-nothing} bytes"
+    bad=1
+  fi
+  # It too exits with 0 when it fails, and then says why.
+  said="$("${run}" "${id}" 'input tap 360 640 2>&1; echo "ended $?"' | tr -d '\r' | tr '\n' ' ')"
+  acc_expect "${prefix}a tap is taken without a word ${when}" "ended 0 " "${said}" || bad=1
+  (( bad )) || return 0
+  log="${report_dir:-.}/android-${id}.log"
+  "${run}" "${id}" 'logcat -d' >> "${log}"
+  acc_note "${prefix}Android's log ${when}: ${log}"
+  return 1
+}
+
+# acc_android_booted_clean <runner> <sandbox> [prefix]: what a boot shows of the guest's properties and of
+# its kernel. The composer compiled no shader ahead, no process ended for want of an OpenGL driver, and
+# the kernel found each process whose binder Android asked for.
+acc_android_booted_clean() {
+  local run="$1" id="$2" prefix="${3:-}" used
+  used="$("${run}" "${id}" 'cut -d" " -f14,15 /proc/$(pidof surfaceflinger)/stat' | tr -d '\r' | tail -n 1)"
+  if [[ "${used}" =~ ^([0-9]+)\ ([0-9]+)$ ]] && (( BASH_REMATCH[1] + BASH_REMATCH[2] < 300 )); then
+    acc_pass "${prefix}the composer took less than 3 s of CPU for the boot ($(( (BASH_REMATCH[1] + BASH_REMATCH[2]) * 10 )) ms)"
+  else
+    acc_fail "${prefix}the composer took ${used:-an unread number of} ticks of 10 ms for the boot, not less than 300"
+  fi
+  acc_expect "${prefix}no process of the boot looked in vain for an OpenGL driver" 0 \
+    "$("${run}" "${id}" 'logcat -d | grep -c "find an OpenGL ES implementation"' | tr -d '\r' | tail -n 1)"
+  acc_expect "${prefix}the kernel refused no freeze for a process that is there" 0 \
+    "$("${run}" "${id}" 'dmesg | grep -cE "ioctl c00c620f .* returned -22"' | tr -d '\r' | tail -n 1)"
+}
+
+# _acc_overlay_make <work dir> <OCI layout> <upper size> <bin> <tenant> [producer option...]: the
+# layout's image as a template (<work>/template, its report template.json) and that as objects
+# (<work>/objects, their report report.json), of the runtime ACC_OVERLAY_RUNTIME where it is set.
+_acc_overlay_make() {
+  local work="$1" layout="$2" size="$3" bin="$4" tenant="$5" built
+  shift 5
   built="${work}/template"
-  "${bin}/agentrun-oci-template" --layout "${work}/layout" --reference base --size "${size}" \
+  "${bin}/agentrun-oci-template" --layout "${layout}" "$@" --size "${size}" \
     --output "${built}" > "${work}/template.json" 2> "${work}/template.log" \
     || { echo "agentrun-oci-template failed: $(tail -n 2 "${work}/template.log" | tr '\n' ' ')" >&2; return 1; }
   local -a encode=()
@@ -2305,23 +2419,27 @@ for direct in report.get("direct") or []:
     path = direct.get("path") if isinstance(direct, dict) else None
     if path:
         print("--direct"); print(path)
-' "${work}/template.json" "${built}") || { echo "the template report of ${image} does not read" >&2; return 1; }
-  objects="${work}/objects"
-  "${bin}/agentrun-remote-image" encode-overlay "${encode[@]}" --out "${objects}" --tenant "${tenant}" \
+' "${work}/template.json" "${built}") || { echo "the producer's report ${work}/template.json does not read" >&2; return 1; }
+  [[ -z "${ACC_OVERLAY_RUNTIME:-}" ]] || encode+=(--runtime "${ACC_OVERLAY_RUNTIME}")
+  "${bin}/agentrun-remote-image" encode-overlay "${encode[@]}" --out "${work}/objects" --tenant "${tenant}" \
     > "${work}/report.json" 2> "${work}/encode.log" \
     || { echo "agentrun-remote-image encode-overlay failed: $(tail -n 2 "${work}/encode.log" | tr '\n' ' ')" >&2; return 1; }
-  rm -rf -- "${work:?}/layout"
-  if [[ -n "${cache}" ]]; then
-    mkdir -p "${cache}"
-    (
-      exec {lock}>>"${cache}/.lock"
-      flock "${lock}"
-      if [[ ! -e "${cache}/${key}" ]]; then
-        cp -a --reflink=auto "${work}" "${cache}/.${key}.$$" && mv -T "${cache}/.${key}.$$" "${cache}/${key}"
-      fi
-    )
-  fi
-  _acc_overlay_found "${work}"
+}
+
+# acc_root_system: the system the root's document of the overlay root last made names; nothing where
+# it names no runtime, which is Linux's.
+acc_root_system() {
+  python3 -I - "${ACC_OVERLAY_MANIFEST}" <<'PY'
+import json
+import os
+import sys
+
+manifest = sys.argv[1]
+with open(manifest, encoding="utf-8") as handle:
+    chain = next(blob["digest"] for blob in json.load(handle)["blobs"] if blob["name"] == "chain")
+with open(os.path.join(os.path.dirname(manifest), chain), encoding="utf-8") as handle:
+    print(((json.load(handle)["root"].get("runtime") or {}).get("platform") or {}).get("os", ""))
+PY
 }
 
 # acc_overlay_digest <objects dir>: the manifest digest of an overlay root, from the encoder's
@@ -2442,13 +2560,6 @@ acc_tools_release() {
   code="$(acc_http POST "${store}/internal/v1/tools-releases/${name}:activate" "${token}")"
   [[ "${code}" == 200 ]] || acc_die "activating the tools release ${name} answered ${code}"
   acc_note "the tools release ${name} holds $(basename "${ACC_TOOLS}") and is active"
-}
-
-# acc_agent_upgrade <sandbox> [tools]: an upgrade of a running guest's agent in place. AgentRun
-# has no route for it: a new agent reaches a guest only through a tools release a later boot pins.
-acc_agent_upgrade() {
-  acc_unported "the agent of ${1:-a running guest} is upgraded in place" \
-    "AgentRun has no route that replaces a running guest's agent; a new agent reaches a guest only through a tools release a later boot pins"
 }
 
 # ----------------------------------------------------------------------------------------------
@@ -2820,6 +2931,8 @@ acc_pool_stock() {
   acc_toml_set "${config}" pool.ublk high_watermark "${devices}"
   acc_toml_set "${config}" pool.ublk.disk low_watermark "$(( devices / 2 ))"
   acc_toml_set "${config}" pool.ublk.disk started_high_watermark "$(( devices / 2 ))"
+  # A drill counts the host's devices once its guests are gone.
+  acc_toml_set "${config}" pool.ublk.disk started_idle_secs 0
   acc_toml_set "${config}" pool.ublk.memory low_watermark "$(( devices / 2 ))"
   # A smaller depth the drill chose (none, to count its VMMs) stays.
   for key in low_watermark high_watermark ready_leaves; do

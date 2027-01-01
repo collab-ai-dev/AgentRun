@@ -6,6 +6,8 @@ use std::ops::Range;
 use agentrun_artifact_format::{ObjectName, PUBLICATION_CHUNK_BYTES};
 use agentrun_identity::CopyId;
 
+use crate::error::{OutOfRangeSnafu, Result};
+
 /// The publication chunk: every cache key, flight and fetch is counted in it.
 pub const CHUNK: u64 = PUBLICATION_CHUNK_BYTES as u64;
 
@@ -20,7 +22,8 @@ pub struct ObjectRef {
     /// read only from local classes and peers.
     pub copy: Option<CopyId>,
     /// Whether its format checks every byte itself (a ZFile with block checksums): its cached
-    /// chunks carry no CRC.
+    /// chunks carry no CRC. A broker sets it for the objects that an opener of the process marked
+    /// ([`crate::RangeBroker::mark_format_checked`]).
     pub self_checked: bool,
 }
 
@@ -52,6 +55,20 @@ impl ObjectRef {
             return offset / CHUNK..offset / CHUNK;
         }
         offset / CHUNK..(offset + length).div_ceil(CHUNK)
+    }
+
+    /// The bytes `[offset, offset + length)`, refused where they pass the object's end.
+    pub(crate) fn extent_of(&self, offset: u64, length: u64) -> Result<Range<u64>> {
+        match offset.checked_add(length).filter(|end| *end <= self.size) {
+            Some(end) => Ok(offset..end),
+            None => OutOfRangeSnafu {
+                object: self.name.to_string(),
+                offset,
+                length,
+                size: self.size,
+            }
+            .fail(),
+        }
     }
 
     /// The bytes chunks `range` hold: their first byte and length, clipped to the object.

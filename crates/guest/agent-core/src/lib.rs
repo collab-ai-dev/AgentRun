@@ -25,25 +25,36 @@ mod error;
 pub mod files;
 mod forward;
 mod frames;
+mod holds;
 mod hooks;
 mod operations;
 mod platform;
 mod process;
 mod rest;
+mod room;
 pub mod sentries;
 mod supervise;
+mod tally;
 mod transfer;
 mod writer;
 
 pub use agent::{Agent, ConnectionSlot, KEEPALIVE_AFTER};
+pub use connection::RESERVED_ENV_PREFIX;
 pub use error::{
     Error, conflict, exhausted, indeterminate, internal, invalid, not_found, refusal, unsupported,
 };
-pub use forward::{ForwardTimings, Forwarder, dial, read_prelude, serve_forward};
+pub use forward::{
+    ForwardTimings, Forwarder, WAITING_FORWARDS, connect_loopback, dial, loopback_host,
+    read_prelude,
+};
+pub use holds::{CheckHolds, HoldCount, unheld};
+pub use operations::APPLICATION_NAME;
 pub use platform::{
     BoxFuture, DownloadSource, ExitInfo, GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation,
     ProcessControl, ProcessInput, ProcessOutput, ReadyEvidence, Signal, SpawnError, SpawnedProcess,
     UploadOpen, UploadSink,
 };
 pub use rest::{DaemonGroup, REST_AFTER, Rest, Talk};
+pub use room::WriteTries;
 pub use supervise::{SUPERVISED_MOST, SupervisionTimings};
+pub use tally::Tally;

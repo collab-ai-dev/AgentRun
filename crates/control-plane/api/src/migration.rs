@@ -22,6 +22,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_artifact_format::GuestOperation;
 use agentrun_cp_placement::planner::Start;
 use agentrun_error::{OperationKind, PublicCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest};
@@ -260,6 +261,7 @@ impl ApiService {
             ));
         }
         crate::data_disk::may_move(&record)?;
+        crate::guests::admit(source.guests, GuestOperation::Archive)?;
         let running = match record.state {
             internal::NodeSandboxLifecycle::Running => true,
             internal::NodeSandboxLifecycle::PausedLocalReady => false,
@@ -611,6 +613,7 @@ impl ApiService {
             retention: internal::PauseRetention::NodeLocal,
             reuse: None,
             archive_after_secs: None,
+            tenant_delay: None,
             archive_target: Some(policy.archive_target),
             memory_compression: None,
             handoff: Some(plan),
@@ -1056,6 +1059,7 @@ fn round_prefetch(
         deadline_at,
         rootfs_chain: request.rootfs_chain.clone(),
         rootfs_base: request.rootfs_base.clone(),
+        rootfs_drive: request.rootfs_drive,
     })
 }
 

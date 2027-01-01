@@ -151,21 +151,23 @@ impl DeviceLayout {
                     block_size,
                 );
             }
+            // The agent disk's partition table is of 512-byte sectors, whatever the root's are.
             push(
                 DriveRole::Tools,
                 &tools.path,
                 tools.size_bytes,
                 true,
-                BlockSize::B4096,
+                BlockSize::B512,
             );
         }
         let mut pmem = Vec::new();
         if let Some(overlay) = &spec.overlay {
             for (position, image) in overlay.images.iter().enumerate() {
+                let path = overlay.opened(position).unwrap_or(&image.path);
                 match overlay.transport {
                     OverlayTransport::Block => push(
                         DriveRole::OverlayImage { position },
-                        &image.path,
+                        path,
                         image.size_bytes,
                         true,
                         BlockSize::B4096,
@@ -173,7 +175,7 @@ impl DeviceLayout {
                     OverlayTransport::Pmem => pmem.push(PmemSlot {
                         index: pmem.len(),
                         role: PmemRole::OverlayImage { position },
-                        path: image.path.clone(),
+                        path: path.clone(),
                         size_bytes: image.size_bytes,
                     }),
                 }

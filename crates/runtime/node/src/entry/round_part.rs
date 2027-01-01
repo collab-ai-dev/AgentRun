@@ -25,7 +25,8 @@ use ahash::AHashMap;
 use parking_lot::Mutex;
 
 use crate::engine::Core;
-use crate::flat::{GenerationNames, ImageId};
+use crate::entry::flat_build::NoEnd;
+use crate::flat::{GenerationNames, ImageId, PartStore};
 use crate::ledger::Need;
 
 /// How long a restore waits for a round still being placed before it takes the checkpoint's own
@@ -91,22 +92,33 @@ impl RoundParts {
 
 /// Places, on a thread of its own, what the round of `artifact` whose memory chain `chain` is
 /// `document` (its canonical text `manifest`) adds: the round's call answers when its fetch ends.
-pub(crate) fn place_later<D: Driver + 'static>(
+pub(crate) fn place_within<D: Driver + 'static>(
     core: &Arc<Core<D>>,
     artifact: ArtifactId,
     chain: ChainIdentity,
     manifest: String,
     document: MemoryChainDocument,
+    within: Duration,
 ) {
     if !lays_round_parts(core) {
         return;
     }
     let core = Arc::clone(core);
+    let (done, placed) = std::sync::mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
         .name("round-part".to_owned())
-        .spawn(move || place_round(&core, artifact, chain, &manifest, &document));
-    if let Err(error) = spawned {
-        tracing::warn!(%artifact, %error, "a round's placement did not start");
+        .spawn(move || {
+            place_round(&core, artifact, chain, &manifest, &document);
+            drop(done);
+        });
+    match spawned {
+        // Nothing is sent: the channel closes as the placement ends.
+        Ok(_) => {
+            if placed.recv_timeout(within) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                tracing::info!(%artifact, "a round is answered while its memory is still placed");
+            }
+        }
+        Err(error) => tracing::warn!(%artifact, %error, "a round's placement did not start"),
     }
 }
 
@@ -162,12 +174,12 @@ pub(crate) fn finish<D: Driver + 'static>(
         return;
     }
     let ended = match core.chain_document(chain) {
-        Some((manifest, document)) => {
+        Some(held) => {
             let restored = Chain {
                 artifact,
                 chain,
-                manifest: &manifest,
-                document: &document,
+                manifest: &held.manifest,
+                document: &held.document,
             };
             place(core, &restored, &mut staged, true).and_then(|()| {
                 let Some(sealed) = staged.take() else {
@@ -250,7 +262,13 @@ fn place<D: Driver + 'static>(
 ) -> Result<(), String> {
     let document = placing.document;
     let generations = GenerationNames::of_chain(document);
-    let offer = core.flat.offer(&generations);
+    // The handoff's checkpoint is laid out in the first data directory: its restore maps only an
+    // image from there, and links a part from there.
+    let snapshots = core.settings.snapshots_dir();
+    let offer = core
+        .flat
+        .root_for(&snapshots)
+        .and_then(|root| core.flat.offer_in(&generations, root));
     let held = offer.as_ref().map_or(0, |offer| offer.generations);
     let mut layer = match staged.take() {
         Some(layer)
@@ -269,7 +287,7 @@ fn place<D: Driver + 'static>(
             else {
                 return Ok(());
             };
-            let path = core.parts.stage();
+            let path = PartStore::stage_in(core.parts.root_for(&snapshots));
             let size = document.total_pages().saturating_mul(PAGE_SIZE);
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
@@ -313,8 +331,10 @@ fn place<D: Driver + 'static>(
             Ok(())
         }
         Err(why) => {
-            let _ = std::fs::remove_file(&layer.path);
-            Err(why)
+            if why.is_over() {
+                let _ = std::fs::remove_file(&layer.path);
+            }
+            Err(why.to_string())
         }
     }
 }
@@ -327,9 +347,12 @@ fn run_step<D: Driver + 'static>(
     layer: &Staged,
     placing: std::ops::RangeInclusive<u32>,
     seal: bool,
-) -> Result<(), String> {
+) -> Result<(), NoEnd> {
     let (artifact, document) = (of.artifact, of.document);
-    let root = core.parts.root().to_path_buf();
+    let root = core
+        .parts
+        .root_for(&core.settings.snapshots_dir())
+        .to_path_buf();
     let marks = core.settings.disk_watermarks;
     let output = document
         .generations
@@ -349,15 +372,16 @@ fn run_step<D: Driver + 'static>(
     let _charge = core
         .ledger
         .background(&root, &need)
-        .map_err(|refused| format!("no room: {refused}"))?;
+        .map_err(|refused| NoEnd::Over(format!("no room: {refused}")))?;
     let job = FlattenJob {
         version: RecordVersion::CURRENT,
-        key: format!("round-part-{artifact}-{}", placing.end()),
+        key: crate::entry::flat_build::job_key(&layer.path),
         manifest: of.manifest.to_owned(),
         source: "node".to_owned(),
         tenant_id: artifact.tenant(),
         grants: Vec::new(),
         roots: core.chain_object_dirs(),
+        chunks: false,
         output: layer.path.clone(),
         onto: Some(Onto {
             generations: placing.collect(),
@@ -375,9 +399,9 @@ fn run_step<D: Driver + 'static>(
     let stopping = || core.check_alive().is_err();
     match crate::entry::flat_build::flatten_watched(core, &job, &root, marks, &stopping) {
         Ok(FlattenEnd::Flattened { .. }) => Ok(()),
-        Ok(FlattenEnd::Failed { reason, .. }) => Err(reason),
-        Ok(FlattenEnd::Cancelled) => Err("cancelled".to_owned()),
-        Err(error) => Err(error),
+        Ok(FlattenEnd::Failed { reason, .. }) => Err(NoEnd::Over(reason)),
+        Ok(FlattenEnd::Cancelled) => Err(NoEnd::Over("cancelled".to_owned())),
+        Err(no_end) => Err(no_end),
     }
 }
 

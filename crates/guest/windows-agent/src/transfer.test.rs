@@ -5,6 +5,7 @@ use agentrun_guest_wire::agent::v1::{self as pb, guest_envelope};
 
 use super::*;
 use crate::outbox::Frame;
+use crate::slots::Slots;
 
 #[derive(Default)]
 struct Memory {
@@ -55,8 +56,9 @@ fn an_upload_writes_by_offset_grants_credit_and_commits() {
     let bytes = Arc::clone(&sink.bytes);
     let committed = Arc::clone(&sink.committed);
     let upload = Upload::new(4, "key", Box::new(sink), 8, 2, true);
-    let outbox = Outbox::new(4, 16);
+    let outbox = Outbox::new(4, 16, 1 << 20);
     assert_eq!(upload.attach(1, Arc::clone(&outbox)), (0, 8));
+    upload.announce(1, 8);
     assert_eq!(
         upload.receive(0, Bytes::from_static(b"abcd"), false),
         UploadStep::StartWriter
@@ -91,6 +93,10 @@ fn an_upload_writes_by_offset_grants_credit_and_commits() {
         Some("9c56cc51b374c3ba189210d5b6d4bf57790d351c96c47c02190ecf1e430635ab")
     );
     assert!(*committed.lock());
+    // Its connection hears of it once the ledger holds it, once.
+    assert_eq!(outbox.queued(), 0);
+    upload.tell();
+    upload.tell();
     let ended = outbox
         .drain()
         .into_iter()
@@ -123,20 +129,76 @@ fn a_gap_or_bytes_past_the_credit_break_the_upload() {
 #[test]
 fn a_takeover_answers_from_the_offset_held() {
     let upload = Upload::new(1, "key", Box::new(Memory::default()), 16, 4, false);
-    let first = Outbox::new(4, 4);
-    upload.attach(1, first);
+    let first = Outbox::new(4, 4, 1 << 20);
+    upload.attach(1, Arc::clone(&first));
     upload.receive(0, Bytes::from_static(b"abc"), false);
     upload.detach(1);
     assert!(upload.detached_at().is_some());
-    let (offset, credit) = upload.attach(2, Outbox::new(4, 4));
+    upload.attach(1, Arc::clone(&first));
+    let (offset, credit) = upload.attach(2, Outbox::new(4, 4, 1 << 20));
     assert_eq!((offset, credit), (3, 16));
     assert!(upload.attached_to(2));
     assert!(!upload.attached_to(1));
+    // The connection before hears that it lost it.
+    let told: Vec<_> = first.drain().into_iter().map(decode).map(control).collect();
+    let [GuestFrame::TransferFailed(lost)] = &told[..] else {
+        panic!("not told: {told:?}");
+    };
+    assert_eq!(lost.error.code, AgentErrorCode::Conflict);
+}
+
+/// A credit or an end that a connection hears before the answer that names the upload means nothing
+/// to it, and it would wait for one for good.
+#[test]
+fn what_happens_before_the_answer_is_told_after_it() {
+    let upload = Upload::new(1, "key", Box::new(Memory::default()), 4, 1, false);
+    let outbox = Outbox::new(4, 4, 1 << 20);
+    let (_, credit) = upload.attach(1, Arc::clone(&outbox));
+    upload.receive(0, Bytes::from_static(b"abcd"), false);
+    assert_eq!(upload.write(), UploadEnd::Idle);
+    upload.tell();
+    assert_eq!(outbox.queued(), 0);
+    upload.announce(1, credit);
+    let told: Vec<_> = outbox.drain().into_iter().map(decode).collect();
+    let [guest_envelope::Payload::FileCredit(told)] = &told[..] else {
+        panic!("no credit: {told:?}");
+    };
+    assert_eq!(told.up_to, 8);
+    // Another connection takes it over while its last bytes are written.
+    let second = Outbox::new(4, 4, 1 << 20);
+    upload.receive(4, Bytes::from_static(b"e"), true);
+    let (_, credit) = upload.attach(2, Arc::clone(&second));
+    assert!(matches!(upload.write(), UploadEnd::Done(_)));
+    upload.tell();
+    assert_eq!(second.queued(), 0);
+    upload.announce(2, credit);
+    let told: Vec<_> = second
+        .drain()
+        .into_iter()
+        .map(decode)
+        .map(control)
+        .collect();
+    assert!(
+        matches!(told[..], [GuestFrame::TransferEnded(_)]),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn the_last_bytes_of_an_upload_bring_no_credit() {
+    let upload = Upload::new(1, "key", Box::new(Memory::default()), 4, 1, false);
+    let outbox = Outbox::new(4, 4, 1 << 20);
+    let (_, credit) = upload.attach(1, Arc::clone(&outbox));
+    upload.announce(1, credit);
+    upload.receive(0, Bytes::from_static(b"abcd"), true);
+    assert!(matches!(upload.write(), UploadEnd::Done(_)));
+    assert_eq!(outbox.queued(), 0);
 }
 
 #[test]
 fn the_ledger_forgets_the_oldest_ended_upload_past_its_records() {
     let mut ledger = UploadLedger::new(2);
+    let places = Slots::new(3);
     let upload = |key: &str| {
         Arc::new(Upload::new(
             1,
@@ -151,16 +213,24 @@ fn the_ledger_forgets_the_oldest_ended_upload_past_its_records() {
         bytes,
         sha256: None,
     };
-    ledger.insert(upload("a"));
-    ledger.insert(upload("b"));
-    assert!(ledger.complete("a", result(1)));
-    assert!(ledger.complete("b", result(2)));
+    let (a, b) = (upload("a"), upload("b"));
+    ledger.insert(Arc::clone(&a), places.take().unwrap());
+    ledger.insert(Arc::clone(&b), places.take().unwrap());
+    assert_eq!(places.used(), 2);
+    // Another upload under the same key, as after a clone, is not the one that ended.
+    assert!(!ledger.complete(&upload("a"), result(9)));
+    assert!(!ledger.remove(&upload("a")));
+    assert!(ledger.complete(&a, result(1)));
+    assert!(ledger.complete(&b, result(2)));
+    assert!(!ledger.remove(&a));
     assert!(matches!(ledger.lookup("a"), UploadLookup::Ended(r) if r.bytes == 1));
-    ledger.insert(upload("c"));
+    assert_eq!(places.used(), 0, "an upload that ended has no place");
+    ledger.insert(upload("c"), places.take().unwrap());
     assert!(matches!(ledger.lookup("a"), UploadLookup::Absent));
     assert!(matches!(ledger.lookup("b"), UploadLookup::Ended(_)));
     assert!(matches!(ledger.lookup("c"), UploadLookup::Open(_)));
     assert_eq!(ledger.clear().len(), 1);
+    assert_eq!(places.used(), 0);
     assert!(matches!(ledger.lookup("b"), UploadLookup::Absent));
 }
 
@@ -178,13 +248,14 @@ impl DownloadSource for Source {
 #[test]
 fn a_download_sends_within_credit_then_ends() {
     let download = Arc::new(Download::new(9, 3));
-    let outbox = Outbox::new(4, 64);
+    let outbox = Outbox::new(4, 64, 1 << 20);
     let sender = {
         let download = Arc::clone(&download);
         let outbox = Arc::clone(&outbox);
         std::thread::spawn(move || {
             let mut source = Source(b"0123456789".to_vec());
-            download.send(&mut source, 1, 10, false, &outbox, 4);
+            let span = DownloadSpan::of(1, None, 10).unwrap();
+            download.send(&mut source, span, false, &outbox, 4);
         })
     };
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -211,7 +282,122 @@ fn a_download_sends_within_credit_then_ends() {
 fn a_closed_download_stops() {
     let download = Download::new(1, 0);
     download.close();
-    let outbox = Outbox::new(4, 4);
-    download.send(&mut Source(vec![1, 2, 3]), 0, 3, false, &outbox, 4);
+    let outbox = Outbox::new(4, 4, 1 << 20);
+    let span = DownloadSpan::of(0, None, 3).unwrap();
+    download.send(&mut Source(vec![1, 2, 3]), span, false, &outbox, 4);
     assert_eq!(outbox.queued(), 0);
+}
+
+#[test]
+fn a_download_of_a_file_that_shrank_fails() {
+    let download = Download::new(1, 100);
+    let outbox = Outbox::new(4, 4, 1 << 20);
+    let span = DownloadSpan::of(0, None, 10).unwrap();
+    download.send(&mut Source(vec![1, 2, 3]), span, true, &outbox, 64);
+    let frames: Vec<_> = outbox.drain().into_iter().map(decode).collect();
+    assert_eq!(frames.len(), 2);
+    let GuestFrame::TransferFailed(failed) = control(frames[1].clone()) else {
+        panic!("a cut file was taken for a whole one");
+    };
+    assert!(failed.error.message.contains("ends at 3 of 10"));
+}
+
+#[test]
+fn a_span_lies_within_its_file_and_a_size_of_zero_says_nothing() {
+    let span = |offset, end, is_sized| {
+        Ok(DownloadSpan {
+            offset,
+            end,
+            is_sized,
+        })
+    };
+    assert_eq!(DownloadSpan::of(2, None, 10), span(2, 10, true));
+    assert_eq!(DownloadSpan::of(2, Some(3), 10), span(2, 5, true));
+    assert_eq!(DownloadSpan::of(2, Some(30), 10), span(2, 10, true));
+    assert_eq!(DownloadSpan::of(10, None, 10), span(10, 10, true));
+    assert_eq!(
+        DownloadSpan::of(11, None, 10).unwrap_err().code,
+        AgentErrorCode::InvalidRequest
+    );
+    assert_eq!(DownloadSpan::of(0, None, 0), span(0, u64::MAX, false));
+    assert_eq!(DownloadSpan::of(4, Some(4), 0), span(4, 8, false));
+}
+
+/// A file whose writes and commit wait until they are let go.
+struct Held {
+    entered: std::sync::mpsc::Sender<&'static str>,
+    go: std::sync::mpsc::Receiver<()>,
+    ends: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl UploadSink for Held {
+    fn write_at(&mut self, _offset: u64, _data: &[u8]) -> io::Result<()> {
+        self.entered.send("write").unwrap();
+        self.go.recv().unwrap();
+        Ok(())
+    }
+
+    fn commit(self: Box<Self>) -> io::Result<()> {
+        self.entered.send("commit").unwrap();
+        self.go.recv().unwrap();
+        self.ends.lock().push("commit");
+        Ok(())
+    }
+
+    fn abort(self: Box<Self>) {
+        self.ends.lock().push("abort");
+    }
+}
+
+/// A clone, or a broken frame, ends an upload while its last bytes are being written: what comes
+/// after must not replace the target.
+#[test]
+fn an_upload_ended_in_a_write_commits_nothing() {
+    let (entered, calls) = std::sync::mpsc::channel();
+    let (go, held) = std::sync::mpsc::channel();
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let sink = Held {
+        entered,
+        go: held,
+        ends: Arc::clone(&ends),
+    };
+    let upload = Arc::new(Upload::new(1, "key", Box::new(sink), 16, 4, false));
+    upload.receive(0, Bytes::from_static(b"all"), true);
+    let writer = {
+        let upload = Arc::clone(&upload);
+        std::thread::spawn(move || upload.write())
+    };
+    assert_eq!(calls.recv().unwrap(), "write");
+    assert!(upload.end());
+    go.send(()).unwrap();
+    assert_eq!(writer.join().unwrap(), UploadEnd::Ended);
+    assert_eq!(*ends.lock(), ["abort"]);
+}
+
+#[test]
+fn an_upload_whose_commit_began_is_waited_for() {
+    let (entered, calls) = std::sync::mpsc::channel();
+    let (go, held) = std::sync::mpsc::channel();
+    let ends = Arc::new(Mutex::new(Vec::new()));
+    let sink = Held {
+        entered,
+        go: held,
+        ends: Arc::clone(&ends),
+    };
+    let upload = Arc::new(Upload::new(1, "key", Box::new(sink), 16, 4, false));
+    upload.receive(0, Bytes::new(), true);
+    let writer = {
+        let upload = Arc::clone(&upload);
+        std::thread::spawn(move || upload.write())
+    };
+    assert_eq!(calls.recv().unwrap(), "commit");
+    let ender = {
+        let (upload, ends) = (Arc::clone(&upload), Arc::clone(&ends));
+        std::thread::spawn(move || (upload.end(), ends.lock().clone()))
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!ender.is_finished());
+    go.send(()).unwrap();
+    assert_eq!(ender.join().unwrap(), (false, vec!["commit"]));
+    assert!(matches!(writer.join().unwrap(), UploadEnd::Done(_)));
 }

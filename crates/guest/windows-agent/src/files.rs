@@ -4,6 +4,7 @@
 
 use std::fs::{File, Metadata, OpenOptions, Permissions};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use agentrun_guest_wire::AgentError;
@@ -56,9 +57,32 @@ pub fn attributes(_metadata: &Metadata) -> Option<u64> {
     None
 }
 
-/// The file an atomic upload writes before it replaces `path`.
-pub fn staging_path(path: &str, transfer_id: u64) -> String {
-    format!("{path}.agentrun-upload-{transfer_id}")
+/// How often an upload takes another name for its staging file: an agent that ended without
+/// removing its own, under the process ID of this one, left one behind.
+const STAGING_ATTEMPTS: usize = 64;
+
+/// Creates the file an atomic upload writes before it replaces `path`: beside it, under a name
+/// that no other upload has, and never a file or a link that is there already.
+fn create_staging(path: &str) -> io::Result<(File, String)> {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut attempts = 0;
+    loop {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let staging = format!("{path}.agentrun-upload-{}-{number}", std::process::id());
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+        {
+            Ok(file) => return Ok((file, staging)),
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists && attempts < STAGING_ATTEMPTS =>
+            {
+                attempts += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 struct InPlace {
@@ -77,11 +101,23 @@ impl UploadSink for InPlace {
     fn abort(self: Box<Self>) {}
 }
 
+/// The file an atomic upload writes: removed with this unless it was moved.
 struct Atomic {
     file: Option<File>,
     staging: String,
     target: String,
     keep: Option<Permissions>,
+    moved: bool,
+}
+
+impl Drop for Atomic {
+    fn drop(&mut self) {
+        // An open file is not removed.
+        drop(self.file.take());
+        if !self.moved {
+            let _ = std::fs::remove_file(&self.staging);
+        }
+    }
 }
 
 impl UploadSink for Atomic {
@@ -97,17 +133,31 @@ impl UploadSink for Atomic {
         if let Some(permissions) = self.keep.take() {
             std::fs::set_permissions(&self.staging, permissions)?;
         }
-        let moved = std::fs::rename(&self.staging, &self.target);
-        if moved.is_err() {
-            let _ = std::fs::remove_file(&self.staging);
-        }
-        moved
+        std::fs::rename(&self.staging, &self.target)?;
+        self.moved = true;
+        Ok(())
     }
 
-    fn abort(mut self: Box<Self>) {
-        drop(self.file.take());
-        let _ = std::fs::remove_file(&self.staging);
+    fn abort(self: Box<Self>) {}
+}
+
+/// The most links that lead to an upload's target.
+const LINKS_MOST: usize = 40;
+
+/// The path that `path` names once its links are followed, whether or not a file is there.
+fn landed(path: &str) -> io::Result<String> {
+    let mut path = std::path::PathBuf::from(path);
+    for _ in 0..LINKS_MOST {
+        let Ok(next) = std::fs::read_link(&path) else {
+            return (path.into_os_string().into_string())
+                .map_err(|_| io::Error::other("a link to a name that is not Unicode"));
+        };
+        path = match path.parent() {
+            Some(parent) => parent.join(next),
+            None => next,
+        };
     }
+    Err(io::Error::other("too many links lead to the file"))
 }
 
 /// Opens an upload's file.
@@ -134,18 +184,20 @@ pub fn open_upload(open: &UploadOpen) -> Result<Box<dyn UploadSink>, AgentError>
             Ok(Box::new(InPlace { file }))
         }
         TransferCommit::Atomic => {
-            let staging = staging_path(&open.path, open.transfer_id);
-            let file = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&staging)
+            if existing.as_ref().is_some_and(|found| !found.is_file()) {
+                let path = &open.path;
+                return Err(invalid(format!("{path} is not a file to replace")));
+            }
+            let target = landed(&open.path)
+                .map_err(|error| io_refusal("follow the upload's target", &error))?;
+            let (file, staging) = create_staging(&target)
                 .map_err(|error| io_refusal("create the upload's staging file", &error))?;
             Ok(Box::new(Atomic {
                 file: Some(file),
                 staging,
-                target: open.path.clone(),
+                target,
                 keep: existing.map(|metadata| metadata.permissions()),
+                moved: false,
             }))
         }
     }

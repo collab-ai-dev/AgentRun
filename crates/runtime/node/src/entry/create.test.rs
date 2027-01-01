@@ -443,7 +443,7 @@ fn the_mounts_of_a_sandbox_whose_row_went_are_torn_down_at_a_restart() {
 }
 
 #[test]
-fn a_cold_boot_takes_its_class_age_and_only_a_restored_best_effort_guest_is_told_its_own() {
+fn a_cold_boot_takes_its_class_age_and_every_restored_guest_is_told_its_own() {
     use agentrun_domain::SandboxClass;
     let node = FakeNode::with(TemplateHooks::default(), |settings| {
         settings.classes.best_effort.reclaim_min_age_ms = 4_000;
@@ -488,10 +488,132 @@ fn a_cold_boot_takes_its_class_age_and_only_a_restored_best_effort_guest_is_told
     }
     assert_eq!(
         node.guest.script.lock().reclaim_ages,
-        [(restored[0], Some(4_000)), (restored[1], None)],
-        "a latency-sensitive guest keeps the age its line booted with"
+        [(restored[0], 4_000), (restored[1], 20_000)],
+        "a guest's memory holds the age of the guest that was captured"
     );
     assert_eq!(node.host.boot_lines().len(), 2, "a restore boots no line");
+}
+
+fn ask(after_secs: u32) -> Option<agentrun_domain::IdleReclaimAsk> {
+    agentrun_domain::IdleReclaimAsk::checked(after_secs, None, Some(20)).unwrap()
+}
+
+/// What the last hello of the guest of `id` said: how often it looks at its free lists, and how
+/// long its workload rests before its caches go.
+fn said(node: &FakeNode, id: agentrun_identity::SandboxId) -> (Option<u32>, Option<u32>) {
+    let script = node.guest.script.lock();
+    let (_, settings) = (script.settings.iter().rev())
+        .find(|(told, _)| *told == id)
+        .unwrap();
+    let idle = settings.idle_reclaim.map(|idle| idle.after_secs);
+    (settings.trim_free_lists_secs, idle)
+}
+
+/// A restored guest's memory holds what the captured guest was told: another sandbox's ask would
+/// make its commands slower, and nothing in its record would say why.
+#[test]
+fn every_start_says_what_its_guest_does_at_rest_and_a_restore_also_that_it_does_not() {
+    let mut node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.trim_free_lists_secs = 0;
+    });
+    let plain = node.create();
+    assert_eq!(said(&node, plain), (Some(0), None), "never is said too");
+    let asks = sandbox();
+    let options = crate::StartOptions {
+        idle_reclaim: ask(60),
+        ..crate::StartOptions::default()
+    };
+    let request = node.boot_request(asks);
+    (node.engine().create_with_options(request, options.clone())).unwrap();
+    assert_eq!(said(&node, asks), (Some(0), Some(60)));
+    let snapshot = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let artifact_id = node.engine().snapshot(asks, snapshot).unwrap().artifact_id;
+    // Another interval of the node leaves its checkpoints as good as they were.
+    node.settings.trim_free_lists_secs = 10;
+    node.restart();
+    for (options, idle) in [(crate::StartOptions::default(), 0), (options, 60)] {
+        let id = sandbox();
+        let mut request = node.boot_request(id);
+        request.source = crate::StartSource::Checkpoint { artifact_id };
+        let created = (node.engine())
+            .create_with_options(request, options.clone())
+            .unwrap();
+        assert_eq!(said(&node, id), (Some(10), Some(idle)));
+        let record = &created.sandbox.entry().record;
+        assert_eq!(record.idle_reclaim, options.idle_reclaim);
+    }
+}
+
+#[test]
+fn a_resume_and_a_rollback_say_what_the_row_asks() {
+    let node = FakeNode::new();
+    for (asked, idle) in [(None, 0), (ask(60), 60)] {
+        let id = sandbox();
+        let options = crate::StartOptions {
+            idle_reclaim: asked,
+            ..crate::StartOptions::default()
+        };
+        let request = node.boot_request(id);
+        node.engine().create_with_options(request, options).unwrap();
+        let pause = crate::PauseRequest {
+            mutation: mutation(),
+            filesystem_only: false,
+            drop_page_cache: true,
+            hook_timeout_ms: None,
+            archived: false,
+        };
+        node.engine().pause(id, pause).unwrap();
+        node.guest.script.lock().settings.clear();
+        node.engine().resume(id, mutation()).unwrap();
+        assert_eq!(said(&node, id), (Some(10), Some(idle)));
+    }
+}
+
+#[test]
+fn a_guest_that_cannot_is_told_nothing_and_an_ask_of_it_starts_no_vmm() {
+    let node = FakeNode::new();
+    let mut old = crate::subsystems::StartAssembly::resolve_template(
+        &*node.assembly,
+        crate::testing::TEMPLATE,
+    )
+    .unwrap();
+    old.spec.tools.agent_wire.minor = 6;
+    node.assembly.pulled.lock().push((old, None));
+    let options = crate::StartOptions {
+        idle_reclaim: ask(60),
+        ..crate::StartOptions::default()
+    };
+    let refused = sandbox();
+    let before = node.host.calls();
+    let error = node
+        .engine()
+        .create_with_options(node.boot_request(refused), options.clone())
+        .unwrap_err();
+    assert!(matches!(error, EngineError::Unsupported { .. }), "{error}");
+    assert!(node.engine().get(refused).is_err(), "no row was written");
+    assert_eq!(node.host.calls(), before, "the driver was asked nothing");
+    let plain = node.create();
+    assert_eq!(said(&node, plain), (None, None));
+    let snapshot = crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    let artifact_id = (node.engine().snapshot(plain, snapshot))
+        .unwrap()
+        .artifact_id;
+    for (options, starts) in [(options, false), (crate::StartOptions::default(), true)] {
+        let id = sandbox();
+        let mut request = node.boot_request(id);
+        request.source = crate::StartSource::Checkpoint { artifact_id };
+        let created = node.engine().create_with_options(request, options);
+        assert_eq!(created.is_ok(), starts, "{created:?}");
+        if starts {
+            assert_eq!(said(&node, id), (None, None));
+        }
+    }
 }
 
 /// Each start that somebody waits for is one, for its whole length and however it ends: the
@@ -568,7 +690,7 @@ fn every_start_but_a_build_of_stock_is_told_to_both_refills_until_it_ends() {
 #[test]
 fn a_boot_logs_its_phases_in_order() {
     let node = FakeNode::new();
-    let line = crate::testing::perf_line("vmm_create", || {
+    let line = crate::testing::perf_line("template_create", || {
         node.engine().create(node.boot_request(sandbox())).unwrap();
     });
     assert_eq!(
@@ -617,7 +739,7 @@ fn a_restore_logs_its_phases_in_order_and_a_failed_one_its_operation() {
         };
         request
     };
-    let line = crate::testing::perf_line("sandbox_restore", || {
+    let line = crate::testing::perf_line("checkpoint_create", || {
         node.engine().create(restore(sandbox())).unwrap();
     });
     let parts = crate::testing::perf_parts(&line);
@@ -649,7 +771,7 @@ fn a_restore_logs_its_phases_in_order_and_a_failed_one_its_operation() {
     // A restore the driver refuses still reports its operation.
     node.host
         .inject(FakeFault::RestoreFails(Disposition::NotApplied));
-    let failed = crate::testing::perf_line("sandbox_restore", || {
+    let failed = crate::testing::perf_line("checkpoint_create", || {
         let _ = node.engine().create(restore(sandbox()));
     });
     assert!(
@@ -663,7 +785,7 @@ fn a_kill_logs_its_phases_in_order() {
     let node = FakeNode::new();
     let id = sandbox();
     node.engine().create(node.boot_request(id)).unwrap();
-    let line = crate::testing::perf_line("vmm_kill", || {
+    let line = crate::testing::perf_line("kill", || {
         let _ = node.engine().kill(id, mutation());
     });
     assert_eq!(
@@ -812,6 +934,47 @@ fn a_create_s_limits_of_flows_are_kept_as_asked_or_refused() {
 }
 
 #[test]
+fn a_create_and_a_resize_outside_the_node_s_sizes_are_refused() {
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.sizes = crate::SizeBounds {
+            vcpus: (1, 4),
+            mem_mib: (128, 4_096),
+        };
+    });
+    let refused = |size: (u32, u64), most: Option<u32>| {
+        let mut request = node.boot_request(sandbox());
+        request.size = Some(agentrun_domain::Size::new(size.0, size.1).unwrap());
+        request.vcpus_resize = most.map(|most| agentrun_domain::VcpusResize::new(most).unwrap());
+        node.engine().create(request).unwrap_err().to_string()
+    };
+    for (size, most, why) in [
+        ((5, 512), None, "the guest has 5 vCPUs"),
+        ((1, 64), None, "the guest has 64 MiB of memory"),
+        ((2, 512), Some(8), "the most the guest grows to has 8 vCPUs"),
+    ] {
+        let error = refused(size, most);
+        assert!(error.contains(why), "{error}");
+    }
+    assert_eq!(node.engine().core.store.live_rows().len(), 0);
+    let id = sandbox();
+    let mut request = node.boot_request(id);
+    request.size = Some(agentrun_domain::Size::new(2, 512).unwrap());
+    node.engine().create(request).unwrap();
+    let resize = crate::ResizeRequest {
+        mutation: mutation(),
+        vcpus: None,
+        mem_mib: Some(8_192),
+        limits: None,
+        budget: None,
+    };
+    let error = node.engine().resize(id, resize).unwrap_err().to_string();
+    assert!(
+        error.contains("the resize's target has 8192 MiB"),
+        "{error}"
+    );
+}
+
+#[test]
 fn a_run_is_admitted_under_its_sandbox_s_limits_of_flows_and_no_resize_changes_them() {
     let node = FakeNode::new();
     let id = sandbox();
@@ -950,7 +1113,7 @@ fn the_guest_setup_times_its_hook_mounts_and_environment_within_it() {
     );
     // A boot with a live mount and an environment: the mounts, then the environment, both
     // within the guest's setup.
-    let line = crate::testing::perf_line("vmm_create", || {
+    let line = crate::testing::perf_line("template_create", || {
         let mut options = mounted(vec![live_mount("data", "/data", "vol-a")]);
         options.environment.insert("A".to_owned(), "1".to_owned());
         node.engine()
@@ -999,7 +1162,7 @@ fn the_guest_setup_times_its_hook_mounts_and_environment_within_it() {
         )
         .unwrap()
         .artifact_id;
-    let line = crate::testing::perf_line("sandbox_restore", || {
+    let line = crate::testing::perf_line("checkpoint_create", || {
         let mut request = node.boot_request(sandbox());
         request.source = crate::StartSource::Checkpoint {
             artifact_id: artifact,

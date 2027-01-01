@@ -6,10 +6,11 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use agentrun_artifact_format::ObjectName;
-use agentrun_identity::{ArtifactId, CopyId, SandboxId};
+use agentrun_identity::{ArtifactId, AssignedName, CopyId, SandboxId, Uuid};
 
 use super::*;
 use crate::entry::holding::{RootShape, StartupHolding};
+use crate::hydrated::Standing;
 use crate::subsystems::{ServedChain, StartAssembly, TemplateHooks};
 use crate::testing::{FakeNode, memory_chain, tenant};
 
@@ -66,6 +67,30 @@ fn pushed_with(fills: &[u8]) -> Pushed {
     }
 }
 
+/// `pushed`, the data of its newest generation under a name its writer gave it; that name.
+fn assigned(mut pushed: Pushed) -> (Pushed, ObjectName) {
+    let served = pushed.served.memory.as_mut().unwrap();
+    let frozen = MemoryChainDocument::decode(served.manifest.as_bytes()).unwrap();
+    let mut document = frozen.into_parts().0;
+    let newest = document.generations.last_mut().unwrap();
+    let GenerationData::Raw { object } = &mut newest.data else {
+        panic!("raw data, not {:?}", newest.data)
+    };
+    let given = ObjectName::Assigned(AssignedName::new(tenant(), Uuid::now_v7()).unwrap());
+    let content = std::mem::replace(&mut object.name, given).to_string();
+    let frozen = document.freeze().unwrap();
+    served.manifest = String::from_utf8(frozen.bytes().to_vec()).unwrap();
+    pushed.chain = frozen.identity();
+    served.document = ObjectDigest::from_bytes(*pushed.chain.as_bytes());
+    let bytes = pushed.objects.remove(&content).unwrap();
+    pushed.objects.insert(given.to_string(), bytes);
+    let grants = pushed.served.grants.iter_mut();
+    for grant in grants.filter(|grant| grant.blob == content) {
+        grant.blob = given.to_string();
+    }
+    (pushed, given)
+}
+
 /// A node with a hydration store whose remote process fills from `origin` and decodes.
 fn hydrating(origin: &BTreeMap<String, Vec<u8>>) -> (FakeNode, PathBuf) {
     hydrating_with(origin, |_| {})
@@ -100,6 +125,7 @@ fn serving_with(origin: &BTreeMap<String, Vec<u8>>, automatic: bool, max_bytes: 
         settings.hydration_dirs = vec![settings.data_dir.join("hydrated")];
         settings.hydration_automatic = automatic;
         settings.hydration_max_bytes = max_bytes;
+        settings.hydration_disk_delay = Duration::from_millis(DISK_DELAY_MS);
     });
     let store = node.settings.hydration_dirs[0].clone();
     node.remote.serves_fills.store(true, Ordering::SeqCst);
@@ -108,6 +134,9 @@ fn serving_with(origin: &BTreeMap<String, Vec<u8>>, automatic: bool, max_bytes: 
     *node.remote.fill_objects.lock() = origin.clone();
     node
 }
+
+/// How long a running guest's disk waits in these tests.
+const DISK_DELAY_MS: u64 = 60;
 
 /// Restores on `node` a checkpoint whose memory the remote process serves from `served`: the
 /// run maps the chain's memory device.
@@ -185,13 +214,22 @@ fn a_closure_over_a_template_pushed_here_asks_a_part_device_of_its_newer_generat
             last: 1
         })
     );
+    assert_eq!(
+        engine.core.template_part_device(chain),
+        engine.core.template_part(chain)
+    );
+    // Generations that own nothing but zeros give a device no page: the whole chain's serves.
+    let mut document = engine.core.chain_document(chain).unwrap().document.clone();
+    document.generations[1].zero_pages = document.generations[1].owned_pages;
+    assert!(!crate::engine::holds_data(&document, (1, 1)));
+    assert!(crate::engine::holds_data(&document, (0, 1)));
     // A chain the template's is not the older generations of, or the template's own, has none.
     assert_eq!(engine.core.template_part(other), None);
     assert_eq!(engine.core.template_part(pushed.chain), None);
 
     let mut served = pushed.served.clone();
     served.memory = Some(ServedChain {
-        manifest: engine.core.chain_document(chain).unwrap().0,
+        manifest: engine.core.chain_document(chain).unwrap().manifest.clone(),
         document: ObjectDigest::from_bytes(*chain.as_bytes()),
     });
     let mut remote = node.publish_remote();
@@ -264,7 +302,8 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
         && job.tenant_id == crate::entry::startup::node_tenant().unwrap()));
     // The head job names each generation's bitmaps, the newest first; the whole job then its
     // data, the newest first, and never the VMM state.
-    let document = engine.core.chain_document(pushed.chain).unwrap().1;
+    let held = engine.core.chain_document(pushed.chain).unwrap();
+    let document = &held.document;
     let name = |object: &agentrun_artifact_format::ChainObject| object.name.to_string();
     let data = |index: usize| match &document.generations[index].data {
         GenerationData::Raw { object } => name(object),
@@ -273,7 +312,7 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
     let head: Vec<String> = fills[0]
         .objects
         .iter()
-        .map(|object| object.blob.clone())
+        .map(|object| object.name.to_string())
         .collect();
     let newest = &document.generations[1];
     let oldest = &document.generations[0];
@@ -282,7 +321,7 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
     let whole: Vec<String> = fills[1]
         .objects
         .iter()
-        .map(|object| object.blob.clone())
+        .map(|object| object.name.to_string())
         .collect();
     assert_eq!(whole[whole.len() - 2..], [data(1), data(0)]);
     assert!(!whole.contains(&name(&document.state)));
@@ -292,7 +331,7 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
             .served
             .grants
             .iter()
-            .find(|grant| grant.blob == object.blob)
+            .find(|grant| grant.blob == object.name.to_string())
             .unwrap();
         assert_eq!(object.copy, grant.copy);
         assert_eq!(object.source, pushed.served.source);
@@ -313,13 +352,9 @@ fn a_full_startup_s_chain_is_filled_whole_then_decoded_and_makes_no_job_after() 
     // Decoded here, the chain's objects are redundant: no job...
     assert_eq!(engine.hydrate().derived, 0);
     assert_eq!(holding_of(engine), holding(true, true, true));
-    let digest = |name: &str| match ObjectName::parse(name).unwrap() {
-        ObjectName::Content(digest) => digest,
-        other => panic!("a content name, not {other}"),
-    };
     let standings = Arc::clone(&engine.core.hydration.state.lock().standings);
     assert_eq!(
-        standings.of(&digest(&data(0))),
+        standings.of(&ObjectName::parse(&data(0)).unwrap()),
         crate::hydrated::Standing::Redundant
     );
     // ...and a pressed filesystem gives them up first: a full one, all of them.
@@ -425,13 +460,18 @@ fn a_job_whose_fill_did_not_finish_waits_before_it_runs_again() {
     assert_eq!(engine.hydrate().started, 1);
     node.remote.release_fills();
     settled(engine);
+    // The end of a fill wakes the loop that decodes, one that failed does not.
+    let woken = || engine.core.flats.wait(Duration::ZERO).unwrap().by_event;
+    assert!(woken());
     assert_eq!(engine.hydrate().started, 1);
     settled(engine);
+    assert!(!woken());
     // The head job finished; the whole job lacks an object and waits for its retry.
     let report = engine.hydrate();
     assert_eq!((report.complete, report.waiting, report.started), (1, 1, 0));
+    assert_eq!(report.waiting_memory, 1);
     assert_eq!(node.remote.fills.lock().len(), 2);
-    assert_eq!(engine.core.hydration.state.lock().reported.0, 1);
+    assert_eq!(engine.core.hydration.state.lock().reported.0, [1, 0]);
     // Its retry due, it runs again.
     engine
         .core
@@ -455,10 +495,17 @@ fn a_fill_whose_job_is_no_longer_derived_is_cancelled() {
     node.remote.serves_fills.store(true, Ordering::SeqCst);
     let chain = memory_chain(&node, false, &[1]);
     let engine = node.engine();
-    engine.core.hydration.state.lock().running.push((
-        "memory-gone".to_owned(),
-        ObjectDigest::from_bytes(*chain.as_bytes()),
-    ));
+    engine
+        .core
+        .hydration
+        .state
+        .lock()
+        .running
+        .push(RunningFill {
+            key: "memory-gone".to_owned(),
+            chain: Some(ObjectDigest::from_bytes(*chain.as_bytes())),
+            kind: JobKind::Memory,
+        });
     let report = engine.hydrate();
     assert_eq!((report.derived, report.cancelled), (0, 1));
     assert_eq!(
@@ -628,6 +675,10 @@ fn a_running_guest_s_served_disk_chain_is_filled_in_chain_order_for_its_tenant()
         .unwrap();
     assert_eq!(node.backings.roots.lock().len(), 1);
 
+    // The disk waits: a burst's link goes to its guests' memory first.
+    let report = engine.hydrate();
+    assert_eq!((report.derived, report.started, report.waiting), (1, 0, 1));
+    std::thread::sleep(Duration::from_millis(DISK_DELAY_MS));
     let report = engine.hydrate();
     assert_eq!((report.derived, report.started), (1, 1));
     settled(engine);
@@ -641,7 +692,7 @@ fn a_running_guest_s_served_disk_chain_is_filled_in_chain_order_for_its_tenant()
     let filled: Vec<String> = fills[0]
         .objects
         .iter()
-        .map(|object| object.blob.clone())
+        .map(|object| object.name.to_string())
         .collect();
     assert_eq!(filled, layers, "the layers in chain order, base first");
     assert_eq!(engine.hydrate().complete, 1);
@@ -728,7 +779,7 @@ fn a_held_checkpoint_s_disk_jobs_follow_its_memory_jobs_as_its_level_says() {
                 // The base layer's one bootstrap extent the document does not carry.
                 assert_eq!(job.kind, JobKind::Rootfs);
                 assert_eq!(job.objects.len(), 1);
-                assert_eq!(job.objects[0].blob, layers[0]);
+                assert_eq!(job.objects[0].name.to_string(), layers[0]);
                 assert_eq!(
                     job.objects[0].extents,
                     vec![LogicalExtent {
@@ -737,12 +788,8 @@ fn a_held_checkpoint_s_disk_jobs_follow_its_memory_jobs_as_its_level_says() {
                     }]
                 );
             } else if job.key.starts_with("rootfs-") {
-                let blobs: Vec<&str> = job
-                    .objects
-                    .iter()
-                    .map(|object| object.blob.as_str())
-                    .collect();
-                assert_eq!(blobs, layers.iter().map(String::as_str).collect::<Vec<_>>());
+                let names = job.objects.iter().map(|object| object.name.to_string());
+                assert_eq!(names.collect::<Vec<_>>(), layers);
             }
         }
     }
@@ -914,7 +961,7 @@ fn the_sweep_keeps_what_running_guests_read_and_gives_up_the_rest_to_the_budget(
         .unwrap()
         .whole()
         .iter()
-        .map(|object| object.blob.clone())
+        .map(|object| object.name.to_string())
         .collect();
     assert!(read.len() < pushed.objects.len());
     let evicted = engine.sweep_hydration();
@@ -949,10 +996,15 @@ fn a_running_guest_s_chain_fills_beyond_the_budget_its_reads_are_not_counted_in(
 fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger() {
     let mut pushed = pushed();
     let (node, _) = hydrating_with(&pushed.objects, |settings| {
-        settings.hydration_hot_cap_bytes = 1 << 20;
+        settings.hydration_hot_memory_cap_bytes = 1 << 20;
+        settings.hydration_hot_disk_cap_bytes = 3 << 20;
         settings.hydration_hot_budget_bytes = 1 << 30;
+        settings.sparse_cache_dir = Some(settings.data_dir.join("sparse-chunks"));
     });
     let engine = node.engine();
+    // No look yet: the fake remote process writes nothing into the cache.
+    let look_at = |at: Option<Instant>| engine.core.hydration.state.lock().hot_looked = at;
+    look_at(Some(Instant::now() + Duration::from_secs(60 * 60)));
     let (disk, document, _) = with_disk(&node, &mut pushed);
     let held = engine
         .lay_out_startup(
@@ -978,7 +1030,7 @@ fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger(
         settled(engine);
     }
     let fills = node.remote.fills.lock().clone();
-    for key in [&memory_key, &disk_key] {
+    for (key, want) in [(&memory_key, 1 << 20), (&disk_key, 3 << 20)] {
         let fill = fills.iter().find(|fill| &fill.key == key).unwrap();
         assert!(fill.objects.is_empty());
         let cap = match fill.hot.as_ref().unwrap() {
@@ -990,12 +1042,13 @@ fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger(
             }
             HotJob::Memory { cap_bytes, .. } => *cap_bytes,
         };
-        assert_eq!(cap, 1 << 20);
+        assert_eq!(cap, want);
     }
     assert_eq!(holding_of(engine), holding(true, false, false));
     {
         let state = engine.core.hydration.state.lock();
         assert_eq!(state.hot.held_bytes(), 2 * (64 << 10));
+        assert_eq!(state.hot.cut_bytes(), 2 * (4 << 10));
         let entry = &state.hot.entries()[0];
         assert!(entry.starts.contains(&"base".to_owned()));
     }
@@ -1004,28 +1057,39 @@ fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger(
     let report = engine.hydrate();
     assert_eq!(report.started, 0);
     assert_eq!(node.remote.fills.lock().len(), filled);
-    // Its hold ended, a fill that finds less than half of the entry still held loses it, and its
-    // key waits an hour.
-    engine.core.hydration.state.lock().ranged.clear();
-    node.remote
-        .hot_held
-        .lock()
-        .insert(disk_key.clone(), 1 << 10);
-    let until = Instant::now() + Duration::from_secs(10);
-    while engine
-        .core
-        .hydration
-        .state
-        .lock()
-        .hot
-        .entries()
-        .iter()
-        .any(|entry| entry.key == disk_key)
-    {
-        assert!(Instant::now() < until, "the entry was not lost");
-        engine.hydrate();
-        settled(engine);
+    // A look that finds in the cache what the fills brought in changes nothing.
+    let cache = engine.core.settings.sparse_cache_dir.clone().unwrap();
+    let entries = engine.core.hydration.state.lock().hot.entries().to_vec();
+    for range in entries.iter().flat_map(|entry| &entry.ranges) {
+        let object = ObjectRef::new(range.name, range.size);
+        let chunk = agentrun_artifact_format::PUBLICATION_CHUNK_BYTES as u64;
+        for extent in &range.extents {
+            let run: Vec<_> = (extent.offset..extent.offset + extent.length)
+                .step_by(chunk as usize)
+                .map(|at| vec![7u8; chunk.min(range.size - at) as usize].into())
+                .collect();
+            let cache = agentrun_remote_reads::SparseCache::new(&cache);
+            let first = extent.offset / chunk;
+            agentrun_remote_reads::ChunkStore::write_run(&cache, &object, first, &run).unwrap();
+        }
     }
+    look_at(None);
+    engine.hydrate();
+    assert!(holding_of(engine).warmed);
+    // The cache lets the disk's data go behind the node's back: the next look loses the entry,
+    // nothing fetches it, and its key waits an hour.
+    let disk = entries.iter().find(|entry| entry.key == disk_key).unwrap();
+    for range in &disk.ranges {
+        fs::remove_dir_all(cache.join(range.name.to_string())).unwrap();
+    }
+    look_at(None);
+    assert_eq!(engine.hydrate().started, 0);
+    let known = |key: &String| {
+        let state = engine.core.hydration.state.lock();
+        state.hot.entries().iter().any(|entry| &entry.key == key)
+    };
+    assert!(!known(&disk_key) && known(&memory_key));
+    assert_eq!(node.remote.fills.lock().len(), filled);
     assert!(!holding_of(engine).warmed, "a lost entry is not held");
     engine.core.hydration.state.lock().ranged.clear();
     let before = node.remote.fills.lock().len();
@@ -1042,7 +1106,8 @@ fn a_hot_checkpoint_s_chains_are_warmed_held_for_an_hour_and_kept_in_the_ledger(
 fn a_hot_job_waits_while_the_ledger_has_no_room_and_a_decoded_memory_makes_none() {
     let mut pushed = pushed();
     let (node, _) = hydrating_with(&pushed.objects, |settings| {
-        settings.hydration_hot_cap_bytes = 1 << 20;
+        settings.hydration_hot_memory_cap_bytes = 1 << 20;
+        settings.hydration_hot_disk_cap_bytes = 1 << 20;
         settings.hydration_hot_budget_bytes = 1 << 19;
     });
     let engine = node.engine();
@@ -1289,7 +1354,8 @@ fn a_flat_disk_asked_of_a_checkpoint_with_a_disk_chain_is_not_settled() {
 fn a_hot_checkpoint_s_recorded_images_are_warmed_unless_decoded_here() {
     let pushed = pushed();
     let (node, _) = hydrating_with(&pushed.objects, |settings| {
-        settings.hydration_hot_cap_bytes = 1 << 20;
+        settings.hydration_hot_memory_cap_bytes = 1 << 20;
+        settings.hydration_hot_disk_cap_bytes = 1 << 20;
         settings.hydration_hot_image_cap_bytes = 2 << 20;
         settings.hydration_hot_budget_bytes = 1 << 30;
     });
@@ -1363,11 +1429,14 @@ fn a_hot_checkpoint_s_recorded_images_are_warmed_unless_decoded_here() {
             unfit: 0,
         }
     );
-    let key = format!(
-        "hot-image-{}",
-        ObjectDigest::from_bytes(*identity.as_bytes())
-    );
+    let key = image_key(identity, &reads);
     assert!(key.starts_with("hot-image-sha256:"));
+    // Another template over the image reads something else of it first: it has a job of its own.
+    let others = [agentrun_artifact_format::Extent {
+        offset: 8192,
+        length: 4096,
+    }];
+    assert_ne!(image_key(identity, &others), key);
     let jobs = derive(
         &engine.core,
         &Vec::new(),
@@ -1760,10 +1829,7 @@ fn image_records_laid_out_before_the_template_s_chains_are_told_are_laid_out_aga
     );
     assert_eq!(laid.unknown, 1);
     assert!(held.images_pending());
-    let key = format!(
-        "hot-image-{}",
-        ObjectDigest::from_bytes(*frozen.identity().as_bytes())
-    );
+    let key = image_key(frozen.identity(), &document_reads(document.bytes()));
     assert!(!held.hot.iter().any(|chain| chain.key == key));
     // Nothing told yet: nothing changes.
     assert!(!engine.relay_startup_images(&mut held));
@@ -1774,4 +1840,406 @@ fn image_records_laid_out_before_the_template_s_chains_are_told_are_laid_out_aga
     assert!(held.hot.iter().any(|chain| chain.key == key));
     assert!(!held.images_pending());
     assert!(!engine.relay_startup_images(&mut held));
+}
+
+/// The key of the job that warms the first `reads` of `image`.
+fn image_key(image: ChainIdentity, reads: &[agentrun_artifact_format::Extent]) -> String {
+    format!(
+        "hot-image-{}-{:016x}",
+        ObjectDigest::from_bytes(*image.as_bytes()),
+        reads_digest(reads)
+    )
+}
+
+/// The reads of the one image of an image-reads document.
+fn document_reads(bytes: &[u8]) -> Vec<agentrun_artifact_format::Extent> {
+    let document = agentrun_artifact_format::ImageReads::decode(bytes).unwrap();
+    document.document().images[0].reads.clone()
+}
+
+/// A node whose remote process fills, with one pull place for each origin.
+fn template_node() -> FakeNode {
+    let node = FakeNode::served_with(|settings| settings.template_pulls = 1);
+    node.remote.serves_fills.store(true, Ordering::SeqCst);
+    node
+}
+
+/// A template its origin holds as `reference`, over a disk of `gib` GiB: one of another size has
+/// other layers.
+fn template_of(node: &FakeNode, reference: &str, gib: u64) -> TemplatePull {
+    let (disk, _) = node.publish_chain(gib << 30, 1, false);
+    let document = disk.document;
+    node.template_pull(
+        reference,
+        "origin-1",
+        crate::TemplateDisk::Chain { document },
+    )
+}
+
+/// The first restore that left a template to the loop did so before the disks' wait began.
+fn waited_out(engine: &Engine<crate::testing::FakeDriver>) {
+    let delay = engine.core.settings.hydration_disk_delay;
+    let mut state = engine.core.hydration.state.lock();
+    for wanted in &mut state.templates {
+        wanted.since = wanted.since.checked_sub(delay).unwrap();
+    }
+    state.retry.clear();
+}
+
+#[test]
+fn a_template_left_to_the_loop_is_pulled_once_and_only_after_the_disks_wait() {
+    let node = template_node();
+    let pull = template_of(&node, "t0a1b2c3/left:1", 1);
+    let engine = node.engine();
+    // Two restores of a burst leave it to the loop: neither fetches anything of it.
+    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
+    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
+    let report = engine.hydrate();
+    assert_eq!((report.started, report.waiting), (0, 1));
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+    waited_out(engine);
+    assert_eq!(engine.hydrate().started, 1);
+    settled(engine);
+    assert!(engine.holds_template("t0a1b2c3/left:1"));
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    assert!(!node.remote.purposes.lock()[0].is_waited());
+    assert_eq!(engine.hydrate(), HydrationReport::default());
+    // One a start pulled meanwhile leaves the loop nothing to pull.
+    engine.pull_in_background(pull, Duration::from_secs(10));
+    assert_eq!(engine.hydrate(), HydrationReport::default());
+    assert!(engine.core.hydration.state.lock().templates.is_empty());
+}
+
+#[test]
+fn a_boot_that_joins_the_loop_s_pull_is_waited_for_and_finds_its_place_free() {
+    let node = template_node();
+    let pull = template_of(&node, "t0a1b2c3/left:1", 1);
+    let other = template_of(&node, "t0a1b2c3/other:1", 2);
+    *node.remote.delay.lock() = Duration::from_millis(500);
+    let engine = node.engine();
+    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
+    waited_out(engine);
+    assert_eq!(engine.hydrate().started, 1);
+    let until = Instant::now() + Duration::from_secs(10);
+    while node.remote.purposes.lock().is_empty() {
+        assert!(Instant::now() < until, "the pull asked for nothing");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The origin's one pull place is free for a boot of another template.
+    engine
+        .pull_for_restore(&other, Duration::from_secs(5))
+        .unwrap();
+    assert!(node.remote.purposes.lock()[1].is_waited());
+    settled(engine);
+
+    let third = template_of(&node, "t0a1b2c3/third:1", 3);
+    engine.pull_in_background(third.clone(), Duration::from_secs(10));
+    waited_out(engine);
+    assert_eq!(engine.hydrate().started, 1);
+    while node.remote.purposes.lock().len() < 3 {
+        assert!(Instant::now() < until, "the pull asked for nothing");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(!node.remote.purposes.lock()[2].is_waited());
+    engine
+        .pull_for_restore(&third, Duration::from_secs(5))
+        .unwrap();
+    assert!(node.remote.purposes.lock()[2].is_waited(), "a start waits");
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn a_template_that_cannot_be_pulled_is_left_to_its_next_start() {
+    let node = template_node();
+    let pull = template_of(&node, "t0a1b2c3/lost:1", 1);
+    node.remote.objects.lock().clear();
+    let engine = node.engine();
+    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
+    for pulls in 1..=PULL_TRIES {
+        waited_out(engine);
+        assert_eq!(engine.hydrate().started, 1, "pull {pulls}");
+        settled(engine);
+        assert_eq!(engine.hydrate().started, 0, "a failed one waits first");
+    }
+    waited_out(engine);
+    assert_eq!(engine.hydrate(), HydrationReport::default());
+    assert_eq!(
+        node.remote.fetches.load(Ordering::SeqCst),
+        u64::from(PULL_TRIES)
+    );
+    engine.pull_in_background(pull, Duration::from_secs(10));
+    assert_eq!(engine.hydrate().waiting, 1, "its next start asks again");
+}
+
+/// What the remote process could not let go of is asked for again at the next pass.
+#[test]
+fn chunks_that_were_not_let_go_are_asked_for_again() {
+    let pushed = pushed();
+    let (node, _) = hydrating_with(&pushed.objects, |_| {});
+    let engine = node.engine();
+    let digest = ObjectDigest::from_bytes([9; 32]);
+    let range = agentrun_node_channel::records::jobs::HotRange {
+        kind: agentrun_node_channel::records::jobs::JobKind::Memory,
+        source: "manifest".to_owned(),
+        name: agentrun_artifact_format::ObjectName::Content(digest),
+        size: 1 << 20,
+        extents: vec![agentrun_node_channel::records::backing::LogicalExtent {
+            offset: 0,
+            length: 64 << 10,
+        }],
+    };
+    let waiting = || engine.core.hydration.state.lock().unforgotten.clone();
+    engine.core.hydration.state.lock().unforgotten = vec![range.clone()];
+    node.remote.refuses_forgets.store(true, Ordering::SeqCst);
+    engine.hydrate();
+    assert_eq!(waiting(), [range]);
+    node.remote.refuses_forgets.store(false, Ordering::SeqCst);
+    engine.hydrate();
+    assert!(waiting().is_empty());
+    assert_eq!(node.remote.forgets.lock().len(), 2);
+}
+
+/// What a guest wrote is named by its writer, not by its bytes: its chain is filled as any other.
+#[test]
+fn a_chain_with_an_object_its_writer_named_is_filled_kept_and_evicted() {
+    let (pushed, given) = assigned(pushed());
+    let (node, store) = hydrating(&pushed.objects);
+    let engine = node.engine();
+    let held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Full,
+            Some(&pushed.served),
+            &[],
+        )
+        .unwrap();
+    engine.hold_startups(vec![held]);
+    for _ in 0..2 {
+        engine.hydrate();
+        settled(engine);
+    }
+    let stored = store.join(given.to_string());
+    assert_eq!(
+        fs::read(&stored).unwrap(),
+        pushed.objects[&given.to_string()]
+    );
+    let report = engine.hydrate();
+    assert_eq!((report.complete, report.missing_bytes), (2, 0));
+    let standing = || engine.core.hydration.state.lock().standings.of(&given);
+    assert_eq!(standing(), crate::hydrated::Standing::Kept);
+
+    // A file of another size is not the object.
+    fs::write(&stored, b"short").unwrap();
+    assert_eq!(engine.hydrate().complete, 1);
+    settled(engine);
+
+    // With nothing left that names it, it counts against the budget and goes.
+    let held = fs::read_dir(&store).unwrap().flatten();
+    let held = held.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()));
+    let held = held.count();
+    engine.hold_startups(Vec::new());
+    engine.hydrate();
+    assert_eq!(standing(), crate::hydrated::Standing::Ordinary);
+    let dirs = std::slice::from_ref(&store);
+    let evicted = crate::hydrated::sweep(
+        dirs,
+        &engine.core.hydration.state.lock().standings,
+        0,
+        &|_| false,
+    );
+    assert_eq!((evicted.objects, evicted.in_use), (held, 0));
+    assert!(!stored.exists());
+}
+
+#[test]
+fn a_fill_that_panics_gives_its_place_back_and_runs_again() {
+    let pushed = pushed();
+    let (node, _) = hydrating(&pushed.objects);
+    let engine = node.engine();
+    // The head job alone: a chain's other job would run in the place that the panic gave back.
+    let held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Disk,
+            Some(&pushed.served),
+            &[],
+        )
+        .unwrap();
+    engine.hold_startups(vec![held]);
+    node.remote.panics.store(1, Ordering::SeqCst);
+    assert_eq!(engine.hydrate().started, 1);
+    settled(engine);
+    let key = format!("memory-head-{}", pushed.chain);
+    {
+        let mut state = engine.core.hydration.state.lock();
+        assert!(state.committed.is_empty());
+        // It waits as any fill that did not finish.
+        assert!(state.retry.remove(&key).is_some());
+    }
+    assert_eq!(engine.hydrate().started, 1);
+    settled(engine);
+    let fills = node.remote.fills.lock();
+    let filled = fills.iter().filter(|job| job.key == key).count();
+    assert_eq!(filled, 2, "the job that panicked ran again, to its end");
+    drop(fills);
+    assert_eq!(engine.hydrate().complete, 1);
+}
+
+#[test]
+fn what_failed_while_the_remote_process_was_away_runs_when_it_serves_again() {
+    let pushed = pushed();
+    let (node, _) = hydrating(&pushed.objects);
+    let engine = node.engine();
+    let held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Head,
+            Some(&pushed.served),
+            &[],
+        )
+        .unwrap();
+    engine.hold_startups(vec![held]);
+    node.remote.panics.store(1, Ordering::SeqCst);
+    assert_eq!(engine.hydrate().started, 1);
+    settled(engine);
+    let report = engine.hydrate();
+    assert_eq!(
+        (report.started, report.waiting),
+        (0, 1),
+        "its retry is ahead"
+    );
+    engine.remote_serves();
+    assert!(engine.wait_hydration(Duration::ZERO), "the pass is woken");
+    assert_eq!(engine.hydrate().started, 1);
+    settled(engine);
+    assert_eq!(engine.hydrate().complete, 1);
+}
+
+/// Such a run maps the generations below as a file: their data is never read from its objects.
+#[test]
+fn a_guest_over_a_decoded_base_has_the_data_above_it_filled_and_kept_alone() {
+    let pushed = pushed_with(&[7, 9, 11]);
+    let node = serving(&pushed.objects, true);
+    let core = &node.engine().core;
+    let id = crate::testing::sandbox();
+    let chain = |from| Arc::new(running_chain(id, &pushed.served, from).unwrap());
+    let (whole, above) = (chain(0), chain(1));
+    assert_eq!(above.head, whole.head, "every bitmap is read");
+    assert_eq!(above.data, whole.data[..2]);
+    let base = whole.data[2].name;
+
+    let keys = |running: &Running<HeldChain>| -> Vec<(String, bool)> {
+        derive(core, running, &Vec::new(), &[], tenant())
+            .into_iter()
+            .map(|(_, job)| {
+                let names = job.objects.iter().any(|object| object.name == base);
+                (job.key, names)
+            })
+            .collect()
+    };
+    let over_base = vec![(id, Arc::clone(&above))];
+    let partial = (format!("memory-{}-from-1", pushed.chain), false);
+    assert_eq!(keys(&over_base), std::slice::from_ref(&partial));
+    let jobs = derive(core, &over_base, &Vec::new(), &[], tenant());
+    let found = standings(core, &over_base, &Vec::new(), &[], &jobs);
+    assert_eq!(found.of(&base), Standing::Ordinary);
+    assert_eq!(found.of(&above.data[1].name), Standing::Kept);
+    // Beside a guest that reads the whole chain, the whole chain is asked for too.
+    let both = vec![(id, above), (id, whole)];
+    let all = (format!("memory-{}", pushed.chain), true);
+    assert_eq!(keys(&both), [partial, all]);
+}
+
+#[test]
+fn a_control_process_that_starts_over_goes_on_with_the_hot_entries_of_the_last_one() {
+    let mut pushed = pushed();
+    let (node, _) = hydrating_with(&pushed.objects, |settings| {
+        settings.hydration_hot_memory_cap_bytes = 1 << 20;
+        settings.hydration_hot_disk_cap_bytes = 1 << 20;
+        settings.hydration_hot_budget_bytes = 1 << 30;
+    });
+    let engine = node.engine();
+    let (disk, _, _) = with_disk(&node, &mut pushed);
+    let held = engine
+        .lay_out_startup(
+            artifact(),
+            DistributionLevel::Hot,
+            Some(&pushed.served),
+            &[disk],
+        )
+        .unwrap()
+        .of_template("base");
+    engine.hold_startups(vec![held]);
+    let until = Instant::now() + Duration::from_secs(10);
+    while engine.core.hydration.state.lock().hot.entries().len() < 2 {
+        assert!(Instant::now() < until, "the hot jobs did not fill");
+        engine.hydrate();
+        settled(engine);
+    }
+    // The pass after the last fill's end keeps what it brought in.
+    engine.hydrate();
+    let brought = engine.core.hydration.state.lock().hot.held_bytes();
+    assert!(brought > 0);
+
+    // What a process that starts over knows of it: the file alone.
+    let forget = || {
+        let mut state = engine.core.hydration.state.lock();
+        state.hot = HotLedger::default();
+        state.hot_kept = None;
+        state.held.clear();
+    };
+    forget();
+    engine.hydrate();
+    {
+        let state = engine.core.hydration.state.lock();
+        assert_eq!(state.hot.entries().len(), 2);
+        assert_eq!(state.hot.held_bytes(), brought);
+    }
+    // A file that does not read is an empty ledger.
+    fs::write(engine.core.settings.data_dir.join(HOT_FILE), b"{").unwrap();
+    forget();
+    engine.hydrate();
+    assert!(engine.core.hydration.state.lock().hot.entries().is_empty());
+}
+
+#[test]
+fn the_sparse_cache_comes_down_to_its_budget_without_pressure_once_a_minute() {
+    let (node, _) = hydrating_with(&BTreeMap::new(), |settings| {
+        settings.sparse_cache_dir = Some(settings.data_dir.join("sparse-chunks"));
+        settings.sparse_cache_max_bytes = 100 << 10;
+    });
+    let engine = node.engine();
+    let root = engine.core.settings.sparse_cache_dir.clone().unwrap();
+    let entry = |name: &str, used: u64| {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("data"), vec![7u8; 64 << 10]).unwrap();
+        let lock = fs::File::create(dir.join("lock")).unwrap();
+        lock.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(used))
+            .unwrap();
+        dir
+    };
+    let (new, old) = (entry("sha256:new", 2_000), entry("sha256:old", 1_000));
+    let report = engine.guard_disk();
+    assert_eq!(report.sparse_evicted, 1, "{report:?}");
+    assert!(new.exists() && !old.exists());
+    // The next sweep is a minute away.
+    let more = entry("sha256:more", 1_000);
+    assert_eq!(engine.guard_disk().sparse_evicted, 0);
+    assert!(more.exists());
+    engine.core.hydration.state.lock().sparse_swept = None;
+    assert_eq!(engine.guard_disk().sparse_evicted, 1);
+    assert!(new.exists() && !more.exists());
+}
+
+#[test]
+fn the_sparse_cache_s_budget_is_a_tenth_of_its_filesystem_up_to_32_gib() {
+    let node = FakeNode::local();
+    let dir = node.dir.path();
+    let meter = node.disk.as_ref();
+    let of = |max| crate::hydrated::sparse_budget(dir, max, meter);
+    node.disk.set(100 << 30, 1 << 30);
+    assert_eq!((of(0), of(7)), (Some(10 << 30), Some(7)));
+    node.disk.set(1 << 40, 1 << 30);
+    assert_eq!(of(0), Some(32 << 30));
 }

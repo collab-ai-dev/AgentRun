@@ -1,9 +1,13 @@
 //! The body of the pointer route: moves, taps, drags and wheel turns at display pixels.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use snafu::ensure;
 
-use crate::bounds::{MAX_HELPER_REQUEST_BYTES, MAX_WHEEL_NOTCHES, POINTER_ACTIONS};
+use crate::bounds::{
+    DEFAULT_DRAG_MS, DRAG_MS, HOLD_MS, MAX_HELPER_REQUEST_BYTES, MAX_WHEEL_NOTCHES, POINTER_ACTIONS,
+};
 use crate::codec::{self, Bounded};
 use crate::error::{OutOfBoundsSnafu, Result};
 
@@ -36,11 +40,67 @@ pub enum PointerAction {
         at: ScreenPoint,
         #[serde(default)]
         button: PointerButton,
+        /// How long the button stays down, in milliseconds. A time below a click's own is a
+        /// click.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_ms: Option<u16>,
     },
-    /// Presses the left button at one point and releases it at another.
-    Drag { from: ScreenPoint, to: ScreenPoint },
-    /// Turns the wheel at a point: positive notches scroll up.
-    Wheel { at: ScreenPoint, notches: i8 },
+    /// Presses the left button at one point, moves to another and releases it there.
+    Drag {
+        from: ScreenPoint,
+        to: ScreenPoint,
+        /// How long the way takes, in milliseconds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u16>,
+    },
+    /// Turns the wheel at a point. One of the two turns is not 0.
+    Wheel {
+        at: ScreenPoint,
+        /// Positive notches scroll towards the top.
+        #[serde(default)]
+        notches: i8,
+        /// Positive notches scroll towards the right.
+        #[serde(default)]
+        notches_right: i8,
+    },
+}
+
+impl PointerAction {
+    /// Why the action breaks a bound, if it does.
+    fn broken(&self) -> Option<String> {
+        let outside = |what, ms: &u16, range: &std::ops::RangeInclusive<u16>| {
+            format!(
+                "{what} of {ms} ms is not {} to {}",
+                range.start(),
+                range.end()
+            )
+        };
+        match self {
+            PointerAction::Tap {
+                hold_ms: Some(ms), ..
+            } if !HOLD_MS.contains(ms) => Some(outside("a hold", ms, &HOLD_MS)),
+            PointerAction::Drag {
+                duration_ms: Some(ms),
+                ..
+            } if !DRAG_MS.contains(ms) => Some(outside("a drag", ms, &DRAG_MS)),
+            PointerAction::Wheel {
+                notches,
+                notches_right,
+                ..
+            } => {
+                let most = MAX_WHEEL_NOTCHES.unsigned_abs();
+                let turns = [notches, notches_right].map(|turn| turn.unsigned_abs());
+                let is_turn = turns != [0, 0] && turns.iter().all(|turn| *turn <= most);
+                (!is_turn).then(|| {
+                    format!(
+                        "a wheel turn of {notches} notches up and {notches_right} to the right is \
+                         not 1 to {MAX_WHEEL_NOTCHES} either way"
+                    )
+                })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The body of `POST /v1/sandboxes/{id}/pointer`, answered `204`.
@@ -66,20 +126,10 @@ impl Bounded for PointerRequest {
                 ),
             }
         );
-        for action in &self.actions {
-            if let PointerAction::Wheel { notches, .. } = action {
-                ensure!(
-                    *notches != 0 && notches.unsigned_abs() <= MAX_WHEEL_NOTCHES.unsigned_abs(),
-                    OutOfBoundsSnafu {
-                        what,
-                        reason: format!(
-                            "a wheel turn of {notches} notches is not 1 to {MAX_WHEEL_NOTCHES} either way"
-                        ),
-                    }
-                );
-            }
+        match self.actions.iter().find_map(PointerAction::broken) {
+            Some(reason) => OutOfBoundsSnafu { what, reason }.fail(),
+            None => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -92,6 +142,17 @@ impl PointerRequest {
     /// Checks every action and encodes the request.
     pub fn encode(&self) -> Result<Vec<u8>> {
         codec::encode("a pointer request", self, MAX_HELPER_REQUEST_BYTES)
+    }
+
+    /// The time that its actions ask for: whoever waits for the request waits that much longer.
+    pub fn asked_time(&self) -> Duration {
+        let of = |action: &PointerAction| match action {
+            PointerAction::Tap { hold_ms, .. } => hold_ms.unwrap_or_default(),
+            PointerAction::Drag { duration_ms, .. } => duration_ms.unwrap_or(DEFAULT_DRAG_MS),
+            PointerAction::Move { .. } | PointerAction::Wheel { .. } => 0,
+        };
+        let all = self.actions.iter().map(|action| u64::from(of(action)));
+        Duration::from_millis(all.sum())
     }
 }
 

@@ -7,13 +7,17 @@
 //! - **The recorder.** One more sandbox of the checkpoint's owner, its ID derived from the build's
 //!   operation and its role `build`, restores the checkpoint over the device of that chain under
 //!   the build's network, playing nothing back. It is admitted as a create is; a refusal ends the
-//!   record. Once its
-//!   restore is ready, the node reads the device's record every [`SAMPLE`] until it settles: the
-//!   record grew by at most 1/[`GROWTH`] in the last [`WINDOW`], or [`BOUND`] passed. Then the
-//!   node ends it.
+//!   record. A restored guest answers its agent before its services touched their memory, so the
+//!   template's readiness check runs again first: it is the first request that goes through them,
+//!   and what it reads is what the first client of each sandbox reads. Then the commands that the
+//!   template names for its build run again. A check that does not pass and a command that fails
+//!   end the record. From then on the node reads the device's record every [`SAMPLE`] until it
+//!   settles: the record grew by at most 1/[`GROWTH`] in the last [`WINDOW`], or [`BOUND`] passed.
+//!   Then the node ends the recorder.
 //! - **The order.** The record's runs become the prefetch list of a chain document of their own
 //!   over the seed's objects, which the publication takes as the checkpoint's sealed chain. A
-//!   recording that fails costs the checkpoint its order and nothing else.
+//!   recording that fails costs the checkpoint its order and nothing else; the caller fails the
+//!   build of a template that names commands.
 //! - **The disk.** The recorder restores over the checkpoint's own disks: the ones its closure
 //!   serves, with their holds above, else its local chains. Its writable disk keeps no record: a
 //!   restored guest reads nothing of it, since what the build's guest read of it is in the page
@@ -34,6 +38,7 @@ use agentrun_artifact_format::{
     Extent, ImageReads, ImageRecord, MAX_IMAGE_READS, MAX_IMAGE_READS_IMAGES, ObjectName, PageRun,
 };
 use agentrun_domain::{SandboxClass, SandboxLimits};
+use agentrun_guest_wire::operations::StartApplicationRequest;
 use agentrun_identity::{
     ArtifactId, ChainIdentity, ExecutionGeneration, ObjectDigest, OperationId, SandboxId,
     SemanticDigest,
@@ -47,9 +52,11 @@ use snafu::ResultExt;
 
 use crate::engine::Engine;
 use crate::entry::admit::NetworkBinding;
-use crate::entry::create::load_checkpoint;
-use crate::entry::{CreateRequest, StartOptions, StartSource};
+use crate::entry::create::{load_checkpoint, wait_ready};
+use crate::entry::prime::{PrimeRun, StartupPrime};
+use crate::entry::{CreateRequest, StartOptions, StartSource, live_row};
 use crate::error::{EngineError, Result, StoreSnafu};
+use crate::metrics::StartupShort;
 use crate::subsystems::{RecordingImage, ServedChain, ServedClosure};
 
 /// How often the node reads a recorder's record.
@@ -58,7 +65,7 @@ pub const SAMPLE: Duration = Duration::from_millis(250);
 pub const WINDOW: Duration = Duration::from_secs(2);
 /// A record that grew by at most its 1/`GROWTH` over [`WINDOW`] settled.
 pub const GROWTH: u64 = 64;
-/// How long after its restore a recorder runs at most.
+/// How long after its guest made its first calls a recorder runs at most.
 pub const BOUND: Duration = Duration::from_secs(30);
 
 /// The metadata key of the chain whose prefetch list is the recorded order of `artifact`.
@@ -129,20 +136,27 @@ fn image_blocks(read: &[(usize, Option<DiskReadRecord>)]) -> u64 {
         .sum()
 }
 
-/// What a settled recording read: the memory's runs, and each recorded image's record at its
-/// place among the overlay's images.
-type Settled = (Vec<PageRun>, Vec<(usize, Option<DiskReadRecord>)>);
+/// What a recording read.
+#[derive(Debug)]
+pub(super) struct Settled {
+    /// The memory's runs.
+    pub(super) runs: Vec<PageRun>,
+    /// Each recorded image's record at its place among the overlay's images.
+    pub(super) images: Vec<(usize, Option<DiskReadRecord>)>,
+    /// Whether the guest stopped reading, and not the bound the recording.
+    pub(super) quiet: bool,
+}
 
 /// A record's growth, read by read: whether it settled.
 #[derive(Debug, Default)]
 pub(crate) struct Settling {
-    /// The samples since the newest one at least [`WINDOW`] old: `(since the restore, pages)`.
+    /// The samples since the newest one at least [`WINDOW`] old: `(since the first, pages)`.
     samples: VecDeque<(Duration, u64)>,
 }
 
 impl Settling {
-    /// Takes a read of the record, `pages` pages `at` after the restore: whether the record
-    /// settled.
+    /// Takes a read of the record, `pages` pages `at` after the first calls: whether the
+    /// record settled.
     pub(crate) fn sample(&mut self, at: Duration, pages: u64) -> bool {
         self.samples.push_back((at, pages));
         while self
@@ -164,12 +178,33 @@ impl Settling {
     }
 }
 
+/// What the recorder has its guest do before its reads settle, as the first calls of a sandbox
+/// would.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FirstCalls<'a> {
+    /// The template's application, whose readiness check is asked; none where it starts none.
+    pub application: Option<&'a StartApplicationRequest>,
+    /// The commands that the template names for its build.
+    pub prime: Option<&'a StartupPrime>,
+}
+
 /// What a recording made.
 #[derive(Debug)]
 struct Recorded {
     chain: ChainIdentity,
     runs: usize,
     pages: u64,
+    quiet: bool,
+}
+
+/// What a build's checkpoint lacks after its recording ended so; nothing on a node that records
+/// none.
+fn short_of(recorded: &Result<Option<Recorded>>) -> Option<StartupShort> {
+    match recorded {
+        Err(_) => Some(StartupShort::NoFirstReads),
+        Ok(Some(recorded)) if !recorded.quiet => Some(StartupShort::FirstReadsUnsettled),
+        Ok(_) => None,
+    }
 }
 
 /// Offers `image`, the memory image of the startup checkpoint `artifact`, as the flat memory
@@ -218,29 +253,41 @@ pub(crate) fn recorded_images<D: Driver + 'static>(
 impl<D: Driver + 'static> Engine<D> {
     /// Records the order a first restore of the startup checkpoint `artifact` of the build
     /// `operation` reads its memory in, where this node records one, the recorder running under
-    /// the build's `network`. Never fails the build.
+    /// the build's `network` and making the calls `first`.
     pub(crate) fn record_startup(
         &self,
         artifact: ArtifactId,
         operation: OperationId,
         network: Option<NetworkBinding>,
-    ) {
+        first: FirstCalls<'_>,
+    ) -> Result<()> {
         let started = Instant::now();
-        match self.recorded_order(artifact, operation, network) {
-            Ok(Some(recorded)) => tracing::info!(
-                %artifact,
-                chain = %recorded.chain,
-                runs = recorded.runs,
-                pages = recorded.pages,
-                took_ms = started.elapsed().as_millis() as u64,
-                "a startup checkpoint's first reads are recorded"
-            ),
-            Ok(None) => {}
-            Err(error) => tracing::warn!(
-                %artifact,
-                %error,
-                "a startup build's recording failed: its checkpoint has no recorded order"
-            ),
+        let recorded = self.recorded_order(artifact, operation, network, first);
+        if let Some(short) = short_of(&recorded) {
+            crate::METRICS.startup_builds_short_total.with(short).inc();
+        }
+        match recorded {
+            Ok(Some(recorded)) => {
+                tracing::info!(
+                    %artifact,
+                    chain = %recorded.chain,
+                    runs = recorded.runs,
+                    pages = recorded.pages,
+                    quiet = recorded.quiet,
+                    took_ms = started.elapsed().as_millis() as u64,
+                    "a startup checkpoint's first reads are recorded"
+                );
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(error) => {
+                tracing::warn!(
+                    %artifact,
+                    %error,
+                    "a startup build's recording failed: its checkpoint has no recorded order"
+                );
+                Err(error)
+            }
         }
     }
 
@@ -249,6 +296,7 @@ impl<D: Driver + 'static> Engine<D> {
         artifact: ArtifactId,
         operation: OperationId,
         network: Option<NetworkBinding>,
+        first: FirstCalls<'_>,
     ) -> Result<Option<Recorded>> {
         let core = &self.core;
         if !core.assembly.serves_remote() {
@@ -337,10 +385,15 @@ impl<D: Driver + 'static> Engine<D> {
             );
         }
         core.assembly.record_over(recorder, Some(closure));
-        let recorded = self.run_recorder(recorder, artifact, operation, &checkpoint, network);
+        let recorded =
+            self.run_recorder(recorder, artifact, operation, &checkpoint, network, first);
         core.assembly.record_over(recorder, None);
         core.assembly.record_images(recorder, None);
-        let (runs, read) = recorded?;
+        let Settled {
+            runs,
+            images: read,
+            quiet,
+        } = recorded?;
         // The images' records are kept whatever the memory's: a failure of either costs the
         // checkpoint that record only.
         if !images.is_empty() {
@@ -365,11 +418,12 @@ impl<D: Driver + 'static> Engine<D> {
             chain,
             runs: count,
             pages,
+            quiet,
         }))
     }
 
-    /// Runs the recorder `recorder` over `checkpoint` under `network` until its record settles,
-    /// then ends it.
+    /// Runs the recorder `recorder` over `checkpoint` under `network` until its guest made the
+    /// calls `first` and its record settled, then ends it.
     fn run_recorder(
         &self,
         recorder: SandboxId,
@@ -377,8 +431,11 @@ impl<D: Driver + 'static> Engine<D> {
         operation: OperationId,
         checkpoint: &crate::engine::CheckpointRecord,
         network: Option<NetworkBinding>,
+        first: FirstCalls<'_>,
     ) -> Result<Settled> {
         let core = &self.core;
+        let lives = first.prime.map_or(Duration::ZERO, StartupPrime::bound)
+            + core.settings.max_create_budget;
         let request = CreateRequest {
             sandbox_id: recorder,
             placement_operation_id: None,
@@ -396,7 +453,7 @@ impl<D: Driver + 'static> Engine<D> {
             mem_resize: None,
             class: SandboxClass::LatencySensitive,
             limits: SandboxLimits::UNLIMITED,
-            lifecycle: crate::entry::prepare::build_lifecycle(core.settings.max_create_budget),
+            lifecycle: crate::entry::prepare::build_lifecycle(lives),
             labels: std::collections::BTreeMap::new(),
             metadata: std::collections::BTreeMap::new(),
             disk_mib: None,
@@ -409,10 +466,52 @@ impl<D: Driver + 'static> Engine<D> {
                 ..StartOptions::default()
             },
         );
-        let settled =
-            created.and_then(|created| self.settle_record(recorder, created.sandbox.generation()));
+        let settled = created.and_then(|created| {
+            self.record_reads(recorder, operation, created.sandbox.generation(), first)
+        });
         self.end_build(recorder, operation);
         settled
+    }
+
+    /// Has the guest of the restored `recorder` make the calls `first`, then reads its records
+    /// until they settle.
+    pub(super) fn record_reads(
+        &self,
+        recorder: SandboxId,
+        operation: OperationId,
+        generation: ExecutionGeneration,
+        first: FirstCalls<'_>,
+    ) -> Result<Settled> {
+        self.ready_again(recorder, first.application)?;
+        if let Some(prime) = first.prime {
+            self.run_prime(recorder, operation, prime, PrimeRun::Record)?;
+        }
+        self.settle_record(recorder, generation)
+    }
+
+    /// Waits until `application`, that of the restored `sandbox`, passes its readiness check
+    /// again; at once where the template starts none.
+    fn ready_again(
+        &self,
+        sandbox: SandboxId,
+        application: Option<&StartApplicationRequest>,
+    ) -> Result<()> {
+        let Some(application) = application else {
+            return Ok(());
+        };
+        let core = &self.core;
+        let entry = live_row(core, sandbox)?;
+        let target = (core.live.filed(&sandbox))
+            .and_then(|(backend, generation)| core.target(&entry, backend, generation))
+            .ok_or_else(|| {
+                EngineError::recovering(format!("sandbox {sandbox}: the node does not hold its VM"))
+            })?;
+        let attempt = core.enter_start(
+            sandbox,
+            entry.record.execution_id,
+            core.settings.max_create_budget,
+        );
+        wait_ready(core, &target, application, attempt.patience())
     }
 
     /// The overlay images a recorder of the checkpoint in `directory` maps from recording
@@ -444,14 +543,23 @@ impl<D: Driver + 'static> Engine<D> {
             return Vec::new();
         }
         let data_dir = &core.settings.data_dir;
+        let dirs = match core.settings.data_dirs.as_slice() {
+            [] => std::slice::from_ref(data_dir),
+            dirs => dirs,
+        };
         let mut images = Vec::new();
         for (index, file) in overlay.images.iter().enumerate() {
             let named = file.path.as_path();
-            // Each node decodes an image under its own data directory by the same name.
+            // Each node decodes an image under one of its own data directories, by the same name.
             let decoded = named
                 .file_name()
-                .map(|name| data_dir.join("decoded").join(name))
-                .filter(|path| path.is_file())
+                .and_then(|name| {
+                    dirs.iter().find_map(|dir| {
+                        let path = dir.join("decoded").join(name);
+                        crate::entry::image_uses::uses(&path);
+                        path.is_file().then_some(path)
+                    })
+                })
                 .unwrap_or_else(|| named.to_path_buf());
             let chain = crate::subsystems::chain_documents::decoded_assembly(&decoded)
                 .and_then(|assembly| crate::subsystems::chain_documents::told(data_dir, &assembly));
@@ -534,15 +642,15 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
-    /// Reads the records of the recorder `recorder`'s memory device and recording image devices
-    /// until they settle together: the memory's runs and each image's record.
+    /// Reads the records of the ready recorder `recorder`'s memory device and recording image devices
+    /// until they settle together, or the bound passed.
     fn settle_record(
         &self,
         recorder: SandboxId,
         generation: ExecutionGeneration,
     ) -> Result<Settled> {
         let core = &self.core;
-        let restored = Instant::now();
+        let ready = Instant::now();
         let mut settling = Settling::default();
         loop {
             let record = core
@@ -559,7 +667,8 @@ impl<D: Driver + 'static> Engine<D> {
                     Vec::new()
                 });
             let pages: u64 = record.runs.iter().map(|[_, pages]| *pages).sum();
-            if settling.sample(restored.elapsed(), pages + image_blocks(&images)) {
+            let at = ready.elapsed();
+            if settling.sample(at, pages + image_blocks(&images)) {
                 let runs = record
                     .runs
                     .iter()
@@ -568,7 +677,19 @@ impl<D: Driver + 'static> Engine<D> {
                         pages: *pages,
                     })
                     .collect();
-                return Ok((runs, images));
+                tracing::info!(
+                    %recorder,
+                    pages,
+                    runs = record.runs.len(),
+                    took_ms = at.as_millis() as u64,
+                    bound = at >= BOUND,
+                    "a recorder's reads settled"
+                );
+                return Ok(Settled {
+                    runs,
+                    images,
+                    quiet: at < BOUND,
+                });
             }
             core.check_alive()?;
             std::thread::sleep(SAMPLE);

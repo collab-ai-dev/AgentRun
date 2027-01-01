@@ -78,9 +78,15 @@ fn a_resume_whose_network_is_refused_goes_back_to_its_checkpoint() {
             .unwrap();
         node.engine().pause(id, pause(filesystem_only)).unwrap();
         node.network.refuse_admit.store(true, Ordering::SeqCst);
+        let restores = || {
+            let calls = node.host.calls();
+            calls.iter().filter(|call| **call == "restore").count()
+        };
+        let before = restores();
         let error = node.engine().resume(id, mutation()).unwrap_err();
         assert!(error.to_string().contains("was refused"), "{error}");
         is_paused_again(&node, id, &adapter, "the network was refused");
+        assert_eq!(restores(), before, "the refusal cost no restore");
         node.network.refuse_admit.store(false, Ordering::SeqCst);
         node.engine().resume(id, mutation()).unwrap();
         assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
@@ -298,22 +304,35 @@ fn the_steps_of_guest_network_and_servers_keep_their_order() {
             hook_timeout_ms: None,
         };
         engine.snapshot(id, request).unwrap();
-        let around = ["network: served", "guest: mount again"];
-        assert_eq!(
-            journal.take(),
-            [&["guest: unmount", "snapshot"][..], &around].concat()
-        );
+        // New sessions wait while the mounts are away.
+        let around = [
+            "network: hold sessions",
+            "guest: unmount",
+            "snapshot",
+            "network: served",
+            "guest: mount again",
+            "network: let sessions",
+        ];
+        assert_eq!(journal.take(), around);
 
         engine.pause(id, pause(false)).unwrap();
         let captured = |by: &[&'static str]| [&[first], &CUT[..], by, &["server: stop"]].concat();
-        assert_eq!(journal.take(), captured(&["checkpoint"]));
+        assert_eq!(journal.take(), captured(&["checkpoint", "kill"]));
         engine.resume(id, mutation()).unwrap();
-        let restored = ["restore", "resume_restored", "server: start"];
-        assert_eq!(journal.take(), [&restored[..], &SERVED].concat());
+        // A restored guest runs on at once: its network is there before its VM is.
+        let restored = [
+            "server: start",
+            "network: admit",
+            "restore",
+            "resume_restored",
+            "network: served",
+            "guest: mount",
+        ];
+        assert_eq!(journal.take(), restored);
 
         // The disks alone: the guest boots again, and its application starts last.
         engine.pause(id, pause(true)).unwrap();
-        assert_eq!(journal.take(), captured(&["end_keeping_disks", "kill"]));
+        assert_eq!(journal.take(), captured(&["checkpoint_disks", "kill"]));
         engine.resume(id, mutation()).unwrap();
         assert_eq!(journal.take(), booted(["create", "server: start"]));
 

@@ -103,7 +103,7 @@ fn candidates(condemnation: &Value) -> Vec<Value> {
 async fn a_release_s_images_and_kernels_are_reached_also_once_it_is_retired() {
     let cell = Cell::new().await;
     let kernel = json!({
-        "architecture": "x86_64", "backend": "firecracker", "digest": digest("kernel"),
+        "architecture": "x86_64", "backend": "firecracker", "virt": "hardware", "digest": digest("kernel"),
         "size_bytes": 10, "release": "6.1"
     });
     let images = [

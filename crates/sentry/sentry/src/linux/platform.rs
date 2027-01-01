@@ -293,27 +293,6 @@ pub fn install_fault_handlers() {
     }
 }
 
-/// 10-second send and receive timeouts on the maker's channel.
-pub fn channel_timeouts(fd: i32) {
-    let tv = [10i64, 0];
-    for opt in [libc::SO_SNDTIMEO, libc::SO_RCVTIMEO] {
-        #[allow(unsafe_code)]
-        // SAFETY: the value is a `timeval` on this stack, borrowed for the call.
-        let _ = unsafe {
-            call(
-                libc::SYS_setsockopt,
-                args(&[
-                    fd as u64,
-                    libc::SOL_SOCKET as u64,
-                    opt as u64,
-                    tv.as_ptr() as u64,
-                    16,
-                ]),
-            )
-        };
-    }
-}
-
 /// The sentry's cgroup: the `0::` line of `/proc/self/cgroup` under `/sys/fs/cgroup`, only when
 /// its filesystem is cgroup2.
 pub fn open_cgroup() -> Option<i32> {

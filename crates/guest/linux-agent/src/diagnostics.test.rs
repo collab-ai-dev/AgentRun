@@ -251,6 +251,8 @@ fn a_new_kill_samples_below_the_watermark() {
     fake_proc(dir.path(), 0);
     let (recorder, oom) = recorder(dir.path());
     oom.record(kill());
+    // The test looks by hand: a kill would wake the thread to a look of its own.
+    recorder.shared.state.lock().looking = true;
     recorder.request(&request(100), ANSWER_MOST);
     let mut sampler = Sampler::default();
     // The first look takes the kills it finds as seen.
@@ -448,6 +450,42 @@ fn the_thread_looks_while_leased_and_ends_with_the_lease() {
     recorder.forget();
     assert!(recorder.request(&asked, ANSWER_MOST).samples.is_empty());
     assert!(looking(&recorder));
+    recorder.forget();
+}
+
+#[test]
+fn a_kill_is_looked_at_at_once_and_a_row_of_them_once_a_second() {
+    let dir = tempfile::tempdir().unwrap();
+    fake_proc(dir.path(), 0);
+    let (recorder, oom) = recorder(dir.path());
+    oom.record(kill());
+    // The next look by the period is up to a minute away, and the guest is below its watermark.
+    recorder.request(&request(100), ANSWER_MOST);
+    let asked = Instant::now();
+    let kept = || recorder.shared.state.lock().ring.clone();
+    let wait = |samples: usize| {
+        while kept().len() < samples {
+            assert!(asked.elapsed() < Duration::from_secs(20), "no look");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    for pid in 100..110 {
+        assert!(oom.record(OomKill { pid, ..kill() }));
+    }
+    let killed = Instant::now();
+    wait(1);
+    assert!(killed.elapsed() < Duration::from_secs(1));
+    // What the first look did not see, one more does, a second later.
+    std::thread::sleep(Duration::from_millis(1500));
+    let samples = kept();
+    assert!(samples.len() <= 2, "{}", samples.len());
+    let kills: usize = samples.iter().map(|sample| sample.kills.len()).sum();
+    assert_eq!(kills, 10);
+    assert!(
+        samples
+            .iter()
+            .all(|sample| sample.trigger == DiagnosticTrigger::Event)
+    );
     recorder.forget();
 }
 

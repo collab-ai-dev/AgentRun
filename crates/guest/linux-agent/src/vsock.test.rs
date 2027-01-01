@@ -17,6 +17,7 @@ fn a_failed_accept_is_retried_after_10_ms_doubled_up_to_1_s() {
 #[test]
 fn the_ports_and_the_host() {
     assert_eq!((AGENT_PORT, FORWARD_PORT, HOST_CID), (1024, 1025, 2));
+    assert_eq!(MANAGEMENT_PORT, 1026);
 }
 
 #[cfg(target_os = "linux")]
@@ -94,7 +95,7 @@ async fn a_peer_other_than_the_host_is_accepted_and_closed() {
     // Through the accept loop: the peer is closed, never served.
     let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = std::sync::Arc::clone(&served);
-    let looping = tokio::spawn(accept_loop(listener, move |_stream| {
+    let looping = tokio::spawn(accept_loop(PORT, listener, move |_stream| {
         seen.store(true, std::sync::atomic::Ordering::SeqCst);
         async {}
     }));
@@ -140,6 +141,7 @@ async fn only_the_hosts_connections_are_served_and_a_failed_accept_is_retried() 
     let (served, mut seen) = tokio::sync::mpsc::unbounded_channel();
     let listener = FakeListener(tokio::sync::Mutex::new(waiting));
     let looping = tokio::spawn(accept_loop(
+        AGENT_PORT,
         listener,
         move |stream: crate::spawn::FdStream| {
             let served = served.clone();
@@ -154,12 +156,10 @@ async fn only_the_hosts_connections_are_served_and_a_failed_accept_is_retried() 
     connections.send(Ok((theirs, 3))).unwrap();
     // Two failed accepts, then the host.
     let started = std::time::Instant::now();
-    connections
-        .send(Err(std::io::ErrorKind::ConnectionAborted.into()))
-        .unwrap();
-    connections
-        .send(Err(std::io::ErrorKind::ConnectionAborted.into()))
-        .unwrap();
+    for _ in 0..2 {
+        let full = std::io::ErrorKind::OutOfMemory;
+        connections.send(Err(full.into())).unwrap();
+    }
     let (_host, ours) = std::os::unix::net::UnixStream::pair().unwrap();
     connections.send(Ok((ours, HOST_CID))).unwrap();
     let stream = tokio::time::timeout(Duration::from_secs(5), seen.recv())
@@ -168,6 +168,17 @@ async fn only_the_hosts_connections_are_served_and_a_failed_accept_is_retried() 
         .unwrap();
     assert!(started.elapsed() >= accept_pause(1) + accept_pause(2));
     drop(stream);
+    // A peer that went before it was accepted costs no pause: many of them would take 10 s.
+    let started = std::time::Instant::now();
+    for _ in 0..16 {
+        let gone = std::io::ErrorKind::ConnectionAborted;
+        connections.send(Err(gone.into())).unwrap();
+    }
+    let (_host, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+    connections.send(Ok((ours, HOST_CID))).unwrap();
+    let stream = tokio::time::timeout(Duration::from_secs(5), seen.recv()).await;
+    assert!(stream.unwrap().is_some());
+    assert!(started.elapsed() < Duration::from_secs(2));
     // The stranger's connection was closed: its peer reads the end.
     let mut stranger = stranger;
     let mut byte = [0u8; 1];

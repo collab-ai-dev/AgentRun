@@ -17,18 +17,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agentrun_artifact_format::{
-    DiskChainDocument, GenerationBitmap, GenerationData, MemoryChainDocument, ObjectName,
+    DiskChainDocument, Generation, GenerationData, MemoryChainDocument, ObjectName,
 };
 use agentrun_error::BoxError;
 use agentrun_layer_codec::{ByteSource, ChainReader, ReadScratch};
-use agentrun_pager::{GenerationChain, GenerationPages, PageFetch};
-use agentrun_remote_reads::{ByteRoom, Delivered, ObjectRef, RangeBroker};
+use agentrun_pager::{DecodedGeneration, GenerationChain, PageFetch};
+use agentrun_remote_reads::{Delivered, ObjectRef, RangeBroker};
 use agentrun_ublk::{Detached, Handed};
 use snafu::ResultExt;
 use tokio::runtime::Handle;
 
 use crate::error::{BackingSnafu, FormatSnafu, LayerSnafu, PagerSnafu, RemoteError, Result};
+use crate::generations::Generations;
 use crate::metrics::{METRICS, WaitingKind};
+use crate::rooms::ReadRooms;
 
 /// The most bytes of a bitmap or a frame index read whole.
 pub const MAX_INDEX_BYTES: u64 = 256 << 20;
@@ -40,6 +42,8 @@ pub struct OpenedMemory<S> {
     pub document: MemoryChainDocument,
     pub chain: GenerationChain,
     pub readers: Vec<(PageFetch, Option<S>)>,
+    /// Every generation decoded: who opens another part of the chain next keeps them until then.
+    pub decoded: Vec<DecodedGeneration>,
 }
 
 /// Reads `source` whole.
@@ -67,6 +71,7 @@ pub fn open_memory<S: ByteSource>(
 ) -> Result<OpenedMemory<S>> {
     open_memory_with(
         text,
+        None,
         |objects| {
             objects
                 .iter()
@@ -78,22 +83,49 @@ pub fn open_memory<S: ByteSource>(
     )
 }
 
-/// Opens the memory chain whose canonical document is `text`: every generation's owned bitmap,
-/// zero bitmap and frame index read in one ask of `fetch`, which answers each object's bytes
-/// whole in the order asked; its data objects named as `bind` names them (under the copy a grant
+/// Opens the memory chain whose canonical document is `text`: the owned bitmap, zero bitmap and
+/// frame index of every generation that `shared` does not hold read in one ask of `fetch`, which
+/// answers each object's bytes whole in the order asked; its data objects named as `bind` names them (under the copy a grant
 /// binds each to), and read through the sources `source` makes of the named objects. Every read
 /// and warm of a generation's data names its object as `bind` did, whatever reads it.
 pub fn open_memory_with<S: ByteSource>(
     text: &str,
-    fetch: impl FnOnce(&[ObjectRef]) -> Result<Vec<Vec<u8>>>,
+    shared: Option<&Generations>,
+    fetch: impl Fn(&[ObjectRef]) -> Result<Vec<Vec<u8>>>,
     bind: impl Fn(ObjectRef) -> ObjectRef,
     source: impl Fn(ObjectRef) -> S,
 ) -> Result<OpenedMemory<S>> {
     let frozen = MemoryChainDocument::decode(text.as_bytes()).context(FormatSnafu)?;
     let document = frozen.document().clone();
-    let pages = document.total_pages();
-    let mut asked = Vec::with_capacity(document.generations.len() * 3);
-    for generation in &document.generations {
+    let decode = |generations: &[&Generation]| decode(document.total_pages(), generations, &fetch);
+    let decoded = match shared {
+        Some(shared) => shared.of(&document, decode)?,
+        None => decode(&document.generations.iter().collect::<Vec<_>>())?,
+    };
+    let bitmaps = decoded.iter().map(|one| Arc::clone(&one.pages)).collect();
+    let chain = GenerationChain::new(&document, bitmaps).context(PagerSnafu)?;
+    let readers = decoded.iter().map(|one| {
+        let fetch = one.fetch.clone().bind(&bind);
+        let data = fetch.object().map(|object| source(*object));
+        (fetch, data)
+    });
+    Ok(OpenedMemory {
+        readers: readers.collect(),
+        document,
+        chain,
+        decoded,
+    })
+}
+
+/// Decodes `generations` of an image of `pages` pages from their objects, read in one ask of
+/// `fetch`.
+fn decode(
+    pages: u64,
+    generations: &[&Generation],
+    fetch: impl Fn(&[ObjectRef]) -> Result<Vec<Vec<u8>>>,
+) -> Result<Vec<DecodedGeneration>> {
+    let mut asked = Vec::with_capacity(generations.len() * 3);
+    for generation in generations {
         asked.push(ObjectRef::new(generation.owned.name, generation.owned.size));
         asked.push(ObjectRef::new(generation.zero.name, generation.zero.size));
         if let GenerationData::Zfile { index, .. } = &generation.data {
@@ -120,31 +152,17 @@ pub fn open_memory_with<S: ByteSource>(
     }
     let mut answered = answered.into_iter();
     let mut next = || answered.next().unwrap_or_default();
-    let mut bitmaps = Vec::with_capacity(document.generations.len());
-    let mut readers = Vec::with_capacity(document.generations.len());
-    for generation in &document.generations {
+    let decoded = generations.iter().map(|generation| {
         let owned = next();
         let zero = next();
-        bitmaps.push(GenerationPages {
-            owned: GenerationBitmap::decode(&owned, pages).context(FormatSnafu)?,
-            zero: GenerationBitmap::decode(&zero, pages).context(FormatSnafu)?,
-        });
         let index = match &generation.data {
             GenerationData::Zfile { .. } => Some(next()),
             GenerationData::Empty | GenerationData::Raw { .. } => None,
         };
-        let fetch = PageFetch::open(generation, index.as_deref())
-            .context(PagerSnafu)?
-            .bind(&bind);
-        let data = fetch.object().map(|object| source(*object));
-        readers.push((fetch, data));
-    }
-    let chain = GenerationChain::new(&document, bitmaps).context(PagerSnafu)?;
-    Ok(OpenedMemory {
-        document,
-        chain,
-        readers,
-    })
+        DecodedGeneration::decode(generation, pages, &owned, &zero, index.as_deref())
+            .context(PagerSnafu)
+    });
+    decoded.collect()
 }
 
 /// Opens the disk chain whose canonical document is `text`, reading each layer's object
@@ -210,7 +228,7 @@ pub fn open_disk_kept_with<S: ByteSource>(
     let mut held: HeldExtents = HashMap::new();
     let mut asked: Vec<Wanted> = Vec::new();
     for extent in &document.bootstrap {
-        // An extent of an object no layer names opens nothing.
+        // The document names extents of its own layers alone.
         let Some(size) = sizes.get(&extent.object) else {
             continue;
         };
@@ -310,6 +328,17 @@ impl HeldBootstrap {
         false
     }
 
+    /// Lets go of the extents of `object` that meet `length` bytes at `offset`: bytes that
+    /// failed their format's check are read from the source again.
+    fn withdraw(&self, object: &ObjectName, offset: u64, length: u64) {
+        let end = offset.saturating_add(length);
+        if let Ok(mut extents) = self.extents.write()
+            && let Some(held) = extents.get_mut(object)
+        {
+            held.retain(|(start, bytes)| end <= *start || offset >= start + bytes.len() as u64);
+        }
+    }
+
     fn holds(&self, object: &ObjectName, offset: u64, length: u64) -> bool {
         if self.let_go.load(Ordering::Acquire) {
             return false;
@@ -364,7 +393,23 @@ impl<S: ByteSource> ByteSource for Bootstrapped<S> {
     }
 
     fn withdraw(&self, offset: u64, length: u64) -> std::result::Result<(), Self::Error> {
+        self.bootstrap.withdraw(&self.object, offset, length);
         self.source.withdraw(offset, length)
+    }
+
+    fn read_again(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        check: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> std::result::Result<bool, Self::Error> {
+        let length = buf.len() as u64;
+        self.bootstrap.withdraw(&self.object, offset, length);
+        self.source.read_again(offset, buf, check)
+    }
+
+    fn format_checked(&self) {
+        self.source.format_checked();
     }
 }
 
@@ -374,7 +419,7 @@ thread_local! {
 
 /// How many times a waiting read warms its chain's lacking bytes again where they went before it
 /// read them, before it reads on a blocking thread.
-const WARM_AGAIN: usize = 2;
+pub(crate) const WARM_AGAIN: usize = 2;
 
 /// What lets a disk chain's device read that waits on a fetch run as a task: the broker its
 /// layers' objects are warmed through, and each layer's object (as its reads name it) by its
@@ -388,8 +433,8 @@ pub struct WaitingReads {
     pub objects: Vec<ObjectRef>,
     /// The device reads' runtime.
     pub runtime: Handle,
-    /// The room every device's waiting reads share.
-    pub room: ByteRoom,
+    /// The rooms every device's waiting reads share.
+    pub rooms: ReadRooms,
     /// The runtime whose blocking threads run a read that must block.
     pub blocking: Handle,
     /// The kind of device, as the gauge of waiting reads counts it.
@@ -398,8 +443,12 @@ pub struct WaitingReads {
 
 impl WaitingReads {
     /// Warms every range `lacking` names, at once, as a guest's reads; answers the flights whose
-    /// bytes they waited for, or `None` where a warm did not land.
-    async fn warm(&self, lacking: &[(u8, std::ops::Range<u64>)]) -> Option<Delivered> {
+    /// bytes they waited for, `None` where a range is of a layer with no object to warm, or the
+    /// error of the first warm that failed, the others then stopped.
+    async fn warm(
+        &self,
+        lacking: &[(u8, std::ops::Range<u64>)],
+    ) -> std::result::Result<Option<Delivered>, BoxError> {
         if let [(position, range)] = lacking {
             return warm_one(self.broker.clone(), self.object(*position), range.clone()).await;
         }
@@ -413,13 +462,24 @@ impl WaitingReads {
         }
         let mut delivered = Some(Delivered::default());
         while let Some(warm) = warms.join_next().await {
-            match (warm, delivered.as_mut()) {
-                (Ok(Some(warmed)), Some(all)) => all.join(warmed),
-                // A warm that did not land: the others' bytes are let go at once.
-                _ => delivered = None,
+            match warm {
+                Ok(Ok(Some(warmed))) => {
+                    if let Some(all) = delivered.as_mut() {
+                        all.join(warmed);
+                    }
+                }
+                // No object to warm: the others' bytes are let go at once.
+                Ok(Ok(None)) => delivered = None,
+                Ok(Err(error)) => return Err(error),
+                Err(error) => {
+                    return Err(BoxError::new(RemoteError::refused(
+                        format!("a device read's warm ended its task: {error}"),
+                        true,
+                    )));
+                }
             }
         }
-        delivered
+        Ok(delivered)
     }
 
     /// The object of the layer at `position`.
@@ -429,17 +489,20 @@ impl WaitingReads {
 }
 
 /// Warms `range` of `object` through `broker` as a guest's read; answers the flights whose bytes
-/// it waited for, or `None` where it did not land.
+/// it waited for, `None` where there is no object to warm, or the warm's error.
 async fn warm_one(
     broker: RangeBroker,
     object: Option<ObjectRef>,
     range: std::ops::Range<u64>,
-) -> Option<Delivered> {
-    let object = object?;
+) -> std::result::Result<Option<Delivered>, BoxError> {
+    let Some(object) = object else {
+        return Ok(None);
+    };
     broker
         .warm_guest(&object, range.start, range.end.saturating_sub(range.start))
         .await
-        .ok()
+        .map(Some)
+        .map_err(BoxError::new)
 }
 
 /// A disk chain as a read-only block device's backing.
@@ -447,12 +510,32 @@ async fn warm_one(
 pub struct ChainBacking<S> {
     reader: Arc<ChainReader<S>>,
     waiting: Option<Arc<WaitingReads>>,
+    _index: IndexBytes,
+}
+
+/// The bytes of an open chain's index in their gauge, taken away as its backing goes.
+#[derive(Debug)]
+struct IndexBytes(i64);
+
+impl IndexBytes {
+    fn of<S: ByteSource>(reader: &ChainReader<S>) -> Self {
+        let bytes = i64::try_from(reader.index_bytes()).unwrap_or(i64::MAX);
+        METRICS.disk_chain_index_bytes.add(bytes);
+        IndexBytes(bytes)
+    }
+}
+
+impl Drop for IndexBytes {
+    fn drop(&mut self) {
+        METRICS.disk_chain_index_bytes.add(-self.0);
+    }
 }
 
 impl<S: ByteSource> ChainBacking<S> {
     /// The backing of `reader`: a read that waits on a fetch blocks the thread that reads it.
     pub fn new(reader: ChainReader<S>) -> Self {
         ChainBacking {
+            _index: IndexBytes::of(&reader),
             reader: Arc::new(reader),
             waiting: None,
         }
@@ -462,9 +545,15 @@ impl<S: ByteSource> ChainBacking<S> {
     /// runtime, holding no thread.
     pub fn waiting(reader: ChainReader<S>, waiting: WaitingReads) -> Self {
         ChainBacking {
+            _index: IndexBytes::of(&reader),
             reader: Arc::new(reader),
             waiting: Some(Arc::new(waiting)),
         }
+    }
+
+    /// The chain it reads.
+    pub(crate) fn reader(&self) -> &Arc<ChainReader<S>> {
+        &self.reader
     }
 }
 
@@ -475,6 +564,7 @@ impl Waiting {
     /// Marks a read of a device of `kind` handed off.
     pub(crate) fn new(kind: WaitingKind) -> Self {
         METRICS.device_reads_waiting.with(kind).inc();
+        METRICS.device_reads_waited_total.with(kind).inc();
         Waiting(kind)
     }
 }
@@ -485,28 +575,74 @@ impl Drop for Waiting {
     }
 }
 
-/// Reads `length` bytes at `offset` of `reader` as a task: room for the whole length first
-/// (at most the whole room) holding no buffer, then the warms of what the chain lacks, then the
-/// read from held bytes and the bytes its warms waited for (whether or not their runs are in the
-/// sparse cache yet), decoded on this worker. Where warmed bytes went before the read took them
-/// (a run withdrawn, or written and evicted) it warms again, at most [`WARM_AGAIN`] times; then
-/// the read that may block runs on a blocking thread under a waiting-read permit. The room goes
-/// back once the answer is handed to the ring thread.
+/// What a read answers that its warm or its wait for a waiting-read permit took past its
+/// deadline, counted.
+pub(crate) fn past_deadline(what: &'static str) -> BoxError {
+    METRICS.device_reads_past_deadline_total.inc();
+    BoxError::new(RemoteError::refused(what, true))
+}
+
+/// What a read answers that did not get its room by its deadline, counted.
+pub(crate) fn out_of_room() -> BoxError {
+    METRICS.device_reads_out_of_room_total.inc();
+    BoxError::new(RemoteError::refused(
+        "a device read waited for room among the waiting reads' buffers until its deadline",
+        true,
+    ))
+}
+
+/// Reads `length` bytes at `offset` of `reader` as a task: the warms of what the chain lacks
+/// first, then room for the whole length (at most the whole room), waited for until the read's
+/// `deadline` and answered `EIO` past it, then the read from held bytes and the bytes its
+/// warms waited for (whether or not their runs are in the sparse cache yet), decoded on this
+/// worker into a buffer made only once they are here. Where warmed bytes went before the read
+/// took them (a run withdrawn, or written and evicted) it warms again, at most [`WARM_AGAIN`]
+/// times, and then fails. A warm that fails fails the read with its reason; the warms and the
+/// wait for a permit keep to the read's one deadline. Only a read that lacks nothing and still
+/// declines (bytes out of the page cache, a frame that failed its check), or one of a layer
+/// with no object to warm, runs as the read that may block, on a blocking thread under a
+/// waiting-read permit, in the room of reads that fetch with their buffer. The room goes back once the answer is handed to the ring thread.
 async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
     reader: Arc<ChainReader<S>>,
     waiting: Arc<WaitingReads>,
-    offset: u64,
-    length: usize,
+    (offset, length): (u64, usize),
     mut lacking: Vec<(u8, std::ops::Range<u64>)>,
+    deadline: tokio::time::Instant,
     done: Detached,
 ) {
+    // The buffer is made, and its room taken, once the bytes are here: a read that waits for the
+    // origin holds neither. The room and the read's mark go back as the task returns, after its
+    // answer is handed.
     let counted = Waiting::new(waiting.kind);
-    let held = waiting.room.take(length as u64).await;
-    let mut buf = done.buffer(length);
-    for _ in 0..=WARM_AGAIN {
-        let Some(mut delivered) = waiting.warm(&lacking).await else {
-            break;
+    let mut tries = 0;
+    loop {
+        if tries > WARM_AGAIN {
+            let error = RemoteError::refused(
+                "the bytes a device read warmed went before it read them, each time",
+                true,
+            );
+            done.finish(Vec::new(), Err(BoxError::new(error)));
+            return;
+        }
+        tries += 1;
+        let mut delivered = match tokio::time::timeout_at(deadline, waiting.warm(&lacking)).await {
+            Ok(Ok(Some(delivered))) => delivered,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
+                done.finish(Vec::new(), Err(error));
+                return;
+            }
+            Err(_) => {
+                let error = past_deadline("a device read's fetch did not end by its deadline");
+                done.finish(Vec::new(), Err(error));
+                return;
+            }
         };
+        let Some(_room) = waiting.rooms.to_serve(length, deadline).await else {
+            done.finish(Vec::new(), Err(out_of_room()));
+            return;
+        };
+        let mut buf = done.buffer(length);
         let read = delivered.serve(|| {
             SCRATCH.with(|scratch| {
                 reader
@@ -519,8 +655,6 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
         match read {
             Ok(true) => {
                 done.finish(buf, Ok(()));
-                drop(held);
-                drop(counted);
                 return;
             }
             // Warmed bytes went before the read took them, or a read of them would wait; a read
@@ -535,30 +669,35 @@ async fn read_waiting<S: ByteSource + Send + Sync + 'static>(
             }
             Err(error) => {
                 done.finish(buf, Err(error));
-                drop(held);
-                drop(counted);
                 return;
             }
         }
     }
-    // A chain the broker cannot warm, or bytes that went again: the read that may block, which
-    // also fetches again a frame that failed its check. It is a read the kernel would make wait:
-    // a blocking thread under one of the waiting-read permits, the read waiting for its permit as
-    // this task. Its looks into the sparse cache run on that thread, so it never waits for a
-    // second permit.
+    // A layer with no object to warm, or a read that lacks nothing and declines: the read that
+    // may block, which also fetches again a frame that failed its check. It is a read the kernel
+    // would make wait: a blocking thread under one of the waiting-read permits, the read waiting
+    // for its permit as this task until its deadline (a read still waiting then is dropped,
+    // which answers `EIO`). Its looks into the sparse cache run on that thread, so it never waits
+    // for a second permit.
+    let Some(held) = waiting.rooms.to_fetch(length, deadline).await else {
+        done.finish(Vec::new(), Err(out_of_room()));
+        return;
+    };
+    let mut buf = done.buffer(length);
     let lane = waiting.broker.engine().waiting_reads().clone();
-    let _ = lane
-        .run(&waiting.blocking, move || {
-            let read = SCRATCH.with(|scratch| {
-                reader
-                    .read(offset, &mut buf, &mut scratch.borrow_mut())
-                    .map_err(BoxError::new)
-            });
-            done.finish(buf, read);
-            drop(held);
-            drop(counted);
-        })
-        .await;
+    let read = lane.run(&waiting.blocking, move || {
+        let read = SCRATCH.with(|scratch| {
+            reader
+                .read(offset, &mut buf, &mut scratch.borrow_mut())
+                .map_err(BoxError::new)
+        });
+        done.finish(buf, read);
+        drop(held);
+        drop(counted);
+    });
+    if tokio::time::timeout_at(deadline, read).await.is_err() {
+        let _ = past_deadline("a device read waited for a waiting-read permit until its deadline");
+    }
 }
 
 impl<S: ByteSource + Send + Sync + 'static> agentrun_ublk::BlockBacking for ChainBacking<S> {
@@ -595,12 +734,14 @@ impl<S: ByteSource + Send + Sync + 'static> agentrun_ublk::BlockBacking for Chai
         if lacking.is_empty() {
             return Handed::NotStarted(done);
         }
+        // One deadline for the whole read, from its hand-off: the guest's read deadline.
+        let deadline = tokio::time::Instant::now() + waiting.broker.guest_deadline();
         waiting.runtime.spawn(read_waiting(
             Arc::clone(&self.reader),
             Arc::clone(waiting),
-            offset,
-            length,
+            (offset, length),
             lacking,
+            deadline,
             done,
         ));
         Handed::Started

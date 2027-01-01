@@ -16,6 +16,9 @@ pub struct NodePauseRequest {
     pub reuse: Option<models::SnapshotReuse>,
     #[serde(rename = "archive_after_secs", skip_serializing_if = "Option::is_none")]
     pub archive_after_secs: Option<u64>,
+    /// `archive_after_secs` is the tenant's delay, which the caller did not ask for: a guest that no archive can hold rests on its node without it. One that the caller asked for is refused there.
+    #[serde(rename = "tenant_delay", skip_serializing_if = "Option::is_none")]
+    pub tenant_delay: Option<bool>,
     #[serde(rename = "archive_target", skip_serializing_if = "Option::is_none")]
     pub archive_target: Option<models::ArchiveTarget>,
     #[serde(rename = "memory_compression", skip_serializing_if = "Option::is_none")]
@@ -40,6 +43,7 @@ impl NodePauseRequest {
             retention,
             reuse: None,
             archive_after_secs: None,
+            tenant_delay: None,
             archive_target: None,
             memory_compression: None,
             handoff: None,

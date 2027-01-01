@@ -143,6 +143,7 @@ fn a_guest_that_solicits_a_router_is_told_the_resolver_and_its_neighbour_is_not(
     };
     let settings = WorkerSettings {
         dns_resolver: (resolver, 53).into(),
+        guests_solicit: true,
         ..WorkerSettings::default()
     };
     let wanted = ["asks-a", "asks-b"].map(Wanted::open);

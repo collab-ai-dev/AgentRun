@@ -72,7 +72,13 @@ fn entry(sequence: u64, manifest: Option<&OwnerManifest>, live: bool) -> RunDirE
         dir: PathBuf::from(format!("/sys/vms/{}", id(sequence))),
         owner: manifest.map(|m| m.encode().unwrap()),
         pool_marker: None,
-        api_socket_live: live,
+        unread: None,
+        api_socket: if live {
+            Presence::There
+        } else {
+            Presence::NotThere
+        },
+        process: Presence::Unknown,
     }
 }
 
@@ -168,6 +174,7 @@ fn expectation() -> AdoptionExpectation {
         io_engine: Some(IoEngine::Async),
         track_dirty_pages: Some(false),
         vmm_uid: None,
+        to_end: false,
     }
 }
 
@@ -254,19 +261,21 @@ fn manifests_are_written_by_rename_and_scanned_back() {
     );
     assert_eq!(mode & 0o777, 0o600);
     assert!(!run.join("owner.json.tmp").exists());
-    let entries = scan_run_dirs(&vms, "api.sock").unwrap();
+    let entries = scan_run_dirs(&vms, "api.sock", &|_| Presence::Unknown).unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].backend_id, id(1));
     assert_eq!(
         OwnerManifest::decode(entries[0].owner.as_ref().unwrap()).unwrap(),
         m
     );
-    assert!(!entries[0].api_socket_live);
+    assert_eq!(entries[0].api_socket, Presence::NotThere);
     assert!(entries[1].owner.is_none() && entries[1].pool_marker.is_some());
     assert!(
-        scan_run_dirs(&system.path().join("none"), "api.sock")
-            .unwrap()
-            .is_empty()
+        scan_run_dirs(&system.path().join("none"), "api.sock", &|_| {
+            Presence::Unknown
+        })
+        .unwrap()
+        .is_empty()
     );
     remove_run_dir(&run).unwrap();
     remove_run_dir(&run).unwrap();
@@ -299,21 +308,23 @@ fn the_proc_view_reads_this_process() {
 fn a_gone_vm_s_run_directory_goes_with_the_framebuffer_its_link_names() {
     let system = tempfile::tempdir().unwrap();
     let display = system.path().join("displays");
-    std::fs::create_dir_all(&display).unwrap();
+    let own = display.join(id(1).to_string());
+    std::fs::create_dir_all(&own).unwrap();
     let run = system.path().join("vms").join(id(1).to_string());
     std::fs::create_dir_all(run.join("vmm")).unwrap();
-    let framebuffer = display.join(format!("{}.fb", id(1)));
+    let framebuffer = own.join("framebuffer");
     std::fs::write(&framebuffer, b"pixels").unwrap();
     std::os::unix::fs::symlink(
         &framebuffer,
         run.join(crate::jail::run_dir::FRAMEBUFFER_LINK),
     )
     .unwrap();
-    std::fs::write(display.join("other.fb"), b"").unwrap();
+    let other = display.join(id(2).to_string());
+    std::fs::create_dir_all(&other).unwrap();
     remove_run_dir(&run).unwrap();
     assert!(!run.exists());
-    assert!(!framebuffer.exists(), "the framebuffer's memory is freed");
-    assert!(display.join("other.fb").exists());
+    assert!(!own.exists(), "the framebuffer's memory is freed");
+    assert!(other.exists());
     // A run directory whose framebuffer went first, or that has none, goes all the same.
     std::fs::create_dir_all(&run).unwrap();
     std::os::unix::fs::symlink(
@@ -326,4 +337,141 @@ fn a_gone_vm_s_run_directory_goes_with_the_framebuffer_its_link_names() {
     std::fs::create_dir_all(&run).unwrap();
     remove_run_dir(&run).unwrap();
     assert!(!run.exists());
+    // Of another directory only the file goes.
+    std::fs::create_dir_all(&run).unwrap();
+    let framebuffer = other.join("framebuffer");
+    std::fs::write(&framebuffer, b"pixels").unwrap();
+    std::os::unix::fs::symlink(
+        &framebuffer,
+        run.join(crate::jail::run_dir::FRAMEBUFFER_LINK),
+    )
+    .unwrap();
+    remove_run_dir(&run).unwrap();
+    assert!(!framebuffer.exists() && other.exists());
+}
+
+#[test]
+fn a_directory_that_cannot_be_read_hides_no_other_and_is_not_called_gone() {
+    let system = tempfile::tempdir().unwrap();
+    let vms = system.path().join("vms");
+    for sequence in 1..=3 {
+        std::fs::create_dir_all(vms.join(id(sequence).to_string())).unwrap();
+    }
+    write_owner_manifest(&vms.join(id(1).to_string()), &manifest(1, 41, &key())).unwrap();
+    // Neither a manifest nor its absence: the read of a directory fails.
+    for sequence in [2, 3] {
+        std::fs::create_dir(vms.join(id(sequence).to_string()).join(OWNER_MANIFEST_FILE)).unwrap();
+    }
+    let entries = scan_run_dirs(&vms, "api.sock", &|backend| {
+        if backend == id(3) {
+            Presence::NotThere
+        } else {
+            Presence::Unknown
+        }
+    })
+    .unwrap();
+    let mut host = Host::default();
+    running(&mut host, 41);
+    let found = classify(entries, &key(), &host).unwrap();
+    assert_eq!(found.owned.len(), 1);
+    assert_eq!(found.unowned.len(), 1);
+    assert_eq!(found.unowned[0].backend_id, id(2));
+    assert!(
+        matches!(&found.unowned[0].reason, UnownedReason::InDoubt(why) if why.contains(OWNER_MANIFEST_FILE)),
+        "{:?}",
+        found.unowned[0].reason
+    );
+    // The kernel says that no process of this one is left: what its files say does not matter.
+    assert_eq!(found.gone.len(), 1);
+    assert_eq!(found.gone[0].backend_id, id(3));
+}
+
+#[test]
+fn a_live_leaf_without_a_file_is_a_start_that_was_cut_off() {
+    let mut started = entry(1, None, false);
+    started.process = Presence::There;
+    let mut unseen = entry(2, None, false);
+    unseen.api_socket = Presence::Unknown;
+    let mut ended = entry(3, None, false);
+    ended.process = Presence::NotThere;
+    let found = classify(vec![started, unseen, ended], &key(), &Host::default()).unwrap();
+    let reasons: Vec<_> = found
+        .unowned
+        .iter()
+        .map(|vmm| (vmm.backend_id, vmm.reason.clone()))
+        .collect();
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert_eq!(reasons[0], (id(1), UnownedReason::NoManifest));
+    assert!(matches!(&reasons[1], (backend, UnownedReason::InDoubt(_)) if *backend == id(2)));
+    assert_eq!(found.gone[0].backend_id, id(3));
+}
+
+/// A VMM whose API thread is stuck accepts nothing: its listener's queue fills, and a look that
+/// waits for a place in it would wait for ever.
+#[test]
+fn a_listener_that_accepts_nothing_is_seen_at_once() {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType, bind, listen, socket};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.sock");
+    let listener = socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+    bind(&listener, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+    listen(&listener, 1).unwrap();
+    let started = Instant::now();
+    // Off Linux a full queue refuses, as no listener does.
+    let looks = if cfg!(target_os = "linux") { 8 } else { 1 };
+    for look in 0..looks {
+        assert_eq!(listens(&path), Presence::There, "look {look}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+    drop(listener);
+    assert_eq!(listens(&path), Presence::NotThere);
+    assert_eq!(listens(&dir.path().join("none")), Presence::NotThere);
+    std::fs::write(dir.path().join("file"), b"").unwrap();
+    assert_ne!(listens(&dir.path().join("file")), Presence::There);
+}
+
+#[test]
+fn a_vmm_is_ended_nameless_only_while_no_file_names_it() {
+    let system = tempfile::tempdir().unwrap();
+    let run = system.path().join("vms").join(id(1).to_string());
+    let leaf = CgroupLeaf::at(system.path().join("leaf"));
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::create_dir_all(leaf.path()).unwrap();
+    let end = || end_nameless(&leaf, &run, Duration::from_millis(20));
+    for file in [POOL_MARKER_FILE, OWNER_MANIFEST_FILE] {
+        std::fs::write(run.join(file), b"{").unwrap();
+        assert!(end().unwrap_err().to_string().contains(file));
+        std::fs::remove_file(run.join(file)).unwrap();
+    }
+    assert!(
+        !leaf.path().join("cgroup.kill").exists(),
+        "nothing was sent"
+    );
+    // A process that outlives its kill keeps the directory.
+    std::fs::write(leaf.path().join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+    assert_eq!(leaf.process(), Presence::There);
+    let error = end().unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+    assert!(run.exists() && leaf.path().join("cgroup.kill").exists());
+    std::fs::write(leaf.path().join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+    end().unwrap();
+    assert!(!run.exists());
+    std::fs::remove_dir_all(leaf.path()).unwrap();
+    assert_eq!(leaf.process(), Presence::NotThere);
+}
+
+/// What the look at a dense node costs, written out: it is one thread's work.
+#[test]
+fn two_thousand_run_directories_are_looked_at() {
+    let system = tempfile::tempdir().unwrap();
+    let vms = system.path().join("vms");
+    for sequence in 1..=2000 {
+        let run = vms.join(id(sequence).to_string());
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join(OWNER_MANIFEST_FILE), b"{}").unwrap();
+    }
+    let started = Instant::now();
+    let entries = scan_run_dirs(&vms, "api.sock", &|_| Presence::Unknown).unwrap();
+    eprintln!("2,000 run directories: {:?}", started.elapsed());
+    assert_eq!(entries.len(), 2000);
 }

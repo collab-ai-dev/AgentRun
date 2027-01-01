@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -7,7 +8,7 @@ use agentrun_chains::VmDir;
 use agentrun_cow::DeviceDescriptor;
 use agentrun_identity::{BackendId, BackendKind, ExecutionGeneration, ObjectDigest, SandboxId};
 
-use super::ServedRuns;
+use super::{MemoryOpen, PartOpen, ServedRuns};
 use crate::subsystems::assembly::{ServedChain, ServedClosure, ServedDisk};
 use crate::subsystems::backings::{BackingKind, ServedBackings};
 use crate::testing::FakeBackings;
@@ -68,6 +69,7 @@ fn overlay_of(
             .collect(),
         direct: Vec::new(),
         transport,
+        served: std::collections::BTreeMap::new(),
     }
 }
 
@@ -116,7 +118,10 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
         dir: dir.path().to_path_buf(),
         ..FakeBackings::default()
     });
-    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    );
     let vm_dir = dir.path().join("vm");
     std::fs::create_dir(&vm_dir).unwrap();
     let vm = VmDir::at(&vm_dir);
@@ -180,6 +185,87 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
     assert_eq!(backings.closed.lock().len(), 2);
 }
 
+/// A close that fails is owed: each later round asks again for that very backing, until the remote
+/// process answers.
+#[test]
+fn a_close_that_failed_is_asked_again_by_its_backing_s_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    );
+    let generation = ExecutionGeneration(3);
+    runs.open_memory(sandbox(), generation, &closure(), Playback::default(), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(runs.close_owed(), vec![]);
+    backings.refuse_closes.store(true, Ordering::SeqCst);
+    runs.close_run(sandbox(), generation.0);
+    assert!(!runs.holds(sandbox(), generation));
+    assert_eq!(runs.close_owed(), vec![]);
+    backings.refuse_closes.store(false, Ordering::SeqCst);
+    let owed = (BackingKind::Memory, sandbox(), 3);
+    assert_eq!(runs.close_owed(), vec![owed]);
+    // Answered once, it is owed no more.
+    assert_eq!(runs.close_owed(), vec![]);
+    let asked = (BackingKind::Memory, 3, Some(1));
+    assert_eq!(*backings.closed.lock(), vec![asked; 3]);
+}
+
+/// A publication reads the device of a run's disks while its sandbox is killed: the memory goes
+/// with the VMM, the disks' device with the last reader.
+#[test]
+fn a_run_s_root_backing_stays_for_its_readers_after_its_vmm_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    let runs = Arc::new(ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    ));
+    let vm_dir = dir.path().join("vm");
+    std::fs::create_dir(&vm_dir).unwrap();
+    let vm = VmDir::at(&vm_dir);
+    let generation = ExecutionGeneration(3);
+    let closure = closure();
+    assert!(runs.keep(sandbox(), generation).is_none());
+    runs.open_memory(sandbox(), generation, &closure, Playback::default(), None)
+        .unwrap()
+        .unwrap();
+    runs.open_disk(
+        &vm,
+        sandbox(),
+        generation,
+        &closure,
+        &closure.disks[0],
+        None,
+    )
+    .unwrap();
+    let backend = BackendId::new(BackendKind::Firecracker, 1, 1).unwrap();
+    runs.launched(sandbox(), generation, backend);
+    // A reader that ends first closes nothing.
+    drop(runs.keep(sandbox(), generation).unwrap());
+    let one = runs.keep(sandbox(), generation).unwrap();
+    let two = runs.keep(sandbox(), generation).unwrap();
+    runs.release(backend);
+    let memory = (BackingKind::Memory, 3, Some(1));
+    assert_eq!(*backings.closed.lock(), vec![memory]);
+    // The node's keeper closes no backing of a run that holds.
+    assert!(runs.holds(sandbox(), generation));
+    drop(one);
+    assert_eq!(backings.closed.lock().len(), 1);
+    drop(two);
+    let root = (BackingKind::Rootfs, 3, Some(2));
+    assert_eq!(*backings.closed.lock(), vec![memory, root]);
+    assert!(!runs.holds(sandbox(), generation));
+}
+
 #[test]
 fn a_run_a_restart_adopted_holds_its_backings_until_its_vmm_exits() {
     let dir = tempfile::tempdir().unwrap();
@@ -188,7 +274,10 @@ fn a_run_a_restart_adopted_holds_its_backings_until_its_vmm_exits() {
         ..FakeBackings::default()
     });
     // A process that started over: an earlier one opened the run's backings.
-    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    );
     let generation = ExecutionGeneration(3);
     assert!(!runs.holds(sandbox(), generation));
     let backend = BackendId::new(BackendKind::Firecracker, 1, 1).unwrap();
@@ -214,7 +303,10 @@ fn a_closure_with_no_memory_chain_opens_no_memory_backing() {
         dir: dir.path().to_path_buf(),
         ..FakeBackings::default()
     });
-    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    );
     let mut closure = closure();
     closure.memory = None;
     assert!(
@@ -329,7 +421,10 @@ fn a_run_lets_its_devices_go_before_it_closes_their_backings() {
         dir: dir.path().to_path_buf(),
         ..LeasedBackings::default()
     });
-    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    );
     let vm_dir = dir.path().join("vm");
     std::fs::create_dir(&vm_dir).unwrap();
     let vm = VmDir::at(&vm_dir);
@@ -436,7 +531,8 @@ fn a_run_holds_its_backings_while_their_opens_run() {
         ..ProbedBackings::default()
     });
     let runs = Arc::new(ServedRuns::new(
-        Arc::clone(&backings) as Arc<dyn ServedBackings>
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
     ));
     backings.runs.set(Arc::downgrade(&runs)).unwrap();
     let vm_dir = dir.path().join("vm");
@@ -488,7 +584,10 @@ fn a_recorder_maps_its_images_from_one_backing_of_recording_devices_that_read_th
         dir: dir.path().to_path_buf(),
         ..FakeBackings::default()
     });
-    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    );
     let generation = ExecutionGeneration(5);
     let mut closure = closure();
     closure.disks.clear();
@@ -550,7 +649,10 @@ fn a_run_that_stands_on_a_root_device_maps_no_recording_image() {
         dir: dir.path().to_path_buf(),
         ..FakeBackings::default()
     });
-    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    );
     let vm_dir = dir.path().join("vm");
     std::fs::create_dir(&vm_dir).unwrap();
     let vm = VmDir::at(&vm_dir);
@@ -657,7 +759,10 @@ fn a_run_s_images_are_served_beside_its_disk_or_by_a_backing_of_their_own() {
         dir: dir.path().to_path_buf(),
         ..FakeBackings::default()
     });
-    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    );
     let vm_dir = dir.path().join("vm");
     std::fs::create_dir(&vm_dir).unwrap();
     let vm = VmDir::at(&vm_dir);
@@ -741,7 +846,10 @@ fn a_memory_open_the_layout_does_not_map_is_closed_when_the_right_one_opens() {
         dir: dir.path().to_path_buf(),
         ..FakeBackings::default()
     });
-    let runs = ServedRuns::new(Arc::clone(&backings) as Arc<dyn ServedBackings>);
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    );
     let generation = ExecutionGeneration(5);
     let closure = closure();
     // The open sent beside the disks answers, and the layout then opens another device.
@@ -773,4 +881,29 @@ fn a_memory_open_the_layout_does_not_map_is_closed_when_the_right_one_opens() {
             (BackingKind::Memory, 5, Some(2)),
         ]
     );
+}
+
+#[test]
+fn a_run_names_the_first_generation_whose_data_its_memory_device_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    );
+    let (generation, playback) = (ExecutionGeneration(1), Playback::default());
+    runs.open_memory(sandbox(), generation, &closure(), playback, None)
+        .unwrap();
+    assert_eq!(runs.running_closures()[0].memory, Some(0));
+    let part = |base: Option<&str>| PartOpen {
+        first: 1,
+        last: 1,
+        base: base.map(PathBuf::from),
+    };
+    assert_eq!(part(Some("/store/base.img")).reads_from(), 1);
+    // With no base to map, the device under the part reads the generations below it.
+    assert_eq!(part(None).reads_from(), 0);
 }

@@ -17,6 +17,18 @@ fn a_room_gives_bytes_back_when_dropped() {
 }
 
 #[test]
+fn a_guard_gives_back_what_it_does_not_need() {
+    let room = ByteRoom::new(1 << 20);
+    let mut held = room.try_take(700 << 10).unwrap();
+    held.shrink_to(100 << 10);
+    assert_eq!((held.bytes(), room.free()), (100 << 10, 924 << 10));
+    held.shrink_to(200 << 10);
+    assert_eq!((held.bytes(), room.free()), (100 << 10, 924 << 10));
+    drop(held);
+    assert_eq!(room.free(), 1 << 20);
+}
+
+#[test]
 fn bytes_count_in_whole_kib() {
     let room = ByteRoom::new(4096);
     let one = room.try_take(1).unwrap();

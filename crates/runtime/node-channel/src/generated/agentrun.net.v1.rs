@@ -305,6 +305,10 @@ pub struct Route {
     /// while one does; absent for a VM with no display. Added in 1.1.
     #[prost(message, optional, tag = "12")]
     pub desktop: ::core::option::Option<DesktopDevices>,
+    /// Whose desktop the guest shows, in every state: a request is refused for
+    /// the wrong system before it wakes a paused sandbox.
+    #[prost(enumeration = "DesktopSystem", tag = "13")]
+    pub desktop_system: i32,
 }
 /// A desktop VM's devices, as paths beside its VMM.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -315,9 +319,6 @@ pub struct DesktopDevices {
     /// The tablet's datagram socket: absolute moves, buttons, touch.
     #[prost(bytes = "vec", tag = "2")]
     pub tablet: ::prost::alloc::vec::Vec<u8>,
-    /// The mouse's datagram socket: relative moves, buttons, the wheel.
-    #[prost(bytes = "vec", tag = "3")]
-    pub mouse: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 #[prost(skip_debug)]
@@ -732,6 +733,40 @@ impl ResumeMode {
             "RESUME_MODE_UNSPECIFIED" => Some(Self::Unspecified),
             "RESUME_MODE_MEMORY_RESTORE" => Some(Self::MemoryRestore),
             "RESUME_MODE_COLD_BOOT" => Some(Self::ColdBoot),
+            _ => None,
+        }
+    }
+}
+/// The systems whose desktop the network process serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum DesktopSystem {
+    /// None: a Linux guest, or a Windows one, whose desktop is a service of its
+    /// network.
+    Unspecified = 0,
+    /// The VM's display and tablet, and the desktop helper in the guest.
+    Macos = 1,
+    /// Android's own programs.
+    Android = 2,
+}
+impl DesktopSystem {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "DESKTOP_SYSTEM_UNSPECIFIED",
+            Self::Macos => "DESKTOP_SYSTEM_MACOS",
+            Self::Android => "DESKTOP_SYSTEM_ANDROID",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "DESKTOP_SYSTEM_UNSPECIFIED" => Some(Self::Unspecified),
+            "DESKTOP_SYSTEM_MACOS" => Some(Self::Macos),
+            "DESKTOP_SYSTEM_ANDROID" => Some(Self::Android),
             _ => None,
         }
     }

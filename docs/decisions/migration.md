@@ -20,7 +20,7 @@ issues 082, 133, 310, 311 and 422.
 | Baseline | Rounds harvest the pages written since the round before while the vCPUs run; the target fetches each round over the peers before the stop; the stop captures the rest ([lifecycle/migration.md](../lifecycle/migration.md)) |
 | Alternatives | An online snapshot for each round (freezes the guest each round; device guests cannot take it); soft-dirty bits; the target polling the source, or the source calling the target (no credential for it); **post-copy** (a failure after the switch is unrecoverable; other platforms make it opt-in); Cloud Hypervisor's native migration (a shared disk path, host vsock dropped); memfd guest memory; auto-converge (declined by the owner on 2026-11-12); encoding a round while the target fetches the one before (built, not kept) |
 | Cost | One generation a round (folded at 64); the source's CPU and network; a harvest about 0.35 ms at the median on a 256 MiB guest |
-| Failure | Every round is a hint: a failed round gives the journal back, and the stop captures every page |
+| Failure | A round that the target did not take stays on the source and comes with the next one; only the last one decides the move, before any stop. A round that the source cannot take gives the journal back, and the plan says whether the move ends there or the stop captures every page |
 | Evidence | DR-356, CP-DR-140, CP-DR-141; 75 rounds and the last set equal a full snapshot byte for byte (issue 082) |
 | Qualification | The migration drills with stops measured, and the rounds differential |
 | Reversal | Guests writing 512 MiB/s or more that need stops under 200 ms; post-copy only where the bytes left are durable |

@@ -153,11 +153,12 @@ pub struct ByteRun {
 pub enum CaptureForm {
     /// `snapshot`: the VM runs on, and each writable disk's delta is cut.
     Resumes,
-    /// `checkpoint`: the VM ends (the answer comes once the VMM has `SIGKILL`), and each delta
-    /// is sealed where it is.
+    /// `checkpoint`: the VM's run ends with the capture. It stays paused until the caller made
+    /// the checkpoint whole and ends it, or runs it again (`resume_held`), and each delta is
+    /// sealed where it is.
     Ends,
-    /// `checkpoint_held`: the VM stays paused until the caller ends it or runs it again
-    /// (`resume_held`), and each delta is sealed where it is.
+    /// `checkpoint_held`: as `checkpoint`, of a VM that may run on after its checkpoint is
+    /// recorded: of what it wrote since its rounds, where it has some.
     Held,
 }
 
@@ -248,15 +249,6 @@ pub struct Capture {
     pub drops_scratch: bool,
 }
 
-/// A checkpoint that ended its VM.
-#[derive(Debug)]
-pub struct Checkpointed {
-    pub capture: Capture,
-    /// The VMM's exit. A process still alive after its `SIGKILL` keeps the VM's launch
-    /// reserved until this fires; the checkpoint stands either way.
-    pub exit: ExitWatch,
-}
-
 /// A VM that ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ended {
@@ -304,6 +296,8 @@ pub struct Round {
 /// A root cut: the root's sealed delta and the writer that goes on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootCut {
+    /// The root's index in the device layout.
+    pub drive: u32,
     pub sealed: HostPath,
     pub writer: HostPath,
 }
@@ -404,6 +398,17 @@ pub struct VmUsage {
     pub memory_peak_bytes: Option<u64>,
     /// None where the host does not count it.
     pub io: Option<VmIo>,
+    /// None but on a host that runs its guests with shadow page tables.
+    pub shadow_pages: Option<ShadowPages>,
+}
+
+/// The shadow page tables that KVM keeps for a guest, which its VMM's group is charged for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShadowPages {
+    /// The tables. Their translations, which take as much again, are not counted apart.
+    pub bytes: u64,
+    /// The most memory the group may have; none where it has no limit.
+    pub limit_bytes: Option<u64>,
 }
 
 /// The bytes a VMM read from its devices and wrote to them.
@@ -449,19 +454,23 @@ pub struct ProbeReport {
     pub lines: Vec<ProbeLine>,
 }
 
-/// One sample a driver reports.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MetricSample {
-    pub name: &'static str,
-    pub labels: Vec<(&'static str, String)>,
-    pub value: f64,
-}
-
 fn unsupported<T>(operation: &'static str) -> Result<T> {
     Err(DriverError::unsupported(
         operation,
         "the backend does not offer it",
     ))
+}
+
+/// What became of a process that a start gave back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GivenBack {
+    /// It was not the driver's to take back: the start claimed it for its VM, and answers for its
+    /// end.
+    Claimed,
+    /// It ended with no VM in it: nothing holds the TAP queue it was given.
+    Ended,
+    /// It was killed, and its end was not seen in time.
+    Ending,
 }
 
 /// The driver interface.
@@ -513,15 +522,16 @@ pub trait Driver: Send + Sync {
         None
     }
 
+    /// The reading of what every VMM of the node uses together, from their common group; none
+    /// where the backend has none.
+    fn usage_of_all(&self) -> Option<UsageRead> {
+        None
+    }
+
     /// How many times the kernel's OOM killer acted in the VM's leaf.
     fn vm_oom_kills(&self, vm: &Self::Vm) -> Option<u64> {
         let _ = vm;
         None
-    }
-
-    /// The driver's samples.
-    fn collect_metrics(&self, out: &mut Vec<MetricSample>) {
-        let _ = out;
     }
 
     // ---- lifecycle
@@ -594,16 +604,19 @@ pub trait Driver: Send + Sync {
         unsupported("snapshot_observed")
     }
 
-    /// Captures the VM and ends it; the answer comes once the VMM has `SIGKILL`. A `SIGKILL`
-    /// that cannot be sent fails the checkpoint and gives the handle back.
+    /// Captures the VM whose run ends with the capture, and keeps it paused. The disks' only
+    /// names are those of the VM until its caller has given them to the checkpoint and recorded
+    /// it: only then the caller ends the VM. Where one of these steps fails it runs the VM again
+    /// ([`Driver::resume_held`]).
     fn checkpoint(
         &self,
         op: OperationId,
-        vm: Self::Vm,
+        vm: &Self::Vm,
         request: CaptureRequest<'_>,
-    ) -> std::result::Result<Checkpointed, HandleBack<Self::Vm>>;
+    ) -> Result<Capture>;
 
-    /// Captures the VM and keeps it paused.
+    /// As [`Driver::checkpoint`], for a VM that may run on after its checkpoint is recorded: what
+    /// it wrote since its rounds, where it has some.
     fn checkpoint_held(
         &self,
         op: OperationId,
@@ -616,17 +629,18 @@ pub trait Driver: Send + Sync {
     /// A VM that cannot take its pages back answers `not_applied` and does not run.
     fn resume_held(&self, op: OperationId, vm: &Self::Vm, capture: &Capture) -> Result<()>;
 
-    /// Ends the VM and keeps its disks for a capture of the disks alone.
-    fn end_keeping_disks(
-        &self,
-        op: OperationId,
-        vm: Self::Vm,
-    ) -> std::result::Result<Ended, HandleBack<Self::Vm>> {
-        let _ = op;
-        Err(HandleBack::keep(
-            vm,
-            DriverError::unsupported("end_keeping_disks", "the backend does not offer it"),
-        ))
+    /// Runs an adopted VM again that a control process which is gone left in the middle of a
+    /// capture into `dir`: gives back the pages that the capture took, moves each drive off a
+    /// writer that is sealed, unpauses, and removes `dir`. A VM that runs already gets its pages
+    /// back. One that cannot take them back answers `not_applied` and does not run.
+    fn resume_stopped(&self, op: OperationId, vm: &Self::Vm, dir: &Path) -> Result<()>;
+
+    /// Stops the guest for a capture of its disks alone into `dir`: the VMM seals each writable
+    /// disk where it is, and no memory is written. As after [`Driver::checkpoint`] the VM stays
+    /// paused, and its caller ends it or runs it again ([`Driver::resume_held`]).
+    fn checkpoint_disks(&self, op: OperationId, vm: &Self::Vm, dir: &Path) -> Result<()> {
+        let _ = (op, vm, dir);
+        unsupported("checkpoint_disks")
     }
 
     /// Cuts the root's delta while the guest runs.
@@ -809,7 +823,16 @@ pub trait Driver: Send + Sync {
     fn discover(&self) -> Result<Discovery>;
 
     /// Checks a discovered VM's claim, block engine and tracking mode again and binds a handle.
+    /// Only [`DriverError::AdoptionRefused`] proves that the VMM is not the one expected. Any other
+    /// error proves nothing (a busy VMM, a file that did not read), and the call is made again.
     fn adopt(&self, found: &DiscoveredVm, expect: &AdoptionExpectation) -> Result<Self::Vm>;
+
+    /// Ends a VMM of an earlier start that no file names ([`crate::discovery::UnownedReason::NoManifest`]) with
+    /// all that its start made for it. A VMM that a file names, or may name, is kept: an error.
+    fn end_nameless(&self, backend_id: BackendId) -> Result<()> {
+        let _ = backend_id;
+        unsupported("end_nameless")
+    }
 
     /// Takes a copy of each TAP queue back from a running VMM.
     fn tap_queues(&self, vm: &Self::Vm) -> Result<Vec<OwnedFd>> {
@@ -859,8 +882,9 @@ pub trait Driver: Send + Sync {
 
     /// Gives back a process a start took and started no VM in: it ends, and its directories
     /// go.
-    fn give_back_process(&self, op: OperationId, backend_id: BackendId) {
+    fn give_back_process(&self, op: OperationId, backend_id: BackendId) -> GivenBack {
         let _ = (op, backend_id);
+        GivenBack::Claimed
     }
 
     /// Ends the process stock at the node's stop, after the network recorded its slots: a slot's

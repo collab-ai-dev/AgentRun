@@ -166,7 +166,7 @@ async fn metrics(global: &Global, args: &MetricsArgs) -> Result<Outcome, CliErro
     let path = file.display().to_string();
     crate::desktop::write_private(file, &exposition)
         .context(WriteFileSnafu { path: path.clone() })?;
-    print(Output::MetricsFile {
+    print(Output::File {
         file: path,
         bytes: exposition.len(),
     })
@@ -420,8 +420,11 @@ async fn exec(
                     })?;
                 }
             }
-            Some(ExecEvent::InputRefused { accepted }) => {
-                eprintln!("agentrun: the process refused input past byte {accepted}");
+            Some(ExecEvent::Lost { from, to, .. }) => {
+                eprintln!("agentrun: {} bytes of its output are gone", to - from);
+            }
+            Some(ExecEvent::InputRefused { reason }) => {
+                eprintln!("agentrun: the process did not get its input: {reason}");
             }
             Some(ExecEvent::Exit(result)) => break result,
             None => {
@@ -447,6 +450,7 @@ async fn exec(
             oom_killed: result.oom_killed.unwrap_or(false),
             stdout: stdout_bytes,
             stderr: stderr_bytes,
+            ..agentrun_sdk::data_plane::ExecOutput::default()
         });
         let mut out = std::io::stdout();
         let _ = std::io::Write::write_all(&mut out, output.render(global.output).as_bytes());
@@ -456,13 +460,8 @@ async fn exec(
 }
 
 async fn pty(client: &Client, args: &crate::cli::PtyArgs) -> Result<Outcome, CliError> {
-    let argv = if args.argv.is_empty() {
-        vec!["/bin/sh".to_string()]
-    } else {
-        args.argv.clone()
-    };
     let (rows, cols) = terminal::initial_size(args.rows, args.cols, terminal::size());
-    let mut request = SessionRequest::pty(argv, rows, cols);
+    let mut request = SessionRequest::pty(args.program(), rows, cols);
     request.run_as = args
         .user
         .clone()
@@ -514,11 +513,12 @@ async fn pty(client: &Client, args: &crate::cli::PtyArgs) -> Result<Outcome, Cli
                     path: "standard output",
                 })?;
             }
-            Ok(Some(SessionEvent::InputRefused(refusal))) => {
+            Ok(Some(SessionEvent::Lost { .. })) => {}
+            Ok(Some(SessionEvent::InputRefused { reason })) => {
                 drop(raw);
                 feeder.abort();
-                return Err(agentrun_sdk::Error::Agent {
-                    refusal,
+                return Err(agentrun_sdk::Error::InputRefused {
+                    reason,
                     location: snafu::location!(),
                 }
                 .into());

@@ -15,7 +15,7 @@ use agentrun_daemon::command::{self, Command};
 use agentrun_daemon::control;
 use agentrun_daemon::start::RunMode;
 use agentrun_daemon::systemd::Manager;
-use agentrun_daemon::{DaemonError, children, claims, egress, net, remote, setup, warmup};
+use agentrun_daemon::{DaemonError, children, claims, doctor, egress, net, remote, setup, warmup};
 use agentrun_node_config::{DevProfile, NodeConfiguration};
 use agentrun_vmm_cloud_hypervisor::CloudHypervisorDriver;
 use agentrun_vmm_firecracker::FirecrackerDriver;
@@ -70,9 +70,13 @@ fn manager(adopt: bool) -> Result<Arc<Manager>, DaemonError> {
 
 fn run(command: Command) -> Result<ExitCode, DaemonError> {
     match command {
-        Command::Doctor { config, json } => {
+        Command::Doctor {
+            config,
+            json,
+            proofs,
+        } => {
             let configuration = config.as_deref().map(control::load).transpose()?;
-            let (report, passed) = control::doctor(configuration.as_ref(), json);
+            let (report, passed) = doctor::doctor(configuration.as_ref(), json, proofs);
             println!("{report}");
             Ok(if passed {
                 ExitCode::SUCCESS
@@ -86,19 +90,20 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
             println!("{}: valid", config.display());
             Ok(ExitCode::SUCCESS)
         }
-        Command::SetupHost { config } => {
+        Command::SetupHost { config, dry } => {
             let configuration = match config {
                 Some(config) => control::load(&config)?,
                 None => NodeConfiguration::default(),
             };
-            let applied = setup::setup_host(&configuration)?;
-            for made in &applied.made {
-                println!("{made}");
+            let (plan, applied) = setup::setup_host(&configuration, dry)?;
+            let (lines, went_well) = setup::told(&plan, &applied, dry);
+            for line in lines {
+                println!("{line}");
             }
-            for left in &applied.left {
-                println!("left: {left}");
-            }
-            Ok(ExitCode::SUCCESS)
+            Ok(match went_well {
+                true => ExitCode::SUCCESS,
+                false => ExitCode::FAILURE,
+            })
         }
         Command::Dev { root, listen } => {
             let profile = DevProfile { root, listen };
@@ -118,6 +123,7 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Net { config } => {
+            let asked = net::Asked::catch()?;
             let configuration = control::load(&config)?;
             // The network process's inherited listeners are adopted by owner ingress.
             net::run(
@@ -126,6 +132,7 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
                 manager(false)?,
                 CancellationToken::new(),
                 RunMode::UNIT,
+                Some(asked),
             )?;
             Ok(ExitCode::SUCCESS)
         }
@@ -262,6 +269,7 @@ fn serve_control(configuration: NodeConfiguration, dev: bool) -> Result<ExitCode
         kind.capability()
             .is_some_and(|capability| prober.probe(capability).present)
     })?;
+    let lanes = control::host_lanes(&configuration);
     if matches!(
         kind,
         BackendKind::Firecracker | BackendKind::CloudHypervisor
@@ -269,11 +277,26 @@ fn serve_control(configuration: NodeConfiguration, dev: bool) -> Result<ExitCode
         // Every VMM is spawned from the spawn block, whose numbers are the lowest: reserved
         // before the runtime, the store and the listeners open anything, two slots for every
         // thread that may spawn, under a descriptor limit raised first.
-        let lanes = control::host_lanes(&configuration);
         let need = control::descriptor_need(&configuration, &lanes);
         if let Err(error) = control::raise_descriptor_limit(need) {
             if !dev {
                 return Err(error);
+            }
+            tracing::warn!(%error, "the development profile runs on");
+        }
+        // Sized while the process has one thread: a table that grows later stands every thread
+        // still for a grace period of the kernel's read-copy-update.
+        if let Err(error) = agentrun_remote::process::size_descriptor_table(need) {
+            tracing::warn!(%error, "the descriptor table keeps its size");
+        }
+        // A thread the kernel refuses fails whatever it was for, at the busiest moment.
+        let cpus = std::thread::available_parallelism()
+            .map_or(1, |cpus| u32::try_from(cpus.get()).unwrap_or(u32::MAX));
+        let checked = control::thread_bound(&configuration, &lanes, cpus)
+            .check(&agentrun_remote::bound::host_thread_limits());
+        if let Err(error) = checked {
+            if !dev {
+                return Err(DaemonError::refused(error.to_string()));
             }
             tracing::warn!(%error, "the development profile runs on");
         }
@@ -284,6 +307,7 @@ fn serve_control(configuration: NodeConfiguration, dev: bool) -> Result<ExitCode
     let threads = usize::try_from(configuration.node.runtime_threads.max(1)).unwrap_or(1);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
+        .max_blocking_threads(control::runtime_blocking_threads(&lanes))
         .enable_all()
         .build()
         .map_err(|error| DaemonError::refused(format!("the runtime cannot start: {error}")))?;

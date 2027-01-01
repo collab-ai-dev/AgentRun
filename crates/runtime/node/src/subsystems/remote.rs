@@ -11,6 +11,8 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentrun_error::BoxError;
@@ -32,10 +34,35 @@ pub const CANCEL_BOUND: Duration = Duration::from_secs(30);
 pub const PAST_DEADLINE: Duration = Duration::from_secs(5);
 /// The longest the client waits for an answer: a deadline is read at most a day ahead.
 pub const LONGEST_WAIT: Duration = Duration::from_secs(24 * 3_600);
-/// How long a caller's cancel goes unseen by a wait for an outcome.
+/// What a wait for a fetch's outcome looks at while it waits.
+#[derive(Clone, Copy, Debug, Default)]
+struct Watched<'a> {
+    /// The wait ends once it is set.
+    cancel: Option<&'a CancelFlag>,
+    /// The remote process is told once a start waits for the files.
+    purpose: Option<&'a FetchPurpose>,
+}
+
+impl Watched<'_> {
+    /// Whether anything may change while the wait lasts.
+    fn changes(&self) -> bool {
+        self.cancel.is_some() || self.purpose.is_some()
+    }
+}
+
+/// How long a caller's cancel, or a start that comes to wait, goes unseen by a wait for an
+/// outcome.
 const CANCEL_POLL: Duration = Duration::from_millis(100);
-/// The bound of a publication step's outcome where the caller names none.
-pub const STEP_BOUND: Duration = Duration::from_secs(30 * 60);
+/// How long a wait for an answer goes on after the remote process is judged hung or down.
+pub(crate) const HEALTH_POLL: Duration = Duration::from_millis(500);
+/// How long a connect waits. The service manager keeps the socket of a process that is gone, and
+/// a connect to it stays queued; once the queue is full, one more waits for the next process.
+#[cfg(target_os = "linux")]
+const CONNECT_BOUND: Duration = Duration::from_secs(1);
+/// The bound of a publication step's outcome where the caller names none. The step goes on without
+/// its caller, so nothing is won by asking again sooner: what ends the wait before is the end of the
+/// process, its judgement, or a cancel.
+pub const STEP_BOUND: Duration = LONGEST_WAIT;
 
 /// The objects of disk versions go to the origin by the remote process, which has its credentials
 /// and its share of the network, and which knows how far the upload of a key got.
@@ -85,6 +112,8 @@ pub struct RemoteFile {
     pub size: u64,
     /// The file's name in the checkpoint directory.
     pub name: String,
+    /// The digest that a peer which holds the object is found by; none reads the origin alone.
+    pub source: Option<ObjectDigest>,
 }
 
 /// An object of the durable origin, as whoever names it states it.
@@ -117,16 +146,52 @@ pub struct RootRead<'a> {
 
 /// Where the node reads objects it does not hold: the remote process's fetches from the
 /// durable origin.
+/// Why files are fetched: a start (or another caller) waits for them, or only later starts need
+/// them, which wait behind what running guests and starts read. A start that comes to need the
+/// files of a fetch for later starts says so here ([`FetchPurpose::start_waits_now`]), and the
+/// fetch goes on as its own would.
+#[derive(Clone, Debug)]
+pub struct FetchPurpose {
+    start_waits: Arc<AtomicBool>,
+}
+
+impl FetchPurpose {
+    /// A start waits for the files.
+    pub fn start_waits() -> Self {
+        FetchPurpose {
+            start_waits: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    /// Only later starts need the files.
+    pub fn later_starts() -> Self {
+        FetchPurpose {
+            start_waits: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// A start waits for the files by now.
+    pub fn start_waits_now(&self) {
+        self.start_waits.store(true, Ordering::Release);
+    }
+
+    /// Whether a start waits for the files.
+    pub fn is_waited(&self) -> bool {
+        self.start_waits.load(Ordering::Acquire)
+    }
+}
+
 pub trait RemoteStore: Send + Sync {
     /// Fetches `files` into the directory `into` before `deadline_unix_ms`, reading for
-    /// `reader`; answers the bytes fetched. At the deadline the fetch stops, removes what it
-    /// began and is refused retryably.
+    /// `reader` and for what `purpose` says while it runs; answers the bytes fetched. At the deadline the fetch stops and is refused
+    /// retryably. A fetch that is refused leaves in `into` only whole files.
     fn fetch(
         &self,
         files: &[RemoteFile],
         into: &Path,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &FetchPurpose,
     ) -> Result<u64, BoxError>;
 
     /// [`RemoteStore::fetch`] that ends early once `cancel` is set: what it began is given up,
@@ -137,12 +202,13 @@ pub trait RemoteStore: Send + Sync {
         into: &Path,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &FetchPurpose,
         cancel: &CancelFlag,
     ) -> Result<u64, BoxError> {
         if cancel.is_cancelled() {
             return Err(BoxError::new(given_up("a fetch")));
         }
-        self.fetch(files, into, deadline_unix_ms, reader)
+        self.fetch(files, into, deadline_unix_ms, reader, purpose)
     }
 
     /// Imports a closure from one named peer, before its deadline; answers how it ended.
@@ -267,6 +333,7 @@ impl RemoteStore for NoRemote {
         _into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        _purpose: &FetchPurpose,
     ) -> Result<u64, BoxError> {
         Err(BoxError::new(EngineError::RemoteRefused {
             what: "a fetch".to_owned(),
@@ -305,6 +372,40 @@ fn now_unix_ms() -> u64 {
         .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         })
+}
+
+/// Connects to `socket`, waiting at most [`CONNECT_BOUND`] for a place in its queue.
+#[cfg(target_os = "linux")]
+fn connect_to(socket: &Path) -> std::io::Result<UnixStream> {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, sockopt};
+    let address = SocketAddrUnix::new(socket)?;
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    // The timeout of a send bounds a connect as well.
+    sockopt::set_socket_timeout(&fd, sockopt::Timeout::Send, Some(CONNECT_BOUND))?;
+    loop {
+        match rustix::net::connect(&fd, &address) {
+            Ok(()) => return Ok(UnixStream::from(fd)),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(rustix::io::Errno::AGAIN) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "nobody takes the connections queued at its socket",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Connects to `socket`: this system refuses a connect that finds the queue full.
+#[cfg(not(target_os = "linux"))]
+fn connect_to(socket: &Path) -> std::io::Result<UnixStream> {
+    UnixStream::connect(socket)
 }
 
 impl RemoteChannel {
@@ -350,64 +451,75 @@ impl RemoteChannel {
         &self.socket
     }
 
-    fn connect(&self, what: &str) -> Result<UnixStream, EngineError> {
-        self.admit(what)?;
-        UnixStream::connect(&self.socket)
-            .map_err(|error| refused(what, format!("the remote process is down: {error}"), true))
-    }
-
-    fn read_answer(
-        stream: &mut UnixStream,
-        what: &str,
-        until: Instant,
-    ) -> Result<wire::Answer, EngineError> {
-        // A deadline is clamped to at most a day ahead, as the remote process reads one.
-        let left = until
-            .saturating_duration_since(Instant::now())
-            .min(LONGEST_WAIT);
-        if left.is_zero() {
-            return Err(refused(what, "the remote process missed its bound", true));
+    /// Connects for the exchange `what`, whatever the judgement of the process, and checks who
+    /// answers: a specification goes only to this node's own account or to root, and so does the
+    /// trust in the device that comes back.
+    pub(crate) fn dial(&self, what: &str) -> Result<UnixStream, EngineError> {
+        let stream = connect_to(&self.socket)
+            .map_err(|error| refused(what, format!("the remote process is down: {error}"), true))?;
+        #[cfg(target_os = "linux")]
+        {
+            let uid = agentrun_net::channel::frames::peer_uid(&stream)
+                .map_err(|error| refused(what, error.to_string(), true))?;
+            if uid != 0 && uid != rustix::process::geteuid().as_raw() {
+                let path = self.socket.display();
+                return Err(refused(
+                    what,
+                    format!("the account {uid} answers at {path}"),
+                    true,
+                ));
+            }
         }
-        // A peer that closed after its answer makes some systems refuse the option; what it
-        // sent is read all the same, and a closed connection reads as its end.
-        let _ = stream.set_read_timeout(Some(left));
-        let mut header = [0u8; FRAME_HEADER_BYTES];
-        stream.read_exact(&mut header).map_err(|error| {
-            refused(
-                what,
-                format!("the remote process did not answer: {error}"),
-                true,
-            )
-        })?;
-        Self::read_body(stream, what, header)
+        Ok(stream)
     }
 
-    /// [`RemoteChannel::read_answer`] that ends once `cancel` is set. The caller closes the
-    /// connection of an answer it gave up, which ends a fetch on the other side.
-    fn read_answer_unless(
+    pub(crate) fn connect(&self, what: &str) -> Result<UnixStream, EngineError> {
+        self.admit(what)?;
+        self.dial(what)
+    }
+
+    /// The answer on `stream`, awaited until `until`, unless the process is judged hung or down
+    /// before, or `watched` says that the caller gave it up. The caller closes the connection of an
+    /// answer it gave up, which ends a fetch on the other side.
+    fn read_answer(
+        &self,
         stream: &mut UnixStream,
         what: &str,
         until: Instant,
-        cancel: &CancelFlag,
+        watched: Watched<'_>,
     ) -> Result<wire::Answer, EngineError> {
         use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
         let mut header = [0u8; FRAME_HEADER_BYTES];
         let mut read = 0;
+        // A start may have come since the request was made.
+        let mut said = watched.purpose.is_none();
+        let slice = if watched.changes() {
+            CANCEL_POLL
+        } else {
+            HEALTH_POLL
+        };
         while read < header.len() {
-            if cancel.is_cancelled() {
+            if watched.cancel.is_some_and(CancelFlag::is_cancelled) {
                 return Err(given_up(what));
+            }
+            if !said && watched.purpose.is_some_and(FetchPurpose::is_waited) {
+                said = true;
+                Self::say_waited(stream, what)?;
             }
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Err(refused(what, "the remote process missed its bound", true));
             }
-            let _ = stream.set_read_timeout(Some(left.min(CANCEL_POLL)));
+            // A peer that closed after its answer makes some systems refuse the option; what it
+            // sent is read all the same, and a closed connection reads as its end.
+            let _ = stream.set_read_timeout(Some(left.min(slice)));
             match stream.read(&mut header[read..]) {
                 Ok(0) => {
                     return Err(refused(what, "the remote process did not answer", true));
                 }
                 Ok(some) => read += some,
-                Err(error) if matches!(error.kind(), Interrupted | TimedOut | WouldBlock) => {}
+                Err(error) if error.kind() == Interrupted => {}
+                Err(error) if matches!(error.kind(), TimedOut | WouldBlock) => self.admit(what)?,
                 Err(error) => {
                     return Err(refused(
                         what,
@@ -420,6 +532,18 @@ impl RemoteChannel {
         // The body follows its header at once.
         let _ = stream.set_read_timeout(Some(ANSWER_BOUND));
         Self::read_body(stream, what, header)
+    }
+
+    /// Says on the connection of a fetch that runs that a start waits for it by now.
+    fn say_waited(stream: &mut UnixStream, what: &str) -> Result<(), EngineError> {
+        let frame = encode_frame(&wire::Request {
+            version: Some(ContractVersion::REMOTE.into()),
+            request: Some(wire::request::Request::FetchWaited(wire::FetchWaited {})),
+        })
+        .map_err(|error| refused(what, error.to_string(), false))?;
+        stream
+            .write_all(&frame)
+            .map_err(|error| refused(what, format!("the request was not sent: {error}"), true))
     }
 
     fn read_body(
@@ -455,17 +579,17 @@ impl RemoteChannel {
         bound: Duration,
         outcome_bound: Duration,
     ) -> Result<wire::answer::Answer, EngineError> {
-        self.exchange_unless(what, request, bound, outcome_bound, None)
+        self.exchange_unless(what, request, bound, outcome_bound, Watched::default())
     }
 
-    /// [`RemoteChannel::exchange`] whose wait for the outcome ends once `cancel` is set.
+    /// [`RemoteChannel::exchange`] whose wait for the outcome looks at `watched` meanwhile.
     fn exchange_unless(
         &self,
         what: &str,
         request: wire::request::Request,
         bound: Duration,
         outcome_bound: Duration,
-        cancel: Option<&CancelFlag>,
+        watched: Watched<'_>,
     ) -> Result<wire::answer::Answer, EngineError> {
         let mut stream = self.connect(what)?;
         let frame = encode_frame(&wire::Request {
@@ -479,13 +603,12 @@ impl RemoteChannel {
         stream
             .write_all(&frame)
             .map_err(|error| refused(what, format!("the request was not sent: {error}"), true))?;
-        let mut answer = Self::read_answer(&mut stream, what, Instant::now() + bound)?;
+        // A deadline is clamped to at most a day ahead, as the remote process reads one.
+        let until = Instant::now() + bound.min(LONGEST_WAIT);
+        let mut answer = self.read_answer(&mut stream, what, until, Watched::default())?;
         if matches!(answer.answer, Some(wire::answer::Answer::Accepted(_))) {
             let until = Instant::now() + outcome_bound.min(LONGEST_WAIT);
-            answer = match cancel {
-                Some(cancel) => Self::read_answer_unless(&mut stream, what, until, cancel)?,
-                None => Self::read_answer(&mut stream, what, until)?,
-            };
+            answer = self.read_answer(&mut stream, what, until, watched)?;
         }
         match answer.answer {
             Some(wire::answer::Answer::Refused(refusal)) => {
@@ -512,29 +635,54 @@ impl RemoteChannel {
         }
     }
 
-    /// Fetches objects from the durable origin into files, before `deadline_unix_ms`.
+    /// Fetches objects from the durable origin into files, before `deadline_unix_ms`, for what
+    /// `purpose` says while it runs.
     pub fn fetch_files(
         &self,
         files: Vec<wire::FetchInto>,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &FetchPurpose,
         cancel: Option<&CancelFlag>,
     ) -> Result<u64, EngineError> {
         let left = Duration::from_millis(deadline_unix_ms.saturating_sub(now_unix_ms()));
+        let asked = if purpose.is_waited() {
+            wire::FetchPurpose::StartWaits
+        } else {
+            wire::FetchPurpose::LaterStarts
+        };
+        let watched = Watched {
+            cancel,
+            // A start that waits from the beginning has nothing more to say.
+            purpose: (asked == wire::FetchPurpose::LaterStarts).then_some(purpose),
+        };
         match self.exchange_unless(
             "a fetch",
             wire::request::Request::FetchFiles(wire::FetchFiles {
                 files,
                 deadline_unix_millis: deadline_unix_ms,
                 reader: reader.map(|tenant| tenant.to_string()),
+                purpose: asked.into(),
             }),
             ANSWER_BOUND,
             left + PAST_DEADLINE,
-            cancel,
+            watched,
         )? {
             wire::answer::Answer::Fetched(fetched) => Ok(fetched.bytes),
             other => Err(refused("a fetch", format!("answered {other:?}"), false)),
         }
+    }
+
+    /// Stores the file at `path`, `size` bytes, as the physical copy that `key` names. The remote
+    /// process checks the bytes it sends against a content name, so nobody hashes them before.
+    pub fn store_copy(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        bound: Duration,
+    ) -> Result<u64, EngineError> {
+        self.store_file(key, path, size, "", bound)
     }
 
     /// Stores the file at `path` (`size` bytes whose SHA-256 is `digest`, `sha256:<hex>`) in
@@ -720,8 +868,8 @@ pub const RELEASE_BOUND: Duration = Duration::from_secs(10 * 60);
 /// The bound of a memory backing's flush: the remote process's own bound and a second.
 pub const FLUSH_BOUND: Duration = Duration::from_secs(31);
 /// The bound of background work's outcome that carries no deadline of its own (a fill, a
-/// flatten).
-pub const BACKGROUND_BOUND: Duration = Duration::from_secs(30 * 60);
+/// flatten): as with [`STEP_BOUND`], the work goes on without its caller.
+pub const BACKGROUND_BOUND: Duration = LONGEST_WAIT;
 
 /// Which store a fill fills.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1120,13 +1268,7 @@ impl RemoteChannel {
     /// A watch of the remote process: a beat every 500 ms until the watch is dropped. A watch
     /// is what judges the process, so it is dialed whatever the judgement.
     pub fn watch(&self) -> Result<RemoteWatch, EngineError> {
-        let mut stream = UnixStream::connect(&self.socket).map_err(|error| {
-            refused(
-                "a watch",
-                format!("the remote process is down: {error}"),
-                true,
-            )
-        })?;
+        let mut stream = self.dial("a watch")?;
         let frame = encode_frame(&wire::Request {
             version: Some(ContractVersion::REMOTE.into()),
             request: Some(wire::request::Request::Watch(wire::Watch {})),
@@ -1250,7 +1392,7 @@ fn fetches_into(files: &[RemoteFile], into: &Path) -> Vec<wire::FetchInto> {
             digest: file.digest.clone(),
             size: file.size,
             path: into.join(&file.name).into_os_string().into_encoded_bytes(),
-            source: None,
+            source: file.source.map(|digest| digest.as_bytes().to_vec()),
         })
         .collect()
 }
@@ -1262,8 +1404,10 @@ impl RemoteStore for RemoteChannel {
         into: &Path,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &FetchPurpose,
     ) -> Result<u64, BoxError> {
-        self.fetch_files(fetches_into(files, into), deadline_unix_ms, reader, None)
+        let files = fetches_into(files, into);
+        self.fetch_files(files, deadline_unix_ms, reader, purpose, None)
             .map_err(BoxError::new)
     }
 
@@ -1273,10 +1417,11 @@ impl RemoteStore for RemoteChannel {
         into: &Path,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &FetchPurpose,
         cancel: &CancelFlag,
     ) -> Result<u64, BoxError> {
         let files = fetches_into(files, into);
-        self.fetch_files(files, deadline_unix_ms, reader, Some(cancel))
+        self.fetch_files(files, deadline_unix_ms, reader, purpose, Some(cancel))
             .map_err(BoxError::new)
     }
 
@@ -1385,22 +1530,24 @@ impl RemotePublication {
     }
 
     /// Has the remote process carry out a running handoff's `round` or `stop` step, asked again
-    /// while the remote process answers a retryable refusal (it restarts), for at most
-    /// [`GENERATION_RETRY_MOST`]: the step encodes by content, so a second ask answers what the
-    /// first would have.
+    /// while it answers that a later ask may pass (it restarts, or a reclaim holds its store), for
+    /// at most [`GENERATION_RETRY_MOST`] and until `given_up` is raised: the step encodes by
+    /// content, so a second ask answers what the first would have.
     fn generation(
         &self,
         fence: u64,
         step: &agentrun_publication::PublicationStep,
+        given_up: &agentrun_publication::Stop,
     ) -> Result<
         (
             agentrun_identity::ChainIdentity,
             Option<agentrun_identity::ContentDigest>,
+            Option<agentrun_publication::ChainBase>,
         ),
         BoxError,
     > {
         use agentrun_error::ErrorExt as _;
-        use agentrun_publication::PublicationOutcome;
+        use agentrun_publication::{FailureClass, PublicationOutcome};
         let value = serde_json::to_value(step).map_err(|error| {
             BoxError::new(EngineError::Record {
                 what: "a handoff's generation step",
@@ -1409,33 +1556,44 @@ impl RemotePublication {
             })
         })?;
         let until = Instant::now() + GENERATION_RETRY_MOST;
+        let refused = |reason: String, retryable: bool| EngineError::RemoteRefused {
+            what: "a handoff's generation step".to_owned(),
+            reason,
+            retryable,
+            location: snafu::location!(),
+        };
+        let ask = || -> Result<_, EngineError> {
+            let answer = self.channel.publish(fence, &value)?;
+            match serde_json::from_value::<PublicationOutcome>(answer) {
+                Ok(PublicationOutcome::Generation {
+                    memory_chain,
+                    rootfs_chain,
+                    rootfs_base,
+                }) => Ok((memory_chain, rootfs_chain, rootfs_base)),
+                Ok(PublicationOutcome::Failed { class, reason, .. }) => {
+                    Err(refused(reason, class == FailureClass::Retryable))
+                }
+                Ok(other) => Err(refused(format!("answered {other:?}"), false)),
+                Err(error) => Err(refused(
+                    format!("an outcome that does not decode: {error}"),
+                    false,
+                )),
+            }
+        };
         let mut pause = Duration::from_millis(100);
-        let answer = loop {
-            match self.channel.publish(fence, &value) {
-                Err(error) if error.is_retryable() && Instant::now() + pause < until => {
+        loop {
+            match ask() {
+                Err(error)
+                    if error.is_retryable()
+                        && !given_up.is_stopped()
+                        && Instant::now() + pause < until =>
+                {
                     tracing::debug!(%error, "a handoff's generation step is asked again");
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_secs(1));
                 }
-                answer => break answer.map_err(BoxError::new)?,
+                answer => return answer.map_err(BoxError::new),
             }
-        };
-        let refused = |reason: String| {
-            BoxError::new(EngineError::RemoteRefused {
-                what: "a handoff's generation step".to_owned(),
-                reason,
-                retryable: false,
-                location: snafu::location!(),
-            })
-        };
-        match serde_json::from_value::<PublicationOutcome>(answer) {
-            Ok(PublicationOutcome::Generation {
-                memory_chain,
-                rootfs_chain,
-            }) => Ok((memory_chain, rootfs_chain)),
-            Ok(PublicationOutcome::Failed { reason, .. }) => Err(refused(reason)),
-            Ok(other) => Err(refused(format!("answered {other:?}"))),
-            Err(error) => Err(refused(format!("an outcome that does not decode: {error}"))),
         }
     }
 
@@ -1467,10 +1625,12 @@ impl Publication for RemotePublication {
             }));
         };
         let step = agentrun_publication::PublicationStep::Round(Box::new(rounds.order(round)));
-        let (memory_chain, rootfs_chain) = self.generation(u64::from(round.round), &step)?;
+        let (memory_chain, rootfs_chain, rootfs_base) =
+            self.generation(u64::from(round.round), &step, round.given_up)?;
         Ok(super::EncodedRound {
             memory_chain: agentrun_identity::ContentDigest::from_bytes(*memory_chain.as_bytes()),
             rootfs_chain,
+            rootfs_base,
         })
     }
 
@@ -1485,7 +1645,9 @@ impl Publication for RemotePublication {
             }));
         };
         let step = agentrun_publication::PublicationStep::Stop(Box::new(rounds.stop_order(stop)));
-        self.generation(0, &step).map(|(chain, _)| chain)
+        // A stopped guest waits for it: only its deadline ends the ask.
+        self.generation(0, &step, &agentrun_publication::Stop::new())
+            .map(|(chain, ..)| chain)
     }
 
     fn stop(&self, sandbox: SandboxId) -> Result<(), BoxError> {

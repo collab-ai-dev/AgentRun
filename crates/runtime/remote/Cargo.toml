@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 agentrun-artifact-format.workspace = true
 agentrun-capability.workspace = true
+agentrun-chains.workspace = true
 agentrun-cow.workspace = true
 agentrun-error.workspace = true
 agentrun-fact-wire.workspace = true
@@ -27,6 +28,7 @@ agentrun-tls.workspace = true
 agentrun-ublk.workspace = true
 agentrun-ublk-sys.workspace = true
 ahash.workspace = true
+arc-swap.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
@@ -36,7 +38,7 @@ hyper = { workspace = true, features = ["server", "client", "http2"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
 prost.workspace = true
-rustix = { workspace = true, features = ["fs", "net", "process"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "system"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -51,6 +53,7 @@ tracing.workspace = true
 agentrun-uffd-sys.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{IoSliceMut, Write};
 use std::os::fd::{BorrowedFd, OwnedFd};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use agentrun_cow::{CowEngine, DirtySet, DirtySlot, EngineOptions};
 use agentrun_identity::{BackendId, BackendKind};
 use agentrun_vmm_driver::discovery::{HostView, PoolLeftover};
 use agentrun_vmm_driver::jail::account::VmmAccount;
-use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CgroupTree, CpuShare};
+use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CgroupTree, CpuShare, LeafKeeper, LeafWork};
 use agentrun_vmm_driver::jail::run_dir::RunDir;
 use agentrun_vmm_driver::{DriverError, ExitSignal, ExitStatus, ExitWatch, FileIdentity, VmUsage};
 use agentrun_vmm_firecracker::process::{Adopted, LaunchRequest, Launched, VmmHost, VmmProcess};
@@ -645,8 +645,17 @@ impl VmmProcess for FakeProcess {
 /// One thing the fake host was asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HostCall {
-    Launch { taps: usize, resizable: bool },
+    Launch {
+        taps: usize,
+        resizable: bool,
+    },
     MemoryMax(u64),
+    /// A file, by its inode, whose dirty pages were written to the disk, and whether every guest
+    /// ran then.
+    WriteBack {
+        inode: u64,
+        running: bool,
+    },
     VcpuCap(u32),
     Share(CpuShare),
     Retire,
@@ -659,11 +668,14 @@ pub struct FakeHost {
     pub netns: PathBuf,
     cgroups: CgroupTree,
     sequence: AtomicU64,
-    pub calls: Mutex<Vec<HostCall>>,
+    pub calls: Arc<Mutex<Vec<HostCall>>>,
+    /// Writes the shares claims are owed, in the test's own passes.
+    leaves: Arc<LeafKeeper<CgroupLeaf>>,
     pub processes: Mutex<HashMap<u32, Arc<FakeProcess>>>,
     pub survive_kill: Arc<AtomicBool>,
     pub fail_launch: AtomicBool,
     pub fail_memory_max: AtomicBool,
+    pub fail_write_back: AtomicBool,
     pub fail_vcpu_cap: AtomicBool,
     /// Faults each next launched VMM starts with.
     pub armed: Mutex<Vec<(String, Behavior, usize)>>,
@@ -704,22 +716,39 @@ impl HostView for FakeView {
     }
 }
 
+/// A keeper that makes no leaf and records each share it writes among `calls`.
+fn keeper(calls: &Arc<Mutex<Vec<HostCall>>>) -> Arc<LeafKeeper<CgroupLeaf>> {
+    let calls = Arc::clone(calls);
+    let work = LeafWork {
+        make: Box::new(|| Err(std::io::Error::other("no make is planned"))),
+        remove: Box::new(|_| Ok(())),
+        share: Box::new(move |_, share| {
+            calls.lock().push(HostCall::Share(share));
+            Ok(())
+        }),
+    };
+    LeafKeeper::new(0, work)
+}
+
 impl FakeHost {
     pub fn new(system_dir: &Path) -> Arc<Self> {
         let netns = system_dir.join("netns-ariso");
         fs::write(&netns, b"").unwrap();
         let view = FakeView::default();
         *view.netns.lock() = Some(FileIdentity::of_path(&netns).unwrap());
+        let calls = Arc::new(Mutex::new(Vec::new()));
         Arc::new(FakeHost {
             system_dir: system_dir.to_path_buf(),
             netns,
             cgroups: CgroupTree::new(&system_dir.join("cgroup"), "n1", system_dir),
             sequence: AtomicU64::new(1),
-            calls: Mutex::new(Vec::new()),
+            leaves: keeper(&calls),
+            calls,
             processes: Mutex::new(HashMap::new()),
             survive_kill: Arc::new(AtomicBool::new(false)),
             fail_launch: AtomicBool::new(false),
             fail_memory_max: AtomicBool::new(false),
+            fail_write_back: AtomicBool::new(false),
             fail_vcpu_cap: AtomicBool::new(false),
             armed: Mutex::new(Vec::new()),
             given: Mutex::new(Vec::new()),
@@ -752,16 +781,19 @@ impl FakeHost {
 
     /// A host that shares the processes of `other`, as a restarted node's would.
     pub fn restarted(other: &FakeHost) -> Arc<Self> {
+        let calls = Arc::new(Mutex::new(Vec::new()));
         let host = Arc::new(FakeHost {
             system_dir: other.system_dir.clone(),
             netns: other.netns.clone(),
             cgroups: other.cgroups.clone(),
             sequence: AtomicU64::new(1000),
-            calls: Mutex::new(Vec::new()),
+            leaves: keeper(&calls),
+            calls,
             processes: Mutex::new(other.processes.lock().clone()),
             survive_kill: Arc::clone(&other.survive_kill),
             fail_launch: AtomicBool::new(false),
             fail_memory_max: AtomicBool::new(false),
+            fail_write_back: AtomicBool::new(false),
             fail_vcpu_cap: AtomicBool::new(false),
             armed: Mutex::new(Vec::new()),
             given: Mutex::new(Vec::new()),
@@ -820,6 +852,7 @@ impl VmmHost for FakeHost {
             pooled: false,
             oom_score_adj: 0,
             own_dirs: Vec::new(),
+            awaited: Duration::ZERO,
             slot: None,
         })
     }
@@ -860,6 +893,21 @@ impl VmmHost for FakeHost {
         Ok(())
     }
 
+    fn write_back(&self, file: &File) -> std::io::Result<()> {
+        let inode = file.metadata()?.ino();
+        let vmms: Vec<_> = self.processes.lock().values().cloned().collect();
+        let running = vmms
+            .iter()
+            .all(|process| process.vmm.vm_state() == "Running");
+        self.calls
+            .lock()
+            .push(HostCall::WriteBack { inode, running });
+        if self.fail_write_back.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("the disk refused a write"));
+        }
+        Ok(())
+    }
+
     fn memory_current(&self, _leaf: &CgroupLeaf) -> std::io::Result<u64> {
         Ok(0)
     }
@@ -875,6 +923,10 @@ impl VmmHost for FakeHost {
     fn write_share(&self, _leaf: &CgroupLeaf, share: CpuShare) -> std::io::Result<()> {
         self.calls.lock().push(HostCall::Share(share));
         Ok(())
+    }
+
+    fn leaves(&self) -> &LeafKeeper<CgroupLeaf> {
+        &self.leaves
     }
 
     fn usage(&self, _leaf: &CgroupLeaf) -> Option<VmUsage> {

@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use agentrun_artifact_format::Compression;
 use agentrun_domain::{NEW_FLOWS_PER_SEC_MAX, SandboxClass};
 use serde::{Deserialize, Deserializer};
 
@@ -19,6 +20,9 @@ pub struct LifecycleSettings {
     pub terminal_retention_secs: u64,
     /// The longest budget a create may ask for, in seconds.
     pub max_create_budget_secs: u64,
+    /// How long the first answer of a guest on the node's kernel may take after its boot or its
+    /// restore, in seconds.
+    pub guest_answer_timeout_secs: u64,
     /// Bounds a create's `not_after` and how long a cancel record is kept, in seconds.
     pub create_operation_lifetime_secs: u64,
     /// One archive attempt's commit deadline, in seconds.
@@ -42,6 +46,7 @@ impl Default for LifecycleSettings {
         LifecycleSettings {
             terminal_retention_secs: DAY_SECS,
             max_create_budget_secs: 3_600,
+            guest_answer_timeout_secs: 30,
             create_operation_lifetime_secs: 3_600,
             publication_deadline_secs: 1_800,
             kept_copy_max_age_secs: 300,
@@ -81,6 +86,12 @@ impl LifecycleSettings {
             self.agent_probe_period_secs,
             1,
             DAY_SECS,
+        );
+        check.range(
+            "lifecycle.guest_answer_timeout_secs",
+            self.guest_answer_timeout_secs,
+            5,
+            600,
         );
         check.at_least(
             "lifecycle.kept_copy_max_age_secs",
@@ -367,10 +378,15 @@ pub struct HydrationSettings {
     pub max_bytes: u64,
     /// Whether each running guest's chains are filled; off, they are left to their origins.
     pub automatic: bool,
-    /// Fills at once.
+    /// Fills of memory chains at once, and as many of disks and images.
     pub max_fills: u32,
-    /// The most bytes one hot fill warms of its chain's plan.
-    pub hot_cap_bytes: u64,
+    /// How long the disk of a running guest waits before its fill starts, in seconds: a burst's
+    /// link goes to the guests' memory first.
+    pub disk_delay_secs: u64,
+    /// The most bytes one hot fill warms of a memory chain's plan.
+    pub hot_memory_cap_bytes: u64,
+    /// The most bytes one hot fill warms of a disk chain's read record.
+    pub hot_disk_cap_bytes: u64,
     /// The most bytes one hot fill warms of an overlay image's recorded first reads.
     pub hot_image_cap_bytes: u64,
     /// The bytes the ledger of hot entries may hold in the sparse cache.
@@ -389,7 +405,9 @@ impl Default for HydrationSettings {
             max_bytes: 0,
             automatic: true,
             max_fills: 8,
-            hot_cap_bytes: 32 << 20,
+            disk_delay_secs: 30,
+            hot_memory_cap_bytes: 128 << 20,
+            hot_disk_cap_bytes: 128 << 20,
             hot_image_cap_bytes: 256 << 20,
             hot_budget_bytes: 10 << 30,
             hot_idle_days: 10,
@@ -404,7 +422,16 @@ impl HydrationSettings {
             check.absolute("hydration.dirs", dir);
         }
         check.at_least("hydration.max_fills", self.max_fills, 1);
-        check.at_least("hydration.hot_cap_bytes", self.hot_cap_bytes, 4096);
+        check.at_least(
+            "hydration.hot_memory_cap_bytes",
+            self.hot_memory_cap_bytes,
+            4096,
+        );
+        check.at_least(
+            "hydration.hot_disk_cap_bytes",
+            self.hot_disk_cap_bytes,
+            4096,
+        );
         check.at_least(
             "hydration.hot_image_cap_bytes",
             self.hot_image_cap_bytes,
@@ -453,36 +480,6 @@ pub enum SnapshotMode {
     Full,
 }
 
-/// An object encoding, spelled `lz4`, `zstd:N` (N from 1 to 22) or `none`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
-#[serde(try_from = "String")]
-pub enum Compression {
-    /// LZ4.
-    #[default]
-    Lz4,
-    /// zstd at a level from 1 to 22.
-    Zstd(u8),
-    /// None.
-    None,
-}
-
-impl TryFrom<String> for Compression {
-    type Error = String;
-
-    fn try_from(text: String) -> Result<Self, String> {
-        match text.as_str() {
-            "lz4" => Ok(Compression::Lz4),
-            "none" => Ok(Compression::None),
-            other => match other.strip_prefix("zstd:").map(str::parse::<u8>) {
-                Some(Ok(level)) if (1..=22).contains(&level) => Ok(Compression::Zstd(level)),
-                _ => Err(format!(
-                    "`{other}`: `lz4`, `zstd:N` (N from 1 to 22) or `none`"
-                )),
-            },
-        }
-    }
-}
-
 /// The `[snapshot]` section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -514,8 +511,10 @@ impl SnapshotSettings {
     }
 }
 
-/// The steps reclaim may never name among a pause's steps.
-const RESERVED_RECLAIM_STEPS: [&str; 2] = ["fstrim", "stop_reclaim"];
+/// The steps reclaim may never name among a pause's steps. A compaction moves pages to new
+/// addresses: each it moves is one more that this guest no longer shares with the others of its
+/// image, and one more in its capture. A startup build, which makes the image, may name it.
+const RESERVED_RECLAIM_STEPS: [&str; 3] = ["fstrim", "stop_reclaim", "compact_memory"];
 
 /// The `[reclaim]` section: a pause's guest reclaim.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -552,6 +551,10 @@ impl ReclaimSettings {
     }
 }
 
+/// The most sealed deltas a hold may keep: a chain is 32 layers, and a restore needs room for its
+/// writer and for one more cut.
+const HOLD_MOST_MAX: u32 = 30;
+
 /// The `[local_cow]` section: the local delta engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -559,11 +562,11 @@ pub struct LocalCowSettings {
     /// The chunk allocated at a writer's first write into it: a power of two from 8 to 1024
     /// KiB, or 0.
     pub allocate_ahead_kib: u32,
-    /// The bound of a Firecracker cut's drain, in milliseconds.
+    /// The bound of the drain at a cut of a running Cloud Hypervisor drive, in milliseconds.
     pub settle_wait_ms: u64,
-    /// Fold tiers.
+    /// The run of deltas of one level that a capture's fold takes.
     pub fold_fanin: u32,
-    /// The deepest hold.
+    /// The sealed deltas that a capture leaves in a hold: past it, the oldest fold into one.
     pub hold_most: u32,
 }
 
@@ -588,8 +591,8 @@ impl LocalCowSettings {
             );
         }
         check.at_least("local_cow.settle_wait_ms", self.settle_wait_ms, 1);
-        check.at_least("local_cow.fold_fanin", self.fold_fanin, 2);
-        check.at_least("local_cow.hold_most", self.hold_most, 1);
+        check.range("local_cow.fold_fanin", self.fold_fanin, 2, HOLD_MOST_MAX);
+        check.range("local_cow.hold_most", self.hold_most, 1, HOLD_MOST_MAX);
     }
 }
 

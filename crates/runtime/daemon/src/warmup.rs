@@ -56,7 +56,7 @@ pub struct WarmUpItem {
     /// Why it is refused or pending.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The digests of the tools image and the kernel a template's starts open, held with it.
+    /// The digests of the tools image and the kernels a template's starts open, held with it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<String>,
     /// The startup checkpoints of a template past `head`: the control process lays each out and
@@ -263,10 +263,11 @@ fn hold_template(
 /// startup checkpoints.
 fn opened_by_starts(template: &internal::RegisteredTemplateRef) -> (Vec<String>, Vec<String>) {
     let tools = template.tools.iter().map(|image| image.digest.clone());
-    let kernel = template.kernel.iter().map(|kernel| kernel.digest.clone());
+    let kernels = template.kernels.iter().flatten();
+    let kernels = kernels.map(|kernel| kernel.digest.clone());
     let startups = template.startups.iter();
     (
-        tools.chain(kernel).collect(),
+        tools.chain(kernels).collect(),
         startups
             .map(|startup| startup.artifact_id.clone())
             .collect(),

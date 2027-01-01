@@ -75,12 +75,12 @@ fn refused_pause() -> Outcome {
     let path = format!("/sandboxes/{guarded}");
     let refused = facade(&cell, "POST", &format!("{path}/pause"), None)?;
     ensure!(
-        refused.status == 503 && refused.header("should-retry") == Some("false"),
-        "a pause that the guest refused: {refused:?}"
+        refused.status == 400 && refused.header("should-retry") == Some("false"),
+        "a pause that the guest's own hook aborted: {refused:?}"
     );
     let message = refused.body["message"].as_str().unwrap_or_default();
     ensure!(
-        message.contains("still runs") && message.contains("hook"),
+        message.contains("hook"),
         "the refusal does not say what it is: {message}"
     );
     ensure!(

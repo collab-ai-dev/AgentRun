@@ -24,6 +24,8 @@ mod key;
 mod latency;
 mod metrics;
 mod origin;
+mod outage;
+mod refusal;
 mod s3;
 pub mod sigv4;
 mod upload;
@@ -50,7 +52,7 @@ pub use key::{
     CopyKey, DurableLocation, OBJECTS_DIR, PhysicalCopy, ROOTS_DIR, RootCopy, check_origin_id,
 };
 pub use latency::FirstByteTimes;
-pub use metrics::{METRICS, OriginMetrics, RequestOutcome};
+pub use metrics::{CredentialFetch, METRICS, OriginMetrics, RequestOutcome};
 pub use origin::{
     Addressing, CompleteOutcome, ConditionalCreate, CredentialsConfig, DEFAULT_CONCURRENT_PARTS,
     DEFAULT_PART_BYTES, DEFAULT_REQUEST_TIMEOUT, DeleteOutcome, FilesystemConfig, ListFrom,
@@ -58,10 +60,12 @@ pub use origin::{
     PartInfo, PutOutcome, RangeStream, ReadBounds, S3Config, UploadSettings, WriteCondition,
     WriteOutcome, is_bucket_name,
 };
+pub use outage::{FAILURES, FOR_AT_LEAST, Outage, SPREAD, TRY_EVERY};
+pub use refusal::Refusal;
 pub use s3::{
     ATTEMPTS, CopyOutcome, CopySource, MAX_COPY_BYTES, RETRY_DELAYS, S3Origin, SigV4Authorizer,
     parse_http_date,
 };
 pub use upload::{
-    NoPermits, PartPermits, Upload, UploadBody, UploadOutcome, UploadReport, part_size,
+    NoPermits, OpenUpload, PartPermits, Upload, UploadBody, UploadOutcome, UploadReport, part_size,
 };

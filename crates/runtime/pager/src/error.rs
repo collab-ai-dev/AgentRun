@@ -37,6 +37,13 @@ pub enum PagerError {
         location: Location,
     },
 
+    #[snafu(display("a generation's object is refused"))]
+    Format {
+        source: agentrun_artifact_format::FormatError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("a fault passed its deadline of {deadline:?}"))]
     Deadline {
         deadline: Duration,
@@ -60,6 +67,7 @@ impl ErrorExt for PagerError {
                 StatusCode::Internal(InternalCode::BackingFailed)
             }
             PagerError::Read { source, .. } => source.status_code(),
+            PagerError::Format { source, .. } => source.status_code(),
             PagerError::Unsupported { .. } => StatusCode::Internal(InternalCode::Unsupported),
         }
     }

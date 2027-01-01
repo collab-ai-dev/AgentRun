@@ -373,6 +373,7 @@ pub fn full_report(committed: u64) -> facts::StateReport {
         host: Some(facts::HostState {
             pressure: facts::Pressure::Normal as i32,
             host_memory: None,
+            host_cpu: None,
             traffic_degraded: false,
             draining: false,
             drain_progress: facts::DrainProgress::Open as i32,
@@ -552,6 +553,7 @@ impl NodePlacement for FakeNode {
                             phase: wire::RejectionPhase::DirectCreate as i32,
                             detail: "scripted".to_owned(),
                             lost_stock: None,
+                            public_detail: String::new(),
                         })),
                     };
                     node.record(OperationId::parse(&settled).unwrap(), reply.clone());
@@ -584,6 +586,7 @@ impl NodePlacement for FakeNode {
                     phase: wire::RejectionPhase::DirectCreate as i32,
                     detail: "scripted".to_owned(),
                     lost_stock: None,
+                    public_detail: String::new(),
                 })),
             },
             OnCreate::Slow(delay) => {

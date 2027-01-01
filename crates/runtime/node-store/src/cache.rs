@@ -7,6 +7,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use agentrun_identity::SandboxId;
 use ahash::AHashMap;
+use crossbeam_utils::CachePadded;
 
 use crate::record::SandboxEntry;
 
@@ -17,13 +18,14 @@ type Map = AHashMap<SandboxId, Arc<SandboxEntry>>;
 
 #[derive(Debug)]
 pub(crate) struct RowCache {
-    shards: [RwLock<Map>; CACHE_SHARDS],
+    /// Each on cache lines of its own: a reader of one takes no line that another shard's core has.
+    shards: [CachePadded<RwLock<Map>>; CACHE_SHARDS],
 }
 
 impl Default for RowCache {
     fn default() -> Self {
         RowCache {
-            shards: std::array::from_fn(|_| RwLock::new(Map::default())),
+            shards: std::array::from_fn(|_| CachePadded::new(RwLock::new(Map::default()))),
         }
     }
 }

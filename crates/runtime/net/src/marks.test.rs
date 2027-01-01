@@ -97,6 +97,45 @@ fn the_ledger_reserves_before_it_hands_out_and_a_successor_burns_the_block() {
 }
 
 #[test]
+fn the_next_block_is_reserved_once_half_of_one_is_left() {
+    let mut stored = None;
+    let mut ledger = MarkLedger::resume(MarkRange::DEFAULT, None, "boot");
+    let first = ledger.next_reservation().unwrap();
+    assert_eq!(first.high_water, RESERVATION_BLOCK);
+    ledger.reserved(&first);
+    for _ in 1..RESERVATION_BLOCK / 2 {
+        take_mark(&mut ledger, &mut stored);
+        assert_eq!(ledger.next_reservation(), None);
+    }
+    take_mark(&mut ledger, &mut stored);
+    let next = ledger.next_reservation().unwrap();
+    assert_eq!(next.high_water, 2 * RESERVATION_BLOCK);
+    // Not recorded yet: the marks of the first block are still handed out.
+    take_mark(&mut ledger, &mut stored);
+    ledger.reserved(&next);
+    assert_eq!(ledger.next_reservation(), None);
+    for _ in 0..RESERVATION_BLOCK {
+        take_mark(&mut ledger, &mut stored);
+    }
+    assert_eq!(stored, None, "no taker had to ask");
+    ledger.begin_retirement();
+    assert_eq!(ledger.next_reservation(), None);
+
+    // The last block ends with the range, and nothing is reserved past it.
+    let range = MarkRange::new(0xffff_f800, 0xffff_f800).unwrap();
+    let mut ledger = MarkLedger::resume(range, None, "boot");
+    for high_water in [RESERVATION_BLOCK, range.max_ordinal()] {
+        let next = ledger.next_reservation().unwrap();
+        assert_eq!(next.high_water, high_water);
+        ledger.reserved(&next);
+        for _ in 0..RESERVATION_BLOCK - 1 {
+            take_mark(&mut ledger, &mut stored);
+        }
+    }
+    assert_eq!(ledger.next_reservation(), None);
+}
+
+#[test]
 fn a_spent_range_refuses_and_asks_for_retirement() {
     let range = MarkRange::new(0xffff_f800, 0xffff_f800).unwrap();
     assert_eq!(range.max_ordinal(), 0x7ff);

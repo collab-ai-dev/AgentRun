@@ -20,13 +20,15 @@ use snafu::ResultExt;
 use crate::canonical::canonical_manifest;
 use crate::disk::{DiskEncoder, EncodedDisk, LocalBase, hash_file, read_document};
 use crate::error::{ArtifactGoneSnafu, FormatSnafu, IoSnafu, Result, refused};
-use crate::memory::{EncodedMemory, SeedInput, encode_seed, sealed_chain};
-use crate::metrics::METRICS;
+use crate::memory::{EncodedMemory, SeedInput, encode_seed, extended_chain};
+use crate::metrics::{METRICS, PublicationPhase};
+use crate::phases::Phases;
 use crate::record::{
-    ArtifactRow, DiskBase, DiskPlan, EncodeOrder, EncodedContent, MemoryPlan, ToolsDrive,
+    ArtifactRow, ChainBase, DiskBase, DiskPlan, EncodeOrder, EncodedContent, LocalDisk, MemoryPlan,
+    ToolsDrive,
 };
 use crate::stop::Stop;
-use crate::store::{PublicationStore, RECLAIM_WAIT, StoredObject};
+use crate::store::{PublicationStore, RECLAIM_WAIT, StoredObject, encoded_name};
 
 /// A chain the root names: its document and the objects the publication stores for it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +38,9 @@ pub struct EncodedChain {
     pub document: StoredObject,
     /// The chain's objects; a referenced registered layer is left out.
     pub objects: Vec<StoredObject>,
+    /// The registered layers the chain references, which the origin holds already.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub referenced: Vec<StoredObject>,
     /// The objects a restore reads before its guest runs: bitmaps and frame indexes.
     #[serde(default)]
     pub bundled: Vec<StoredObject>,
@@ -54,6 +59,7 @@ impl EncodedChain {
         EncodedChain {
             document: disk.document_object.clone(),
             objects: disk.layers.clone(),
+            referenced: disk.referenced.clone(),
             bundled: Vec::new(),
         }
     }
@@ -62,6 +68,7 @@ impl EncodedChain {
         EncodedChain {
             document: memory.document_object.clone(),
             objects: memory.objects.clone(),
+            referenced: memory.referenced.clone(),
             bundled: memory.bitmaps_and_indexes(),
         }
     }
@@ -108,6 +115,9 @@ pub struct EncodedPublication {
     /// The disk chain.
     #[serde(default)]
     pub rootfs_chain: Option<EncodedChain>,
+    /// The lowest layers of the disk chain that its template shares with other chains.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rootfs_base: Option<ChainBase>,
     /// The tools drive.
     #[serde(default)]
     pub tools: Option<ToolsDrive>,
@@ -174,6 +184,20 @@ impl EncodedPublication {
         out
     }
 
+    /// The objects the root binds a copy of and the publication does not store, each once: the
+    /// layers that its disk stands on and the data that its memory lies over, where the durable
+    /// origin holds them.
+    pub fn referenced(&self) -> Vec<StoredObject> {
+        let mut seen: std::collections::BTreeSet<ObjectName> =
+            self.objects().iter().map(|object| object.name).collect();
+        let chains = [&self.memory_chain, &self.rootfs_chain];
+        (chains.into_iter().flatten())
+            .flat_map(|chain| &chain.referenced)
+            .filter(|object| seen.insert(object.name))
+            .cloned()
+            .collect()
+    }
+
     /// The content `encode` answers.
     pub fn content(&self) -> EncodedContent {
         let objects = self.objects();
@@ -182,14 +206,19 @@ impl EncodedPublication {
             manifest: self.manifest.clone(),
             memory_chain: self.memory_chain.as_ref().and_then(EncodedChain::identity),
             rootfs_chain: self.rootfs_chain.as_ref().and_then(EncodedChain::identity),
-            objects: objects.len() as u64,
+            objects: (objects.len() + self.referenced().len()) as u64,
             bytes: objects.iter().map(|o| o.size).sum(),
         }
     }
 
     /// Reads the record `encode` kept for `artifact`.
     pub fn read(store: &PublicationStore, artifact: &ArtifactId) -> Result<Option<Self>> {
-        PublicationStore::read_record(&store.encoded_path(artifact))
+        Self::read_in(store.root(), artifact)
+    }
+
+    /// Reads the record `encode` kept for `artifact` in the store at `root`, which need not stand.
+    pub fn read_in(root: &Path, artifact: &ArtifactId) -> Result<Option<Self>> {
+        PublicationStore::read_record(&root.join(encoded_name(artifact)))
     }
 }
 
@@ -238,7 +267,7 @@ fn check_plans<'a>(order: &'a EncodeOrder, row: &'a ArtifactRow) -> Result<Chain
             }
             Some(file.as_str())
         }
-        Some(MemoryPlan::Sealed { file, chain }) => {
+        Some(MemoryPlan::Sealed { file, chain, .. }) => {
             if row.memory_chain != Some(*chain) {
                 return refused(format!("a sealed plan of {chain}, not the row's chain"));
             }
@@ -256,6 +285,19 @@ fn check_plans<'a>(order: &'a EncodeOrder, row: &'a ArtifactRow) -> Result<Chain
         in_layout(disk, "a disk file")?;
         if memory == Some(disk) {
             return refused("one file for the memory and the disk");
+        }
+    }
+    // The file of a written drive is its base: sent as it lies, the checkpoint would hold the
+    // guest's memory over a disk without its writes.
+    match order.written_drives[..] {
+        [] => {}
+        [drive] if disk == Some(agentrun_chains::names::image_name(drive).as_str()) => {}
+        [drive] => return refused(format!("drive {drive} holds writes and no plan sends them")),
+        _ => {
+            return refused(format!(
+                "drives {:?} hold writes and a publication carries one disk",
+                order.written_drives
+            ));
         }
     }
     Ok(Chained { memory, disk })
@@ -283,18 +325,44 @@ fn encode_within(
     if let Some(done) = EncodedPublication::read(store, &artifact)?
         && done.operation_id == order.operation_id
         && done.objects().iter().all(|o| store.holds(&o.name, o.size))
+        // One that references layers is not what an order that carries them asks for.
+        && (done.referenced().is_empty() || order.references())
     {
         return Ok(done);
     }
     let Some(row) = &order.artifact else {
         return ArtifactGoneSnafu { artifact }.fail();
     };
+    let mut phases = Phases::begin();
     // The objects an encode writes are named only once its record is: reclamation waits for it.
     let _activity = store
         .encoding_within(wait, stop)?
-        .ok_or_else(|| crate::error::ReclaimingSnafu.build())?;
+        .ok_or_else(crate::PublicationError::reclaiming)?;
+    phases.ended(PublicationPhase::Wait);
     let chained = check_plans(order, row)?;
-    let laid = store.lay_out(&artifact, &order.operation_id, &row.checkpoint, &row.layout)?;
+    // A plan that reads no file of the closure for a disk or a memory: its layers lie elsewhere.
+    let unread: Vec<&str> = [
+        match &order.memory {
+            Some(MemoryPlan::Sealed { file, .. }) => Some(file.as_str()),
+            None | Some(MemoryPlan::Blob | MemoryPlan::Encode { .. }) => None,
+        },
+        match &order.disk {
+            Some(DiskPlan::Local(local)) => Some(local.file.as_str()),
+            Some(DiskPlan::Cut(cut)) => Some(cut.file.as_str()),
+            None | Some(DiskPlan::Blob | DiskPlan::Flat(_)) => None,
+        },
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let laid = store.lay_out(
+        &artifact,
+        &order.operation_id,
+        &row.checkpoint,
+        &row.layout,
+        &unread,
+    )?;
+    phases.ended(PublicationPhase::Layout);
     stop.check()?;
     let entry_size = |name: &str| row.entry(name).map_or(0, |e| e.size);
 
@@ -304,6 +372,7 @@ fn encode_within(
         tenant: artifact.tenant(),
         producer,
         stop,
+        reserve: 0,
     };
     let disk = match &order.disk {
         None | Some(DiskPlan::Blob) => None,
@@ -315,35 +384,7 @@ fn encode_within(
             };
             Some(encoder.flat(&laid.dir.join(&flat.blob), base.as_ref())?)
         }
-        Some(DiskPlan::Local(local)) => {
-            let encoder = DiskEncoder {
-                compression: local.compression,
-                ..encoder
-            };
-            let recorded: Option<Vec<Extent>> = local.recorded.as_ref().map(|recorded| {
-                recorded
-                    .iter()
-                    .map(|&[offset, length]| Extent { offset, length })
-                    .collect()
-            });
-            Some(match &local.base {
-                DiskBase::Chain(path) => {
-                    let base = read_document(path)?;
-                    encoder.local_recorded(
-                        LocalBase::Held(&base),
-                        &local.deltas,
-                        local.content_names,
-                        recorded.as_deref(),
-                    )?
-                }
-                DiskBase::Image(path) => encoder.local_recorded(
-                    LocalBase::Image(path),
-                    &local.deltas,
-                    local.content_names,
-                    recorded.as_deref(),
-                )?,
-            })
-        }
+        Some(DiskPlan::Local(local)) => Some(encode_local(encoder, local)?),
         Some(DiskPlan::Cut(cut)) => {
             let encoder = DiskEncoder {
                 compression: cut.compression,
@@ -361,6 +402,9 @@ fn encode_within(
             disk.document.virtual_size,
             entry_size(file)
         ));
+    }
+    if disk.is_some() {
+        phases.ended(PublicationPhase::Disk);
     }
     stop.check()?;
 
@@ -383,7 +427,9 @@ fn encode_within(
             },
             stop,
         )?),
-        Some(MemoryPlan::Sealed { chain, .. }) => Some(sealed_chain(store, *chain, artifact)?),
+        Some(MemoryPlan::Sealed {
+            chain, referenced, ..
+        }) => Some(extended_chain(store, *chain, artifact, referenced)?),
     };
     if let (Some(memory), Some(file)) = (&memory, chained.memory)
         && memory.document.total_pages() * agentrun_artifact_format::PAGE_SIZE != entry_size(file)
@@ -393,6 +439,9 @@ fn encode_within(
             memory.document.total_pages(),
             entry_size(file)
         ));
+    }
+    if memory.is_some() {
+        phases.ended(PublicationPhase::Memory);
     }
     stop.check()?;
 
@@ -417,6 +466,13 @@ fn encode_within(
             size: entry_size(name),
         })
     };
+    // An encode that folded the shared layers into others names none.
+    let shared = match &order.disk {
+        Some(DiskPlan::Local(local)) => local.shared,
+        _ => None,
+    };
+    let rootfs_base = (shared.zip(disk.as_ref()))
+        .and_then(|(base, disk)| base.is_under(disk.document.document()).then_some(base));
     let record = EncodedPublication {
         artifact_id: artifact,
         operation_id: order.operation_id,
@@ -429,6 +485,7 @@ fn encode_within(
         rootfs: chained_entry(chained.disk),
         memory_chain: memory.as_ref().map(EncodedChain::of_memory),
         rootfs_chain: disk.as_ref().map(EncodedChain::of_disk),
+        rootfs_base,
         tools: order.tools.clone(),
         toolkits: row.toolkits.clone(),
         // A document the store no longer holds (or one no root may name, not named by its
@@ -440,10 +497,41 @@ fn encode_within(
         manifest_object,
     };
     PublicationStore::write_record(&store.encoded_path(&artifact), &record)?;
-    METRICS
-        .stored_objects_total
-        .add(record.objects().len() as u64);
+    phases.ended(PublicationPhase::Files);
+    let objects = record.objects();
+    METRICS.stored_objects_total.add(objects.len() as u64);
+    let bytes: u64 = objects.iter().map(|object| object.size).sum();
+    tracing::info!(%artifact, objects = objects.len(), bytes, total_ms = phases.total_ms(), %phases, "a publication is encoded");
     Ok(record)
+}
+
+/// The chain of the disk `local`, encoded into the store of `encoder`.
+pub(crate) fn encode_local(encoder: DiskEncoder<'_>, local: &LocalDisk) -> Result<EncodedDisk> {
+    let encoder = DiskEncoder {
+        compression: local.compression,
+        ..encoder
+    };
+    let recorded: Option<Vec<Extent>> = local.recorded.as_ref().map(|recorded| {
+        recorded
+            .iter()
+            .map(|&[offset, length]| Extent { offset, length })
+            .collect()
+    });
+    let encoded = |base| {
+        let names = local.content_names;
+        encoder.local_recorded(base, &local.deltas, names, recorded.as_deref())
+    };
+    match &local.base {
+        DiskBase::Chain(path) => encoded(LocalBase::Held(&read_document(path)?)),
+        DiskBase::Registered(base) => encoded(LocalBase::Chain(&read_document(&base.document)?)),
+        DiskBase::Image(path) => {
+            let document = local.derived_from.as_deref().map(read_document);
+            match &document.transpose()? {
+                Some(document) => encoded(LocalBase::Realized(path, document)),
+                None => encoded(LocalBase::Image(path)),
+            }
+        }
+    }
 }
 
 /// Reads each blob the publication stores once, names it by its content and puts it in the

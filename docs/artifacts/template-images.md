@@ -65,6 +65,19 @@ entries, the image configuration, which `/etc/hosts` the template holds (`hosts`
 An operator gives a standalone node its first template by hand: `agentrun-oci-template` over an OCI layout, `agentrun-remote-image encode-overlay` into the directory the node's configuration names as its origin, and `PUT /v1/templates/{name}` on the node's own API
 naming the manifest. The node builds nothing on its own.
 
+### What an image does at rest
+
+Every sandbox of a template runs what its image runs, all the time. A program that wakes on a timer costs
+little in one guest and a host in a thousand of them: a helper that asks for something every 100 ms can
+take 10 thousandths of a CPU and more, and 1,000 idle sandboxes of its image keep 10 CPUs busy. Evidence
+(sandbox-lab): 1,250 restored desktop sandboxes at rest kept 28 of 240 CPUs busy, 17.2 of the 19 thousandths that
+each took by two clipboard helpers that asked the display server every 100 ms; the same helper at an interval of
+1,000 ms brought a whole sandbox from 25.6 to 2.5 thousandths. The guest agent took 0.05 to 0.10 of them.
+
+So let a service wait for an event where it can, and give a poll that has to stay an interval of a second or
+more. A startup build logs what its guest used at rest ("what a startup guest still does at rest"): above
+some 5 thousandths of a CPU, look in the guest for the program that wakes.
+
 ### Image builder recipes
 
 | Image | Command | Result |
@@ -120,7 +133,8 @@ overlay root is refused before the sweep. The node:
 
 1. 
 
-   Decodes every image of the source version where it has not; a node that cannot refuses as retryable.
+   Decodes every image of the source version where it has not, while the guest runs and before anything is cut; a node that cannot refuses
+as retryable. A sandbox that was restored over served images may run on a node that holds none of them.
 
 2. 
 
@@ -166,8 +180,10 @@ of the guest's `/`; the disk stays sparse.
 
 8. 
 
-   Holds the version as a template, decodes its new images, and builds its startup checkpoint as a prepare does (boot in a build sandbox, wait for
-the start, stop the vCPUs; no freeze, because the build sandbox ends at its checkpoint).
+   Holds the version as a template, its new images kept decoded as they were built, and builds its startup checkpoint as a prepare does,
+with every step of one ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)): a build sandbox boots, its
+application becomes ready, the version's `prime` and hook run, the guest settles, is trimmed and shed, and is captured (no freeze,
+because the build sandbox ends at its checkpoint); then a first restore records what it reads.
 
 9. 
 
@@ -175,8 +191,13 @@ the start, stop the vCPUs; no freeze, because the build sandbox ends at its chec
    The report states each image's object compression where this publication wrote its objects (the metadata image, the new layer, the writable
    disk) and none for a layer it kept, whose objects are the source's, written as their own publication asked.
 
-With `memory: source`, the source is captured with its disk in one pause, and that capture is the version's one startup checkpoint
-([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)).
+With `memory: source`, none of these steps runs. The source is captured with its disk in one pause, and that capture is the version's one
+startup checkpoint ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)). The guest in it has the source
+version's images mounted, and no other image can take their place under its memory, so the version's root names exactly those: the source's
+layers, its metadata image and its writable disk, each by the manifest and the copy the source has. The version uploads no image; what the
+guest wrote is in the checkpoint, whose publication carries the disk of the same moment as the memory. Before the capture the node compares
+the images its VM runs over with those the source version names, and refuses the publication where they differ: a node that starts the version
+would hold other images than the checkpoint asks for. The node needs no image decoded and no image builder for it.
 
 | Rule | Reason |
 |---|---|

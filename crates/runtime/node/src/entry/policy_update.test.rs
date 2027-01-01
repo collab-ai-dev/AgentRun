@@ -165,6 +165,34 @@ fn a_stale_revision_a_stopped_run_and_a_node_without_transfers_are_refused() {
     assert!(node.network.steps.lock().is_empty());
 }
 
+/// Each update takes the marks that the one before it left, also across a restart: a mark that was
+/// kept would let a flow out under a policy that no longer stands.
+#[test]
+fn updates_in_a_row_leave_one_mark_open_also_across_a_restart() {
+    let (mut node, id) = node();
+    let mut seen = vec![only_open(&node, id)];
+    for (at, digest) in [OTHER, THIRD, DIGEST, OTHER, THIRD].into_iter().enumerate() {
+        // Before the third: the node starts again between two updates.
+        if at == 2 {
+            node.restart();
+            node.network.transfers.store(true, Ordering::Release);
+        }
+        let revision = u64::try_from(at).unwrap() + 1;
+        let view = node
+            .engine()
+            .update_network_policy(id, update(revision, digest, mutation()))
+            .unwrap();
+        assert_eq!(view.phase, BindingPhase::Applied, "update {at}");
+        assert_eq!(view.active_revision, Some(revision + 1), "update {at}");
+        let open = only_open(&node, id);
+        let last = seen.last().unwrap();
+        assert_eq!(open.policy_digest, digest);
+        assert_ne!(open.mark, last.mark, "update {at}");
+        assert_eq!(open.admission, last.admission + 1, "update {at}");
+        seen.push(open);
+    }
+}
+
 #[test]
 fn an_update_to_the_digest_that_stands_moves_the_revision_alone() {
     let (node, id) = node();

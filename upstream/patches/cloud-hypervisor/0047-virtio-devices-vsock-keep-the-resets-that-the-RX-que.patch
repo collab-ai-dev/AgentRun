@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Fri, 1 Jan 2027 00:30:00 +0800
+Subject: [PATCH] virtio-devices: vsock: keep the resets that the RX queue has
+ no place for
+
+A restored guest is told of each connection of its snapshot by a reset. The
+resets were put into the muxer's RX queue, which holds 256 and drops the rest
+without a word: a guest with more connections kept the others open for ever.
+
+Keep what is owed beside the queue and refill the queue from it as the guest
+takes packets. This changes no interface and no saved state, so the feature
+string is as it was.
+---
+ virtio-devices/src/vsock/unix/mod.rs         |  1 +
+ virtio-devices/src/vsock/unix/muxer.rs       | 14 +--
+ virtio-devices/src/vsock/unix/owed_resets.rs | 91 ++++++++++++++++++++
+ 3 files changed, 99 insertions(+), 7 deletions(-)
+ create mode 100644 virtio-devices/src/vsock/unix/owed_resets.rs
+
+diff --git a/virtio-devices/src/vsock/unix/mod.rs b/virtio-devices/src/vsock/unix/mod.rs
+index d06ce64..f4c4da4 100644
+--- a/virtio-devices/src/vsock/unix/mod.rs
++++ b/virtio-devices/src/vsock/unix/mod.rs
+@@ -12,6 +12,7 @@
+ mod muxer;
+ mod muxer_killq;
+ mod muxer_rxq;
++mod owed_resets;
+ 
+ use std::os::unix::net::UnixStream;
+ use std::{io, result};
+diff --git a/virtio-devices/src/vsock/unix/muxer.rs b/virtio-devices/src/vsock/unix/muxer.rs
+index f2d4bdd..93fd350 100644
+--- a/virtio-devices/src/vsock/unix/muxer.rs
++++ b/virtio-devices/src/vsock/unix/muxer.rs
+@@ -57,6 +57,7 @@
+ };
+ use super::muxer_killq::MuxerKillQ;
+ use super::muxer_rxq::MuxerRxQ;
++use super::owed_resets::OwedResets;
+ use super::{Error, MuxerConnection, Result, defs};
+ 
+ /// A unique identifier of a `MuxerConnection` object. Connections are stored in a hash map,
+@@ -120,6 +121,8 @@ pub struct VsockMuxer {
+     /// - in response to EPOLLIN events (e.g. data available to be read from an AF_UNIX
+     ///   socket).
+     rxq: MuxerRxQ,
++    /// The resets of a restored guest's connections that `rxq` has no place for yet.
++    owed_resets: OwedResets,
+     /// A queue used for terminating connections that are taking too long to shut down.
+     killq: MuxerKillQ,
+     /// The Unix socket, through which host-initiated connections are accepted.
+@@ -153,6 +156,7 @@ fn recv_pkt(&mut self, pkt: &mut VsockPacket) -> VsockResult<()> {
+             if self.rxq.is_empty() && !self.rxq.is_synced() {
+                 self.rxq = MuxerRxQ::from_conn_map(&self.conn_map, self.rxq.next_start());
+             }
++            self.owed_resets.refill(&mut self.rxq);
+             let Some(rx) = self.rxq.peek() else {
+                 return Err(VsockError::NoData);
+             };
+@@ -280,7 +284,7 @@ fn send_pkt(&mut self, pkt: &VsockPacket) -> VsockResult<()> {
+     /// Check if the muxer has any pending RX data, with which to fill a guest-provided RX
+     /// buffer.
+     fn has_pending_rx(&self) -> bool {
+-        !self.rxq.is_empty() || !self.rxq.is_synced()
++        !self.rxq.is_empty() || !self.rxq.is_synced() || !self.owed_resets.is_empty()
+     }
+ }
+ 
+@@ -347,12 +351,7 @@ fn connections(&self) -> Vec<(u32, u32)> {
+     }
+ 
+     fn queue_rst_for_connections(&mut self, conns: Vec<(u32, u32)>) {
+-        for (local_port, peer_port) in conns {
+-            self.rxq.push(MuxerRx::RstPkt {
+-                local_port,
+-                peer_port,
+-            });
+-        }
++        self.owed_resets.owe(conns);
+     }
+ 
+     fn local_port_last(&self) -> Option<u32> {
+@@ -386,6 +385,7 @@ pub fn new(cid: u32, host_sock_path: String) -> Result<Self> {
+             host_sock_path,
+             epoll_file,
+             rxq: MuxerRxQ::new(),
++            owed_resets: OwedResets::default(),
+             conn_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
+             listener_map: HashMap::with_capacity(defs::MAX_CONNECTIONS + 1),
+             partial_command_map: Default::default(),
+diff --git a/virtio-devices/src/vsock/unix/owed_resets.rs b/virtio-devices/src/vsock/unix/owed_resets.rs
+new file mode 100644
+index 0000000..57bcdc2
+--- /dev/null
++++ b/virtio-devices/src/vsock/unix/owed_resets.rs
+@@ -0,0 +1,91 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The resets that a restored guest is owed: one for each connection its
++//! snapshot names, all of which ended with the VM that was saved. The RX queue
++//! has places for a part of them. The rest wait here and follow as the guest
++//! takes the first, so that no guest process reads for ever from a peer that is
++//! gone.
++
++use super::muxer::MuxerRx;
++use super::muxer_rxq::MuxerRxQ;
++
++/// The connections whose reset is not queued yet, as (local port, peer port).
++#[derive(Debug, Default)]
++pub(super) struct OwedResets(Vec<(u32, u32)>);
++
++impl OwedResets {
++    /// Owes a reset to each of `connections`.
++    pub(super) fn owe(&mut self, connections: Vec<(u32, u32)>) {
++        self.0.extend(connections);
++    }
++
++    pub(super) fn is_empty(&self) -> bool {
++        self.0.is_empty()
++    }
++
++    /// Queues as many as `rxq` has places for.
++    pub(super) fn refill(&mut self, rxq: &mut MuxerRxQ) {
++        while !rxq.is_full()
++            && let Some((local_port, peer_port)) = self.0.pop()
++        {
++            if !rxq.push(MuxerRx::RstPkt {
++                local_port,
++                peer_port,
++            }) {
++                self.0.push((local_port, peer_port));
++                return;
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::collections::HashSet;
++
++    use virtio_queue::QueueOwnedT;
++
++    use super::super::super::packet::VsockPacket;
++    use super::super::super::tests::TestContext;
++    use super::super::super::{VsockBackend, VsockChannel, VsockError};
++    use super::super::{VsockUnixBackend, defs};
++
++    /// A guest that was saved with as many connections as a device carries
++    /// hears of the end of each, once.
++    #[test]
++    fn test_every_saved_connection_is_reset_once() {
++        let ctx = TestContext::new();
++        let mut handler = ctx.create_epoll_handler_context();
++        let mut pkt = VsockPacket::from_rx_virtq_head(
++            &mut handler.handler.queues[0]
++                .iter(&ctx.mem)
++                .unwrap()
++                .next()
++                .unwrap(),
++            None,
++        )
++        .unwrap();
++        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
++        let path = dir.as_path().join("v.sock");
++        let mut muxer = VsockUnixBackend::new(3, path.to_str().unwrap().to_string()).unwrap();
++        assert!(!muxer.has_pending_rx());
++
++        let saved: Vec<(u32, u32)> = (0..defs::MAX_CONNECTIONS as u32)
++            .map(|at| ((1 << 30) + at, 1024 + at % 3))
++            .collect();
++        muxer.queue_rst_for_connections(saved.clone());
++        let mut reset = HashSet::new();
++        for taken in 0..saved.len() {
++            assert!(muxer.has_pending_rx(), "after {taken}");
++            muxer.recv_pkt(&mut pkt).unwrap();
++            assert_eq!(pkt.op(), super::super::super::defs::uapi::VSOCK_OP_RST);
++            assert!(reset.insert((pkt.src_port(), pkt.dst_port())));
++        }
++        assert_eq!(reset, saved.into_iter().collect());
++        assert!(!muxer.has_pending_rx());
++        assert!(matches!(muxer.recv_pkt(&mut pkt), Err(VsockError::NoData)));
++    }
++}

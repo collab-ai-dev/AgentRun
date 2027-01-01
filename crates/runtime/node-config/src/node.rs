@@ -51,6 +51,12 @@ pub struct NodeSettings {
     pub stop_drain_secs: u64,
     /// The node's beat: its state is published at least this often, in seconds.
     pub heartbeat_interval_secs: u64,
+    /// How long a start step, a settling check or the backing keeper may stand before the process
+    /// counts as hung, in seconds: `/livez` fails, and the service manager restarts it.
+    pub progress_stall_secs: u64,
+    /// A start of a sandbox that takes this long, in milliseconds, is told in the log with its
+    /// stages.
+    pub slow_start_ms: u64,
     /// API server replicas that may stream facts at once.
     pub consumer_replicas: u64,
     /// A Landlock ruleset for the network and remote processes and egress workers.
@@ -86,6 +92,8 @@ impl Default for NodeSettings {
             max_concurrent_restores: 1_024,
             stop_drain_secs: 10,
             heartbeat_interval_secs: agentrun_domain::NODE_BEAT.as_secs(),
+            progress_stall_secs: 300,
+            slow_start_ms: 1_000,
             consumer_replicas: 3,
             landlock: Choice::Off,
             control_request_timeout_secs: 5,
@@ -144,6 +152,13 @@ impl NodeSettings {
             1,
             300,
         );
+        check.range(
+            "node.progress_stall_secs",
+            self.progress_stall_secs,
+            60,
+            3_600,
+        );
+        check.range("node.slow_start_ms", self.slow_start_ms, 10, 3_600_000);
         check.range("node.consumer_replicas", self.consumer_replicas, 1, 64);
         check.range(
             "node.control_request_timeout_secs",
@@ -153,7 +168,9 @@ impl NodeSettings {
         );
         check.at_least("node.runtime_threads", self.runtime_threads, 1);
         check.at_least("node.lanes.reads", self.lanes.reads, 1);
+        check.at_least("node.lanes.ends", self.lanes.ends, 1);
         check.at_least("node.lanes.mutations", self.lanes.mutations, 1);
+        check.at_least("node.lanes.captures", self.lanes.captures, 1);
         check.at_least("node.lanes.background", self.lanes.background, 1);
         check.at_least("node.lanes.versions", self.lanes.versions, 1);
         let p = &self.placement;
@@ -211,8 +228,13 @@ pub struct LaneSettings {
     pub starts: u32,
     /// Places of the reads lane.
     pub reads: u32,
+    /// Places of the lane of kills, cancels and fences.
+    pub ends: u32,
     /// Places of the mutations lane.
     pub mutations: u32,
+    /// Places of the lane of captures: each waits for its guest's hook in one. One tenant has a
+    /// quarter of them at the most.
+    pub captures: u32,
     /// Places of the background lane.
     pub background: u32,
     /// Places of the lane of disk versions: each take waits for its guest in one.
@@ -224,7 +246,9 @@ impl Default for LaneSettings {
         LaneSettings {
             starts: 0,
             reads: 16,
+            ends: 32,
             mutations: 64,
+            captures: 64,
             background: 8,
             versions: 64,
         }

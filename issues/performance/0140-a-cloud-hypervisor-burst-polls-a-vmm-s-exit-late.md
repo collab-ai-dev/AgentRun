@@ -30,7 +30,7 @@ The budget the design sets for the path, or the native baseline the summary comp
 
 ## Analysis
 
-The summary names where the time goes; the fix is not built.
+The summary names where the time goes. Since 362eda37 the watch is no task of the runtime: one thread of each backend waits for the exits of all its VMMs, so a busy runtime no longer delays it. Whether the delay is gone under the burst was not measured, so the issue stays open.
 
 ## Proposed next steps
 

@@ -77,6 +77,22 @@ fn a_resizable_leaf_takes_its_shares_limits_and_vcpu_threads() {
     cleanup.0.push(leaf.path().to_path_buf());
     cleanup.0.push(leaf.vcpus());
     let read = |path: &Path| fs::read_to_string(path).unwrap().trim().to_owned();
+    // The kernel makes a process in it, which leaves nothing behind; none is made in a group that
+    // hands its controllers on, nor where there is no group.
+    agentrun_vmm_driver::jail::spawn::prove_leaf(leaf.path()).unwrap();
+    let (made, born) = CgroupTree::prove(mount);
+    made.unwrap();
+    born.unwrap();
+    let left = fs::read_dir(mount).unwrap().flatten();
+    let own = format!("agentrun-proof-{}-", std::process::id());
+    assert!(
+        !left
+            .into_iter()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with(&own))
+    );
+    assert_eq!(read(&leaf.path().join("cgroup.procs")), "");
+    agentrun_vmm_driver::jail::spawn::prove_leaf(&tree.vms()).unwrap_err();
+    agentrun_vmm_driver::jail::spawn::prove_leaf(&tree.vms().join("none")).unwrap_err();
 
     // Made: the start weight, the vCPU child threaded with `cpu`.
     assert_eq!(

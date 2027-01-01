@@ -37,7 +37,8 @@ fn every_unplaced_create_has_its_public_answer() {
     assert_eq!(
         code(Reason::Failed {
             class: FailureClass::Ambiguous,
-            code: NodeErrorCode::Ambiguous
+            code: NodeErrorCode::Ambiguous,
+            told: String::new(),
         })
         .0,
         PublicCode::CreateOutcomeAmbiguous
@@ -45,10 +46,21 @@ fn every_unplaced_create_has_its_public_answer() {
     assert_eq!(
         code(Reason::Failed {
             class: FailureClass::GuestFault,
-            code: NodeErrorCode::GuestNotReady
+            code: NodeErrorCode::GuestNotReady,
+            told: String::new(),
         })
         .0,
         PublicCode::SandboxNotReady
+    );
+    // The tenant's own guest said why, and the tenant reads it.
+    let told = refusal(&Reason::Failed {
+        class: FailureClass::GuestFault,
+        code: NodeErrorCode::StartFailed,
+        told: "the application exited 3".to_owned(),
+    });
+    assert!(
+        told.public_message(agentrun_error::OperationKind::Create)
+            .contains("exited 3")
     );
     assert_eq!(
         code(Reason::Unplaced(Unplaced::NoCapacity)),
@@ -738,6 +750,45 @@ fn configured_boot() -> Start {
         served_from: public::ServedFrom::Template,
         needs: Needs::default(),
         template: None,
+    }
+}
+
+#[test]
+fn an_ask_for_idle_caches_is_whole_or_absent_and_of_a_guest_that_has_them() {
+    let ask = |after_secs, min_growth_mib| public::SandboxIdleReclaimRequest {
+        after_secs,
+        min_growth_mib,
+        max_cpu_millicores: None,
+    };
+    assert_eq!(idle_reclaim_of(None).unwrap(), None);
+    // Off is absent, whatever the other figures are.
+    assert_eq!(idle_reclaim_of(Some(&ask(0, Some(0)))).unwrap(), None);
+    let asked = idle_reclaim_of(Some(&ask(60, None))).unwrap().unwrap();
+    assert_eq!(asked.after_secs, 60);
+    assert_eq!(asked.min_growth_mib, Some(32));
+    assert_eq!(asked.max_cpu_millicores, Some(50));
+    let error = idle_reclaim_of(Some(&ask(60, Some(0)))).unwrap_err();
+    assert_eq!(
+        error.public_code(OperationKind::Create),
+        PublicCode::InvalidRequest
+    );
+    check_guest_rests(None).unwrap();
+    let mut runtime = internal::TemplateRuntime::default();
+    for (os, rests) in [
+        (internal::template_platform::Os::Linux, true),
+        (internal::template_platform::Os::Android, true),
+        (internal::template_platform::Os::Windows, false),
+        (internal::template_platform::Os::Macos, false),
+    ] {
+        runtime.platform.os = os;
+        let checked = check_guest_rests(Some(&runtime));
+        assert_eq!(checked.is_ok(), rests, "{os:?}");
+        if let Err(error) = checked {
+            assert_eq!(
+                error.public_code(OperationKind::Create),
+                PublicCode::UnsupportedCombination
+            );
+        }
     }
 }
 

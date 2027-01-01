@@ -15,10 +15,12 @@ use agentrun_cow::PositionalIo;
 use agentrun_cow::delta::{DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache};
 use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, CopyId, OperationId, TenantId, Uuid};
+use agentrun_publication::disk::DiskEncoder;
+use agentrun_publication::store::PublicationStore;
 use agentrun_publication::target::CopyRegistry;
 use agentrun_publication::{
     ArtifactRow, Compression, DiskBase, DiskPlan, EncodeOrder, LayoutEntry, LocalDisk, MemoryImage,
-    MemoryPlan, StepClass,
+    MemoryPlan, StepClass, Stop,
 };
 use parking_lot::Mutex;
 
@@ -85,6 +87,41 @@ pub fn sealed_delta(
     path
 }
 
+/// A filesystem of two groups of 1,024 blocks of 4 KiB with 256 inodes of 256 bytes each: its
+/// descriptors in block 1, its bitmaps in blocks 2 to 5, its inode tables from blocks 6 and 22.
+/// The second group's inodes were never made.
+pub fn ext4_filesystem() -> Vec<u8> {
+    const BLOCK: usize = 4096;
+    let put = |image: &mut [u8], at: usize, bytes: &[u8]| {
+        image[at..at + bytes.len()].copy_from_slice(bytes);
+    };
+    let mut image = vec![0u8; 2048 * BLOCK];
+    let sb = 1024;
+    put(&mut image, sb + 0x04, &2048u32.to_le_bytes());
+    put(&mut image, sb + 0x18, &2u32.to_le_bytes());
+    put(&mut image, sb + 0x20, &1024u32.to_le_bytes());
+    put(&mut image, sb + 0x28, &256u32.to_le_bytes());
+    put(&mut image, sb + 0x38, &0xEF53u16.to_le_bytes());
+    put(&mut image, sb + 0x4C, &1u32.to_le_bytes());
+    put(&mut image, sb + 0x58, &256u16.to_le_bytes());
+    put(&mut image, sb + 0x60, &0x80u32.to_le_bytes());
+    put(&mut image, sb + 0x64, &0x400u32.to_le_bytes());
+    put(&mut image, sb + 0xFE, &64u16.to_le_bytes());
+    for (group, (blocks, inodes, table, flags, unused)) in
+        [(2u32, 4u32, 6u32, 0u16, 224u16), (3, 5, 22, 1, 256)]
+            .into_iter()
+            .enumerate()
+    {
+        let at = BLOCK + group * 64;
+        put(&mut image, at, &blocks.to_le_bytes());
+        put(&mut image, at + 0x4, &inodes.to_le_bytes());
+        put(&mut image, at + 0x8, &table.to_le_bytes());
+        put(&mut image, at + 0x12, &flags.to_le_bytes());
+        put(&mut image, at + 0x1C, &unused.to_le_bytes());
+    }
+    image
+}
+
 /// Writes an ext4-looking image of `size` bytes: a superblock of 4 KiB blocks, and each
 /// `(block, byte)` filled.
 pub fn ext4_image(path: &Path, size: u64, blocks: &[(u64, u8)]) {
@@ -121,6 +158,26 @@ pub struct Checkpoint {
     pub base: PathBuf,
     /// The artifact's row.
     pub row: ArtifactRow,
+}
+
+/// The chain that registers the image under `checkpoint`'s disk, encoded in a store of its own:
+/// its document's file and its one layer.
+pub fn template_of(root: &Path, checkpoint: &Checkpoint) -> (PathBuf, ObjectName) {
+    let store = PublicationStore::open(&root.join("registrar")).unwrap();
+    let stop = Stop::new();
+    let template = DiskEncoder {
+        store: &store,
+        compression: Compression::Lz4,
+        tenant: checkpoint.artifact.tenant(),
+        producer: "agentrun-test 1",
+        stop: &stop,
+        reserve: 0,
+    }
+    .flat(&checkpoint.base, None)
+    .unwrap();
+    let document = root.join("template.json");
+    fs::write(&document, template.document.bytes()).unwrap();
+    (document, template.document.lowers[0].name)
 }
 
 impl Checkpoint {
@@ -255,6 +312,8 @@ impl Checkpoint {
             compression,
             content_names: false,
             recorded: None,
+            derived_from: None,
+            shared: None,
         })
     }
 
@@ -266,6 +325,7 @@ impl Checkpoint {
             artifact: Some(self.row.clone()),
             memory: Some(self.memory_plan(compression)),
             disk: Some(self.disk_plan(compression)),
+            written_drives: vec![0],
             tools: None,
             class: StepClass::Background,
         }
@@ -295,6 +355,8 @@ pub struct Registry {
     pub calls: AtomicUsize,
     /// Whether the cell answers no lookup.
     pub unreachable: std::sync::atomic::AtomicBool,
+    /// The name of the thread that asked last.
+    pub asked_on: Mutex<String>,
 }
 
 impl Registry {
@@ -316,6 +378,7 @@ impl CopyRegistry for Registry {
         names: &[ObjectName],
     ) -> Result<Vec<Option<CopyId>>, BoxError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        *self.asked_on.lock() = std::thread::current().name().unwrap_or("").to_owned();
         if self.unreachable.load(Ordering::SeqCst) {
             return Err(BoxError::new(agentrun_origin::OriginError::Timeout {
                 what: "a lookup of present copies",

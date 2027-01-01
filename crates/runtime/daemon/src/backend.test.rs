@@ -16,11 +16,12 @@ use parking_lot::Mutex;
 use tracing_subscriber::fmt::MakeWriter;
 
 use super::{
-    BackendInputs, BackendKind, HostFacts, choose, cloud_hypervisor_config,
-    cloud_hypervisor_proof_answers, cpu_identity, decided_capabilities, firecracker_config,
-    group_id, kvm_abi, landlock_abi, probe_account, probe_context, prove_at_start,
-    start_proof_answers, vmm_store_dirs,
+    BackendInputs, BackendKind, HostFacts, NODE_PROOFS, choose, cloud_hypervisor_config,
+    cloud_hypervisor_proof_answers, configured_setting, cpu_identity, decided_capabilities,
+    firecracker_config, group_id, kvm_abi, landlock_abi, probe_account, probe_context,
+    prove_at_start, start_proof_answers, vmm_store_dirs,
 };
+use crate::testkit::fake_binary;
 
 fn configured(backend: Configured) -> NodeConfiguration {
     let mut configuration = NodeConfiguration::default();
@@ -138,6 +139,17 @@ fn the_vmm_paths_are_the_named_backends_or_under_auto_each_present_ones() {
             PathBuf::from("/opt/ch/vmlinux")
         ]
     );
+    // One whose guests boot firmware reads that, and no kernel.
+    let mut uefi = configuration.clone();
+    uefi.vmm.cloud_hv.runtime = uefi_runtime(agentrun_node_config::GuestOs::Windows, b"fw");
+    uefi.vmm.cloud_hv.firmware = Some("/opt/ch/CLOUDHV.fd".into());
+    assert_eq!(
+        judged(&uefi),
+        [
+            PathBuf::from("/opt/ch/cloud-hypervisor"),
+            PathBuf::from("/opt/ch/CLOUDHV.fd")
+        ]
+    );
     // Under `auto`, each backend whose binary is there: no Cloud Hypervisor on this host.
     configuration.vmm.backend = Some(Configured::Auto);
     assert_eq!(
@@ -167,6 +179,38 @@ fn the_probes_judge_the_paths_for_a_vmm_account_of_the_named_backend() {
 }
 
 #[test]
+fn every_setting_a_capability_names_is_one_of_the_node_file_and_turns_it_off() {
+    let mut named = 0;
+    for capability in HostCapability::ALL {
+        let agentrun_capability::CapabilityKind::Optional {
+            setting: Some(key), ..
+        } = capability.spec().kind
+        else {
+            continue;
+        };
+        named += 1;
+        let (section, name) = key.rsplit_once('.').unwrap();
+        // Restores at once above which advice is used: none is off.
+        let off = if name == "burst_restores_at" {
+            "0"
+        } else {
+            "\"off\""
+        };
+        let text = format!("[{section}]\n{name} = {off}\n");
+        let configuration: NodeConfiguration =
+            toml::from_str(&text).unwrap_or_else(|error| panic!("{key}: {error}"));
+        assert_eq!(
+            configured_setting(&configuration, key),
+            Some(Setting::Off),
+            "{key}"
+        );
+    }
+    assert!(named > 8, "{named}");
+    let plain = NodeConfiguration::default();
+    assert_eq!(configured_setting(&plain, "remote_block.device.none"), None);
+}
+
+#[test]
 fn each_process_decides_what_it_uses_of_its_backend_and_its_node_file() {
     let mut configuration = configured(Configured::Firecracker);
     configuration.vmm.cgroup_io = Choice::Off;
@@ -178,7 +222,6 @@ fn each_process_decides_what_it_uses_of_its_backend_and_its_node_file() {
     let names: Vec<_> = control.iter().map(|(capability, _)| *capability).collect();
     for wanted in [
         HostCapability::Kvm,
-        HostCapability::VhostVsock,
         HostCapability::Firecracker,
         HostCapability::Landlock,
         HostCapability::ErofsUtils,
@@ -195,7 +238,8 @@ fn each_process_decides_what_it_uses_of_its_backend_and_its_node_file() {
             matches!(
                 capability.spec().source,
                 ProbeSource::Kernel | ProbeSource::Binary
-            ) || START_PROOFS.contains(capability),
+            ) || START_PROOFS.contains(capability)
+                || NODE_PROOFS.contains(capability),
             "{capability:?} needs a proof taken once the driver is composed"
         );
     }
@@ -227,6 +271,20 @@ fn each_process_decides_what_it_uses_of_its_backend_and_its_node_file() {
         &configuration,
     );
     assert!(native.len() > control.len());
+    let decided = |list: &[(HostCapability, Option<Setting>)], wanted| {
+        list.iter().any(|(capability, _)| *capability == wanted)
+    };
+    // The node proves its cgroup tree always, and its network where it has one of its own.
+    for capability in [HostCapability::CgroupV2, HostCapability::CloneIntoCgroup] {
+        assert!(decided(&control, capability), "{capability:?}");
+    }
+    for capability in [
+        HostCapability::NfTablesDestroy,
+        HostCapability::NativeNetwork,
+    ] {
+        assert!(!decided(&control, capability), "{capability:?}");
+        assert!(decided(&native, capability), "{capability:?}");
+    }
 
     let cloud = decided_capabilities(
         Process::Control,
@@ -320,43 +378,28 @@ fn decided(wanted: &[HostCapability]) -> HostCapabilities {
     .unwrap()
 }
 
-/// A shell script standing in for a VMM binary.
-/// A fake binary of `body`, run until one exec of it succeeds (10 s at most, on `ETXTBSY`
-/// only): a fork another test thread made while the script was open for writing holds that
-/// descriptor until its own exec, and an exec meanwhile fails with `ETXTBSY`. Once one exec
-/// succeeds nothing holds the script for writing, and its descriptor is closed, so no later fork
-/// inherits it. The run passes `--agentrun-ready`, which the script answers by exiting at once.
-fn fake_binary(dir: &Path, name: &str, body: &str) -> PathBuf {
-    let path = dir.join(name);
-    std::fs::write(
-        &path,
-        format!("#!/bin/sh\n[ \"$1\" = --agentrun-ready ] && exit 0\n{body}\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match std::process::Command::new(&path)
-            .arg("--agentrun-ready")
-            .status()
-        {
-            Ok(_) => return path,
-            Err(error)
-                if error.raw_os_error() == Some(26 /* ETXTBSY */)
-                    && std::time::Instant::now() < deadline =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err(error) => panic!("{}: {error}", path.display()),
-        }
-    }
-}
-
 /// A Firecracker that reports `version`, snapshot state 14.0 and `flags` in its help.
 fn firecracker(version: &str, flags: &str) -> String {
     format!(
         "case \"$1\" in\n--version) echo 'Firecracker v{version}' ;;\n--snapshot-version) echo 'v14.0.0' ;;\n*) echo '{flags}' ;;\nesac"
     )
+}
+
+/// A PVM host's kernel keeps a guest's page tables in its VMM's group: the limit has their room.
+#[test]
+fn a_vmm_of_a_pvm_host_has_room_for_its_guest_s_shadow_pages() {
+    let mut configuration = configured(Configured::Firecracker);
+    let limit = |configuration: &NodeConfiguration, shadow_pages| {
+        super::memory_overhead(configuration, shadow_pages).memory_max_bytes(8_192, 4) >> 20
+    };
+    let hardware = limit(&configuration, false);
+    assert_eq!(limit(&configuration, true), hardware + 8 * 41);
+    configuration
+        .capacity
+        .overhead
+        .pvm_shadow_limit_per_guest_gib_mib = 82;
+    assert_eq!(limit(&configuration, true), hardware + 8 * 82);
+    assert_eq!(limit(&configuration, false), hardware);
 }
 
 fn host() -> HostFacts {
@@ -392,6 +435,9 @@ fn the_firecracker_driver_is_composed_from_the_node_file_and_the_host() {
     configuration.vmm.firecracker.disk_queues = 2;
     configuration.pool.process.high_watermark = 64;
     configuration.pool.process.ready_leaves = 96;
+    configuration.capacity.overhead.memory_base_mib = 60;
+    configuration.capacity.overhead.memory_per_vcpu_mib = 5;
+    configuration.capacity.memory.vmm_page_cache_mib = 200;
     let capabilities = decided(&[HostCapability::Landlock]);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -410,6 +456,12 @@ fn the_firecracker_driver_is_composed_from_the_node_file_and_the_host() {
     assert_eq!(config.facts.state_format, (14, 0));
     assert_eq!(config.guest_disk_read_ahead_kib, 2_048);
     assert_eq!(config.disk_queues, 2);
+    // What the kernel allows a VMM is what the ledger charges for it and the page cache.
+    assert_eq!(
+        config.overhead.memory_max_bytes(2_048, 2) >> 20,
+        2_048 + 60 + 2 * 16 + 2 * 5 + 200
+    );
+    assert!(!host_config.shadow_pages);
     assert_eq!(config.host_cpu_identity, b"cpu");
     assert_eq!(config.kvm_abi, host.kvm_abi);
     assert!(config.track_dirty_pages, "snapshot.mode is soft-dirty");
@@ -524,6 +576,27 @@ fn the_cloud_hypervisor_driver_is_composed_from_the_node_file_and_the_host() {
         config.ruleset.delta_roots,
         vec![configuration.node.system_dir.join("deltas")]
     );
+    // Guests of firmware are of the default size, and the host has memory for one of these.
+    let mut large = configuration.clone();
+    large.vmm.cloud_hv.runtime.boot.kind = "uefi".to_owned();
+    large.machine.default_mem_mib = 1 << 40;
+    // The default requests leave a host of 4 CPUs or fewer none to sell.
+    let components = &mut large.capacity.components;
+    components.control.cpu_millicores = 0;
+    components.remote.cpu_millicores = 0;
+    components.network.cpu_millicores = 0;
+    let stock = BackendInputs {
+        configuration: &large,
+        owner_key: OwnerKey::from_bytes([7; 32]),
+        runtime: runtime.handle().clone(),
+        capabilities: &capabilities,
+        host: Some(&host),
+        netns: "/run/netns/ariso-abc".into(),
+    }
+    .process_stock(BackendKind::CloudHypervisor)
+    .unwrap();
+    assert_eq!((stock.low_watermark, stock.high_watermark), (1, 1));
+    assert_eq!(stock.ready_leaves, 1);
     let mut split = configuration.clone();
     split.node.data_dirs = vec!["/data0".into(), "/data1".into()];
     let split_config = cloud_hypervisor_config(&BackendInputs {
@@ -1135,20 +1208,14 @@ fn a_uefi_node_checks_its_firmware_once_and_takes_its_launch_profile() {
             netns: "/run/netns/ariso-abc".into(),
         })
     };
-    // Windows: its firmware handed over and read only to the VMM, a desktop of 8 MiB.
+    // Windows: its firmware handed over and read only to the VMM, and no display devices: it
+    // serves its desktop over its network.
     let config = config_of(&configuration, &qualified).unwrap();
     assert_eq!(config.firmware.as_deref(), Some(firmware.as_path()));
     assert!(config.ruleset.read_only_dirs.contains(&firmware_dir));
     assert_eq!(config.kernel, None);
-    let desktop = config.desktop.unwrap();
-    assert_eq!(
-        desktop.framebuffer_bytes,
-        agentrun_artifact_format::DESKTOP_FRAMEBUFFER_BYTES
-    );
-    assert_eq!(
-        desktop.display_dir,
-        configuration.node.run_dir.join(super::DISPLAY_DIR)
-    );
+    assert!(config.desktop.is_none());
+    assert!(config.ruleset.display_dir.is_none());
     assert_eq!(config.max_phys_bits, None);
 
     // macOS starts only where KVM scales the TSC; there it sees 39 address bits.
@@ -1163,23 +1230,28 @@ fn a_uefi_node_checks_its_firmware_once_and_takes_its_launch_profile() {
     ]);
     let config = config_of(&macos, &scaling).unwrap();
     assert_eq!(config.max_phys_bits, Some(39));
-    // Its display directory exists and its VMMs' jail grants it before any is spawned.
+    // Only a Linux guest has a balloon, and only a VMM of one starts a thread for it.
+    assert!(!config.balloon_free_page_reporting);
+    // The directory of its VMMs' displays exists before any is spawned.
     let display = configuration.node.run_dir.join(super::DISPLAY_DIR);
     assert_eq!(
         config.ruleset.display_dir.as_deref(),
         Some(display.as_path())
     );
     assert!(display.is_dir());
+    let desktop = config.desktop.unwrap();
     assert_eq!(
-        config.desktop.map(|desktop| desktop.display_dir),
-        Some(display)
+        desktop.framebuffer_bytes,
+        agentrun_artifact_format::DESKTOP_FRAMEBUFFER_BYTES
     );
+    assert_eq!(desktop.display_dir, display);
     // A kernel-booted node has neither a desktop nor a display directory.
     let mut kernel = configuration.clone();
     kernel.vmm.cloud_hv.runtime = Default::default();
     let kernel = config_of(&kernel, &qualified).unwrap();
     assert!(kernel.desktop.is_none());
     assert!(kernel.ruleset.display_dir.is_none());
+    assert!(kernel.balloon_free_page_reporting);
 
     // A firmware that is writable, or not the runtime's, fails the start.
     let mut other = configuration.clone();

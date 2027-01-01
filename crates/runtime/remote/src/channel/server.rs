@@ -23,9 +23,10 @@ use tokio_util::sync::CancellationToken;
 use super::protocol::{Decoded, decode_request, request_kind};
 use super::{Connection, PeerCheck};
 use crate::backing::{ExpectedVmm, Opened, OpenedKind};
+use crate::durable::FetchPurpose;
 use crate::error::Result;
 use crate::metrics::METRICS;
-use crate::service::{Phase, RemoteService, Reply};
+use crate::service::{RemoteService, Reply};
 
 /// How often `Watch` beats.
 pub const BEAT_INTERVAL: Duration = Duration::from_millis(500);
@@ -142,12 +143,12 @@ impl ChannelServer {
         };
         let kind = request_kind(&request);
         tracing::trace!(kind, "a remote channel request");
+        if let Some(reason) = self.service.refuses_now(&request) {
+            return conn.refuse(reason, true).await;
+        }
         match request {
             request::Request::Watch(_) => self.watch(&mut conn).await,
             request::Request::OpenMemory(open) => {
-                if self.service.phase() == Phase::Recovering {
-                    return conn.refuse("the remote process is recovering", true).await;
-                }
                 let opened = self
                     .service
                     .backings()
@@ -156,9 +157,6 @@ impl ChannelServer {
                 self.handoff(conn, opened).await
             }
             request::Request::OpenRootfs(open) => {
-                if self.service.phase() == Phase::Recovering {
-                    return conn.refuse("the remote process is recovering", true).await;
-                }
                 let opened = self
                     .service
                     .backings()
@@ -166,32 +164,57 @@ impl ChannelServer {
                     .await;
                 self.handoff(conn, opened).await
             }
-            other => {
-                // A fetch serves its caller alone, who takes the files: it ends with the
-                // connection. Other work is the node's, and goes on whoever still listens.
-                let ends_with_its_caller = matches!(other, request::Request::FetchFiles(_));
-                match self.service.handle(other).await {
-                    Reply::Answer(answer) => conn.answer(answer).await,
-                    Reply::Background(mut outcome) => {
-                        conn.answer(answer::Answer::Accepted(wire::Accepted {}))
-                            .await?;
-                        if !ends_with_its_caller {
-                            let answer = outcome.await;
-                            return conn.answer(answer).await;
+            other => match self.service.handle(other).await {
+                Reply::Answer(answer) => conn.answer(answer).await,
+                // The work is the node's, and goes on whoever still listens.
+                Reply::Background(outcome) => {
+                    conn.answer(answer::Answer::Accepted(wire::Accepted {}))
+                        .await?;
+                    let answer = outcome.await;
+                    conn.answer(answer).await
+                }
+                Reply::Joined(mut outcome) => {
+                    conn.answer(answer::Answer::Accepted(wire::Accepted {}))
+                        .await?;
+                    loop {
+                        let filled = tokio::select! {
+                            answer = &mut outcome => return conn.answer(answer).await,
+                            filled = conn.fill() => filled,
+                        };
+                        if matches!(filled, Ok(0) | Err(_)) {
+                            tracing::debug!(kind, "the caller of a job left; it waits no longer");
+                            return Ok(());
                         }
-                        loop {
-                            let filled = tokio::select! {
-                                answer = &mut outcome => return conn.answer(answer).await,
-                                filled = conn.fill() => filled,
-                            };
-                            if matches!(filled, Ok(0) | Err(_)) {
-                                tracing::debug!(kind, "the caller of a fetch left; it ends");
-                                return Ok(());
+                        while conn.next_frame()?.is_some() {}
+                    }
+                }
+                // A fetch serves its caller alone, who takes the files: it ends with the
+                // connection. The caller may say on it that a start waits by now.
+                Reply::Fetch {
+                    mut outcome,
+                    purpose,
+                } => {
+                    conn.answer(answer::Answer::Accepted(wire::Accepted {}))
+                        .await?;
+                    loop {
+                        let filled = tokio::select! {
+                            answer = &mut outcome => return conn.answer(answer).await,
+                            filled = conn.fill() => filled,
+                        };
+                        if matches!(filled, Ok(0) | Err(_)) {
+                            tracing::debug!(kind, "the caller of a fetch left; it ends");
+                            return Ok(());
+                        }
+                        while let Some(frame) = conn.next_frame()? {
+                            if let Decoded::Request(request::Request::FetchWaited(_)) =
+                                decode_request(&frame)
+                            {
+                                purpose.send_replace(FetchPurpose::StartWaits);
                             }
                         }
                     }
                 }
-            }
+            },
         }
     }
 

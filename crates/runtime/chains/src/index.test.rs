@@ -167,3 +167,40 @@ fn whether_an_index_fits_is_read_from_its_first_page() {
     assert!(ensure_index(&b).unwrap());
     assert!(index_fits(&b));
 }
+
+#[test]
+fn the_owners_of_a_large_disk_cost_what_its_chain_owns_and_not_its_size() {
+    use std::os::unix::fs::MetadataExt as _;
+    const SIZE: u64 = 256 << 30;
+    let map_of = |data: std::ops::Range<u64>, zero: u64| {
+        let mut map = OwnershipMap::new(SIZE).unwrap();
+        map.set_range(data, Ownership::Data).unwrap();
+        map.set(zero, Ownership::Zero).unwrap();
+        map
+    };
+    // 32 MiB written in one run, and a block of zeros near the disk's end.
+    let older = map_of(4_000..4_000 + 8_192, 67_000_000);
+    let newest = map_of(4_095..4_097, 4_000);
+    let owners = Owners::from_maps(&[newest.clone(), older.clone()]).unwrap();
+    let pages: Vec<u64> = owners.pages.iter().collect();
+    assert_eq!(pages, [0, 1, 2, 67_000_000 / 4_096]);
+    let below = Owners::from_maps(&[older]).unwrap();
+    assert_eq!(below.extend(&newest).unwrap(), owners);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = write_index(dir.path(), "a.d0.cow", SIZE, &[7, 8], &owners).unwrap();
+    let written = std::fs::metadata(&path).unwrap().blocks() * 512;
+    // The header, two pages of sums and the four pages of owners; a file system may add its own
+    // record of where they are.
+    if cfg!(target_os = "linux") {
+        assert!(written <= 9 * 4_096, "{written}");
+    }
+    let (inodes, read) = read_index(dir.path(), "a.d0.cow").unwrap();
+    assert_eq!((inodes, &read), (vec![7, 8], &owners));
+    assert_eq!(read.pages, owners.pages);
+
+    let mut folded = read;
+    folded.fold(1, 2);
+    assert_eq!(folded.bytes()[4_000..4_002], [OWNER_ZERO, 1]);
+    assert_eq!((folded.count(), &folded.pages), (1, &owners.pages));
+}

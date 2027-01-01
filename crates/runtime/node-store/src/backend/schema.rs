@@ -5,7 +5,10 @@
 ///
 /// A sandbox row is indexed only by its key, its creating and its taking operation, and an
 /// ended row by age and by the time its end is reported (partial indexes), so a step of a live
-/// row writes its row's page and no index page.
+/// row writes its row's page and no index page. The statement has its part in that: a column a
+/// statement sets is written to its indexes, whether or not its value changed, so a step sets
+/// only what a step may change (`step_row`), and so does a rewrite of an operation
+/// (`step_operation`).
 pub(crate) const SHARD_SCHEMA: &str = "
 CREATE TABLE sandboxes (
     sandbox_id TEXT PRIMARY KEY NOT NULL,
@@ -246,8 +249,10 @@ CREATE TABLE custody_checkpoints (
 CREATE INDEX custody_checkpoints_attempt ON custody_checkpoints (attempt_id);
 ";
 
-/// The tables a host reboot forgets in the node database, in one transaction: every sandbox
-/// record.
+/// The tables another incarnation forgets in the node database, in one transaction: every
+/// sandbox record. A root-disk checkpoint that the origin has stays, with where it is; one that
+/// was accepted and that the origin does not have is lost with the files that held it, and its row
+/// says so to who asks.
 pub(crate) const FORGET_SANDBOXES: &str = "
 DELETE FROM archives;
 DELETE FROM failure_reports;
@@ -255,8 +260,39 @@ DELETE FROM memory_encodes WHERE owner = 'pause';
 DELETE FROM mount_pins;
 DELETE FROM mount_attachments;
 DELETE FROM mount_sessions;
-DELETE FROM rootfs_cuts;
+UPDATE rootfs_cuts SET phase = 'lost' WHERE phase IN ('captured', 'releasing', 'encoded');
+DELETE FROM rootfs_cuts WHERE phase NOT IN ('sealed', 'lost');
 DELETE FROM rootfs_heads;
 DELETE FROM rootfs_objects;
 DELETE FROM replicas;
+";
+
+/// What a host reboot forgets besides, in the same transaction: each row that says a file is held
+/// here. No file is synced, so one written before the reboot can have its length and pages of
+/// zeros. A custody that was released stays: it answers a call that comes again.
+pub(crate) const FORGET_FILES: &str = "
+DELETE FROM artifacts;
+DELETE FROM kept_copies;
+DELETE FROM memory_encodes;
+DELETE FROM custody WHERE released_at IS NULL;
+";
+
+/// Ends each publication that a host reboot (at `?1`, Unix milliseconds) cut short, or whose root
+/// only this node held: the files it would send are not trusted. Its body names the reason.
+pub(crate) const END_PUBLICATIONS: &str = "
+UPDATE publication_intents
+SET phase = 'failed', updated_at = ?1, ended_at = ?1,
+    body = CAST(json_set(CAST(body AS TEXT),
+        '$.reason', 'host_reset: the host was reset before the publication was stored',
+        '$.held_root', NULL, '$.copies', json('[]')) AS BLOB)
+WHERE json_valid(CAST(body AS TEXT))
+  AND (phase IN ('encoding', 'sending', 'blocked')
+       OR json_extract(CAST(body AS TEXT), '$.held_root') IS NOT NULL)
+";
+
+/// Says of each publication that its files are not held here any more.
+pub(crate) const PUBLICATIONS_NOT_HELD: &str = "
+UPDATE publication_intents
+SET body = CAST(json_set(CAST(body AS TEXT), '$.reclaimed', json('true')) AS BLOB)
+WHERE json_valid(CAST(body AS TEXT))
 ";

@@ -6,7 +6,7 @@ use std::os::fd::IntoRawFd;
 
 use agentrun_sentry_kernel::io::HostIo;
 use agentrun_sentry_kernel::io::ioctl::{
-    DEVICE_READS, IFREQ_SIZE, SIOCGIFCONF, SIOCGSTAMP, TIOCOUTQ,
+    DEVICE_READS, IFREQ_SIZE, SIOCATMARK, SIOCGIFCONF, SIOCGSTAMP, SIOCOUTQNSD, TIOCOUTQ,
 };
 use agentrun_sentry_kernel::net::{FileStat, HostNet, InMsg, OutMsg};
 use agentrun_sentry_kernel::platform::{Errno, HostCore, SysResult};
@@ -768,7 +768,7 @@ impl HostNet for LinuxHost {
 }
 
 /// The guest's own `ioctl` of a socket into the caller's buffer, which must hold what the
-/// request writes: an `int` for `TIOCOUTQ`, a `timeval` for `SIOCGSTAMP`, a whole `ifreq` for a
+/// request writes: an `int` for a count of bytes or the mark, a `timeval` for `SIOCGSTAMP`, a whole `ifreq` for a
 /// device read. Any other request `ENOTTY`.
 #[allow(unsafe_code)]
 pub fn socket_ioctl(fd: i32, request: u32, arg: &mut [u8]) -> SysResult<()> {
@@ -811,7 +811,7 @@ pub fn ifconf(fd: i32, buf: Option<&mut [u8]>) -> SysResult<usize> {
 /// The bytes a socket `ioctl` the host serves writes at its argument.
 pub fn socket_ioctl_size(request: u32) -> Option<usize> {
     match request {
-        TIOCOUTQ => Some(4),
+        TIOCOUTQ | SIOCATMARK | SIOCOUTQNSD => Some(4),
         SIOCGSTAMP => Some(16),
         r if DEVICE_READS.contains(&r) => Some(IFREQ_SIZE),
         _ => None,

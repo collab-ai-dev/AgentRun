@@ -129,30 +129,59 @@ fn the_last_eight_runs_of_each_point_are_kept() {
     assert_eq!(latest[1].duration_ms, 7);
 }
 
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
+
 #[test]
-fn a_restore_ends_the_hold_and_gives_back_the_keys() {
+fn a_restore_keeps_the_hold_for_the_counterpart_alone() {
     let hooks = Hooks::default();
-    *hooks.hold_until.lock() = Some(Instant::now() + Duration::from_secs(60));
-    assert!(hooks.holds_checks());
-    hooks.answered("op:before_checkpoint");
-    hooks.answered("op:before_checkpoint");
-    hooks.answered("op:source_resumed");
-    assert_eq!(
-        hooks.restored(),
-        vec![
-            "op:before_checkpoint".to_string(),
-            "op:source_resumed".to_string()
-        ]
-    );
-    assert!(!hooks.holds_checks());
-    assert!(hooks.restored().is_empty());
+    let after = hook(HookMode::Sync, HookFailure::Ignore, 1000);
+    // Without a counterpart the restore ends the hold.
+    hooks.hold(1, soon());
+    assert!(hooks.check_holds().held);
+    hooks.restored();
+    assert!(!hooks.check_holds().held);
+    // With one it stands until that ran, however long the guest waits for it.
+    hooks.set(set(None, Some(after)));
+    hooks.hold(2, soon());
+    hooks.restored();
+    assert!(hooks.hold.lock().unwrap().until.is_none());
+    assert!(hooks.release(3) && !hooks.check_holds().held);
+    // A hold that was over at the capture does not come back.
+    hooks.hold(4, Instant::now());
+    hooks.restored();
+    assert!(!hooks.check_holds().held);
+}
+
+#[test]
+fn an_older_counterpart_does_not_end_the_hold_of_a_newer_capture() {
+    let hooks = Hooks::default();
+    hooks.hold(1, soon());
+    hooks.hold_on(2, Instant::now());
+    assert!(hooks.check_holds().held, "it keeps what holds longer");
+    hooks.hold(3, soon());
+    assert!(!hooks.release(2));
+    assert!(hooks.check_holds().held);
+    assert!(hooks.release(4));
+    assert!(!hooks.release(4), "nothing is left");
+}
+
+#[test]
+fn a_key_stands_for_a_run_of_one_restore() {
+    let hooks = Hooks::default();
+    let key = IdempotencyKey::try_from("k".repeat(IdempotencyKey::MAX_BYTES)).unwrap();
+    let first = hooks.key_of(&key).unwrap();
+    assert_eq!(hooks.key_of(&key).unwrap(), first);
+    hooks.restored();
+    assert_ne!(hooks.key_of(&key).unwrap(), first);
 }
 
 #[test]
 fn a_hold_past_its_bound_holds_nothing() {
     let hooks = Hooks::default();
-    *hooks.hold_until.lock() = Some(Instant::now());
-    assert!(!hooks.holds_checks());
+    hooks.hold(1, Instant::now());
+    assert!(!hooks.check_holds().held);
 }
 
 #[test]
@@ -167,9 +196,9 @@ fn the_stderr_tail_keeps_whole_characters_of_the_end() {
 #[tokio::test]
 async fn a_status_line_reads_as_its_code() {
     let mut ok: &[u8] = b"HTTP/1.1 204 No Content\r\n";
-    assert_eq!(status_of(&mut ok).await, Some(204));
+    assert_eq!(status_of(&mut ok).await, Ok(204));
     let mut bad: &[u8] = b"SSH-2.0-x";
-    assert_eq!(status_of(&mut bad).await, None);
+    assert!(status_of(&mut bad).await.unwrap_err().contains("no HTTP"));
     let mut short: &[u8] = b"HTTP/1.0 5";
-    assert_eq!(status_of(&mut short).await, None);
+    assert!(status_of(&mut short).await.is_err());
 }

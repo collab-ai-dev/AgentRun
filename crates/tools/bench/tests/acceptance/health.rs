@@ -2,8 +2,9 @@
 //! mounts, OOM kills of a command and of a descendant, supervised commands (a restart on failure
 //! that keeps the command's exit, a liveness kill under a restart of every end, and both again
 //! after a pause and resume), an agent that stops answering, the memory guard (its rescue, its
-//! early kill, and a guard told to end nothing), and the diagnostics store, which answers after
-//! its sandbox ended.
+//! early kill, and a guard told to end nothing), a resting guest that gives back the names its
+//! kernel cached, also once it is resumed and in a fork's child, and the diagnostics store, which
+//! answers after its sandbox ended.
 //!
 //! The node checks its agents every 2 s, its guests sample every second, and the node drains
 //! them every 2 s: a stopped guest is reported within a few periods, and several samples land
@@ -21,7 +22,7 @@ use crate::ensure;
 use crate::further::{pause_resume, sh, vmm_of};
 use crate::node::{Node, NodeSetup, TEMPLATE, TENANT};
 use crate::runner::Outcome;
-use crate::steps::{Ctx, id_of, model};
+use crate::steps::{Ctx, fork_children, id_of, model};
 
 const PAGE: u64 = 4096;
 /// The node's agent checks, the guests' sampling and the node's drains.
@@ -483,12 +484,11 @@ fn early_kill_of_dd(usage: &Value) -> bool {
 /// sample proves reached the guest.
 async fn guard(node: &Node, client: &Client, faults: &mut Vec<String>) -> Outcome {
     let id = boot_diagnosed(client).await?;
-    // The guard is the agent's thread `agentrun-agent-guard`, its name cut to 15 bytes; the
-    // agent's main thread runs at the agent's own priority.
+    // The agent's main thread runs at the agent's own priority.
     let (_, nice) = sh(
         client,
         &id,
-        "for t in /proc/1/task/*; do case \"$(cat \"$t/comm\" 2>/dev/null)\" in agentrun-agent-*) cut -d' ' -f19 \"$t/stat\"; exit 0;; esac; done; echo absent",
+        "for t in /proc/1/task/*; do case \"$(cat \"$t/comm\" 2>/dev/null)\" in agentrun-guard) cut -d' ' -f19 \"$t/stat\"; exit 0;; esac; done; echo absent",
     )
     .await?;
     if nice.trim() != "-20" {
@@ -602,6 +602,62 @@ async fn guard(node: &Node, client: &Client, faults: &mut Vec<String>) -> Outcom
         .delete_sandbox(&unguarded)
         .await
         .ctx("end the unguarded sandbox")?;
+    Ok(())
+}
+
+/// Fills the workload's cache of names in `dir`, then waits for the guest at rest to give at
+/// least 8 MiB of it back; the fault says `when`.
+async fn rests(client: &Client, id: &SandboxId, dir: &str, when: &str) -> Result<(), String> {
+    const NAMES: &str =
+        "awk '$1 == \"slab_reclaimable\" {print $2}' /sys/fs/cgroup/user/memory.stat";
+    let made = format!(
+        "mkdir -p {dir} && cd {dir} && i=0 && while [ $i -lt 10000 ]; do : > f$i; i=$((i + 1)); done; sync"
+    );
+    let (code, _) = sh(client, id, &made).await?;
+    ensure!(code == 0, "{when}: 10,000 files in {dir} ended with {code}");
+    let held = number(client, id, NAMES).await?;
+    let mut least = held;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        least = least.min(number(client, id, NAMES).await?);
+        if held - least >= 8 << 20 {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "{when}: a guest told to give its caches back after 5 s of rest held {held} bytes of names, and never less than {least} in the minute after"
+    ))
+}
+
+/// A guest whose sandbox asks for it gives back the names that its kernel cached, once its
+/// workload rests: as it was created, after a pause and a resume, and as a fork's child.
+async fn resting(client: &Client, faults: &mut Vec<String>) -> Outcome {
+    let id = boot_with(
+        client,
+        json!({"idle_reclaim": {"after_secs": 5, "min_growth_mib": 8, "max_cpu_millicores": 200}}),
+        "a 512 MiB boot that gives its caches back at rest",
+    )
+    .await?;
+    faults.extend(rests(client, &id, "/var/tmp/a", "created").await.err());
+    pause_resume(client, &id, json!({})).await?;
+    faults.extend(rests(client, &id, "/var/tmp/b", "resumed").await.err());
+    let forked = client
+        .fork_sandbox(&id, &model(json!({"count": 1}))?)
+        .await
+        .ctx("fork the resting guest")?;
+    let children = fork_children(client, forked, Duration::from_secs(60)).await?;
+    ensure!(children.len() == 1, "a fork of 1 made {children:?}");
+    faults.extend(
+        rests(client, &children[0], "/var/tmp/c", "forked")
+            .await
+            .err(),
+    );
+    for ended in [&children[0], &id] {
+        client
+            .delete_sandbox(ended)
+            .await
+            .ctx("end a resting sandbox")?;
+    }
     Ok(())
 }
 
@@ -743,6 +799,7 @@ pub fn guest_health() -> Outcome {
             .await
             .ctx("end the first sandbox")?;
         guard(&node, &client, &mut faults).await?;
+        resting(&client, &mut faults).await?;
         diagnostics(&node, &client, &mut faults).await
     })?;
     ensure!(faults.is_empty(), "{}", faults.join("; "));

@@ -42,8 +42,11 @@ pub struct TestPlatform {
     started: Instant,
     pub log: Arc<Log>,
     pub clock: Mutex<u64>,
-    pub counter: Mutex<Generation>,
+    /// None while the guest has no counter.
+    pub counter: Mutex<Option<Generation>>,
     pub desktop: Mutex<bool>,
+    /// How many threads start before one is refused, once.
+    pub refuse_thread: Mutex<Option<usize>>,
 }
 
 impl TestPlatform {
@@ -52,8 +55,9 @@ impl TestPlatform {
             started: Instant::now(),
             log: Arc::new(Log::default()),
             clock: Mutex::new(1),
-            counter: Mutex::new([1; 16]),
+            counter: Mutex::new(Some([1; 16])),
             desktop: Mutex::new(false),
+            refuse_thread: Mutex::new(None),
         }
     }
 
@@ -182,7 +186,7 @@ impl Platform for TestPlatform {
     }
 
     fn generation_counter(&self) -> Result<Generation, AgentError> {
-        Ok(*self.counter.lock())
+        (*self.counter.lock()).ok_or_else(|| internal("no VM generation counter"))
     }
 
     fn has_desktop(&self) -> bool {
@@ -191,6 +195,22 @@ impl Platform for TestPlatform {
 
     fn revoke_desktop(&self, sandbox_id: &str) -> Result<(), AgentError> {
         self.step(format!("revoke {sandbox_id}"));
+        Ok(())
+    }
+
+    fn start_thread(
+        &self,
+        _name: &str,
+        _stack: usize,
+        work: Box<dyn FnOnce() + Send>,
+    ) -> std::io::Result<()> {
+        let mut refuse = self.refuse_thread.lock();
+        match refuse.take() {
+            Some(0) => return Err(std::io::ErrorKind::OutOfMemory.into()),
+            Some(left) => *refuse = Some(left - 1),
+            None => {}
+        }
+        std::thread::spawn(work);
         Ok(())
     }
 }
@@ -212,6 +232,10 @@ pub enum Received {
     },
     FileCredit {
         transfer_id: u64,
+        up_to: u64,
+    },
+    InputCredit {
+        execution_id: u64,
         up_to: u64,
     },
 }
@@ -285,6 +309,10 @@ impl Client {
             },
             guest_envelope::Payload::FileCredit(credit) => Received::FileCredit {
                 transfer_id: credit.transfer_id,
+                up_to: credit.up_to,
+            },
+            guest_envelope::Payload::ExecutionCredit(credit) => Received::InputCredit {
+                execution_id: credit.execution_id,
                 up_to: credit.up_to,
             },
             other => panic!("unexpected frame {other:?}"),
@@ -394,29 +422,29 @@ pub fn request(json: serde_json::Value) -> AgentRequest {
     serde_json::from_value(json).unwrap()
 }
 
+/// The first bind of a guest.
+pub fn bootstrap_request() -> AgentRequest {
+    request(serde_json::json!({
+        "operation": "service_bootstrap",
+        "payload": {
+            "instance_id": "vm-1",
+            "adopt": false,
+            "sandbox_id": "sbx",
+            "wall_clock_unix_nanos": 1_700_000_000_000_000_000u64,
+            "network": {
+                "mtu": 1500,
+                "gateway_mac": "02:00:00:00:00:01",
+                "ipv4": {"address": "10.0.0.2", "prefix_len": 24, "gateway": "10.0.0.1"}
+            }
+        }
+    }))
+}
+
 /// Binds the service on the management port.
 pub fn bootstrap(agent: &Agent<TestPlatform>) {
     let mut management = connect(agent, Port::Management);
     management.hello().1.unwrap();
-    management
-        .call(
-            "bootstrap",
-            request(serde_json::json!({
-                "operation": "service_bootstrap",
-                "payload": {
-                    "instance_id": "vm-1",
-                    "adopt": false,
-                    "sandbox_id": "sbx",
-                    "wall_clock_unix_nanos": 1_700_000_000_000_000_000u64,
-                    "network": {
-                        "mtu": 1500,
-                        "gateway_mac": "02:00:00:00:00:01",
-                        "ipv4": {"address": "10.0.0.2", "prefix_len": 24, "gateway": "10.0.0.1"}
-                    }
-                }
-            })),
-        )
-        .unwrap();
+    management.call("bootstrap", bootstrap_request()).unwrap();
 }
 
 /// A bound service and a client past its handshake on the agent port.

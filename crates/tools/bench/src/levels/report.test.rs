@@ -160,6 +160,7 @@ fn the_text_names_the_density_and_whether_it_counts() {
         per_sandbox_bytes: vec![300 << 20, 310 << 20, 305 << 20],
         p50_bytes: 305 << 20,
         counts: true,
+        ..DensityFigures::default()
     });
     let counted = text(&report);
     assert!(
@@ -169,8 +170,11 @@ fn the_text_names_the_density_and_whether_it_counts() {
     assert!(!counted.contains("does not count"));
     if let Some(density) = report.density.as_mut() {
         density.counts = false;
+        density.leaf_p50_bytes = Some(120 << 20);
     }
-    assert!(text(&report).contains("does not count"));
+    let text = text(&report);
+    assert!(text.contains("305.0 MiB a sandbox, 120.0 in its leaf (p50"));
+    assert!(text.contains("does not count"));
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 
 use agentrun_artifact_format::ObjectName;
@@ -60,6 +61,40 @@ fn forgetting_takes_the_record_and_the_plan_unless_a_higher_fence_stands() {
 }
 
 #[test]
+fn a_send_that_is_tried_again_keeps_its_plan() {
+    let state = tempfile::tempdir().unwrap();
+    let journal = StepJournal::open(state.path()).unwrap();
+    let a = artifact();
+    let plan = SendPlan {
+        manifest_digest: ContentDigest::of_bytes(b"m"),
+        root_copy: CopyId::new_v7(),
+        copies: vec![],
+    };
+    let failed = |fence, class| StepRecord {
+        outcome: PublicationOutcome::Failed {
+            class,
+            reason: "the origin answered 503".to_owned(),
+            open: BTreeMap::new(),
+        },
+        ..record(fence)
+    };
+    journal.write_plan(&a, &plan, true).unwrap();
+    // No outcome: the control process heard none, and the step may run still.
+    journal.forget(&a, 1).unwrap();
+    for (fence, class) in [(2, FailureClass::Retryable), (3, FailureClass::Blocked)] {
+        journal.write(&a, &failed(fence, class)).unwrap();
+        journal.forget(&a, fence).unwrap();
+        assert_eq!(journal.read(&a).unwrap(), None);
+        assert_eq!(journal.read_plan(&a).unwrap().as_ref(), Some(&plan));
+    }
+    journal
+        .write(&a, &failed(4, FailureClass::Terminal))
+        .unwrap();
+    journal.forget(&a, 4).unwrap();
+    assert_eq!(journal.read_plan(&a).unwrap(), None);
+}
+
+#[test]
 fn the_log_of_stored_copies_survives_a_torn_line() {
     let state = tempfile::tempdir().unwrap();
     let journal = StepJournal::open(state.path()).unwrap();
@@ -94,4 +129,29 @@ fn the_log_of_stored_copies_survives_a_torn_line() {
     journal.write_plan(&a, &plan, true).unwrap();
     assert!(journal.sent(&a).unwrap().is_empty());
     assert_eq!(journal.read_plan(&a).unwrap(), Some(plan));
+}
+
+#[test]
+fn a_record_a_power_loss_cut_short_is_none() {
+    let state = tempfile::tempdir().unwrap();
+    let journal = StepJournal::open(state.path()).unwrap();
+    let a = artifact();
+    let plan = SendPlan {
+        manifest_digest: ContentDigest::of_bytes(b"m"),
+        root_copy: CopyId::new_v7(),
+        copies: vec![],
+    };
+    journal.write(&a, &record(6)).unwrap();
+    journal.write_plan(&a, &plan, true).unwrap();
+    for left in [&b""[..], b"{\"kind\":\"se", b"[1]", b"null"] {
+        fs::write(journal.record_path(&a), left).unwrap();
+        fs::write(journal.plan_path(&a), left).unwrap();
+        assert_eq!(journal.read(&a).unwrap(), None);
+        assert_eq!(journal.read_plan(&a).unwrap(), None);
+        // The step that runs again writes them anew.
+        journal.write(&a, &record(2)).unwrap();
+        journal.write_plan(&a, &plan, false).unwrap();
+        assert_eq!(journal.read(&a).unwrap(), Some(record(2)));
+        assert_eq!(journal.read_plan(&a).unwrap().as_ref(), Some(&plan));
+    }
 }

@@ -5,8 +5,9 @@
 //! Candidate and predecessor talk over an inherited socket pair: the candidate sends `P` and
 //! waits for the predecessor's `C`, which is followed by the predecessor's routes as one framed
 //! `State`; once the candidate serves it sends `R` and waits for `A`, all within 15 s from its
-//! start; it then tells the service manager `MAINPID=<its pid>` and `READY=1`. The predecessor
-//! stops accepting at the handoff and drains. A candidate past its 15 s is killed, and the
+//! start. Between the two the predecessor names the candidate to the service manager as the unit's
+//! main process: a main process that exits ends its unit, so nothing the predecessor does after
+//! `A` may come before that. The predecessor stops accepting at the handoff and drains. A candidate past its 15 s is killed, and the
 //! predecessor keeps accepting. A successful candidate refuses another upgrade until its
 //! predecessor exits, which it sees as the end of the socket pair. The state is the
 //! predecessor's own, so a handoff needs no control process, and the candidate feeds the
@@ -19,8 +20,6 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
-use std::os::unix::net::UnixDatagram;
-use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -109,18 +108,18 @@ async fn send<S: AsyncWrite + Unpin>(stream: &mut S, step: Handoff, extra: &[u8]
     })
 }
 
-/// The predecessor's side: waits for `P`, sends `C` and `state`, waits for `R`, calls
-/// `stop_accepting`, sends `A`. The caller bounds it by the candidate's deadline.
-pub async fn hand_off<S, F>(stream: &mut S, state: wire::State, stop_accepting: F) -> Result<()>
+/// The predecessor's side: waits for `P`, sends `C` and `state`, waits for `R`, waits for
+/// `serving` (the candidate serves), sends `A`. The caller bounds it by the candidate's deadline.
+pub async fn hand_off<S, F>(stream: &mut S, state: wire::State, serving: F) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
-    F: FnOnce(),
+    F: Future<Output = ()>,
 {
     expect(stream, Handoff::Prepared).await?;
     let frame = encode_frame(&state).context(ChannelFrameSnafu)?;
     send(stream, Handoff::Control, &frame).await?;
     expect(stream, Handoff::Ready).await?;
-    stop_accepting();
+    serving.await;
     send(stream, Handoff::Accepted, &[]).await
 }
 
@@ -230,6 +229,10 @@ impl Inherited {
 
 static ADOPTED: AtomicBool = AtomicBool::new(false);
 
+/// Held while a candidate's descriptors pass to whatever process starts: two starts at once would
+/// each keep the other's, and an end of a socket pair that somebody else holds never closes.
+static PASSING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// Whether this process is the candidate of a hot upgrade: its predecessor started it.
 pub fn is_candidate() -> bool {
     std::env::var_os(UPGRADE_ENV).is_some()
@@ -327,7 +330,13 @@ fn adopt(fd: RawFd) -> OwnedFd {
     // SAFETY: the descriptor was handed to this process for it alone, named once in its
     // environment by the service manager or its predecessor, and the adoption runs once
     // (`ADOPTED`), so no other owner of the number exists.
-    unsafe { OwnedFd::from_raw_fd(fd) }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // It came without the flag. A candidate gets what is named for it and no unnamed copy: one of
+    // a listener would keep its address bound.
+    if let Err(error) = set_inheritable(&fd, false) {
+        tracing::warn!(%error, "an inherited descriptor passes to the next process too");
+    }
+    fd
 }
 
 /// Starts a candidate: this process's executable and arguments, with `descriptors` and the
@@ -337,6 +346,7 @@ pub fn spawn_candidate(
     arguments: &[std::ffi::OsString],
     descriptors: &[(&str, &OwnedFd)],
 ) -> Result<Child> {
+    let _passing = PASSING.lock();
     let mut named = Vec::with_capacity(descriptors.len());
     for (name, fd) in descriptors {
         set_inheritable(fd, true).context(UpgradeSnafu {
@@ -384,86 +394,6 @@ fn set_inheritable(fd: &OwnedFd, inheritable: bool) -> io::Result<()> {
         rustix::io::FdFlags::CLOEXEC
     };
     rustix::io::fcntl_setfd(fd.as_fd(), flags).map_err(io::Error::from)
-}
-
-/// Tells the service manager `state` on `NOTIFY_SOCKET`; nothing where none is set.
-pub fn notify(state: &str) -> io::Result<()> {
-    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
-        return Ok(());
-    };
-    let socket = UnixDatagram::unbound()?;
-    let bytes = path.as_encoded_bytes();
-    if let Some(name) = bytes.strip_prefix(b"@") {
-        return send_abstract(&socket, name, state.as_bytes());
-    }
-    socket.send_to(state.as_bytes(), PathBuf::from(path))?;
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn send_abstract(socket: &UnixDatagram, name: &[u8], bytes: &[u8]) -> io::Result<()> {
-    use std::os::linux::net::SocketAddrExt;
-    let address = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
-    socket.send_to_addr(bytes, &address)?;
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn send_abstract(_: &UnixDatagram, _: &[u8], _: &[u8]) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "an abstract notify socket needs Linux",
-    ))
-}
-
-/// Hands `descriptors` to the service manager's store (`FDSTORE=1`, `FDNAME=<name>`), so the
-/// unit keeps the listeners across a restart. Nothing where no notify socket is set.
-#[cfg(target_os = "linux")]
-pub fn store_descriptors(descriptors: &[(&str, &OwnedFd)]) -> io::Result<()> {
-    use std::mem::MaybeUninit;
-
-    use rustix::net::{
-        AddressFamily, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, SocketAddrUnix,
-        SocketType, sendmsg_addr, socket,
-    };
-
-    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
-        return Ok(());
-    };
-    let bytes = path.as_encoded_bytes();
-    let address = match bytes.strip_prefix(b"@") {
-        Some(name) => SocketAddrUnix::new_abstract_name(name)?,
-        None => SocketAddrUnix::new(bytes)?,
-    };
-    let sender = socket(AddressFamily::UNIX, SocketType::DGRAM, None)?;
-    for (name, fd) in descriptors {
-        let message = format!("FDSTORE=1\nFDNAME={name}");
-        let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-        let mut control = SendAncillaryBuffer::new(&mut space);
-        let borrowed = [fd.as_fd()];
-        if !control.push(SendAncillaryMessage::ScmRights(&borrowed)) {
-            return Err(io::Error::other("the descriptor does not fit its message"));
-        }
-        sendmsg_addr(
-            &sender,
-            &address,
-            &[io::IoSlice::new(message.as_bytes())],
-            &mut control,
-            SendFlags::empty(),
-        )?;
-    }
-    Ok(())
-}
-
-/// Hands descriptors to the service manager's store: only Linux has one.
-#[cfg(not(target_os = "linux"))]
-pub fn store_descriptors(_descriptors: &[(&str, &OwnedFd)]) -> io::Result<()> {
-    Ok(())
-}
-
-/// The candidate's readiness: it is the unit's main process now.
-pub fn notify_main_ready() -> io::Result<()> {
-    notify(&format!("MAINPID={}\nREADY=1", std::process::id()))
 }
 
 #[cfg(test)]

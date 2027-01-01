@@ -11,7 +11,7 @@ use crate::error::{Result, VersionSnafu, check_limit, invalid};
 use crate::frozen::Frozen;
 use crate::json::{Reader, Writer};
 use crate::names::{
-    Extent, MAX_SHORT_TEXT, ObjectName, check_printable, check_text, is_power_of_two_in,
+    Extent, MAX_OBJECT_BYTES, MAX_SHORT_TEXT, ObjectName, check_printable, is_power_of_two_in,
     read_hex32, read_text, read_uint, write_hex32,
 };
 use crate::roles::{FilesystemProfile, RootRole};
@@ -32,6 +32,8 @@ pub const MAX_INLINE_BOOTSTRAP_BYTES: u64 = 256 << 10;
 pub const MAX_DISK_PREFETCH: usize = 4096;
 /// The bytes of one segment mapping in a layer's index.
 pub const INDEX_ENTRY_BYTES: u64 = 16;
+/// The smallest layer file: its header and its trailer.
+pub const MIN_LAYER_BYTES: u64 = 8192;
 
 /// The only writable upper format: the local writer's sparse bitmap and write-ahead log.
 pub const WRITABLE_UPPER: &str = "sparse_bitmap_wal";
@@ -57,7 +59,17 @@ pub struct DiskLayer {
 
 impl DiskLayer {
     fn validate(&self) -> Result<()> {
-        check_text("a layer's media type", &self.media_type, MAX_SHORT_TEXT)?;
+        check_printable("a layer's media type", &self.media_type, MAX_SHORT_TEXT)?;
+        check_limit("a layer's object", self.encoded_size, MAX_OBJECT_BYTES)?;
+        if self.payload.length == 0 {
+            return invalid("a layer", "an empty payload");
+        }
+        if self.layer_size < MIN_LAYER_BYTES {
+            return invalid(
+                "a layer",
+                "a layer file shorter than its header and trailer",
+            );
+        }
         if !(1..=MAX_INDEX_ENTRIES).contains(&self.index_entries) {
             return invalid(
                 "a layer",
@@ -274,6 +286,23 @@ impl DiskChainDocument {
         }
         let mut total: u64 = 0;
         for extent in &self.bootstrap {
+            // An extent that opens no layer of this chain hides that the layer it was meant for
+            // opens with requests of its own.
+            let layer = (self.lowers.iter()).find(|layer| layer.name == extent.object);
+            let Some(layer) = layer else {
+                return invalid(
+                    "a disk chain document",
+                    "a bootstrap extent of an object that is none of its layers",
+                );
+            };
+            if extent.extent.length == 0
+                || (extent.extent.end()).is_none_or(|end| end > layer.encoded_size)
+            {
+                return invalid(
+                    "a disk chain document",
+                    "a bootstrap extent empty or past its object",
+                );
+            }
             total = total.saturating_add(extent.extent.length);
             if let Some(bytes) = &extent.bytes
                 && bytes.len() as u64 != extent.extent.length

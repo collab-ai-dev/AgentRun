@@ -30,7 +30,7 @@ impl PublishTools for NoTools {
         unreachable!("no publication runs")
     }
 
-    fn store(&self, _: &str, _: &Path, _: u64, _: &str, _: Duration) -> Result<(), BoxError> {
+    fn store(&self, _: &str, _: &Path, _: u64, _: Duration) -> Result<(), BoxError> {
         unreachable!("no publication runs")
     }
 }

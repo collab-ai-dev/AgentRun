@@ -18,9 +18,6 @@ pub const KILL_EXIT_BOUND: Duration = Duration::from_secs(2);
 /// alive: a VMM that died there leaves its writer for the node to seal.
 pub const SEAL_EXIT_WAIT: Duration = Duration::from_secs(2);
 
-/// How often the driver logs a VMM still alive after a checkpoint's `SIGKILL`.
-pub const CHECKPOINT_SURVIVOR_LOG_EVERY: Duration = Duration::from_secs(30);
-
 /// How long the driver waits for a guest to plug a grow's memory, polling every 5 ms.
 pub const RESIZE_POLL: Duration = Duration::from_millis(5);
 

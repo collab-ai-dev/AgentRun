@@ -53,6 +53,37 @@ fn a_fork_restores_each_child_from_one_checkpoint_in_slot_order() {
 }
 
 #[test]
+fn a_fork_s_children_are_guarded_and_rest_as_their_parent_does() {
+    let node = FakeNode::new();
+    let ask = agentrun_domain::IdleReclaimAsk::checked(60, None, None).unwrap();
+    let parent = crate::testing::sandbox();
+    let options = crate::StartOptions {
+        early_kill: Some(false),
+        idle_reclaim: ask,
+        ..crate::StartOptions::default()
+    };
+    node.engine()
+        .create_with_options(node.boot_request(parent), options)
+        .unwrap();
+    let fork = request(&node, 2, mutation());
+    let forked = node.engine().fork(parent, fork).unwrap();
+    assert!(forked.failure.is_none());
+    for child in &forked.children {
+        let record = &child.entry().record;
+        assert_eq!(record.early_kill, Some(false));
+        assert_eq!(record.idle_reclaim, ask);
+        let script = node.guest.script.lock();
+        let said: Vec<Option<u32>> = script
+            .settings
+            .iter()
+            .filter(|(id, _)| *id == child.sandbox_id())
+            .map(|(_, settings)| settings.idle_reclaim.map(|idle| idle.after_secs))
+            .collect();
+        assert_eq!(said, [Some(60)]);
+    }
+}
+
+#[test]
 fn a_refused_child_ends_the_fork_and_a_retry_restores_the_rest() {
     let node = FakeNode::new();
     let parent = node.create();

@@ -79,12 +79,29 @@ fn a_seed_is_checked() {
             SeedPeer {
                 endpoint: "ab".repeat(32),
                 node_instance: "n/i".into(),
-                direct_addresses: Vec::new(),
+                direct_addresses: vec!["10.0.0.1:7443".parse().unwrap()],
             };
             peers
         ],
         expires_at,
     };
+    let with = |endpoint: &str, addresses: usize| {
+        let mut seed = seed(1, 2, 1_100);
+        seed.peers[1].endpoint = endpoint.to_owned();
+        let address = seed.peers[1].direct_addresses[0];
+        seed.peers[1].direct_addresses = vec![address; addresses];
+        seed.refusal(1_000)
+    };
+    let id = "ab".repeat(32);
+    assert_eq!(with(&id, 32), None);
+    for refused in [
+        with(&id, 0),
+        with(&id, 33),
+        with(&id.to_uppercase(), 1),
+        with("ab", 1),
+    ] {
+        assert!(refused.is_some());
+    }
     assert_eq!(seed(1, 1, 1_100).refusal(1_000), None);
     assert!(seed(0, 1, 1_100).refusal(1_000).is_some());
     assert!(seed(9, 1, 1_100).refusal(1_000).is_some());

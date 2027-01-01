@@ -57,6 +57,7 @@ use super::super::{
 };
 use super::muxer_killq::MuxerKillQ;
 use super::muxer_rxq::MuxerRxQ;
+use super::owed_resets::OwedResets;
 use super::{Error, MuxerConnection, Result, defs};
 
 /// A unique identifier of a `MuxerConnection` object. Connections are stored in a hash map,
@@ -120,6 +121,8 @@ pub struct VsockMuxer {
     /// - in response to EPOLLIN events (e.g. data available to be read from an AF_UNIX
     ///   socket).
     rxq: MuxerRxQ,
+    /// The resets of a restored guest's connections that `rxq` has no place for yet.
+    owed_resets: OwedResets,
     /// A queue used for terminating connections that are taking too long to shut down.
     killq: MuxerKillQ,
     /// The Unix socket, through which host-initiated connections are accepted.
@@ -153,6 +156,7 @@ impl VsockChannel for VsockMuxer {
             if self.rxq.is_empty() && !self.rxq.is_synced() {
                 self.rxq = MuxerRxQ::from_conn_map(&self.conn_map, self.rxq.next_start());
             }
+            self.owed_resets.refill(&mut self.rxq);
             let Some(rx) = self.rxq.peek() else {
                 return Err(VsockError::NoData);
             };
@@ -280,7 +284,7 @@ impl VsockChannel for VsockMuxer {
     /// Check if the muxer has any pending RX data, with which to fill a guest-provided RX
     /// buffer.
     fn has_pending_rx(&self) -> bool {
-        !self.rxq.is_empty() || !self.rxq.is_synced()
+        !self.rxq.is_empty() || !self.rxq.is_synced() || !self.owed_resets.is_empty()
     }
 }
 
@@ -347,12 +351,7 @@ impl VsockBackend for VsockMuxer {
     }
 
     fn queue_rst_for_connections(&mut self, conns: Vec<(u32, u32)>) {
-        for (local_port, peer_port) in conns {
-            self.rxq.push(MuxerRx::RstPkt {
-                local_port,
-                peer_port,
-            });
-        }
+        self.owed_resets.owe(conns);
     }
 
     fn local_port_last(&self) -> Option<u32> {
@@ -386,6 +385,7 @@ impl VsockMuxer {
             host_sock_path,
             epoll_file,
             rxq: MuxerRxQ::new(),
+            owed_resets: OwedResets::default(),
             conn_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
             listener_map: HashMap::with_capacity(defs::MAX_CONNECTIONS + 1),
             partial_command_map: Default::default(),

@@ -27,16 +27,16 @@ needs the balloon's free page reporting; `0 < elevated_used_ratio < high_used_ra
 `min_available_mib` and `start_reserve_mib` above 0; `0 < evict_to < evict_above <= high_above <= refuse_above <= 1`;
 `terminal_retention` and `orphan_age_guard` at least the sweep interval; a sweep of 1 to 3,600 s; an agent probe of 1 to
 86,400 s; a heartbeat of 1 to 300 s; `consumer_replicas` 1 to 64; a kept copy's age above 0; a warm fraction in (0, 1]; each
-pool's low watermark at most its high; `resizable_percent` at most 100; native slots plus pooled jails within the transit
-pool; `max_concurrent_restores` at least 1; at most 31 disk queues; `remote.memory_read_ahead_kib` at most 16,384; `node.system_dir` and every data directory absolute, no data
+pool's low watermark at most its high; `resizable_percent` at most 100; native slots plus the process pool's and the slot stock's high
+watermarks within the transit pools and the kernel's 65,536 conntrack zones; `max_concurrent_restores` at least 1; at most 31 disk queues on Firecracker and 30 on Cloud Hypervisor; `remote.memory_read_ahead_kib` and `image_read_ahead_kib` at most 16,384; `node.system_dir` and every data directory absolute, no data
 directory inside another, the system directory equal to a data directory or inside none and holding none, one data directory on each
 filesystem, the artifact root on the first data directory's filesystem (a real VMM backend) and on a managed node under no node
 directory, every per-VM socket path under the system directory within the `sun_path` limit, `capacity.disk.usage_refresh_secs` 1 to
 3,600, and a volume that holds guests holding a data directory ([node/disks/roots.md](../node/disks/roots.md#data-directories));
-`snapshot.encode_threads` 1 to 64; `vmm.cloud_hv.guest_boot_timeout_secs` 1 to 3,600 (30); Cloud Hypervisor refused on a managed
+`snapshot.encode_threads` 1 to 64; Cloud Hypervisor refused on a managed
 node unless its runtime profile accepts it, and only with `snapshot.mode` `full` or `anon`;
-`lifecycle.max_create_budget_secs`, `lifecycle.create_operation_lifetime_secs` and `lifecycle.publication_deadline_secs` 1 to
-86,400, the last two at most `lifecycle.terminal_retention_secs`, since a caller repeats an operation under its key for that long; `reclaim.steps` naming neither `fstrim` nor `stop_reclaim`, the startup steps not `fstrim`; `reclaim.trim_budget_ms` 1 to
+`lifecycle.guest_answer_timeout_secs` 5 to 600; `lifecycle.max_create_budget_secs`, `lifecycle.create_operation_lifetime_secs` and `lifecycle.publication_deadline_secs` 1 to
+86,400, the last two at most `lifecycle.terminal_retention_secs`, since a caller repeats an operation under its key for that long; `reclaim.steps` naming none of `fstrim`, `stop_reclaim` and `compact_memory`, the startup steps not `fstrim`; `reclaim.trim_budget_ms` 1 to
 2,000 (1,000); `cpu.templates` at most 32 distinct absolute files, refused on the simulated backend and, on
 Firecracker, without `vmm.firecracker.cpu_template_helper`; and the `[machine]` bounds. A check validates every shipped configuration
 against its binary ([operations/units-and-manifests.md](units-and-manifests.md)).
@@ -45,9 +45,9 @@ against its binary ([operations/units-and-manifests.md](units-and-manifests.md))
 
 | Section | Owns | Page |
 |---|---|---|
-| `node` | ID, the system directory, the data directories, the run directory, `max_sandboxes`, `max_concurrent_restores`, `stop_drain_secs` (10, 1 to 300: how long a stopping control process drains its runtime and serving, and a stopping network process its connections), heartbeat, fact listener and `fact_advertise` (the listener by default) and `fact_transport`, `placement_domain` (`default`) and bounds, consumer replicas, `landlock` (`off`, `auto` or `on`: the rulesets of the network, remote and egress processes, [security/isolation.md](../security/isolation.md#the-rulesets-of-the-node-processes)), `control_request_timeout_secs` (5, 1 to 60: the whole of one exchange with an API server, its bounded body included; data-plane activation fails closed at it) | [node/README.md](../node/README.md), [node/admission-and-capacity.md](../node/admission-and-capacity.md#settings) |
+| `node` | ID, the system directory, the data directories, the run directory, `max_sandboxes`, `max_concurrent_restores`, `stop_drain_secs` (10, 1 to 300: how long a stopping control process drains its runtime and serving, and a stopping network process its connections), heartbeat, `progress_stall_secs` (300, 60 to 3,600: how long a start step, an ask of a guest or the backing keeper may stand before the process counts as hung), `slow_start_ms` (1,000, 10 to 3,600,000: a start that takes this long is told in the log with its stages), fact listener and `fact_advertise` (the listener by default) and `fact_transport`, `placement_domain` (`default`) and bounds, consumer replicas, `landlock` (`off`, `auto` or `on`: the rulesets of the network, remote and egress processes, [security/isolation.md](../security/isolation.md#the-rulesets-of-the-node-processes)), `control_request_timeout_secs` (5, 1 to 60: the whole of one exchange with an API server, its bounded body included; data-plane activation fails closed at it) | [node/README.md](../node/README.md), [node/admission-and-capacity.md](../node/admission-and-capacity.md#settings) |
 | `api`, `tls`, `auth` | The control listener and its transport; the node's identity; tokens; ticket keys and seed; `auth.ticket_ttl_secs` (300, at most 86,400) and `auth.ticket_clock_skew_secs` (30). A managed node lists `auth.ticket_keys` and no `auth.tenants`; a tenant name is 8 lowercase letters and digits with exactly one token source; an https `control_plane_url` needs `[tls]` | [contracts/node-control.md](../contracts/node-control.md), [security/keys-and-credentials.md](../security/keys-and-credentials.md) |
-| `machine` | A sandbox's default and bounds: `default_vcpus` 2, `default_mem_mib` 2,048, `min_vcpus` 1, `max_vcpus` 16, `min_mem_mib` 128, `max_mem_mib` 32,768 (the paged-memory ceiling of one sandbox), `balloon_free_page_reporting` `true` (which memory overcommit above 1 and Cloud Hypervisor's startup reclaim need). `0 < min ≤ default ≤ max ≤ 1024` vCPUs and `128 ≤ min ≤ default ≤ max ≤` the disk format's largest file in MiB; the maxima must fit the sellable capacity, and `max_vcpus` bounds the shapes of the disk device stock | [node/admission-and-capacity.md](../node/admission-and-capacity.md) |
+| `machine` | A sandbox's default and bounds: `default_vcpus` 2, `default_mem_mib` 2,048, `min_vcpus` 1, `max_vcpus` 16, `min_mem_mib` 128, `max_mem_mib` 32,768 (the paged-memory ceiling of one sandbox), `balloon_free_page_reporting` `true` (which memory overcommit above 1 and Cloud Hypervisor's startup reclaim need), `page_reporting_order` unset (each guest's size and the host's `vm.max_map_count` pick the block it reports; 1 to 10 sets one for every guest), `given_back_huge_pages` `false` (a VMM splits the host's huge page before it discards a part of it, and advises what it maps anew against huge pages), `trim_free_lists_secs` 10 (how often every Linux guest gives back what its CPUs' free lists hold, 0 to 3,600; 0 is never). `0 < min ≤ default ≤ max ≤ 1024` vCPUs and `128 ≤ min ≤ default ≤ max ≤` the disk format's largest file in MiB; the maxima must fit the sellable capacity, and `max_vcpus` bounds the shapes of the disk device stock. A standalone node refuses a create, a growth limit or a resize outside the bounds; a managed node runs what its cell admitted | [node/admission-and-capacity.md](../node/admission-and-capacity.md) |
 | `diagnostics` | The diagnostics store: `retention_hours` 72 (1 to 8,760), `max_mib` 1,024 (at least 16, held to a quarter of `capacity.disk.node_reserve_mib`), `keep_samples` 60 and `keep_events` 8 (1 to 10,000), `drain_period_secs` 30 (1 to 60), `drain_threads` 4 (1 to 64), `period_secs` 5 (1 to 60), `top_n` 10 (1 to 32), `watermark_percent` 75 (at most 100) | [guest/linux-agent.md](../guest/linux-agent.md#diagnostics) |
 | `capacity` | Overcommit, reserves, volumes, watermarks, overhead, components | [node/admission-and-capacity.md](../node/admission-and-capacity.md#settings) |
 | `lifecycle`, `classes`, `warm`, `hydration`, `publication`, `snapshot` | Lifecycle timers and retention, classes, warm ceiling and probe, fills, publication turns, encode threads | [lifecycle/README.md](../lifecycle/README.md), [node/warm-stock.md](../node/warm-stock.md#settings), [node/remote-process.md](../node/remote-process.md) |
@@ -77,6 +77,7 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `vmm.cloud_hv.runtime.platform.{os,architecture}`, `runtime.boot.kind` | Linux (`linux`) | The one guest runtime a Cloud Hypervisor node boots, spelled as a root's runtime: a Linux guest on the node's kernel (`boot.kind` `linux` or `linux_kernel`, the host's architecture), or with `boot.kind = "uefi"` a Windows or macOS guest on x86_64, on `vmm.backend = "cloud-hv"` alone, with no `vmm.cloud_hv.boot_args` and no `vmm.tools_drive_envd`. A UEFI node takes `vmm.tools_drive` as its system's agent disk ([guest/boot-contract.md](../guest/boot-contract.md#agent-disk)) and needs no `vmm.cloud_hv.kernel`; a macOS runtime starts only where KVM scales the guest's TSC. A registered whole disk boots only under exactly the node's runtime | [guest/README.md](../guest/README.md#the-guest-runtime) |
 | `vmm.cloud_hv.runtime.boot.firmware.{sha256,size_bytes}`, `boot.firmware_state`, `boot.disk.{logical_sector_bytes,physical_sector_bytes}`, `boot.vm_shape.{vcpus,memory_mib}` | unset | A UEFI runtime's firmware by content (required), its firmware state (`volatile`, the only one, where unset), its disk's sectors (required: equal, of 512 or 4,096 bytes) and macOS's one shape (required by macOS: 1 to 64 vCPUs and 4,096 MiB to 1 TiB, equal to `machine.default_vcpus` and `machine.default_mem_mib`; Windows names none); each named only by a `uefi` boot | [guest/README.md](../guest/README.md#the-guest-runtime) |
 | `vmm.cloud_hv.firmware` | unset | The UEFI firmware file a `uefi` runtime boots: absolute, required with a `uefi` runtime and refused without one. The node checks it once at start, off every create's path: read only to everyone, of the runtime's size and SHA-256; its directory joins the VMM's read-only paths | [guest/README.md](../guest/README.md#the-guest-runtime) |
+| `vmm.cloud_hv.guest_boot_timeout_secs` | 300 for Windows, 600 for macOS | How long the boot or the restore of a `uefi` runtime's guest may take until its agent answers, 120 to 3,600; refused without a `uefi` runtime, whose guests have `lifecycle.guest_answer_timeout_secs`. A boot ends at this or at its start's own deadline, whichever is first, and the error names this setting where it was this. On a node's own API it is also added to the minute a create waits by default. A cell whose nodes run such guests also needs `placement.create_wait_timeout_secs` of 360 for Windows and 600 for macOS: it bounds their creates and the boot of a startup build | [guest/linux-agent.md](../guest/linux-agent.md) |
 | `snapshot.disk_object_compression` | `lz4` (`lz4`, `none`) | Disk-layer encoding when an operation names none; resolved at admission and recorded | [artifacts/formats.md](../artifacts/formats.md), [artifacts/encode.md](../artifacts/encode.md) |
 | `template.artifacts.<name>` | — | Node-configured template: `backend` (concrete), `remote_rootfs.manifest_path` (absolute; content read once at registration), `mounts`, `start` (public start shape, `readiness {period_ms 200, timeout_secs 60, probe}`) | [control-plane/templates.md](../control-plane/templates.md) |
 | `template.startup_settle.commands`, `command_budget_ms`, `wait_ms` | `[["ls","-al","/"]]`, 5,000, 3,000 | The startup settle's commands and bounds | [control-plane/templates.md](../control-plane/templates.md) |
@@ -87,16 +88,18 @@ Keys whose owning page gives the behavior but not the key, with their defaults:
 | `classes.<class>.limits.{disk_mib_per_sec,disk_iops,egress_mbit_per_sec,egress_packets_per_sec,burst_secs}` | rates unset (unlimited), `burst_secs` 30 | Standalone per-vCPU ceilings (n vCPUs get n×), each at least 1 and with a bucket (rate × 1,024 vCPUs × burst) that fits 64 bits; buckets start full; a managed node refuses rates here; Cloud Hypervisor applies none and refuses them | [vmm/jail.md](../vmm/jail.md) |
 | `classes.<class>.limits.{new_flows_per_sec,open_flows}` | unset: 512, and 4,096 or what one sandbox can get of an egress worker where that is less | The most a standalone create may ask for in `limits.flows`, whatever its vCPUs: 1 to 512, and 1 to one worker's part of a sandbox and its common half (6,528 at the defaults). A managed node refuses them here: the API server's classes hold them, and the node refuses only what its workers cannot give | [node/network/enforcement.md](../node/network/enforcement.md#the-hubs-packet-path) |
 | `remote_block.sparse_cache_dir` | `<system_dir>/sparse-chunks` | Sparse chunk cache; `remote_memory.sparse_cache_dir` shares it | [artifacts/remote-reads.md](../artifacts/remote-reads.md) |
-| `remote_block.playback_budget_mib` | 0 = built-in | Disk playback budget per restore | [node/disks/README.md](../node/disks/README.md) |
+| `remote_block.sparse_cache_max_bytes` | 0 = min(fs/10, 32 GiB) | Bytes the sparse chunk cache may hold beside the hot entries, which `hydration.hot_budget_bytes` bounds | [node/disks/roots.md](../node/disks/roots.md) |
+| `remote_block.playback`, `playback_budget_mib` | `on`, 0 = 1,024 | Whether a start plays back the first reads recorded of the disk and images whose devices it founds, and the most of each | [node/disks/README.md](../node/disks/README.md) |
 | `remote_block.realizations` | `["served","assembled"]` | Standalone default realization set; served where both are allowed and the node serves; never empty | [node/disks/roots.md](../node/disks/roots.md) |
-| `remote_block.serve_overlay_startup_builds` | false | Off: a startup build over a DAX-mapped lower boots a flat copy of its writable disk; on: serve it so its reads are recorded | [node/disks/roots.md](../node/disks/roots.md) |
-| `remote.startup_floor`, `fill_floor`, `publish_floor` | 0 = 8, 0 = 1, 0 = 1 | The scheduler's class floors | [artifacts/remote-reads.md](../artifacts/remote-reads.md) |
+| `remote_block.serve_overlay_startup_builds`, `serve_held_images` | false | A startup build over a DAX-mapped lower boots a flat copy of its writable disk, and a start whose template the node holds lays its delta over a file. A served root for a boot is not built: the node refuses `true` | [node/disks/roots.md](../node/disks/roots.md) |
+| `remote.startup_floor`, `memory_fill_floor`, `disk_fill_floor`, `publish_floor` | 0 = 8, 0 = 64 or what the budget leaves, 0 = 1, 0 = 1 | The scheduler's class floors; together at most `remote.background_budget` | [artifacts/remote-reads.md](../artifacts/remote-reads.md) |
 | `remote.startup_floor_follows`, `floor_window_ms`, `floor_hold_ms`, `floor_raise_percent`, `floor_queue_percent`, `floor_cut_percent` | true, 5,000, 2,000, 125, 300, 50 | The floors' adaptation (raise, hold and cut) | same |
 | `hydration.dirs` | `hydrated/` in each data directory | Store directories, one per filesystem | [node/remote-process.md](../node/remote-process.md) |
 | `hydration.max_bytes` | 0 = min(fs/4, 1 TiB) | Bytes the hydration store may hold, beyond objects a running guest reads | same |
 | `hydration.automatic` | true | Fill each running guest's chains; off, they are left to their origins | same |
-| `hydration.max_fills` | 8 | Fills at once | same |
-| `hydration.hot_cap_bytes` | 32 MiB | The most bytes one hot fill warms of a chain's plan | same |
+| `hydration.max_fills` | 8 | Fills of memory chains at once, and as many of disks and images | same |
+| `hydration.disk_delay_secs` | 30 | How long the disk of a running guest waits before its fill | same |
+| `hydration.hot_memory_cap_bytes`, `hot_disk_cap_bytes` | 128 MiB, 128 MiB | The most bytes one hot fill warms of a memory chain's plan, and of a disk chain's read record | same |
 | `hydration.hot_image_cap_bytes` | 256 MiB | The most bytes one hot fill warms of an overlay image's recorded first reads | [node/remote-process.md](../node/remote-process.md#hot-data) |
 | `hydration.hot_budget_bytes` | 10 GiB | The bytes the hot entries may hold in the sparse cache | same |
 | `hydration.hot_idle_days` | 10 | Days a hot entry stays while its template does not start | same |
@@ -179,6 +182,39 @@ got worse by more than its floor. Record the result as a measurement with its re
 
 5. Roll it out as a configuration change ([operations/upgrades.md](upgrades.md)): a node reads its file at start, so a node takes
 the value at its next restart.
+
+## A host with 1,000 sandboxes and more
+
+At the defaults a host of 499 GiB sells 779 sandboxes of 2 vCPUs and 4 GiB. What a node sells of memory is what the host has, less 2,048 MiB
+held back and 4,608 MiB of its own components, times `capacity.memory.overcommit`; such a sandbox is charged 4,096 MiB and 135 MiB of overhead
+times the same factor, since its overhead is resident whatever the guest touches ([node/admission-and-capacity.md](../node/admission-and-capacity.md#what-a-node-sells)).
+Computed for that host: 779 at a factor of 8, 1,289 at 16, the most, and 15.26 for exactly 1,250. Its 240 CPUs at a factor of 20 carry
+2,350 and never bind here. Evidence (sandbox-lab): with the first three settings below, 1,250 such sandboxes ran on this host at once.
+
+| Setting | Value | Why |
+|---|---|---|
+| `capacity.memory.overcommit` | 16.0 | 8, the default, stops at 779. A factor above 1 needs `machine.balloon_free_page_reporting`, which is on |
+| `capacity.disk.overcommit` | 4.0 | 1,250 writable roots of 8 GiB need a volume of 2,960 GiB at 4 and of 5,901 GiB at 2 |
+| `network.native.workers.spare_groups` | 30 | A burst of 1,250 needs 25 groups of 50 at once, and the sandboxes being replaced a few more. 0 keeps 21 at the default restores |
+| `node.max_concurrent_restores` | 1280 | More restores than this at once are refused, for their callers to try again |
+| `node.lanes.starts` | 256 | How many starts run at once; 0 takes it from the host's CPUs, 32 to 256 |
+| `admission.max_network_slots` | 4096 | The default: at least the sandboxes of the host |
+| `node.placement.worker_queue_capacity` | 1024 | Only where one scheduler sends more than 496 creates at once |
+| `capacity.components.remote.memory_mib` | 6144 | Only where many distinct checkpoints restore at once ([architecture/budgets.md](../architecture/budgets.md#remote-process)). The unit's `MemoryMin` becomes `6G` in the same change, or the node does not start. It costs 5 sandboxes of the 1,289 |
+
+- **The addresses.** Each slot, each VMM process in stock and the uplink take a pair of `network.native.ipv4_cidr`. 4,096 slots beside a stock
+  of 2,048 processes are 6,145 pairs, which a `/18` holds and a `/19` does not; the node checks it at its start.
+- **Room for what ends.** A sandbox stays charged until its VMM exited, since the process still holds its memory. Creates that replace
+  sandboxes at the ceiling are refused meanwhile. Leave 3 % of the ceiling free, 39 places of 1,289, and 5 % where many are replaced
+  within a second. `agentrun_exit_release_seconds` is the time from an end's commit to its room.
+- **What the stocks hold.** At their low marks, before the first create: 1,024 VMM processes 2.5 GiB (Firecracker) or 2.9 GiB (Cloud Hypervisor), the
+  cgroup leaves they stand in up to 0.9 GiB, 1,024 network slots 0.12 GiB, 256 ublk devices started ahead 0.4 GiB
+  ([architecture/budgets.md](../architecture/budgets.md#per-sandbox)). A node that stocks both VMMs holds 5 to 7 GiB, and its ledger does not know
+  of it: the admission by measured memory does. A burst fills the processes and slots to their high marks, twice the low ones, for 300 s.
+  A node that never sees bursts can halve the marks of both.
+- **The factor 16 sells memory that the host does not have.** It holds while the sandboxes rest or wait, as agents' sandboxes mostly do. Commands that keep
+  every sandbox at work fill the host's memory, and the node then refuses creates by the host's pressure
+  ([node/admission-and-capacity.md](../node/admission-and-capacity.md)).
 
 ## The control plane files
 

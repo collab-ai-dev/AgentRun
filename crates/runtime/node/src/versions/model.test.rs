@@ -447,7 +447,7 @@ impl Model {
         // The data disk comes at another place than its source had it.
         let index = if disk == Disk::Data { 3 } else { 0 };
         let drive = Drive::new(self.root.vm(&vm).unwrap(), index, &link);
-        agentrun_chains::lay_out_version(
+        agentrun_chains::lay_out(
             &held.hold,
             &held.head,
             &drive,
@@ -511,8 +511,14 @@ impl Model {
             let chain = side.drive.chain().unwrap();
             let head = chain.head().unwrap().name.clone();
             let chain = DiskChain::from_head(vm.path(), &head).unwrap();
-            let fold =
-                fold_window(&merging, vm.path(), &chain, FoldWindow { newest, oldest }).unwrap();
+            let fold = fold_window(
+                &merging,
+                vm.path(),
+                &chain,
+                FoldWindow { newest, oldest },
+                &|| false,
+            )
+            .unwrap();
             for name in chain.sealed().iter().map(|delta| &delta.name) {
                 let _ = fs::remove_file(vm.file(&index_name(name)));
             }

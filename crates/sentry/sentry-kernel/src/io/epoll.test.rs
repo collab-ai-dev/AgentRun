@@ -282,9 +282,6 @@ fn a_terminals_read_and_room_events_merge_into_one_record() {
     let (_world, mut ctx) = io_world();
     let ep = epoll(&mut ctx);
     let m = open_tree(&mut ctx, Tree::Dev, b"/ptmx", crate::io::file::O_RDWR).unwrap();
-    // A second interest: the capacity of a wait grows with the interests.
-    let (r, _w) = make_pipe(&mut ctx, O_NONBLOCK);
-    ctl(&mut ctx, ep, EPOLL_CTL_ADD, r, EPOLLIN, 1).unwrap();
     ctl(&mut ctx, ep, EPOLL_CTL_ADD, m, EPOLLIN | EPOLLOUT, 3).unwrap();
     // Room, no input.
     assert_eq!(take(&mut ctx, ep, 8), [(EPOLLOUT, 3)]);
@@ -296,6 +293,56 @@ fn a_terminals_read_and_room_events_merge_into_one_record() {
     ctl(&mut ctx, ep, EPOLL_CTL_MOD, m, EPOLLIN, 4).unwrap();
     assert_eq!(take(&mut ctx, ep, 8), [(EPOLLIN, 4)]);
     ctl(&mut ctx, ep, EPOLL_CTL_DEL, m, 0, 0).unwrap();
+    assert!(take(&mut ctx, ep, 8).is_empty());
+}
+
+#[test]
+fn a_one_shot_interest_of_a_terminal_reports_once_for_both_sides() {
+    let (_world, mut ctx) = io_world();
+    let ep = epoll(&mut ctx);
+    let m = open_tree(&mut ctx, Tree::Dev, b"/ptmx", crate::io::file::O_RDWR).unwrap();
+    let both = EPOLLIN | EPOLLOUT | EPOLLONESHOT;
+    ctl(&mut ctx, ep, EPOLL_CTL_ADD, m, both, 3).unwrap();
+    assert_eq!(take(&mut ctx, ep, 8), [(EPOLLOUT, 3)]);
+    // The room fired: input reports nothing before the interest is armed again.
+    let file = crate::io::file::lookup(&mut ctx, m).unwrap();
+    let t = Arc::clone(&crate::pseudo::pty::side_of(&file).unwrap().terminal);
+    t.slave_write(b"out").unwrap();
+    assert!(take(&mut ctx, ep, 8).is_empty());
+    ctl(&mut ctx, ep, EPOLL_CTL_MOD, m, both, 4).unwrap();
+    assert_eq!(take(&mut ctx, ep, 8), [(EPOLLIN | EPOLLOUT, 4)]);
+    assert!(take(&mut ctx, ep, 8).is_empty());
+    // A wait for one event takes one side, and the other is spent with it.
+    ctl(&mut ctx, ep, EPOLL_CTL_MOD, m, both, 5).unwrap();
+    assert_eq!(take(&mut ctx, ep, 1).len(), 1);
+    assert!(take(&mut ctx, ep, 8).is_empty());
+}
+
+#[test]
+fn a_one_shot_interest_spent_on_a_stale_mirror_reports_the_next_signal() {
+    use crate::signals::{SFD_NONBLOCK, SigInfo, send_process};
+    use crate::task::pending::bit;
+    let (world, mut ctx) = io_world();
+    let ep = epoll(&mut ctx);
+    let usr1 = crate::signals::SIGUSR1;
+    ctx.thread
+        .signals
+        .blocked
+        .store(bit(usr1), std::sync::atomic::Ordering::SeqCst);
+    poke(&ctx, BUF, &bit(usr1).to_ne_bytes());
+    let args = [u64::MAX, BUF, 8, u64::from(SFD_NONBLOCK)];
+    let sfd = call(&mut ctx, nr::SIGNALFD4, &args).unwrap() as i32;
+    ctl(&mut ctx, ep, EPOLL_CTL_ADD, sfd, EPOLLIN | EPOLLONESHOT, 2).unwrap();
+    let file = lookup(&mut ctx, sfd).unwrap();
+    let PollSource::Fd(mirror) = poll_source(&file) else {
+        panic!("a signalfd polls its mirror");
+    };
+    crate::platform::HostCore::write(&*world.host, mirror, &1u64.to_ne_bytes()).unwrap();
+    assert!(take(&mut ctx, ep, 8).is_empty());
+    let sent = SigInfo::sent(usr1, crate::signals::SI_QUEUE, 9, 0);
+    send_process(&world.kernel, &ctx.process, sent, false).unwrap();
+    assert_eq!(take(&mut ctx, ep, 8), [(EPOLLIN, 2)]);
+    // It reported: now it is spent.
     assert!(take(&mut ctx, ep, 8).is_empty());
 }
 
@@ -349,4 +396,115 @@ fn a_signalfd_interest_reports_its_signal_and_not_a_stale_mirror() {
         call(&mut ctx, nr::EPOLL_WAIT, &[ep as u64, OUT, 8, 0]),
         Ok(0)
     );
+}
+
+/// The tables of an `epoll` agree with each other.
+fn check_tables(e: &Epoll) {
+    let interests = e.interests.lock();
+    let rooms = e.rooms.lock();
+    assert_eq!(interests.named.len(), interests.map.len());
+    for (key, i) in &interests.map {
+        let name = (i.number, i.file.as_ptr() as usize);
+        assert_eq!(interests.named.get(&name), Some(key));
+        assert_eq!(interests.holding.contains(key), i.holds());
+        if let Shape::Terminal { room } = i.shape {
+            assert_eq!(interests.terminals.get(&name.1), Some(&i.number));
+            assert!(room.is_none_or(|r| rooms.map.get(&r) == Some(key)));
+        }
+    }
+    assert!(rooms.map.values().all(|k| interests.map.contains_key(k)));
+    assert_eq!(interests.map.len() + rooms.map.len(), e.len());
+}
+
+#[test]
+fn a_table_of_many_interests_keeps_few_dead_ones() {
+    let (_world, mut ctx) = io_world();
+    let ep = epoll(&mut ctx);
+    let efile = crate::io::file::lookup(&mut ctx, ep).unwrap();
+    let e = epoll_of(&efile).unwrap();
+    let mut live: Vec<(i32, i32)> = Vec::new();
+    let mut most = 0;
+    for round in 0..400u64 {
+        let (r, w) = make_pipe(&mut ctx, O_NONBLOCK);
+        ctl(&mut ctx, ep, EPOLL_CTL_ADD, r, EPOLLIN, round).unwrap();
+        assert_eq!(
+            ctl(&mut ctx, ep, EPOLL_CTL_ADD, r, EPOLLIN, round),
+            Err(Errno::EEXIST)
+        );
+        live.push((r, w));
+        // Three connections of four end without a word to the `epoll`.
+        if round % 4 != 0 {
+            let (r, w) = live.remove(live.len() / 2);
+            crate::fs::fd::close(&mut ctx, r).unwrap();
+            crate::fs::fd::close(&mut ctx, w).unwrap();
+        }
+        most = most.max(e.len());
+        if round % 50 == 0 {
+            check_tables(e);
+        }
+    }
+    check_tables(e);
+    assert_eq!(live.len(), 100);
+    assert!(most <= FIRST_SWEEP.max(2 * live.len()), "{most}");
+    // Each that lives is found, and the dead ones say nothing.
+    for (i, &(r, w)) in live.iter().enumerate() {
+        ctl(&mut ctx, ep, EPOLL_CTL_MOD, r, EPOLLIN, i as u64).unwrap();
+        write(&mut ctx, w, b"x");
+    }
+    let mut got: Vec<u64> = take(&mut ctx, ep, 1000).iter().map(|e| e.1).collect();
+    got.sort_unstable();
+    assert_eq!(got, (0..live.len() as u64).collect::<Vec<_>>());
+    for &(r, _) in &live {
+        ctl(&mut ctx, ep, EPOLL_CTL_DEL, r, 0, 0).unwrap();
+        assert_eq!(
+            ctl(&mut ctx, ep, EPOLL_CTL_DEL, r, 0, 0),
+            Err(Errno::ENOENT)
+        );
+    }
+    check_tables(e);
+}
+
+#[test]
+fn a_dead_interest_gives_up_its_number_and_its_duplicate() {
+    let (_world, mut ctx) = io_world();
+    let ep = epoll(&mut ctx);
+    let efile = crate::io::file::lookup(&mut ctx, ep).unwrap();
+    let e = epoll_of(&efile).unwrap();
+    // A file under two numbers: the second interest holds a duplicate.
+    let (r, _w) = make_pipe(&mut ctx, O_NONBLOCK);
+    let file = crate::io::file::lookup(&mut ctx, r).unwrap();
+    let real = file.raw().unwrap();
+    let r2 = crate::fs::fd::install(&mut ctx, Arc::clone(&file), 0, false).unwrap();
+    ctl(&mut ctx, ep, EPOLL_CTL_ADD, r, EPOLLIN, 1).unwrap();
+    ctl(&mut ctx, ep, EPOLL_CTL_ADD, r2, EPOLLIN, 2).unwrap();
+    assert_eq!(e.interests.lock().holding.len(), 1);
+    drop(file);
+    crate::fs::fd::close(&mut ctx, r).unwrap();
+    crate::fs::fd::close(&mut ctx, r2).unwrap();
+    // The next call takes the one with the duplicate out, and leaves the other.
+    let (other, _w2) = make_pipe(&mut ctx, O_NONBLOCK);
+    let other_real = crate::io::file::lookup(&mut ctx, other)
+        .unwrap()
+        .raw()
+        .unwrap();
+    ctl(&mut ctx, ep, EPOLL_CTL_ADD, other, EPOLLIN, 3).unwrap();
+    assert!(e.interests.lock().holding.is_empty());
+    assert!(other_real == real || e.interests.lock().is_dead(real));
+    check_tables(e);
+    // The dead one's number is another file's: its interest makes way.
+    let mut reused = None;
+    for _ in 0..64 {
+        let (r, _w) = make_pipe(&mut ctx, O_NONBLOCK);
+        let file = crate::io::file::lookup(&mut ctx, r).unwrap();
+        if file.raw() == Some(real) {
+            reused = Some(r);
+            break;
+        }
+    }
+    if let Some(r) = reused {
+        ctl(&mut ctx, ep, EPOLL_CTL_ADD, r, EPOLLIN, 4).unwrap();
+        assert!(!e.interests.lock().is_dead(real));
+        assert!(e.interests.lock().holding.is_empty());
+    }
+    check_tables(e);
 }

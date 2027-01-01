@@ -1,23 +1,27 @@
 //! What lies below a writer: the sealed deltas it stands on, the chain index of its parent, and
 //! the base, and the owner of each block among them.
 //!
-//! An attach reads the index's header and CRC table only; an owner page is read and checked the
-//! first time a lookup reaches it, and a page whose CRC does not match fails only the requests
-//! that reach it. A switch keeps the index: the owners of the writers its switches sealed live in
-//! sparse owner pages above it, holding only the pages those writers wrote.
+//! An attach maps the index and reads its header and CRC table only. The owners are read from the
+//! mapping, so every VM over one chain shares the page cache's one copy of them. An owner page is
+//! read through the engine's own I/O and checked the first time a lookup reaches it: a page that
+//! cannot be read or whose CRC does not match fails only the requests that reach it. A switch
+//! keeps the index: the owners of the writers its switches sealed live in sparse owner pages above
+//! it, holding only the pages those writers wrote.
 
 use std::fs::File;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use snafu::{OptionExt, ResultExt, ensure};
 
 use super::error::{
-    BlockSnafu, ChainFullSnafu, FileSnafu, FormatSnafu, IndexSnafu, PathIoSnafu, Result,
+    BlockSnafu, ChainFullSnafu, FileSnafu, FormatSnafu, IndexSnafu, IoSnafu, PathIoSnafu, Result,
 };
 use super::io::{FileIo, FileRole, IoFactory};
 use super::live::LiveMap;
+use super::mapping::Mapping;
 use crate::chain_index::{INDEX_PAGE, IndexHeader, OWNER_ZERO, Owner};
 use crate::delta::{
     BLOCK, MAP_PAGE, MAX_LAYERS, Ownership, Packing, ParentKind, PartKind, check_chain_depth,
@@ -66,17 +70,31 @@ pub(crate) enum Source {
     Base,
 }
 
-/// A chain index read a page at a time.
+/// A chain index, its owner pages checked one at a time. The file never changes: an index is
+/// written under another name and renamed.
 #[derive(Debug)]
 pub(crate) struct LazyIndex {
     header: IndexHeader,
     io: Arc<dyn FileIo>,
-    pages: Box<[OnceLock<Box<[u8]>>]>,
+    mapping: Mapping,
+    /// One bit per owner page that was read and checked.
+    checked: Box<[AtomicU64]>,
 }
 
 impl LazyIndex {
-    /// Attaches the index `io` reads: its header and its CRC table, no owner page.
-    pub(crate) fn attach(io: Arc<dyn FileIo>, file_length: u64) -> Result<Self> {
+    /// Attaches the index `file`, `file_length` bytes, which `factory` wraps: its header and its
+    /// CRC table, no owner page.
+    pub(crate) fn attach(file: File, file_length: u64, factory: &dyn IoFactory) -> Result<Self> {
+        ensure!(
+            file_length >= INDEX_PAGE,
+            IndexSnafu {
+                reason: "the index is shorter than its header",
+            }
+        );
+        let mapping = Mapping::of(&file, file_length).context(IoSnafu {
+            op: "map the chain index",
+        })?;
+        let io = factory.wrap(file, FileRole::Index);
         let mut bytes = vec![0u8; INDEX_PAGE as usize];
         read_full(io.as_ref(), &mut bytes, 0, "read the chain index header")?;
         let mut header = IndexHeader::decode(&bytes).context(FormatSnafu)?;
@@ -97,41 +115,52 @@ impl LazyIndex {
         header
             .attach_crcs(&crcs, file_length)
             .context(FormatSnafu)?;
-        let pages = (0..layout.owner_pages).map(|_| OnceLock::new()).collect();
-        Ok(LazyIndex { header, io, pages })
+        let checked = (0..layout.owner_pages.div_ceil(64))
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        Ok(LazyIndex {
+            header,
+            io,
+            mapping,
+            checked,
+        })
     }
 
     pub(crate) fn header(&self) -> &IndexHeader {
         &self.header
     }
 
-    /// The owner of `block` in the index's chain.
-    pub(crate) fn owner(&self, block: u64) -> Result<Owner> {
+    /// The owner of `block` in the index's chain, and the end of the run of it from there within
+    /// the block's owner page, at most `limit`.
+    pub(crate) fn run(&self, block: u64, limit: u64) -> Result<(Owner, u64)> {
         self.header.check_block(block).context(FormatSnafu)?;
         let page = block / INDEX_PAGE;
+        let limit = limit.min((page + 1) * INDEX_PAGE);
         if !self.header.page_holds_owners(page) {
-            return Ok(Owner::Base);
+            return Ok((Owner::Base, limit));
         }
-        let slot = &self.pages[page as usize];
-        let owners = match slot.get() {
-            Some(owners) => owners,
-            None => {
-                let mut owners = vec![0u8; INDEX_PAGE as usize].into_boxed_slice();
-                read_full(
-                    self.io.as_ref(),
-                    &mut owners,
-                    self.header.page_offset(page),
-                    "read a chain index page",
-                )?;
-                self.header.check_page(page, &owners).context(FormatSnafu)?;
-                // A race only reads the page twice.
-                let _ = slot.set(owners);
-                slot.get().map_or(&[][..], |o| &o[..])
-            }
-        };
-        self.header
-            .owner_in_page(block, owners)
-            .context(FormatSnafu)
+        let (word, bit) = (&self.checked[(page / 64) as usize], 1u64 << (page % 64));
+        if word.load(Ordering::Relaxed) & bit == 0 {
+            let mut owners = [0u8; INDEX_PAGE as usize];
+            read_full(
+                self.io.as_ref(),
+                &mut owners,
+                self.header.page_offset(page),
+                "read a chain index page",
+            )?;
+            self.header.check_page(page, &owners).context(FormatSnafu)?;
+            // A race only reads the page twice.
+            word.fetch_or(bit, Ordering::Relaxed);
+        }
+        let at = self.header.page_offset(page) + block % INDEX_PAGE;
+        let (owner, end) = self
+            .mapping
+            .run(at, at + (limit - block))
+            .context(IndexSnafu {
+                reason: "an owner lies past the index",
+            })?;
+        let owner = self.header.owner_of(block, owner).context(FormatSnafu)?;
+        Ok((owner, block + (end - at)))
     }
 }
 
@@ -147,9 +176,44 @@ pub(crate) struct Below {
     /// Newest first: the writers sealed by switches, then the index's files.
     layers: Vec<Arc<Layer>>,
     base: Arc<dyn FileIo>,
+    base_id: FileId,
+}
+
+/// A file by its filesystem and inode, or a block device by its number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FileId {
+    filesystem: u64,
+    inode: u64,
+    device: u64,
+}
+
+impl FileId {
+    fn of(file: &File, path: &Path) -> Result<Self> {
+        let meta = file.metadata().context(PathIoSnafu {
+            op: "stat the base",
+            path,
+        })?;
+        Ok(if meta.file_type().is_block_device() {
+            FileId {
+                device: meta.rdev(),
+                ..FileId::default()
+            }
+        } else {
+            FileId {
+                filesystem: meta.dev(),
+                inode: meta.ino(),
+                device: 0,
+            }
+        })
+    }
 }
 
 impl Below {
+    /// Whether this chain and `other` end at the same base.
+    pub(crate) fn has_base_of(&self, other: &Below) -> bool {
+        self.base_id == other.base_id
+    }
+
     /// The sealed deltas, newest first.
     pub(crate) fn layers(&self) -> &[Arc<Layer>] {
         &self.layers
@@ -160,17 +224,22 @@ impl Below {
         &self.base
     }
 
-    /// Where `block` reads from.
-    pub(crate) fn source(&self, block: u64) -> Result<Source> {
-        let page = (block / INDEX_PAGE) as usize;
-        if let Some(Some(upper)) = self.upper.get(page) {
-            match upper[(block % INDEX_PAGE) as usize] {
+    /// Where `block` reads from, and the end of the run from there that reads from the same place,
+    /// at most `limit`. An owner page that no writer and no index holds is one step. The next block
+    /// may read from the same place at the end of an owner page.
+    pub(crate) fn run(&self, block: u64, limit: u64) -> Result<(Source, u64)> {
+        let mut limit = limit.min((block / INDEX_PAGE + 1) * INDEX_PAGE);
+        if let Some(Some(upper)) = self.upper.get((block / INDEX_PAGE) as usize) {
+            let first = (block % INDEX_PAGE) as usize;
+            let same = same_bytes(&upper[first..first + (limit - block) as usize]);
+            limit = block + same as u64;
+            match upper[first] {
                 0 => {}
-                OWNER_ZERO => return Ok(Source::Zero),
+                OWNER_ZERO => return Ok((Source::Zero, limit)),
                 j => {
                     let at = usize::from(self.shift).checked_sub(usize::from(j));
                     return match at {
-                        Some(at) if at < self.layers.len() => Ok(Source::Layer(at)),
+                        Some(at) if at < self.layers.len() => Ok((Source::Layer(at), limit)),
                         _ => IndexSnafu {
                             reason: "an owner above the index is past the chain",
                         }
@@ -179,23 +248,25 @@ impl Below {
                 }
             }
         }
-        match &self.index {
-            None => Ok(Source::Base),
-            Some(index) => match index.owner(block)? {
-                Owner::Base => Ok(Source::Base),
-                Owner::Zero => Ok(Source::Zero),
-                Owner::Layer(k) => {
-                    let at = usize::from(self.shift) + usize::from(k) - 1;
-                    ensure!(
-                        at < self.layers.len(),
-                        IndexSnafu {
-                            reason: "an owner of the index is past the chain",
-                        }
-                    );
-                    Ok(Source::Layer(at))
-                }
-            },
-        }
+        let Some(index) = &self.index else {
+            return Ok((Source::Base, limit));
+        };
+        let (owner, end) = index.run(block, limit)?;
+        let source = match owner {
+            Owner::Base => Source::Base,
+            Owner::Zero => Source::Zero,
+            Owner::Layer(k) => {
+                let at = usize::from(self.shift) + usize::from(k) - 1;
+                ensure!(
+                    at < self.layers.len(),
+                    IndexSnafu {
+                        reason: "an owner of the index is past the chain",
+                    }
+                );
+                Source::Layer(at)
+            }
+        };
+        Ok((source, end))
     }
 
     /// The view after a switch that seals the writer `sealed` with the live map `map` and
@@ -237,8 +308,27 @@ impl Below {
             index: self.index.clone(),
             layers,
             base: self.base.clone(),
+            base_id: self.base_id,
         })
     }
+}
+
+/// How many of `bytes`, from the first on, equal the first; eight are compared at a time.
+fn same_bytes(bytes: &[u8]) -> usize {
+    let Some(first) = bytes.first() else {
+        return 0;
+    };
+    let whole = [*first; 8];
+    let words = bytes
+        .chunks_exact(8)
+        .take_while(|chunk| **chunk == whole)
+        .count()
+        * 8;
+    words
+        + bytes[words..]
+            .iter()
+            .take_while(|byte| *byte == first)
+            .count()
 }
 
 /// Walks the chain below a writer whose parent is `kind` `name` in `dir`, by the names its
@@ -304,7 +394,7 @@ pub(crate) fn attach_below(
         kind = header.parent_kind;
         name = header.parent_name;
     }
-    let base = open_base(dir, kind, &name, size, factory)?;
+    let (base, base_id) = open_base(dir, kind, &name, size, factory)?;
     let index = match layers.first() {
         None => None,
         Some(newest) => {
@@ -332,6 +422,7 @@ pub(crate) fn attach_below(
         index,
         layers,
         base,
+        base_id,
     })
 }
 
@@ -349,7 +440,7 @@ fn open_index(dir: &Path, name: &str, factory: &dyn IoFactory) -> Result<LazyInd
             path: &path,
         })?
         .len();
-    LazyIndex::attach(factory.wrap(file, FileRole::Index), length)
+    LazyIndex::attach(file, length, factory)
 }
 
 /// Opens the base: a raw file exactly the disk's size, or the read-only device a descriptor
@@ -360,7 +451,7 @@ fn open_base(
     name: &str,
     size: u64,
     factory: &dyn IoFactory,
-) -> Result<Arc<dyn FileIo>> {
+) -> Result<(Arc<dyn FileIo>, FileId)> {
     let path = dir.join(name);
     match kind {
         ParentKind::RawFile => {
@@ -381,7 +472,8 @@ fn open_base(
                     reason: "the raw base is not exactly the disk's size",
                 }
             );
-            Ok(factory.wrap(file, FileRole::Base))
+            let id = FileId::of(&file, &path)?;
+            Ok((factory.wrap(file, FileRole::Base), id))
         }
         ParentKind::DeviceDescriptor => {
             let descriptor = read_descriptor(&path, factory)?;
@@ -404,7 +496,8 @@ fn open_base(
                     disk_sequence: descriptor.disk_sequence,
                 })
                 .context(BlockSnafu)?;
-            Ok(factory.wrap(device, FileRole::Base))
+            let id = FileId::of(&device, &device_path)?;
+            Ok((factory.wrap(device, FileRole::Base), id))
         }
         ParentKind::SealedDelta => FileSnafu {
             reason: "a sealed delta is not a base",

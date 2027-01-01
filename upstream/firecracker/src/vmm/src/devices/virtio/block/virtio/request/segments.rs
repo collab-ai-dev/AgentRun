@@ -8,7 +8,7 @@
 //! offers the feature with `seg_max` the queue size less two (254): every data descriptor between
 //! the header and the status of a read or a write becomes a segment of one request.
 
-use super::super::io::{BlockIoError, FileEngine, FileEngineOk, RequestError, RequestOk};
+use super::super::io::{BlockIoError, FileEngine, FileEngineOk, RequestError};
 use super::super::{SECTOR_SHIFT, SECTOR_SIZE, VirtioBlockError};
 use super::{PendingRequest, Request, RequestType};
 use crate::devices::virtio::block::virtio::BLOCK_QUEUE_SIZE;
@@ -121,18 +121,7 @@ impl FileEngine {
         match self {
             #[cfg(feature = "local-cow")]
             FileEngine::LocalCow(engine) => {
-                let result = if to_memory {
-                    engine.read(offset, mem, segments)
-                } else {
-                    engine.write(offset, mem, segments)
-                };
-                match result {
-                    Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
-                    Err(error) => Err(RequestError {
-                        req,
-                        error: BlockIoError::LocalCow(error),
-                    }),
-                }
+                engine.push_transfer(to_memory, offset, mem, segments, req)
             }
             FileEngine::Async(engine) => {
                 match engine.push_segments(to_memory, offset, mem, segments, req) {

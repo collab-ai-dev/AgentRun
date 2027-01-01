@@ -1,6 +1,7 @@
 //! The `vmm` section: the backend, its binaries and kernels, and its tunables.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -8,6 +9,9 @@ use crate::values::{Check, Choice};
 
 /// The most virtio disk queues a VMM is given: a Firecracker VM has at most 31 virtio devices.
 pub const DISK_QUEUES_MAX: u32 = 31;
+
+/// The most queues of a Cloud Hypervisor disk: the drive itself shares its image beside them.
+pub const CLOUD_HV_DISK_QUEUES_MAX: u32 = DISK_QUEUES_MAX - 1;
 
 /// The default first account of the VMM accounts: above every range systemd gives people,
 /// dynamic users and containers.
@@ -35,6 +39,18 @@ pub const MACOS_VCPUS_MAX: u32 = 64;
 
 /// The fewest MiB of a macOS runtime's shape.
 pub const MACOS_MEMORY_MIB_MIN: u64 = 4_096;
+
+/// How long a Windows guest's boot may take where the node file does not say.
+pub const WINDOWS_BOOT_TIMEOUT_SECS: u64 = 300;
+
+/// How long a macOS guest's boot may take where the node file does not say.
+pub const MACOS_BOOT_TIMEOUT_SECS: u64 = 600;
+
+/// The least limit of a firmware guest's boot: on a quiet host its agent answers after 30 s.
+const BOOT_TIMEOUT_MIN_SECS: u64 = 120;
+
+/// The longest limit of a firmware guest's boot.
+const BOOT_TIMEOUT_MAX_SECS: u64 = 3_600;
 
 /// The most MiB of a macOS runtime's shape: 1 TiB, what its firmware tables fit.
 pub const MACOS_MEMORY_MIB_MAX: u64 = 1 << 20;
@@ -204,6 +220,11 @@ impl RuntimeSettings {
             self.architecture() == HOST_ARCHITECTURE,
             &key("platform.architecture"),
             "the host's architecture",
+        );
+        check.rule(
+            self.platform.os != GuestOs::Android || self.architecture() == "x86_64",
+            &key("platform.architecture"),
+            "x86_64: the one architecture an Android kernel is built for",
         );
         let boot = &self.boot;
         for (named, name) in [
@@ -482,6 +503,9 @@ pub struct CloudHvSettings {
     /// The UEFI firmware a UEFI runtime boots: absolute, read only to everyone, of the
     /// runtime's size and SHA-256.
     pub firmware: Option<PathBuf>,
+    /// How long the boot of a UEFI runtime's guest may take until its agent answers, in seconds;
+    /// [`CloudHvSettings::guest_boot_timeout`] where unset.
+    pub guest_boot_timeout_secs: Option<u64>,
     /// Extra kernel boot arguments.
     pub boot_args: Option<String>,
     /// Kernel features.
@@ -497,8 +521,6 @@ pub struct CloudHvSettings {
     pub burst_restores_at: u32,
     /// How long the VMM's API may take to answer, in milliseconds.
     pub api_ready_timeout_ms: u64,
-    /// How long a guest may take to boot, in seconds.
-    pub guest_boot_timeout_secs: u64,
     /// The first account: each VMM runs as this plus its process ID.
     pub account_base: u32,
     /// The group every VMM account joins.
@@ -514,6 +536,7 @@ impl Default for CloudHvSettings {
             kernel: None,
             runtime: RuntimeSettings::default(),
             firmware: None,
+            guest_boot_timeout_secs: None,
             boot_args: None,
             kernel_features: KernelFeatures::default(),
             disk_queues: 4,
@@ -521,7 +544,6 @@ impl Default for CloudHvSettings {
             guest_flush: false,
             burst_restores_at: 10,
             api_ready_timeout_ms: 15_000,
-            guest_boot_timeout_secs: 30,
             account_base: DEFAULT_ACCOUNT_BASE,
             account_group: DEFAULT_ACCOUNT_GROUP.to_owned(),
             core_dumps: true,
@@ -541,6 +563,19 @@ impl FirecrackerSettings {
 }
 
 impl CloudHvSettings {
+    /// How long a guest's boot may take until its agent answers: a UEFI runtime's, whose system
+    /// boots for tens of seconds, by its system where the file names none. None for a guest on the
+    /// node's kernel, whose limit is `lifecycle.guest_answer_timeout_secs`.
+    pub fn guest_boot_timeout(&self) -> Option<Duration> {
+        let secs = self
+            .guest_boot_timeout_secs
+            .unwrap_or(match self.runtime.platform.os {
+                GuestOs::Macos => MACOS_BOOT_TIMEOUT_SECS,
+                _ => WINDOWS_BOOT_TIMEOUT_SECS,
+            });
+        self.runtime.is_uefi().then(|| Duration::from_secs(secs))
+    }
+
     /// Each Cloud Hypervisor VMM's account and core dumps.
     pub fn account(&self) -> VmmAccount {
         VmmAccount {
@@ -552,6 +587,12 @@ impl CloudHvSettings {
 }
 
 impl VmmSettings {
+    /// Whether the node's guests run Android, which Firecracker alone boots.
+    pub fn boots_android(&self) -> bool {
+        self.backend != Some(Backend::CloudHv)
+            && self.firecracker.runtime.platform.os == GuestOs::Android
+    }
+
     pub(crate) fn check(&self, check: &mut Check) {
         let Some(backend) = self.backend else {
             check.fail(
@@ -570,13 +611,7 @@ impl VmmSettings {
             "vmm.cloud_hv.disk_queues",
             self.cloud_hv.disk_queues,
             1,
-            DISK_QUEUES_MAX,
-        );
-        check.range(
-            "vmm.cloud_hv.guest_boot_timeout_secs",
-            self.cloud_hv.guest_boot_timeout_secs,
-            1,
-            3_600,
+            CLOUD_HV_DISK_QUEUES_MAX,
         );
         check.at_least(
             "vmm.cloud_hv.api_ready_timeout_ms",
@@ -587,6 +622,12 @@ impl VmmSettings {
         self.cloud_hv.account().check("cloud_hv", check);
         let firecracker = matches!(backend, Backend::Firecracker);
         let cloud_hv = matches!(backend, Backend::CloudHv);
+        if cloud_hv && self.capture_writes == CaptureWrites::Buffered {
+            check.fail(
+                "vmm.capture_writes",
+                "the Cloud Hypervisor adapter writes its captures by direct I/O alone",
+            );
+        }
         // A UEFI runtime boots firmware, not the node's kernel.
         let uefi = self.cloud_hv.runtime.is_uefi();
         for (needed, key, path) in [
@@ -651,7 +692,20 @@ impl VmmSettings {
                 "vmm.cloud_hv.firmware",
                 "named only with a uefi runtime",
             );
+            check.rule(
+                self.cloud_hv.guest_boot_timeout_secs.is_none(),
+                "vmm.cloud_hv.guest_boot_timeout_secs",
+                "named only with a uefi runtime: another guest's boot ends with its start",
+            );
             return;
+        }
+        if let Some(secs) = self.cloud_hv.guest_boot_timeout_secs {
+            check.range(
+                "vmm.cloud_hv.guest_boot_timeout_secs",
+                secs,
+                BOOT_TIMEOUT_MIN_SECS,
+                BOOT_TIMEOUT_MAX_SECS,
+            );
         }
         runtime.check_uefi(check);
         check.rule(

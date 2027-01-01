@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use agentrun_artifact_format::{
-    AgentVersion, ArtifactKind, ObjectName, PAGE_SIZE, Region, check_blob_name,
+    AgentVersion, ArtifactKind, Compression, DiskChainDocument, ObjectName, PAGE_SIZE, Region,
+    check_blob_name,
 };
 use agentrun_identity::{
     ArtifactId, ChainIdentity, ContentDigest, CopyId, ObjectDigest, OperationId,
@@ -68,6 +69,16 @@ impl PublicationStep {
         }
     }
 
+    /// Where the step runs. A handoff's send is the one that goes to its peers alone.
+    pub fn class(&self) -> StepClass {
+        match self {
+            PublicationStep::Encode(order) => order.class,
+            PublicationStep::Send(order) if order.peers_only => StepClass::Handoff,
+            PublicationStep::Send(_) => StepClass::Background,
+            PublicationStep::Round(_) | PublicationStep::Stop(_) => StepClass::Handoff,
+        }
+    }
+
     /// Decodes a step's record and checks its plans.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let step: PublicationStep = serde_json::from_slice(bytes).map_err(|error| {
@@ -124,6 +135,9 @@ pub struct EncodeOrder {
     /// The plan of the disk; none for a closure with no disk.
     #[serde(default)]
     pub disk: Option<DiskPlan>,
+    /// The drives whose guest wrote to them, by their index in the device layout: one at most,
+    /// and `disk` is its plan. The closure's file of a drive holds its base alone.
+    pub written_drives: Vec<u32>,
     /// The tools drive the guest booted from.
     #[serde(default)]
     pub tools: Option<ToolsDrive>,
@@ -143,6 +157,12 @@ impl EncodeOrder {
             image.check()?;
         }
         Ok(())
+    }
+
+    /// Whether the closure leaves out objects that it names and the durable origin holds.
+    pub fn references(&self) -> bool {
+        self.disk.as_ref().is_some_and(DiskPlan::references)
+            || (self.memory.as_ref()).is_some_and(|memory| !memory.referenced().is_empty())
     }
 }
 
@@ -172,13 +192,47 @@ pub struct RoundOrder {
     /// guest that did not boot.
     #[serde(default)]
     pub lineage: bool,
-    /// The newest sealed delta of the root's chain at the round's cut, where it was cut.
+    /// The root's chain at the round's cut, where it was cut: the plan that the stop's encode has
+    /// of the same deltas, so that each is encoded once.
     #[serde(default)]
-    pub root_cut: Option<PathBuf>,
+    pub root: Option<LocalDisk>,
     /// How the round's pages are stored.
     pub memory_compression: Compression,
-    /// How the root's layers are stored.
-    pub disk_compression: Compression,
+}
+
+/// The lowest layers of a disk chain, and the image that they make: what a chain stands on that
+/// other chains stand on too, a registered template's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainBase {
+    /// How many.
+    pub layers: u32,
+    /// The assembly digest of those layers, which names their decoded image.
+    pub image: ObjectDigest,
+    /// The image's size.
+    pub size: u64,
+}
+
+impl ChainBase {
+    /// What the `layers` lowest layers of `chain` are; none where it has not that many, or for no
+    /// layer.
+    pub fn of(chain: &DiskChainDocument, layers: usize) -> Option<ChainBase> {
+        if layers == 0 || layers > chain.lowers.len() {
+            return None;
+        }
+        let mut lowest = chain.clone();
+        lowest.lowers.truncate(layers);
+        Some(ChainBase {
+            layers: u32::try_from(layers).ok()?,
+            image: ObjectDigest::from_bytes(*lowest.assembly_digest().as_bytes()),
+            size: lowest.virtual_size,
+        })
+    }
+
+    /// Whether the lowest layers of `chain` are these.
+    pub fn is_under(&self, chain: &DiskChainDocument) -> bool {
+        usize::try_from(self.layers).is_ok_and(|layers| ChainBase::of(chain, layers) == Some(*self))
+    }
 }
 
 impl RoundOrder {
@@ -186,7 +240,8 @@ impl RoundOrder {
         if self.round == 0 {
             return refused("a round numbered 0");
         }
-        if !self.dir.is_absolute() || self.root_cut.as_ref().is_some_and(|cut| !cut.is_absolute()) {
+        let deltas = self.root.iter().flat_map(|root| &root.deltas);
+        if !self.dir.is_absolute() || deltas.into_iter().any(|delta| !delta.is_absolute()) {
             return refused("a round's path that is not absolute");
         }
         if self.lineage && self.parent.is_none() {
@@ -309,7 +364,22 @@ pub enum MemoryPlan {
         file: String,
         /// The chain.
         chain: ChainIdentity,
+        /// The data objects of the generations beneath the newest that the durable origin holds:
+        /// the publication references them, so the store need not hold them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        referenced: Vec<GrantedCopy>,
     },
+}
+
+impl MemoryPlan {
+    /// The copies of the objects that the memory's chain references; none where the closure
+    /// carries it whole.
+    pub fn referenced(&self) -> &[GrantedCopy] {
+        match self {
+            MemoryPlan::Sealed { referenced, .. } => referenced,
+            MemoryPlan::Blob | MemoryPlan::Encode { .. } => &[],
+        }
+    }
 }
 
 /// A full memory image and what its chain document says of it.
@@ -405,6 +475,14 @@ pub struct LocalDisk {
     /// chain's prefetch list in place of its base's hint. None keeps the hint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded: Option<Vec<[u64; 2]>>,
+    /// The chain document an image base is the realization of, whose filesystem, role and block
+    /// size the disk keeps. None reads an ext4 superblock through the chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<PathBuf>,
+    /// The lowest layers of the base's chain that its template shares with other chains, where
+    /// the node knows them: the root names them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<ChainBase>,
 }
 
 /// The deltas a cut sealed.
@@ -431,79 +509,69 @@ pub enum DiskBase {
     Chain(PathBuf),
     /// A raw image file, encoded as the chain's first layer.
     Image(PathBuf),
+    /// A chain whose layers the durable origin holds: the publication references them, so it
+    /// reads no byte of the base and sends none.
+    Registered(RegisteredBase),
 }
 
-/// How a layer or a generation's data is stored, spelled `lz4`, `zstd:N` or `none`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-pub enum Compression {
-    /// A ZFile of LZ4 blocks, each with its CRC32C: a disk layer's default.
-    #[default]
-    Lz4,
-    /// A ZFile of zstd blocks at a level from 1 to 22, each with its CRC32C.
-    Zstd(u8),
-    /// As it is.
-    None,
-}
-
-impl Compression {
-    /// A memory generation's default: zstd at level 1.
-    pub const MEMORY_DEFAULT: Compression = Compression::Zstd(1);
-
-    /// A memory generation's default, for a record that names none.
-    pub const fn memory_default() -> Compression {
-        Compression::MEMORY_DEFAULT
-    }
-
-    /// The compression's text.
-    pub fn as_str(self) -> String {
+impl DiskPlan {
+    /// Whether the plan leaves layers of the disk's chain out of the closure.
+    pub fn references(&self) -> bool {
         match self {
-            Compression::Lz4 => "lz4".to_owned(),
-            Compression::Zstd(level) => format!("zstd:{level}"),
-            Compression::None => "none".to_owned(),
+            DiskPlan::Local(local) => matches!(local.base, DiskBase::Registered(_)),
+            DiskPlan::Cut(_) => true,
+            DiskPlan::Blob | DiskPlan::Flat(_) => false,
         }
-    }
-
-    /// Parses `lz4`, `zstd:N` (N from 1 to 22) or `none`.
-    pub fn parse(text: &str) -> std::result::Result<Self, String> {
-        match text {
-            "lz4" => Ok(Compression::Lz4),
-            "none" => Ok(Compression::None),
-            other => match other.strip_prefix("zstd:").map(str::parse::<u8>) {
-                Some(Ok(level)) if (1..=22).contains(&level) => Ok(Compression::Zstd(level)),
-                _ => Err(format!(
-                    "compression `{other}`: `lz4`, `zstd:N` (N from 1 to 22) or `none`"
-                )),
-            },
-        }
-    }
-
-    /// The block compressor of a ZFile of this compression; none for data stored as it is.
-    pub fn compressor(self) -> Result<Option<AnyCompressor>> {
-        Ok(match self {
-            Compression::None => None,
-            Compression::Lz4 => Some(AnyCompressor::Lz4(agentrun_layer_codec::Lz4Compressor)),
-            Compression::Zstd(level) => Some(AnyCompressor::Zstd(
-                agentrun_layer_codec::ZstdCompressor::new(level).context(LayerSnafu {
-                    what: "a zstd compressor",
-                })?,
-            )),
-        })
     }
 }
 
-impl TryFrom<String> for Compression {
-    type Error = String;
+/// A chain under a disk that the publication references.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegisteredBase {
+    /// The chain's document.
+    pub document: PathBuf,
+    /// The copy the origin holds of each of its layers, as the node was told it.
+    pub copies: Vec<GrantedCopy>,
+    /// The chain's image, to encode once the origin holds no copy of one of them. None where the
+    /// node gets a layer that the origin lost elsewhere, and stores it.
+    pub image: Option<PathBuf>,
+}
 
-    fn try_from(text: String) -> std::result::Result<Self, String> {
-        Compression::parse(&text)
+impl LocalDisk {
+    /// The copies of the layers that the disk's chain references; none where it carries its base.
+    pub fn referenced(&self) -> &[GrantedCopy] {
+        match &self.base {
+            DiskBase::Registered(base) => &base.copies,
+            DiskBase::Chain(_) | DiskBase::Image(_) => &[],
+        }
+    }
+
+    /// Has the disk carry the image of its base from now on; false where it does already, or has
+    /// no image to carry.
+    pub fn carry_base(&mut self) -> bool {
+        let DiskBase::Registered(RegisteredBase {
+            image: Some(image), ..
+        }) = &self.base
+        else {
+            return false;
+        };
+        self.base = DiskBase::Image(image.clone());
+        true
     }
 }
 
-impl From<Compression> for String {
-    fn from(compression: Compression) -> String {
-        compression.as_str()
-    }
+/// The block compressor of a ZFile of `compression`; none for data stored as it is.
+pub fn compressor_of(compression: Compression) -> Result<Option<AnyCompressor>> {
+    Ok(match compression {
+        Compression::None => None,
+        Compression::Lz4 => Some(AnyCompressor::Lz4(agentrun_layer_codec::Lz4Compressor)),
+        Compression::Zstd(level) => Some(AnyCompressor::Zstd(
+            agentrun_layer_codec::ZstdCompressor::new(level).context(LayerSnafu {
+                what: "a zstd compressor",
+            })?,
+        )),
+    })
 }
 
 /// The block compressor a [`Compression`] names.
@@ -534,6 +602,13 @@ impl agentrun_layer_codec::BlockCompressor for AnyCompressor {
         match self {
             AnyCompressor::Lz4(c) => c.compress(input, output),
             AnyCompressor::Zstd(c) => c.compress(input, output),
+        }
+    }
+
+    fn another(&self) -> agentrun_layer_codec::Result<Self> {
+        match self {
+            AnyCompressor::Lz4(c) => c.another().map(AnyCompressor::Lz4),
+            AnyCompressor::Zstd(c) => c.another().map(AnyCompressor::Zstd),
         }
     }
 }
@@ -636,9 +711,19 @@ pub enum PublicationOutcome {
         /// The root's chain document at the round's cut, where it was cut and encoded.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rootfs_chain: Option<ContentDigest>,
+        /// The layers of that chain that this node does not hold.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rootfs_base: Option<ChainBase>,
     },
     /// The inputs left the node: a fact, not a retry.
     Gone,
+    /// The origin holds no copy of these layers that the closure references, and neither does
+    /// the publication store: the closure is encoded again with its base in it.
+    Unreferenced {
+        /// The layers.
+        #[serde(with = "object_names_text")]
+        names: Vec<ObjectName>,
+    },
     /// The step failed.
     Failed {
         /// What the failure means for the job.
@@ -684,9 +769,10 @@ pub struct EncodedContent {
     /// The disk chain the root names.
     #[serde(default)]
     pub rootfs_chain: Option<ChainIdentity>,
-    /// The objects the publication stores.
+    /// The objects the root binds a copy of: those the publication stores, and the registered
+    /// layers it references.
     pub objects: u64,
-    /// Their bytes.
+    /// The bytes of those it stores.
     pub bytes: u64,
 }
 

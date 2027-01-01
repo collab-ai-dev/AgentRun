@@ -91,7 +91,7 @@ written payload blocks. The engine writes the map bytes of a zero's blocks befor
 the file records every owned zero. So a writer's map is its written allocation plus its recorded zeros,
 whether the writer closed or died: **every recorded byte that is not `inherit` loads as `zero`, then every
 written block of the payload becomes `data`**. A reopen rebuilds the map so, and so does a seal of a
-writer no engine holds. A writer's map CRC table is zero; only a seal writes it.
+writer no engine holds; both read only the parts of the map that are no hole. A writer's map CRC table is zero; only a seal writes it.
 
 **Finding the written allocation.** The rebuild walks the payload with `SEEK_DATA` and `SEEK_HOLE`. For
 a writer that allocates ahead ([operations.md](operations.md#allocate-ahead)) it then reads each data
@@ -164,9 +164,13 @@ its owner pages first and its header last, then renamed into place.
 ## Device descriptor
 
 A **device descriptor** is a node-local file that binds a writer to one incarnation of a read-only
-block device (a served immutable base). Its inode is a lease anchor: every chain directory that uses
-the device keeps a hard link of it, and the serving process keeps the device until no link remains.
-A new device incarnation gets a new descriptor; a descriptor is never rewritten.
+block device (a served immutable base). Every chain directory that uses the device keeps a hard link
+of it. The links keep the descriptor and not the device: the serving process ends a device with its
+last member, and the control process closes a run's root backing once its VMM is gone and no
+publication reads the device any more. A device number is given again once its device is gone, so
+every reader of a chain on a device, the VMM and an encode alike, checks the binding below on the
+descriptor it reads through. A new device incarnation gets a new descriptor; a descriptor is never
+rewritten.
 
 | Bytes | Field | Type | Values |
 |---|---|---|---|
@@ -189,7 +193,7 @@ block device, its device number equals the descriptor's, `BLKROGET` is read-only
 The VMM reads only the fixed header and the name, never the metadata.
 
 A **device record** (`ARCDR001`) has the descriptor's layout with a zero device number, sequence and
-name. A hold keeps a record in place of a descriptor link: it names no device, so it is no lease,
+name. A hold keeps a record in place of a descriptor link: it names no device,
 and a restore of the hold stands its chain on a new descriptor of the same content.
 
 ## Validation

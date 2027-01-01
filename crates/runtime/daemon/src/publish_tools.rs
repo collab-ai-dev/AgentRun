@@ -89,20 +89,13 @@ impl PublishTools for DaemonPublishTools {
             .map_err(BoxError::new)
     }
 
-    fn store(
-        &self,
-        key: &str,
-        path: &Path,
-        size: u64,
-        digest: &str,
-        bound: Duration,
-    ) -> Result<(), BoxError> {
+    fn store(&self, key: &str, path: &Path, size: u64, bound: Duration) -> Result<(), BoxError> {
         let remote = self
             .remote
             .as_ref()
             .ok_or_else(|| refused("this node runs no remote process: no object is stored"))?;
         remote
-            .store_file(key, path, size, digest, bound)
+            .store_copy(key, path, size, bound)
             .map(drop)
             .map_err(BoxError::new)
     }

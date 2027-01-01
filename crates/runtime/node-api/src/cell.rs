@@ -47,7 +47,7 @@ fn committed_expiry(handoff: Option<&agentrun_node::HandoffRecord>, row: i64) ->
 }
 
 /// The keys of a node record a restore specification carries.
-const SPEC_KEYS: [&str; 20] = [
+const SPEC_KEYS: [&str; 22] = [
     "template_ref",
     "tools_image",
     "envd",
@@ -68,6 +68,8 @@ const SPEC_KEYS: [&str; 20] = [
     "export_path",
     "exports",
     "diagnostics",
+    "memory_guard",
+    "idle_reclaim",
 ];
 
 /// The restore specification of a node record: its keys a restore carries. The record of a sandbox
@@ -133,7 +135,7 @@ pub(crate) fn sealed_descriptor<D: Driver + 'static>(
             &agent_wire,
         )?,
         cpu_template: checkpoint.cpu_template.clone(),
-        restore_format: crate::facts::inventory::restore_format(engine),
+        restore_format: agentrun_node::checkpoint_format_of(&checkpoint),
         agent_wire,
         memory_base: checkpoint.memory_base.map(|base| base.to_string()),
         boot_fingerprint: digest_of("a boot shape", &checkpoint.boot_shape)?.to_string(),
@@ -194,9 +196,9 @@ fn archive_artifact<D: Driver + 'static>(
         manifest_digest: content.manifest_digest.to_string(),
         compatibility_fingerprint: compatibility(backend, &checkpoint.cpu_template, &agent_wire)?,
         cpu_template: checkpoint.cpu_template.clone(),
-        // The format the node's inventory states, so a restore of the archive is placed on a
-        // node that reads it.
-        restore_format: crate::facts::inventory::restore_format(engine),
+        // The format of the capture, so a restore of the archive is placed on a node that reads
+        // it: this node may write another one since.
+        restore_format: agentrun_node::checkpoint_format_of(&checkpoint),
         agent_wire,
         memory_base: checkpoint.memory_base.map(|base| base.to_string()),
         boot_fingerprint: digest_of("a boot shape", &checkpoint.boot_shape)?.to_string(),
@@ -489,15 +491,9 @@ impl<D: Driver + 'static> NodeApi<D> {
         };
         let root = handoff_root(attempt)
             .ok_or_else(|| NodeApiError::invalid("the handoff's publication names no root"))?;
-        let source_ms = (handoff.running && handoff.stopped_at_ms > 0).then(|| {
-            u64::try_from(
-                self.shared()
-                    .engine
-                    .now_ms()
-                    .saturating_sub(handoff.stopped_at_ms),
-            )
-            .unwrap_or(0)
-        });
+        // Absent after a restart of the control process, which holds no VM: never a guess.
+        let source_ms = (self.shared().engine.stopped_for(&attempt.sandbox))
+            .map(|lasts| u64::try_from(lasts.as_millis()).unwrap_or(u64::MAX));
         Ok(internal::HandoffCommitRequest {
             commit,
             handoff: plan,

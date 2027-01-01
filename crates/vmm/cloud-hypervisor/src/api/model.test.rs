@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use serde_json::json;
 
 use super::*;
@@ -117,6 +119,7 @@ fn a_cpu_profile_is_sent_as_the_vmm_names_a_profile_file() {
             max_phys_bits: None,
             profile,
             core_scheduling: CoreScheduling::Off,
+            cpuid_overrides: Vec::new(),
         })
         .unwrap()
     };
@@ -125,4 +128,28 @@ fn a_cpu_profile_is_sent_as_the_vmm_names_a_profile_file() {
         json!({"File": "/p/x.json"})
     );
     assert!(cpus(None).get("profile").is_none());
+}
+
+#[test]
+fn a_cpuid_override_is_sent_as_the_vmm_reads_one() {
+    // The VMM's own configuration drops a field it does not know, so its source is the measure.
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../upstream/cloud-hypervisor/vmm/src/vm_config.rs");
+    let source = std::fs::read_to_string(source).unwrap();
+    let cpus = serde_json::to_value(CpusConfig {
+        boot_vcpus: 4,
+        max_vcpus: 4,
+        kvm_hyperv: false,
+        max_phys_bits: None,
+        profile: None,
+        core_scheduling: CoreScheduling::Off,
+        cpuid_overrides: vec![CpuidOverride::NO_PERFORMANCE_COUNTERS],
+    })
+    .unwrap();
+    let name = "x-cpuid-overrides";
+    assert!(source.contains(&format!("rename = \"{name}\"")));
+    assert_eq!(
+        cpus[name],
+        json!([{"leaf": "0xa", "subleaf": "0x0", "eax": "0x0", "ebx": "0x0", "ecx": "0x0", "edx": "0x0"}])
+    );
 }

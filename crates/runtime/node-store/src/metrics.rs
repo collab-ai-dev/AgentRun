@@ -96,6 +96,8 @@ pub struct StoreMetrics {
     /// Each checkpoint pass of a database's log.
     #[metric(buckets = CHECKPOINT_EDGES)]
     pub checkpoint_seconds: Histogram<12>,
+    /// The bytes of every database without its log, after the latest pass.
+    pub database_bytes: Gauge,
     /// The bytes of every database's log after the latest pass.
     pub wal_bytes: Gauge,
 }

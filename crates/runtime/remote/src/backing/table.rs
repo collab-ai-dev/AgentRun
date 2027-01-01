@@ -19,19 +19,20 @@
 //! - A first open whose shared device another open founds now is answered so by the driver: it
 //!   lets its place and its records go, waits for that founding's end holding no thread (at most
 //!   20 s), and opens again, joining the device by then standing.
-//! - At a start, every backing with records is reopened: memory backings first, then root
-//!   backings. A device that cannot be taken back ends its backing. A record that cannot be read
-//!   stays; a directory that holds a specification and no device record is removed. A root
-//!   backing's lower images are taken back by the device records `worker.lowers.json` keeps.
+//! - At a start every backing with records is given the devices again that its records name
+//!   (`devices.json`): memory backings first, then root backings. It waits for none of them: the
+//!   driver takes the devices back meanwhile, and one that cannot be taken back ends its
+//!   backings, whenever that is known. A record that cannot be read stays; a directory that holds
+//!   a specification and names no device is removed.
 
 use std::collections::{HashMap, HashSet};
-use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_node_channel::remote::v1 as wire;
+use agentrun_ublk::BlockFile;
 use parking_lot::Mutex;
 use snafu::ResultExt;
 use tokio::sync::watch;
@@ -46,22 +47,22 @@ use crate::driver::shared::{FOUNDING_WAIT, FoundingWait};
 use crate::error::{IoSnafu, RemoteError, Result, TaskSnafu};
 use crate::metrics::METRICS;
 use crate::records::backing::{
-    DeviceRecord, LowerDeviceRecords, MEMORY_ARMED, MEMORY_DEVICE, MEMORY_ERROR, MEMORY_OWNER,
+    BackingDevices, DEVICES, MEMORY_ARMED, MEMORY_DEVICE, MEMORY_ERROR, MEMORY_OWNER,
     MEMORY_PROGRESS, MEMORY_SPEC, MemoryBackingOwner, MemoryBackingSpec, PART_DESCRIPTOR,
-    PresentedMemoryDevice, Progress, ROOT_BACKING, ROOT_ERROR, ROOT_LOWERS, ROOT_OWNER,
-    ROOT_PROGRESS, ROOT_SPEC, RootfsBacking, RootfsBackingOwner, RootfsBackingSpec, TakeOver,
+    PresentedMemoryDevice, Progress, ROOT_BACKING, ROOT_ERROR, ROOT_OWNER, ROOT_PROGRESS,
+    ROOT_SPEC, RootfsBacking, RootfsBackingOwner, RootfsBackingSpec, TakeOver,
 };
 use crate::records::{self, Loaded, RecordDir, RecordVersion, RecordWaker, RecordWakes};
 
 /// How long a close waits for a backing's tasks before it abandons them.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(10);
 
+/// The end of a backing that was closed.
+const CLOSED: &str = "closed";
+
 /// How long a close waits for an open or a close of its backing in progress: a close's own
 /// waits, for its writer and for its device.
 pub const BUSY_WAIT: Duration = Duration::from_secs(20);
-
-/// A backing's device record.
-pub const DEVICE_RECORD: &str = "device.json";
 
 /// What the table needs of its process.
 #[derive(Clone, Debug)]
@@ -85,6 +86,9 @@ struct Entry {
     liveness: Arc<Liveness>,
     waker: RecordWaker,
     writer: Option<tokio::task::JoinHandle<()>>,
+    /// Of a backing that a gone process opened: what writes its end into its records. No
+    /// connection of the control process hears of it.
+    ending: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Entry {
@@ -94,6 +98,14 @@ impl Entry {
         self.liveness.end();
         if let Some(writer) = self.writer.take() {
             let _ = tokio::time::timeout(CLOSE_WAIT, writer).await;
+        }
+    }
+
+    /// Waits for the last word of its end, where that is written: nothing writes into the
+    /// records' directory after this.
+    async fn end_ending(&mut self) {
+        if let Some(ending) = self.ending.take() {
+            let _ = tokio::time::timeout(CLOSE_WAIT, ending).await;
         }
     }
 }
@@ -114,7 +126,7 @@ pub struct Opened {
     pub id: u64,
     pub kind: OpenedKind,
     /// The presented device, opened for the control process (a root backing's).
-    pub descriptor: Option<OwnedFd>,
+    pub descriptor: Option<BlockFile>,
     /// Records published since the open.
     pub wakes: RecordWakes,
     /// The backing's end.
@@ -126,9 +138,9 @@ pub struct Opened {
 /// What a start's reopening came to.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recovered {
-    /// Backings served again.
+    /// Backings that have their devices again.
     pub reopened: Vec<BackingKey>,
-    /// Backings whose device could not be taken back: ended.
+    /// Backings whose device is gone or is not taken back: ended.
     pub ended: Vec<BackingKey>,
     /// Directories removed: a specification with no device behind it.
     pub removed: Vec<BackingKey>,
@@ -151,6 +163,8 @@ pub struct Backings {
     /// The places foundings trade theirs for.
     foundings: Arc<tokio::sync::Semaphore>,
     pool: Arc<BlockFilePool>,
+    /// The records of an earlier process that [`Backings::recover`] went through.
+    reopened: AtomicU64,
 }
 
 /// What a job on the block-file pool answered, and where its time went.
@@ -291,6 +305,41 @@ fn invalid(reason: impl Into<String>) -> RemoteError {
     RemoteError::refused(reason, false)
 }
 
+/// Runs `work` on a thread of `pool` once it has one of `places`; see [`Backings::on_block_file`].
+async fn run_on_block_file<T: Send + 'static>(
+    places: &Arc<tokio::sync::Semaphore>,
+    foundings: &Arc<tokio::sync::Semaphore>,
+    pool: &Arc<BlockFilePool>,
+    work: impl FnOnce(&OpenPlace) -> T + Send + 'static,
+) -> Result<Placed<T>> {
+    let asked = Instant::now();
+    let permit = Arc::clone(places)
+        .acquire_owned()
+        .await
+        .map_err(|_| RemoteError::refused("the block-file pool closed", true))?;
+    let waited = asked.elapsed();
+    let place = OpenPlace::block_file(permit, Arc::clone(foundings));
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    // The pool gives the place back on its thread once it counts that thread idle.
+    pool.run(Box::new(move || {
+        let began = Instant::now();
+        let value = work(&place);
+        let worked = began.elapsed();
+        let _ = sender.send((value, worked, Instant::now()));
+        place
+    }))
+    .map_err(|error| RemoteError::refused(format!("no block-file thread: {error}"), true))?;
+    let (value, worked, ended) = receiver
+        .await
+        .map_err(|_| RemoteError::refused("a block-file job ended without its answer", true))?;
+    Ok(Placed {
+        value,
+        waited,
+        worked,
+        answered: ended.elapsed(),
+    })
+}
+
 impl Backings {
     /// A table serving through `driver`.
     pub fn new(driver: Arc<dyn BackingDriver>, settings: BackingsSettings) -> Arc<Self> {
@@ -305,6 +354,7 @@ impl Backings {
             block_files: Arc::new(tokio::sync::Semaphore::new(BLOCK_FILE_PLACES)),
             foundings: Arc::new(tokio::sync::Semaphore::new(FOUNDING_PLACES)),
             pool: BlockFilePool::new("remote-block-file", IDLE_END),
+            reopened: AtomicU64::new(0),
         })
     }
 
@@ -316,34 +366,23 @@ impl Backings {
         &self,
         work: impl FnOnce(&OpenPlace) -> T + Send + 'static,
     ) -> Result<Placed<T>> {
-        let asked = Instant::now();
-        let permit = Arc::clone(&self.block_files)
-            .acquire_owned()
-            .await
-            .map_err(|_| RemoteError::refused("the block-file pool closed", true))?;
-        let waited = asked.elapsed();
-        let place = OpenPlace::block_file(permit, Arc::clone(&self.foundings));
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        // The pool gives the place back on its thread once it counts that thread idle.
-        self.pool
-            .run(Box::new(move || {
-                let began = Instant::now();
-                let value = work(&place);
-                let worked = began.elapsed();
-                let _ = sender.send((value, worked, Instant::now()));
-                place
-            }))
-            .map_err(|error| {
-                RemoteError::refused(format!("no block-file thread: {error}"), true)
-            })?;
-        let (value, worked, ended) = receiver
-            .await
-            .map_err(|_| RemoteError::refused("a block-file job ended without its answer", true))?;
-        Ok(Placed {
-            value,
-            waited,
-            worked,
-            answered: ended.elapsed(),
+        run_on_block_file(&self.block_files, &self.foundings, &self.pool, work).await
+    }
+
+    /// Closes `served` on a block-file thread in a task of its own: the member leaves its
+    /// device whoever waits for the answer, also where the close waits long for its place and
+    /// the caller is gone by then.
+    fn close_apart(
+        &self,
+        served: Box<dyn ServedBacking>,
+    ) -> tokio::task::JoinHandle<Result<Placed<Result<()>>>> {
+        let (places, foundings, pool) = (
+            Arc::clone(&self.block_files),
+            Arc::clone(&self.foundings),
+            Arc::clone(&self.pool),
+        );
+        tokio::spawn(async move {
+            run_on_block_file(&places, &foundings, &pool, move |_| served.close()).await
         })
     }
 
@@ -360,6 +399,12 @@ impl Backings {
     /// The driver.
     pub fn driver(&self) -> &Arc<dyn BackingDriver> {
         &self.driver
+    }
+
+    /// How many of an earlier process's backings were gone through: it moves while they are
+    /// reopened.
+    pub fn reopened(&self) -> u64 {
+        self.reopened.load(Ordering::Relaxed)
     }
 
     /// Backings served now.
@@ -455,18 +500,16 @@ impl Backings {
                 "the listener is not directly inside the state directory",
             ));
         }
-        if spec.take_over.is_some() || spec.device.as_ref().is_some_and(|d| d.resume.is_some()) {
-            return Err(invalid(
-                "a first open carries no takeover and no device to resume",
-            ));
+        if spec.take_over.is_some() {
+            return Err(invalid("a first open carries no takeover"));
         }
         spec.version = RecordVersion::CURRENT;
         spec.read_admission = self.settings.read_admission.clone();
-        let _busy = self.try_busy(&key)?;
-        self.make_room(&key, &spec.incarnation).await?;
+        let busy = self.try_busy(&key)?;
+        self.make_room(&busy, &spec.incarnation).await?;
         steps.room = started.elapsed();
         let id = self.mint_id();
-        let (served, owner, events, liveness, waker) = loop {
+        let (served, owner, records, events, liveness, waker) = loop {
             let (records, liveness, events, waker) = self.prepare(&dir);
             let this = Arc::clone(self);
             let job = {
@@ -485,7 +528,6 @@ impl Backings {
                                 liveness,
                                 events,
                                 resume: None,
-                                lowers: Vec::new(),
                                 place: place.clone(),
                             },
                         )?;
@@ -510,7 +552,7 @@ impl Backings {
             match placed.value {
                 Ok((served, owner, device)) => {
                     steps.device += device;
-                    break (served, owner, events, liveness, waker);
+                    break (served, owner, records, events, liveness, waker);
                 }
                 Err(RemoteError::FoundingElsewhere { wait, .. }) => {
                     if let Err(error) = steps.wait_founding(&key, wait).await {
@@ -525,6 +567,10 @@ impl Backings {
             }
         };
         steps.ended(&key, true);
+        let ending = Ending::Memory {
+            records,
+            owner: owner.clone(),
+        };
         let owner = serde_json::to_vec(&owner).context(crate::error::JsonSnafu {
             what: "a memory backing's owner",
         })?;
@@ -538,6 +584,7 @@ impl Backings {
             waker,
             dir.join(MEMORY_PROGRESS),
             OpenedKind::Memory { owner },
+            ending,
         ))
     }
 
@@ -575,11 +622,11 @@ impl Backings {
         }
         spec.version = RecordVersion::CURRENT;
         spec.read_admission = self.settings.read_admission.clone();
-        let _busy = self.try_busy(&key)?;
-        self.make_room(&key, &spec.incarnation).await?;
+        let busy = self.try_busy(&key)?;
+        self.make_room(&busy, &spec.incarnation).await?;
         steps.room = started.elapsed();
         let id = self.mint_id();
-        let (served, descriptor, events, liveness, waker) = loop {
+        let (served, descriptor, ending, events, liveness, waker) = loop {
             let (records, liveness, events, waker) = self.prepare(&dir);
             let this = Arc::clone(self);
             let job = {
@@ -611,16 +658,15 @@ impl Backings {
                                 liveness,
                                 events,
                                 resume: None,
-                                lowers: Vec::new(),
                                 place: place.clone(),
                             },
                         )?;
                         let device = began.elapsed();
                         let written = this
                             .write_root_records(&records, &spec, id, served.as_ref())
-                            .and_then(|()| served.descriptor());
+                            .and_then(|ending| Ok((served.descriptor()?, ending)));
                         match written {
-                            Ok(descriptor) => Ok((served, descriptor, device)),
+                            Ok((descriptor, ending)) => Ok((served, descriptor, ending, device)),
                             Err(error) => {
                                 let _ = served.close();
                                 Err(error)
@@ -636,9 +682,9 @@ impl Backings {
             let placed = self.on_block_file(job).await?;
             steps.add(&placed);
             match placed.value {
-                Ok((served, descriptor, device)) => {
+                Ok((served, descriptor, ending, device)) => {
                     steps.device += device;
-                    break (served, descriptor, events, liveness, waker);
+                    break (served, descriptor, ending, events, liveness, waker);
                 }
                 Err(RemoteError::FoundingElsewhere { wait, .. }) => {
                     if let Err(error) = steps.wait_founding(&key, wait).await {
@@ -663,6 +709,7 @@ impl Backings {
             waker,
             dir.join(ROOT_PROGRESS),
             OpenedKind::Rootfs,
+            ending,
         );
         opened.descriptor = descriptor;
         Ok(opened)
@@ -671,7 +718,8 @@ impl Backings {
     /// Closes what stands in an open's way: a backing of an earlier incarnation, or one that
     /// ended, or records left with no backing. A live backing of the same incarnation refuses
     /// the open.
-    async fn make_room(&self, key: &BackingKey, incarnation: &str) -> Result<()> {
+    async fn make_room(&self, busy: &Busy<'_>, incarnation: &str) -> Result<()> {
+        let key = &busy.key;
         let existing = self
             .entries
             .lock()
@@ -681,7 +729,7 @@ impl Backings {
             Some((held, false)) if held == incarnation => Err(invalid(format!(
                 "{key} is already open for this control incarnation"
             ))),
-            Some(_) => self.close_entry(key).await,
+            Some(_) => self.close_entry(busy).await,
             // Records an earlier open left are cleared by this open's own thread, where its
             // directory's make finds them.
             None => Ok(()),
@@ -708,7 +756,7 @@ impl Backings {
         served: &dyn ServedBacking,
     ) -> Result<MemoryBackingOwner> {
         if let Some(device) = served.device() {
-            records.write(DEVICE_RECORD, &device.record)?;
+            records.write(DEVICES, &served.devices())?;
             if let (Some(part), Some(map)) = (
                 spec.device.as_ref().and_then(|d| d.part.as_ref()),
                 device.part_map.as_deref(),
@@ -754,22 +802,12 @@ impl Backings {
         spec: &RootfsBackingSpec,
         id: u64,
         served: &dyn ServedBacking,
-    ) -> Result<()> {
+    ) -> Result<Ending> {
         let device = served
             .device()
             .ok_or_else(|| RemoteError::refused("a root backing presents no device", true))?;
-        records.write(DEVICE_RECORD, &device.record)?;
-        // Each lower image's device, which a replacement joins or takes back.
+        records.write(DEVICES, &served.devices())?;
         let lowers = served.lowers();
-        if !lowers.is_empty() {
-            records.write(
-                ROOT_LOWERS,
-                &LowerDeviceRecords {
-                    version: RecordVersion::CURRENT,
-                    devices: served.lower_records(),
-                },
-            )?;
-        }
         let owner = RootfsBackingOwner {
             version: RecordVersion::CURRENT,
             backing: id,
@@ -789,7 +827,12 @@ impl Backings {
             || ROOT_OWNER.to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        records.write(&name, &owner)
+        records.write(&name, &owner)?;
+        Ok(Ending::Root {
+            records: records.clone(),
+            owner_name: name,
+            owner,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -804,11 +847,13 @@ impl Backings {
         waker: RecordWaker,
         progress: PathBuf,
         kind: OpenedKind,
+        ending: Ending,
     ) -> Opened {
         let served: ServedHandle = Arc::new(Mutex::new(Some(served)));
         let writer = tokio::spawn(
             Arc::clone(&liveness).write_loop(progress, self.settings.liveness_interval),
         );
+        let ending = tokio::spawn(ending.write_at_end(events.subscribe()));
         let opened = Opened {
             key: key.clone(),
             id,
@@ -828,16 +873,16 @@ impl Backings {
                 liveness,
                 waker,
                 writer: Some(writer),
+                ending: Some(ending),
             },
         );
         opened
     }
 
     /// Takes back an open whose answer could not be written: the backing closes and its
-    /// records go.
+    /// records go, as with a close: a later open of the key finds them gone, not going.
     pub async fn abandon(&self, key: &BackingKey, id: u64) {
-        let ours = self.entries.lock().get(key).is_some_and(|e| e.id == id);
-        if ours && let Err(error) = self.close_entry(key).await {
+        if let Err(error) = self.close(key, Some(id)).await {
             tracing::warn!(%key, %error, "an unanswered open was not closed");
         }
     }
@@ -845,11 +890,11 @@ impl Backings {
     /// Closes `key`'s backing, the one named `backing` where given. An open or a close of it in
     /// progress is waited for first, and the close then closes what that left: usually nothing.
     pub async fn close(&self, key: &BackingKey, backing: Option<u64>) -> Result<()> {
-        let _busy = self.wait_busy(key).await?;
+        let busy = self.wait_busy(key).await?;
         let current = self.entries.lock().get(key).map(|e| e.id);
         match (current, backing) {
             (Some(id), Some(named)) if id != named => Ok(()),
-            (Some(_), _) => self.close_entry(key).await,
+            (Some(_), _) => self.close_entry(&busy).await,
             (None, _) => {
                 let dir = self.paths.dir(key);
                 tokio::task::spawn_blocking(move || records::remove_dir(&dir))
@@ -859,18 +904,30 @@ impl Backings {
         }
     }
 
-    async fn close_entry(&self, key: &BackingKey) -> Result<()> {
+    /// Closes the backing of the key that `busy` holds, to the end of its records.
+    async fn close_entry(&self, busy: &Busy<'_>) -> Result<()> {
+        let key = &busy.key;
         let Some(mut entry) = self.entries.lock().remove(key) else {
             return Ok(());
         };
         let begun = tokio::time::Instant::now();
-        entry.events.end("closed");
+        entry.events.end(CLOSED);
         entry.end_writer().await;
+        entry.end_ending().await;
         let writer = begun.elapsed();
         let served = entry.served.lock().take();
         if let Some(served) = served {
-            let closing = self.on_block_file(move |_| served.close());
-            match tokio::time::timeout(CLOSE_WAIT, closing).await {
+            // A close is never dropped: a member that does not leave keeps its device for good.
+            // Its records go once it ended.
+            let mut closing = self.close_apart(served);
+            let closed = match tokio::time::timeout(CLOSE_WAIT, &mut closing).await {
+                Ok(closed) => closed,
+                Err(_) => {
+                    tracing::warn!(%key, "a backing's close did not end in 10 s; it is waited for");
+                    closing.await
+                }
+            };
+            match closed {
                 Ok(Ok(Placed { value: Ok(()), .. })) => {}
                 Ok(Ok(Placed {
                     value: Err(error), ..
@@ -878,7 +935,7 @@ impl Backings {
                     tracing::warn!(%key, %error, "a backing's close failed");
                 }
                 Ok(Err(error)) => tracing::warn!(%key, %error, "a backing's close did not run"),
-                Err(_) => tracing::warn!(%key, "a backing's tasks did not end in 10 s; abandoned"),
+                Err(error) => tracing::warn!(%key, %error, "a backing's close ended its task"),
             }
         }
         let device = begun.elapsed().saturating_sub(writer);
@@ -928,35 +985,44 @@ impl Backings {
         .context(TaskSnafu)?
     }
 
-    /// Requests or faults every backing holds unanswered now.
-    pub fn outstanding(&self) -> u64 {
-        let served: Vec<ServedHandle> = self
-            .entries
-            .lock()
-            .values()
-            .map(|e| Arc::clone(&e.served))
-            .collect();
-        served
-            .iter()
-            .filter_map(|s| s.lock().as_ref().map(|s| s.in_flight()))
-            .sum()
-    }
-
     /// Every backing with records, as `List` answers it. A backing whose records name no backing
     /// this process serves ended, unless an open or a close of its key runs: an open writes its
     /// records before it serves, and a backing whose open runs has not ended.
+    ///
+    /// It is asked each second. What this process serves, it knows without a look at the records,
+    /// whose specifications hold whole chain documents.
     pub fn list(&self) -> Vec<wire::BackingSummary> {
         let mut out = Vec::new();
         for kind in [BackingKind::Memory, BackingKind::Rootfs] {
             for (key, dir) in self.record_dirs(kind) {
-                let summary = match kind {
-                    BackingKind::Memory => summarize_memory(&dir),
-                    BackingKind::Rootfs => summarize_root(&dir),
-                };
-                let Some((incarnation, id, ended)) = summary else {
+                let summary = self.served_summary(&key).or_else(|| {
+                    let read = match kind {
+                        BackingKind::Memory => summarize_memory(&dir),
+                        BackingKind::Rootfs => summarize_root(&dir),
+                    };
+                    // One whose open ended meanwhile is served by now.
+                    self.served_summary(&key).or(read)
+                });
+                let unread = summary.is_none();
+                // No run may stand on what no record tells and nobody opens or closes.
+                if unread && (self.is_busy(&key) || !dir.is_dir()) {
                     continue;
+                }
+                let (incarnation, id, ended) = summary.unwrap_or_default();
+                let since = match self.end_of(&key, id) {
+                    Some(_) if unread => {
+                        Some(format!("its records in {} cannot be read", dir.display()))
+                    }
+                    since => since,
                 };
-                let ended = ended || self.ended_since(&key, id);
+                let recorded = || ended.then(|| "its records say so".to_owned());
+                let end_reason = since.or_else(recorded);
+                let ended = end_reason.is_some();
+                let devices = if ended {
+                    Vec::new()
+                } else {
+                    self.progress_of(&key, id)
+                };
                 out.push(wire::BackingSummary {
                     kind: match kind {
                         BackingKind::Memory => wire::BackingKind::Memory,
@@ -967,23 +1033,54 @@ impl Backings {
                     incarnation,
                     backing: id,
                     ended,
+                    devices,
+                    end_reason: end_reason.unwrap_or_default(),
                 });
             }
         }
         out
     }
 
-    /// Whether backing `id` of `key`, whose records were read, ended. The key's lock is looked
+    /// The backing of `key` that this process serves, as [`summarize_memory`] answers one, where
+    /// no open or close of the key runs: such a one may be about to replace it.
+    fn served_summary(&self, key: &BackingKey) -> Option<(String, u64, bool)> {
+        if self.is_busy(key) {
+            return None;
+        }
+        let entries = self.entries.lock();
+        let entry = entries.get(key)?;
+        Some((entry.incarnation.clone(), entry.id, false))
+    }
+
+    /// Whether an open or a close of `key` runs.
+    fn is_busy(&self, key: &BackingKey) -> bool {
+        self.busy.lock().contains(key)
+    }
+
+    /// The devices backing `id` of `key` reads through and the requests each answered, where it
+    /// is the one served.
+    fn progress_of(&self, key: &BackingKey, id: u64) -> Vec<wire::DeviceProgress> {
+        let served = self
+            .entries
+            .lock()
+            .get(key)
+            .filter(|entry| entry.id == id)
+            .map(|entry| Arc::clone(&entry.served));
+        let progress = served.and_then(|served| served.lock().as_ref().map(|s| s.progress()));
+        progress.unwrap_or_default()
+    }
+
+    /// Why backing `id` of `key`, whose records were read, ended, if it did. The key's lock is looked
     /// at before the served backings: an open serves its backing before it lets the lock go, so
     /// an open that runs is never missed by both looks. Records that name no backing yet (0)
     /// ended unless an open of the key runs: no served backing has that number.
-    fn ended_since(&self, key: &BackingKey, id: u64) -> bool {
-        if self.busy.lock().contains(key) {
-            return false;
+    fn end_of(&self, key: &BackingKey, id: u64) -> Option<String> {
+        if self.is_busy(key) {
+            return None;
         }
         match self.entries.lock().get(key) {
-            Some(entry) if entry.id == id => entry.events.ended().is_some(),
-            _ => true,
+            Some(entry) if entry.id == id => entry.events.ended(),
+            _ => Some("no backing of this process has its records".to_owned()),
         }
     }
 
@@ -1004,9 +1101,18 @@ impl Backings {
         dirs
     }
 
-    /// Reopens every backing an earlier process left: memory backings, then root backings.
+    /// Gives every backing that an earlier process left its devices again: memory backings, then
+    /// root backings. Answers before the devices are taken back.
     pub async fn recover(self: &Arc<Self>) -> Recovered {
+        let driver = Arc::clone(&self.driver);
+        if tokio::task::spawn_blocking(move || driver.begin_reopen())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the look for a gone process's devices panicked");
+        }
         let mut recovered = Recovered::default();
+        let mut members_unknown = false;
         for kind in [BackingKind::Memory, BackingKind::Rootfs] {
             for (key, dir) in self.record_dirs(kind) {
                 if self.entries.lock().contains_key(&key) {
@@ -1020,28 +1126,39 @@ impl Backings {
                         .await
                         .map(|placed| placed.value)
                 };
+                self.reopened.fetch_add(1, Ordering::Relaxed);
                 match found {
-                    Ok(Reopen::Served(mut entry, progress)) => {
+                    Ok(Reopen::Served(served)) => {
+                        let (mut entry, progress, ending) = *served;
                         let liveness = Arc::clone(&entry.liveness);
                         entry.writer = Some(tokio::spawn(
                             liveness.write_loop(progress, self.settings.liveness_interval),
                         ));
+                        entry.ending =
+                            Some(tokio::spawn(ending.write_at_end(entry.events.subscribe())));
                         self.entries.lock().insert(key.clone(), entry);
                         recovered.reopened.push(key);
                     }
                     Ok(Reopen::Ended(reason)) => {
-                        tracing::warn!(%key, %reason, "a backing could not be taken back; it ended");
+                        tracing::warn!(%key, %reason, "a backing does not get its devices again; it ended");
                         recovered.ended.push(key);
                     }
                     Ok(Reopen::Removed) => recovered.removed.push(key),
                     Ok(Reopen::Left) => recovered.left.push(dir),
+                    Ok(Reopen::Unread) => {
+                        tracing::warn!(%key, "a backing's records cannot be read; the devices of the last process that nobody uses stay");
+                        members_unknown = true;
+                        recovered.left.push(dir);
+                    }
                     Err(error) => {
                         tracing::warn!(%key, %error, "a backing's reopening panicked");
+                        members_unknown = true;
                         recovered.left.push(dir);
                     }
                 }
             }
         }
+        self.driver.end_reopen(members_unknown);
         recovered
     }
 
@@ -1055,27 +1172,25 @@ impl Backings {
     fn reopen_memory(&self, dir: &Path, place: &OpenPlace) -> Reopen {
         let mut spec = match records::load::<MemoryBackingSpec>(&dir.join(MEMORY_SPEC)) {
             Loaded::Record(spec) => spec,
-            Loaded::Absent | Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
+            Loaded::Absent => return Reopen::Left,
+            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return unread(dir, MEMORY_OWNER),
         };
-        let Some(owner) = records::load::<MemoryBackingOwner>(&dir.join(MEMORY_OWNER)).record()
-        else {
-            return remove(dir);
+        let owner = match records::load::<MemoryBackingOwner>(&dir.join(MEMORY_OWNER)) {
+            Loaded::Record(owner) => owner,
+            Loaded::Absent => return remove(dir),
+            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return unread(dir, MEMORY_OWNER),
         };
         if owner.ended {
             return Reopen::Left;
         }
-        let device = match records::load::<DeviceRecord>(&dir.join(DEVICE_RECORD)) {
-            Loaded::Record(device) => Some(device),
+        let devices = match records::load::<BackingDevices>(&dir.join(DEVICES)) {
+            Loaded::Record(devices) => Some(devices),
             Loaded::Absent => None,
-            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
+            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return unread(dir, MEMORY_OWNER),
         };
-        match (&spec.device, &device) {
+        match (&spec.device, &devices) {
             (Some(_), None) => return remove(dir),
-            (Some(_), Some(device)) => {
-                if let Some(d) = spec.device.as_mut() {
-                    d.resume = Some(device.device_id);
-                }
-            }
+            (Some(_), Some(_)) => {}
             (None, _) => {
                 let Some(armed) = records::load::<crate::records::backing::ArmedPagerReceipt>(
                     &dir.join(MEMORY_ARMED),
@@ -1101,8 +1216,7 @@ impl Backings {
                 records: records.clone(),
                 liveness: Arc::clone(&liveness),
                 events: events.clone(),
-                resume: device,
-                lowers: Vec::new(),
+                resume: devices,
                 place: place.clone(),
             },
         );
@@ -1110,14 +1224,7 @@ impl Backings {
             Ok(served) => served,
             Err(error) => {
                 let reason = crate::error::chain_text(&error);
-                let _ = records::store_bytes(&dir.join(MEMORY_ERROR), reason.as_bytes());
-                let _ = records.write(
-                    MEMORY_OWNER,
-                    &MemoryBackingOwner {
-                        ended: true,
-                        ..owner
-                    },
-                );
+                Ending::Memory { records, owner }.write(&reason);
                 return Reopen::Ended(reason);
             }
         };
@@ -1126,56 +1233,49 @@ impl Backings {
             start_time: self.settings.start_time,
             ..owner
         };
+        // Its guest has its device: a record that still names the gone process ends no guest.
         if let Err(error) = records.write(MEMORY_OWNER, &owner) {
-            let _ = served.close();
-            return Reopen::Ended(error.to_string());
+            tracing::warn!(dir = %dir.display(), %error, "a backing's records still name the process before");
         }
-        Reopen::Served(
+        Reopen::Served(Box::new((
             Entry {
                 id,
-                incarnation: owner.incarnation,
+                incarnation: owner.incarnation.clone(),
                 served: Arc::new(Mutex::new(Some(served))),
                 events,
                 liveness,
                 waker,
                 writer: None,
+                ending: None,
             },
             progress,
-        )
+            Ending::Memory { records, owner },
+        )))
     }
 
     fn reopen_root(&self, dir: &Path, place: &OpenPlace) -> Reopen {
         let spec = match records::load::<RootfsBackingSpec>(&dir.join(ROOT_SPEC)) {
             Loaded::Record(spec) => spec,
-            Loaded::Absent | Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
+            Loaded::Absent => return Reopen::Left,
+            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return unread(dir, ROOT_OWNER),
         };
         let owner_name = spec.owner_path.file_name().map_or_else(
             || ROOT_OWNER.to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        let device = match records::load::<DeviceRecord>(&dir.join(DEVICE_RECORD)) {
-            Loaded::Record(device) => device,
+        let devices = match records::load::<BackingDevices>(&dir.join(DEVICES)) {
+            Loaded::Record(devices) => devices,
             Loaded::Absent => return remove(dir),
-            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
+            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return unread(dir, ROOT_OWNER),
         };
         let owner = match records::load::<RootfsBackingOwner>(&dir.join(&owner_name)) {
             Loaded::Record(owner) => owner,
             Loaded::Absent => return remove(dir),
-            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
+            Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return unread(dir, ROOT_OWNER),
         };
         if owner.ended {
             return Reopen::Left;
         }
-        // Each lower image's device, which the replacement joins or takes back.
-        let lowers = if spec.lowers.is_empty() {
-            Vec::new()
-        } else {
-            match records::load::<LowerDeviceRecords>(&dir.join(ROOT_LOWERS)) {
-                Loaded::Record(lowers) => lowers.devices,
-                Loaded::Absent => Vec::new(),
-                Loaded::OtherMajor(_) | Loaded::Unreadable(_) => return Reopen::Left,
-            }
-        };
         let progress = dir.join(ROOT_PROGRESS);
         let (records, liveness, events, waker) = self.reopen_parts(dir, &progress);
         let id = owner.backing;
@@ -1187,8 +1287,7 @@ impl Backings {
                 records: records.clone(),
                 liveness: Arc::clone(&liveness),
                 events: events.clone(),
-                resume: Some(device),
-                lowers,
+                resume: Some(devices),
                 place: place.clone(),
             },
         );
@@ -1196,14 +1295,12 @@ impl Backings {
             Ok(served) => served,
             Err(error) => {
                 let reason = crate::error::chain_text(&error);
-                let _ = records::store_bytes(&dir.join(ROOT_ERROR), reason.as_bytes());
-                let _ = records.write(
-                    &owner_name,
-                    &RootfsBackingOwner {
-                        ended: true,
-                        ..owner
-                    },
-                );
+                let ending = Ending::Root {
+                    records,
+                    owner_name,
+                    owner,
+                };
+                ending.write(&reason);
                 return Reopen::Ended(reason);
             }
         };
@@ -1226,21 +1323,26 @@ impl Backings {
             .write(ROOT_BACKING, &backing)
             .and_then(|()| records.write(&owner_name, &owner));
         if let Err(error) = written {
-            let _ = served.close();
-            return Reopen::Ended(error.to_string());
+            tracing::warn!(dir = %dir.display(), %error, "a backing's records still name the process before");
         }
-        Reopen::Served(
+        Reopen::Served(Box::new((
             Entry {
                 id,
-                incarnation: owner.incarnation,
+                incarnation: owner.incarnation.clone(),
                 served: Arc::new(Mutex::new(Some(served))),
                 events,
                 liveness,
                 waker,
                 writer: None,
+                ending: None,
             },
             progress,
-        )
+            Ending::Root {
+                records,
+                owner_name,
+                owner,
+            },
+        )))
     }
 
     fn reopen_parts(
@@ -1261,19 +1363,32 @@ impl Backings {
         )
     }
 
-    /// The process stops: every backing stops serving and leaves its devices for the next
-    /// process. Its records stay.
-    pub async fn leave_all(&self) {
+    /// The process stops: every backing stops serving, all at once, and their devices are left
+    /// for the next process. The records stay.
+    pub async fn leave_all(self: &Arc<Self>) {
+        self.driver.stopping();
         let entries: Vec<(BackingKey, Entry)> = self.entries.lock().drain().collect();
+        let mut leaving = tokio::task::JoinSet::new();
         for (key, mut entry) in entries {
-            entry.end_writer().await;
-            let served = entry.served.lock().take();
-            if let Some(served) = served {
-                let leaving = self.on_block_file(move |_| served.leave());
-                if tokio::time::timeout(CLOSE_WAIT, leaving).await.is_err() {
-                    tracing::warn!(%key, "a backing did not leave in 10 s");
+            leaving.spawn(async move {
+                if let Some(ending) = entry.ending.take() {
+                    ending.abort();
                 }
-            }
+                entry.end_writer().await;
+                // Nothing here waits for a device: the driver leaves them all at the end.
+                match entry.served.lock().take() {
+                    Some(served) => served.leave(),
+                    None => tracing::debug!(%key, "a backing was closed as the process stops"),
+                }
+            });
+        }
+        while leaving.join_next().await.is_some() {}
+        let driver = Arc::clone(&self.driver);
+        if tokio::task::spawn_blocking(move || driver.leave_devices())
+            .await
+            .is_err()
+        {
+            tracing::warn!("the devices were not left for the next process");
         }
     }
 
@@ -1292,10 +1407,80 @@ impl Backings {
 }
 
 enum Reopen {
-    Served(Entry, PathBuf),
+    /// It has its devices, its liveness record is this one, and its end is written so.
+    Served(Box<(Entry, PathBuf, Ending)>),
     Ended(String),
     Removed,
+    /// It ended before.
     Left,
+    /// Its records do not tell which devices it uses.
+    Unread,
+}
+
+/// The answer for the records in `dir` that cannot be read: what they use is unknown, unless the
+/// owner's record says that the backing ended.
+fn unread(dir: &Path, owner: &str) -> Reopen {
+    if records::has_ended(&dir.join(owner)) {
+        Reopen::Left
+    } else {
+        Reopen::Unread
+    }
+}
+
+/// How the end of a backing is written: its reason, then its owner's record. A later process then
+/// takes none of its devices back, and says why it ended.
+#[derive(Debug)]
+enum Ending {
+    Memory {
+        records: RecordDir,
+        owner: MemoryBackingOwner,
+    },
+    Root {
+        records: RecordDir,
+        owner_name: String,
+        owner: RootfsBackingOwner,
+    },
+}
+
+impl Ending {
+    fn write(self, reason: &str) {
+        let written = match self {
+            Ending::Memory { records, owner } => {
+                let owner = MemoryBackingOwner {
+                    ended: true,
+                    ..owner
+                };
+                records::store_bytes(&records.path(MEMORY_ERROR), reason.as_bytes())
+                    .and(records.write(MEMORY_OWNER, &owner))
+            }
+            Ending::Root {
+                records,
+                owner_name,
+                owner,
+            } => {
+                let owner = RootfsBackingOwner {
+                    ended: true,
+                    ..owner
+                };
+                records::store_bytes(&records.path(ROOT_ERROR), reason.as_bytes())
+                    .and(records.write(&owner_name, &owner))
+            }
+        };
+        if let Err(error) = written {
+            tracing::warn!(%error, reason, "a backing's end was not recorded");
+        }
+    }
+
+    /// Writes it once the backing ends for another reason than its close.
+    async fn write_at_end(self, mut ended: watch::Receiver<Option<String>>) {
+        let reason = match ended.wait_for(Option::is_some).await {
+            Ok(ended) => ended.clone().filter(|reason| reason != CLOSED),
+            Err(_) => None,
+        };
+        if let Some(reason) = reason {
+            let _ = tokio::task::spawn_blocking(move || self.write(&reason)).await;
+        }
+    }
 }
 
 fn remove(dir: &Path) -> Reopen {

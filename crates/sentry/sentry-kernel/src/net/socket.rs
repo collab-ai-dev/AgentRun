@@ -4,7 +4,7 @@
 
 use std::any::Any;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use super::create::Kind;
@@ -12,6 +12,7 @@ use super::netns::NetNamespace;
 use super::unix::{ListenKey, Listener, Registry};
 use crate::fs::fd::{FileObject, OpenFile};
 use crate::lock::Lock;
+use crate::platform::Errno;
 
 /// A process's identity as a peer or a sender: its table ID and effective IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -123,6 +124,8 @@ static PASSCRED_ENDS: AtomicU32 = AtomicU32::new(0);
 pub struct SockState {
     pub rcvtimeo: Option<Timeout>,
     pub sndtimeo: Option<Timeout>,
+    /// The options of an IPv6 stream that only a datagram socket has a use for.
+    pub kept: std::collections::BTreeMap<i32, bool>,
     /// A netlink socket that holds a port.
     pub has_port: bool,
     /// A device-event socket's groups, kept by the sentry only.
@@ -152,6 +155,15 @@ pub struct Socket {
     /// A `connect` was refused by an ICMP report, which the guest kernel left in the error queue
     /// too, whether the program asked for such reports or not.
     pub refusal_queued: AtomicBool,
+    /// A Unix socket of a made namespace is known to have a name. Held while it gets one, so that
+    /// two threads give it one name.
+    pub named: Lock<bool>,
+    /// `SO_RCVLOWAT` as the guest took it: the bytes a blocking receive of a stream waits for.
+    pub low_mark: AtomicU32,
+    /// `SO_LINGER` with a time above 0.
+    pub lingers: AtomicBool,
+    /// The error of a receive that had messages to answer, for the next call; 0 for none.
+    pub late_error: AtomicI32,
     pub state: Lock<SockState>,
     registry: Option<Arc<Registry>>,
 }
@@ -170,6 +182,10 @@ impl Socket {
             made,
             shut_read: AtomicBool::new(false),
             refusal_queued: AtomicBool::new(false),
+            named: Lock::new(false),
+            low_mark: AtomicU32::new(1),
+            lingers: AtomicBool::new(false),
+            late_error: AtomicI32::new(0),
             state: Lock::new(SockState::default()),
             registry: None,
         }
@@ -179,6 +195,17 @@ impl Socket {
     pub fn with_registry(mut self, registry: &Arc<Registry>) -> Socket {
         self.registry = Some(Arc::clone(registry));
         self
+    }
+
+    /// The error an earlier call left for this one, once.
+    pub fn take_late_error(&self) -> Option<Errno> {
+        if self.late_error.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        match self.late_error.swap(0, Ordering::AcqRel) {
+            0 => None,
+            e => Some(Errno(e)),
+        }
     }
 
     /// The receive timeout.
@@ -194,6 +221,12 @@ impl Socket {
 
 impl Drop for Socket {
     fn drop(&mut self) {
+        // The end of a socket takes the registry's locks and closes a real descriptor.
+        #[cfg(test)]
+        if !std::thread::panicking() {
+            let held = crate::lockorder::held_classes();
+            assert!(held.is_empty(), "a socket ended under {held:?}");
+        }
         let listener = self.state.get_mut().listener.take();
         let path = self.state.get_mut().guest_path.take();
         if let Some(reg) = &self.registry {

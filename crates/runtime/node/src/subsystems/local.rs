@@ -41,46 +41,58 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agentrun_chains::capture::link_base_into;
-use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater, Served, served_by_seal};
-use agentrun_chains::index::{Owners, build_owners, write_index};
-use agentrun_chains::names::{image_name, memory_fold_name, newest_writer_name, sealed_name};
+use agentrun_chains::cut::{BaseSource, Drive, DriveUpdater, Served, served_by_seal};
+use agentrun_chains::index::{build_owners, index_fits, write_index};
+use agentrun_chains::names::{
+    image_name, index_name, memory_fold_name, newest_writer_name, sealed_name, temporary_name,
+};
 use agentrun_chains::writer::{is_sealed, seal, stand_again, unseal};
 use agentrun_chains::{
-    ChainError, DataDirectory, DeltaRoot, DiskChain, Fold, FoldPolicy, FoldWindow, Hold, Rebase,
-    Shards, Tie, Unplaced, VmDir, WriterOptions, ensure_parent_index, fold::fold_window,
-    fold_apart, lay_out,
+    ChainError, DataDirectory, DeltaRoot, DiskChain, FoldPolicy, FoldWindow, Folding, Hold, Shards,
+    Taking, Tie, Unplaced, VmDir, WriterOptions, fold::fold_window, fold_apart, lay_out, take_into,
 };
 use agentrun_cow::DriveUpdate;
 use agentrun_cow::delta::{MAX_LAYERS, ParentKind, PartKind};
 use agentrun_cow::engine::{CowEngine, EngineOptions};
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
-use agentrun_layer_codec::ChainReader;
+use agentrun_layer_codec::{ChainReader, PassBlocks};
 use agentrun_publication::store::FileSource;
-use agentrun_vmm_driver::{Capture, DiskFate, MemoryForm};
+use agentrun_vmm_driver::{Capture, CaptureForm, DiskFate, MemoryForm};
 use agentrun_vmm_ir::{DriveRole, HostPath, RestoreMode, Root, RootBacking, VmDescription, VmSpec};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::entry::image_uses::uses;
 use crate::error::EngineError;
+use crate::metrics::{METRICS, RestoredDisk};
 use crate::subsystems::assembly::{
-    BootVersions, LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate,
-    RestoreMemory, SERVED_CLOSURE, ServedChain, ServedClosure, StartAssembly, TemplateHooks,
+    BootVersions, ChainWrites, HeldTemplate, LaidOutRestore, LayeredMemory, PublishedDisk,
+    RecordingImage, ResolvedTemplate, RestoreMemory, SERVED_CLOSURE, ServedChain, ServedClosure,
+    StagedDelta, StartAssembly, TemplateHooks,
 };
 use crate::subsystems::backings::ServedBackings;
 use crate::subsystems::disk_import::{AskRoom, DiskContent, write_disk};
+use crate::subsystems::lookups::{RunNames, StoreImages};
 use crate::subsystems::runs;
-use crate::subsystems::served::ServedRuns;
+use crate::subsystems::served::{MemoryOpen, ServedRuns};
 
 /// The name of a layered guest's memory writer in its chain directory.
 pub const MEMORY_WRITER: &str = "memory.cow";
 /// The name of a layered guest's memory base in its chain directory and in a checkpoint.
 pub const MEMORY_BASE: &str = "memory.base";
+
+/// A guest's disk with more sealed files than this is folded before a move of the guest: a move
+/// that does not commit adds a file, and an engine takes 31 below its writer.
+const DEEP_FOR_A_MOVE: usize = 24;
+
+/// What a seal of a disk writes besides its map: the header, the checksums and the index of the
+/// hold.
+const SEAL_BYTES: u64 = 1 << 20;
 
 /// What the local assembly is built with.
 #[derive(Clone, Debug)]
@@ -99,6 +111,8 @@ pub struct LocalSettings {
     pub writer: WriterOptions,
     /// The tiers a capture keeps its hold within.
     pub fold: FoldPolicy,
+    /// How a restore opens memory that the remote process serves.
+    pub served_memory: MemoryOpen,
     /// The backend captures memory as layers: a restore stands a memory writer on the image it
     /// maps, and a guest that runs on after a capture stands one on what the capture held, so
     /// each later capture is a layer over that memory.
@@ -107,6 +121,9 @@ pub struct LocalSettings {
     /// hold decoded from the remote process's device of it. Off, such a restore is refused
     /// until the decode lands; drive images need no such proof.
     pub served_pmem_images: bool,
+    /// The file system of each shard's delta root is tried when the assembly opens, and one that
+    /// cannot hold deltas refuses it. Off where no VMM opens a disk.
+    pub probe_file_systems: bool,
 }
 
 impl LocalSettings {
@@ -124,8 +141,10 @@ impl LocalSettings {
             memory_file: memory_file.into(),
             writer: WriterOptions::default(),
             fold: FoldPolicy::default(),
+            served_memory: MemoryOpen::default(),
             layered_memory: false,
             served_pmem_images: false,
+            probe_file_systems: false,
         }
     }
 
@@ -177,6 +196,13 @@ pub struct TemplateRecord {
 }
 
 impl TemplateRecord {
+    /// The files of the node's stores that the template's root and its overlay stand on.
+    fn images(&self) -> impl Iterator<Item = &Path> {
+        crate::entry::register::images_of(&self.spec)
+            .map(HostPath::as_path)
+            .chain(self.disk_base.as_deref())
+    }
+
     fn resolved(&self) -> ResolvedTemplate {
         ResolvedTemplate {
             reference: self.reference.clone(),
@@ -252,6 +278,14 @@ pub struct HeldDrive {
     pub head: String,
     /// The sealed deltas the hold keeps of it.
     pub layers: usize,
+    /// The assembly digest of the chain its base is the realization of, where the run stood on a
+    /// decoded image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// A scratch disk, which the captured memory has mounted: its checkpoint restores on this
+    /// node alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scratch: bool,
 }
 
 /// What a seal retained: the hold and each drive's chain, and the memory chain's head.
@@ -264,6 +298,18 @@ pub struct HeldChains {
     /// The memory chain's head, for a layered memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
+}
+
+impl HeldChains {
+    /// What a checkpoint's record `value` says a seal retained; none where it does not read.
+    pub(crate) fn of(value: &serde_json::Value) -> Option<HeldChains> {
+        HeldChains::deserialize(value).ok()
+    }
+
+    /// Whether the checkpoint keeps a scratch disk of its guest.
+    pub(crate) fn keeps_scratch(&self) -> bool {
+        self.drives.iter().any(|drive| drive.scratch)
+    }
 }
 
 /// The name, in a checkpoint's hold, of the first reads the memory device of the run it was
@@ -284,32 +330,50 @@ pub struct LocalAssembly {
     shards: Shards,
     /// The judge of a shard's room, where the node measures its disks.
     room: std::sync::RwLock<Option<crate::flat::DiskRoom>>,
+    /// The node's filled memory parts, from the engine's start on.
+    parts: std::sync::OnceLock<Arc<crate::flat::PartStore>>,
     templates: RwLock<AHashMap<String, Arc<TemplateRecord>>>,
     layered: Mutex<AHashMap<(SandboxId, u64), LayeredMemory>>,
     folds: MemoryFolds,
-    served: Option<ServedRuns>,
+    served: Option<Arc<ServedRuns>>,
     base_data: BaseDataCache,
     /// The closures recorders restore over, by recorder.
     recording: Mutex<AHashMap<SandboxId, ServedClosure>>,
+    /// The kills that wait for a sandbox's lock, by sandbox.
+    hurries: Mutex<AHashMap<SandboxId, usize>>,
     /// The images recorders map from recording devices, by recorder.
     recording_images: Mutex<AHashMap<SandboxId, Vec<RecordingImage>>>,
     /// The templates held at their head, by reference: read from their directory at first use.
     heads: Mutex<Option<std::collections::BTreeMap<String, TemplateHeadRecord>>>,
+    /// The files of the image stores, by device and inode.
+    store_images: StoreImages,
+    /// The names of the runs in a VMM process's own chain directory.
+    run_names: RunNames,
+    /// The chain documents of served disks that this process recorded.
+    recorded: super::chain_documents::Recorded,
 }
 
-/// A base file's identity and the memory's size: device, inode, length, change time (seconds
-/// and nanoseconds), size.
-type BaseIdentity = (u64, u64, u64, i64, i64, u64);
+/// What a base's data were sought for: its length, its modification time (seconds and nanoseconds)
+/// and the memory's size. The change time is none of it: each start links the base into its VM's
+/// directory and each end unlinks it, and both set that time on a file nobody wrote.
+type BaseStamp = (u64, i64, i64, u64);
 
 /// The memory bases' data cached at most: one per base a node's restores stand on.
 const BASE_DATA_CACHED: usize = 256;
 
-/// The data blocks of memory bases, by the base file's identity (device, inode, length and
-/// change time) and the memory's size: a base is never written once placed, so a seal seeks its
-/// data once, not at every seal of every guest over it.
+/// The data blocks of one base, as they were sought last. Its lock is held over the seeks, so the
+/// pauses of one moment seek a base once and those of other bases wait for none of it.
+#[derive(Debug, Default)]
+struct BaseData(Mutex<Option<SoughtData>>);
+
+/// The data blocks of a file and what they were sought for.
+type SoughtData = (BaseStamp, Arc<Vec<std::ops::Range<u64>>>);
+
+/// The data blocks of memory bases, by the base file's device and inode: a base is never written
+/// once placed, so a seal seeks its data once, not at every seal of every guest over it.
 #[derive(Debug, Default)]
 struct BaseDataCache {
-    known: Mutex<AHashMap<BaseIdentity, Arc<Vec<std::ops::Range<u64>>>>>,
+    known: Mutex<AHashMap<(u64, u64), Arc<BaseData>>>,
     /// The seeks made: a cache that missed.
     sought: std::sync::atomic::AtomicU64,
 }
@@ -324,25 +388,25 @@ impl BaseDataCache {
         size: u64,
     ) -> agentrun_chains::Result<Arc<Vec<std::ops::Range<u64>>>> {
         use std::os::unix::fs::MetadataExt;
-        let key = (
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            meta.ctime(),
-            meta.ctime_nsec(),
-            size,
-        );
-        if let Some(known) = self.known.lock().get(&key) {
-            return Ok(Arc::clone(known));
+        let key = (meta.dev(), meta.ino());
+        let stamp = (meta.len(), meta.mtime(), meta.mtime_nsec(), size);
+        let of_file = {
+            let mut known = self.known.lock();
+            if !known.contains_key(&key) && known.len() >= BASE_DATA_CACHED {
+                known.clear();
+            }
+            Arc::clone(known.entry(key).or_default())
+        };
+        let mut found = of_file.0.lock();
+        if let Some((of, data)) = found.as_ref()
+            && *of == stamp
+        {
+            return Ok(Arc::clone(data));
         }
         self.sought
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let data = Arc::new(agentrun_chains::data_blocks(base, size)?);
-        let mut known = self.known.lock();
-        if known.len() >= BASE_DATA_CACHED {
-            known.clear();
-        }
-        known.insert(key, Arc::clone(&data));
+        *found = Some((stamp, Arc::clone(&data)));
         Ok(data)
     }
 }
@@ -567,7 +631,7 @@ fn write_served(closure: &ServedClosure, dir: &Path) -> Result<(), BoxError> {
 /// keeps, into the checkpoint: the checkpoint's layers lie over the devices that closure
 /// serves, and a restore of it opens them again.
 fn carry_served(capture: &Capture) -> Result<(), BoxError> {
-    let Some(dir) = delta_slots(&capture.description)
+    let Some(dir) = delta_slots(&capture.description)?
         .first()
         .and_then(|slot| slot.path.parent().map(Path::to_path_buf))
     else {
@@ -658,24 +722,16 @@ fn fold_running(job: &FoldJob) {
 const PLAN_COPY_BLOCKS: u64 = 256;
 /// The owned zeros a plan marks at once: the most one request takes.
 const PLAN_ZERO_BLOCKS: u64 = (128 << 20) / agentrun_cow::delta::BLOCK;
-/// How long the node asks again for a writer an ended VMM's descriptors still hold.
-const WRITER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Opens an engine over the writer at `path`, which no VMM serves any more, asking for its lock
-/// again for at most [`WRITER_LOCK_WAIT`].
+/// Opens an engine over the writer at `path`, which no engine serves any more. Its lock may stay
+/// a moment behind the engine that had it: a ring drops its files after its last completion, and
+/// a child that this process forks holds them until it executes. It is asked for again meanwhile.
 fn open_unheld(path: &Path) -> Result<CowEngine, agentrun_cow::EngineError> {
-    let until = std::time::Instant::now() + WRITER_LOCK_WAIT;
-    let mut wait = std::time::Duration::from_micros(100);
-    loop {
-        match CowEngine::open(path, EngineOptions::default()) {
-            Ok(engine) => return Ok(engine),
-            Err(error) if std::time::Instant::now() >= until => return Err(error),
-            Err(_) => {
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(std::time::Duration::from_millis(10));
-            }
-        }
-    }
+    let options = EngineOptions {
+        lock_wait: agentrun_chains::writer::LOCK_WAIT,
+        ..EngineOptions::default()
+    };
+    CowEngine::open(path, options)
 }
 
 fn boxed(error: EngineError) -> BoxError {
@@ -706,9 +762,6 @@ fn io_error<'a>(what: &'static str, path: &'a Path) -> impl FnOnce(io::Error) ->
 fn invalid(what: impl Into<String>) -> BoxError {
     boxed(EngineError::invalid(what))
 }
-
-/// Distinguishes the import directories of one process.
-static IMPORTS: AtomicU64 = AtomicU64::new(0);
 
 fn import_error(what: &'static str) -> impl FnOnce(BoxError) -> BoxError {
     move |error| {
@@ -765,7 +818,8 @@ fn read_heads(dir: &Path) -> std::collections::BTreeMap<String, TemplateHeadReco
                 tracing::warn!(record = %name, "a template's head record names another reference");
             }
             Err(error) => {
-                tracing::warn!(record = %name, %error, "a template's head record does not read");
+                tracing::warn!(record = %name, %error, "a template's head record does not read: it is removed");
+                let _ = fs::remove_file(entry.path());
             }
         }
     }
@@ -780,30 +834,38 @@ struct DeltaSlot {
     data_disk: Option<usize>,
 }
 
-/// The writable delta drives of `description`: the template disk and each writable scratch
-/// disk whose file holds a delta.
-fn delta_slots(description: &VmDescription) -> Vec<DeltaSlot> {
-    description
-        .layout()
-        .drives()
-        .iter()
-        .filter(|slot| !slot.read_only)
-        .filter_map(|slot| {
-            let (root, data_disk) = match slot.role {
-                DriveRole::TemplateDisk => (true, None),
-                DriveRole::DataDisk { position } => (false, Some(position)),
-                _ => return None,
-            };
-            let path = slot.path.as_path().to_path_buf();
-            is_sealed(&path).ok()?;
-            Some(DeltaSlot {
-                index: u32::try_from(slot.index).ok()?,
-                path,
-                root,
-                data_disk,
-            })
-        })
-        .collect()
+/// The writable delta drives of `description`: the template disk and each writable data disk. A
+/// drive whose writer is gone or does not read refuses the capture: one that leaves it out would
+/// stand as a whole checkpoint, and a restore of it would find the disk empty.
+fn delta_slots(description: &VmDescription) -> Result<Vec<DeltaSlot>, BoxError> {
+    let layout = description.layout();
+    let mut slots = Vec::new();
+    for slot in layout.drives().iter().filter(|slot| !slot.read_only) {
+        let (root, data_disk) = match slot.role {
+            DriveRole::TemplateDisk => (true, None),
+            DriveRole::DataDisk { position } => (false, Some(position)),
+            _ => continue,
+        };
+        let path = slot.path.as_path().to_path_buf();
+        if let Err(error) = is_sealed(&path) {
+            return Err(boxed(EngineError::ArtifactUnavailable {
+                what: format!(
+                    "the writer {} of drive {} does not read: {error}",
+                    path.display(),
+                    slot.index
+                ),
+                location: snafu::location!(),
+            }));
+        }
+        slots.push(DeltaSlot {
+            index: u32::try_from(slot.index)
+                .map_err(|_| invalid(format!("drive {} is no drive's number", slot.index)))?,
+            path,
+            root,
+            data_disk,
+        });
+    }
+    Ok(slots)
 }
 
 /// Puts `writer` in `spec` where `slot` names its drive.
@@ -825,6 +887,22 @@ fn name_writer(spec: &mut VmSpec, slot: &DeltaSlot, writer: &Path) -> Result<(),
         disk.path = writer;
     }
     Ok(())
+}
+
+/// The drives of the run whose chain directory is `vm`, by the names its VMM opens them by; none
+/// where there is no such directory.
+fn attached_drives(vm: &VmDir) -> Result<Vec<Drive>, BoxError> {
+    let entries = match fs::read_dir(vm.path()) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_error("list a run's chain directory", vm.path())(error)),
+    };
+    let index = |entry: fs::DirEntry| -> Option<u32> {
+        let name = entry.file_name();
+        name.to_str()?.strip_prefix('d')?.parse().ok()
+    };
+    let drives = entries.flatten().filter_map(index);
+    Ok(drives.map(|index| drive_of(vm, index)).collect())
 }
 
 /// The drive `index` of `vm`, attached by the symlink `d<i>` in the chain directory.
@@ -857,31 +935,6 @@ impl DriveUpdater for NodeUpdater {
     fn serves(&mut self, file: &Path) -> Served {
         served_by_seal(&self.writer, file)
     }
-}
-
-/// Folds the hold's chain `head` heads by `policy`, keeping `owners` in step, and writes the
-/// hold's index once, after the last fold.
-fn fold_and_index(
-    root: &DeltaRoot,
-    hold: &Hold,
-    head: &str,
-    mut owners: Owners,
-    policy: FoldPolicy,
-) -> agentrun_chains::Result<(DiskChain, Vec<Fold>)> {
-    let mut chain = hold.chain(head)?;
-    let levels: Vec<u8> = chain.sealed().iter().map(|s| s.level()).collect();
-    let mut folds = Vec::new();
-    for window in policy.plan(&levels) {
-        let fold = fold_window(&root.merging(), hold.dir(), &chain, window)?;
-        owners.fold(
-            u8::try_from(window.newest + 1).unwrap_or(u8::MAX),
-            u8::try_from(window.oldest + 1).unwrap_or(u8::MAX),
-        );
-        folds.push(fold);
-        chain = hold.chain(head)?;
-    }
-    write_index(hold.dir(), head, chain.size(), &chain.inodes(), &owners)?;
-    Ok((chain, folds))
 }
 
 /// The steps of one restore's layout, each the time since the one before, for its perf line.
@@ -920,7 +973,7 @@ impl std::fmt::Display for LayoutLaps {
 }
 
 /// The name of a run's chain directory.
-fn run_dir_name(sandbox: SandboxId, generation: ExecutionGeneration) -> String {
+pub(crate) fn run_dir_name(sandbox: SandboxId, generation: ExecutionGeneration) -> String {
     format!("{sandbox}.g{}", generation.0)
 }
 
@@ -938,25 +991,42 @@ fn remove_stale_run(path: &Path) -> Result<(), BoxError> {
     }
 }
 
+/// How many names a base of holes is given before a new file takes its place: ext4 allows a file
+/// 65,000, and each run and each kept checkpoint over it takes one.
+const HOLES_LINKS_MOST: u64 = 60_000;
+
+/// Where the base of holes of `size` bytes is in the data directory `data_dir`.
+fn holes_path(data_dir: &Path, size: u64) -> PathBuf {
+    data_dir.join("decoded").join(format!("holes-{size}.img"))
+}
+
 /// A base of holes of `size` bytes in the decoded store of the data directory `data_dir`: the
 /// shard of what lays out over it. Every disk of that size laid out in the shard shares it.
 /// Each attempt stages a file of its own and links it into place, so starts that race to make
 /// it never write one file, and the first one placed is kept: a base a VM already uses is never
 /// replaced. A file of another size at the name is refused, not used.
 fn holes(data_dir: &Path, size: u64) -> Result<PathBuf, BoxError> {
-    static STAGED: AtomicU64 = AtomicU64::new(0);
+    holes_linked(data_dir, size, HOLES_LINKS_MOST)
+}
+
+/// [`holes`], where a file of `most` names gives its name to a new one: what links the old one
+/// keeps it, and it goes with the last of them.
+fn holes_linked(data_dir: &Path, size: u64, most: u64) -> Result<PathBuf, BoxError> {
+    use std::os::unix::fs::MetadataExt as _;
     let dir = data_dir.join("decoded");
     fs::create_dir_all(&dir).map_err(io_error("create the decoded store", &dir))?;
-    let path = dir.join(format!("holes-{size}.img"));
-    if fs::metadata(&path).is_ok_and(|meta| meta.len() == size) {
+    let path = holes_path(data_dir, size);
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() == size
+    {
+        if meta.nlink() >= most {
+            tracing::info!(path = %path.display(), links = meta.nlink(), "a base of holes with as many names as it may have is made anew");
+            stand_hole(&path, size)?;
+        }
         return Ok(path);
     }
-    let staged = dir.join(format!(
-        ".holes-{size}.{}.{}.tmp",
-        std::process::id(),
-        STAGED.fetch_add(1, Ordering::Relaxed)
-    ));
-    let made = fs::File::create(&staged)
+    let staged = dir.join(temporary_name(&format!("holes-{size}"), "base"));
+    let made = fs::File::create_new(&staged)
         .and_then(|file| file.set_len(size))
         .and_then(|()| fs::hard_link(&staged, &path));
     let _ = fs::remove_file(&staged);
@@ -981,6 +1051,61 @@ fn holes(data_dir: &Path, size: u64) -> Result<PathBuf, BoxError> {
     }
 }
 
+/// Whether `named`, the name of a published disk in its closure, is the disk's image and not the
+/// file of holes that stands in its place while the disk is served: a base image or a copy of one,
+/// which has blocks, or a link of the base of holes in the data directory `shard`. The name comes
+/// last, so the delta that is held then is of that image, whatever base this node has for the disk
+/// now; and a delta beside the file of holes is of a base that nothing here names.
+fn laid_image(named: &Path, disk: &PublishedDisk, shard: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = fs::metadata(named) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let is_link_of = |image: &Path| {
+        fs::metadata(image)
+            .is_ok_and(|image| (image.dev(), image.ino()) == (meta.dev(), meta.ino()))
+    };
+    meta.blocks() > 0
+        || (disk.base.as_ref()).is_some_and(|(image, _)| is_link_of(image))
+        || is_link_of(&holes_path(shard, disk.document.virtual_size))
+}
+
+/// Refuses the disk `drive` of a fetched closure that its served record names by now: the disk
+/// guard took its lay-out back after this start had read the record, and what stands under the
+/// disk's name is a file of holes. The guard writes the record before it removes the delta, so
+/// whoever finds no delta and reads the record then sees the disk named. The next start opens the
+/// device. A checkpoint captured here over a served disk has such a record for ever, beside its
+/// own chain, and is not asked.
+fn not_taken_back(checkpoint: &Path, drive: u32) -> Result<(), BoxError> {
+    if !crate::entry::remote::is_fetched_closure(checkpoint) {
+        return Ok(());
+    }
+    match ServedClosure::read(checkpoint)? {
+        Some(closure) if closure.disk(drive).is_some() => {
+            Err(boxed(EngineError::ArtifactUnavailable {
+                what: format!("disk {drive} was taken back for its room: it is served again"),
+                location: snafu::location!(),
+            }))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Stands a file of holes of `size` bytes of its own at `named`, by one rename.
+fn stand_hole(named: &Path, size: u64) -> Result<(), BoxError> {
+    let staged = named.with_file_name(temporary_name("disk", "hole"));
+    fs::File::create_new(&staged)
+        .and_then(|file| file.set_len(size))
+        .and_then(|()| fs::rename(&staged, named))
+        .map_err(|error| {
+            let _ = fs::remove_file(&staged);
+            io_error("stand a hole for a published disk", named)(error)
+        })
+}
+
 /// The name of a checkpoint directory: the hold's.
 fn hold_name(checkpoint: &Path) -> Result<String, BoxError> {
     checkpoint
@@ -991,12 +1116,19 @@ fn hold_name(checkpoint: &Path) -> Result<String, BoxError> {
 
 impl LocalAssembly {
     /// The assembly over `settings`: its data directory's delta root and its template directory
-    /// are created where absent.
+    /// are created where absent. A delta root whose file system cannot hold deltas refuses it,
+    /// where the settings ask for the probe: a guest would read wrong bytes from such a disk.
     pub fn open(settings: LocalSettings) -> Result<Self, BoxError> {
         let data = DataDirectory::open(&settings.data_dir)
             .map_err(chain_error("open the data directory"))?;
         let shards = Shards::open(&settings.shard_dirs())
             .map_err(chain_error("open the data directories' delta roots"))?;
+        if settings.probe_file_systems {
+            for root in shards.roots() {
+                agentrun_cow::probe(root.path(), settings.writer.allocate_ahead > 0)
+                    .map_err(BoxError::new)?;
+            }
+        }
         fs::create_dir_all(&settings.templates_dir).map_err(io_error(
             "create the template directory",
             &settings.templates_dir,
@@ -1006,20 +1138,28 @@ impl LocalAssembly {
             data,
             shards,
             room: std::sync::RwLock::new(None),
+            parts: std::sync::OnceLock::new(),
             templates: RwLock::new(AHashMap::new()),
             layered: Mutex::new(AHashMap::new()),
             folds: MemoryFolds::default(),
             served: None,
             base_data: BaseDataCache::default(),
+            hurries: Mutex::default(),
             recording: Mutex::new(AHashMap::new()),
             recording_images: Mutex::new(AHashMap::new()),
             heads: Mutex::new(None),
+            store_images: StoreImages::default(),
+            run_names: RunNames::default(),
+            recorded: super::chain_documents::Recorded::default(),
         })
     }
 
     /// The same assembly serving published closures it does not hold whole from `backings`.
     pub fn with_backings(mut self, backings: Arc<dyn ServedBackings>) -> Self {
-        self.served = Some(ServedRuns::new(backings));
+        self.served = Some(Arc::new(ServedRuns::new(
+            backings,
+            self.settings.served_memory,
+        )));
         self
     }
 
@@ -1106,7 +1246,7 @@ impl LocalAssembly {
     }
 
     /// The served runs; a node with no backings serves no closure.
-    fn served_runs(&self) -> Result<&ServedRuns, BoxError> {
+    fn served_runs(&self) -> Result<&Arc<ServedRuns>, BoxError> {
         self.served.as_ref().ok_or_else(|| {
             boxed(EngineError::Unsupported {
                 what: "a closure the remote process serves, on a node that opens no backing"
@@ -1130,11 +1270,10 @@ impl LocalAssembly {
             .settings
             .templates_dir
             .join(record_name(&record.reference));
-        let staged = self.settings.templates_dir.join(format!(
-            ".{}.{}.tmp",
-            record_name(&record.reference),
-            std::process::id()
-        ));
+        let staged = self
+            .settings
+            .templates_dir
+            .join(temporary_name(&record_name(&record.reference), "record"));
         let bytes = serde_json::to_vec_pretty(&record).map_err(|error| {
             boxed(EngineError::Record {
                 what: "a template record",
@@ -1182,13 +1321,24 @@ impl LocalAssembly {
 
     /// The template `reference` holds: kept, else read from its record.
     pub fn template(&self, reference: &str) -> Result<Arc<TemplateRecord>, BoxError> {
+        let path = self.settings.templates_dir.join(record_name(reference));
+        // The record first: while it stands, no image that it names goes.
+        uses(&path);
+        let record = self.read_template(reference, &path)?;
+        for image in record.images() {
+            uses(image);
+        }
+        Ok(record)
+    }
+
+    /// The template `reference`, whose record is the file `path`.
+    fn read_template(&self, reference: &str, path: &Path) -> Result<Arc<TemplateRecord>, BoxError> {
         if let Ok(templates) = self.templates.read()
             && let Some(record) = templates.get(reference)
         {
             return Ok(Arc::clone(record));
         }
-        let path = self.settings.templates_dir.join(record_name(reference));
-        let bytes = match fs::read(&path) {
+        let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(boxed(EngineError::ArtifactUnavailable {
@@ -1196,17 +1346,31 @@ impl LocalAssembly {
                     location: snafu::location!(),
                 }));
             }
-            Err(error) => return Err(io_error("read a template record", &path)(error)),
+            Err(error) => return Err(io_error("read a template record", path)(error)),
         };
-        let record: TemplateRecord = serde_json::from_slice(&bytes).map_err(|error| {
-            boxed(EngineError::Record {
-                what: "a template record",
-                error,
+        let not_held = || {
+            boxed(EngineError::ArtifactUnavailable {
+                what: format!("template {reference} is not held here"),
                 location: snafu::location!(),
             })
-        })?;
+        };
+        // A record is not synced: one that a reset of the host cut short is not held, and the
+        // next registration or pull writes it again.
+        let record: TemplateRecord = match serde_json::from_slice(&bytes) {
+            Ok(record) => record,
+            Err(error) => {
+                tracing::warn!(template = %reference, %error, "a template's record does not read: it is removed");
+                fs::remove_file(path).map_err(io_error("remove a template record", path))?;
+                return Err(not_held());
+            }
+        };
         if record.reference != reference {
             return Err(invalid("a template record names another reference"));
+        }
+        // The record outlives the decoded stores, which each boot of the host fills anew.
+        if let Some(gone) = self.gone_image(&record) {
+            tracing::info!(template = %reference, image = %gone.display(), "a template's image is not held any more: the template is made again");
+            return Err(not_held());
         }
         let record = Arc::new(record);
         if let Ok(mut templates) = self.templates.write() {
@@ -1215,31 +1379,33 @@ impl LocalAssembly {
         Ok(record)
     }
 
+    /// The first image of `record` that is named in a decoded store of the node and is not there.
+    fn gone_image<'a>(&self, record: &'a TemplateRecord) -> Option<&'a Path> {
+        record.images().find(|path| {
+            self.shards
+                .dirs()
+                .any(|(dir, _)| path.starts_with(dir.join("decoded")))
+                && fs::metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
+    }
+
     /// The base a run's drive `index` stands on for a checkpoint's image `image`: the store's
-    /// file the image is a link of (matched by device and inode among the regular files at the
-    /// top of the tools and decoded stores), which every VMM may read; else the image hard-linked
-    /// once into the run's chain directory.
+    /// file the image is a link of (a regular file at the top of the tools and decoded stores,
+    /// matched by device and inode), which every VMM may read; else the image hard-linked once
+    /// into the run's chain directory. An image with one name is no store's, and no store is
+    /// looked through for it.
     fn base_of(&self, vm: &VmDir, image: &Path, index: u32) -> Result<PathBuf, BoxError> {
         use std::os::unix::fs::MetadataExt as _;
         let meta = fs::metadata(image).map_err(io_error("read a checkpoint's image", image))?;
-        let stores = std::iter::once(self.data.path().join("tools"))
-            .chain(self.shards.dirs().map(|(dir, _)| dir.join("decoded")));
-        for store in stores {
-            let Ok(entries) = fs::read_dir(store) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                if entry.file_name().to_string_lossy().starts_with('.') {
-                    continue;
-                }
-                let path = entry.path();
-                if let Ok(found) = fs::symlink_metadata(&path)
-                    && found.is_file()
-                    && (found.dev(), found.ino()) == (meta.dev(), meta.ino())
-                {
-                    return Ok(path);
-                }
-            }
+        let stores = || {
+            std::iter::once(self.data.path().join("tools"))
+                .chain(self.shards.dirs().map(|(dir, _)| dir.join("decoded")))
+                .collect()
+        };
+        if meta.nlink() > 1
+            && let Some(path) = self.store_images.find((meta.dev(), meta.ino()), stores)
+        {
+            return Ok(path);
         }
         let linked = vm.file(&format!("drive-{index}.image"));
         link_file(image, &linked)?;
@@ -1294,6 +1460,7 @@ impl LocalAssembly {
             }
             linked => linked.map_err(io_error("name a run's chain directory", &path))?,
         }
+        self.run_names.named(&own, path);
         Ok(vm)
     }
 
@@ -1303,6 +1470,9 @@ impl LocalAssembly {
         let name = self.run_dir(sandbox, generation);
         if fs::symlink_metadata(&name).is_ok_and(|meta| meta.file_type().is_symlink()) {
             let _ = fs::remove_file(&name);
+            if let Some(own) = vm.path().file_name() {
+                self.run_names.forget(&own.to_string_lossy());
+            }
         }
         if let Err(error) = VmDir::at(vm.path()).remove() {
             tracing::warn!(dir = %vm.path().display(), %error, "a chain directory was not removed");
@@ -1375,7 +1545,7 @@ impl LocalAssembly {
             let writer = if let Some(version) = begins_as {
                 began_as_version += 1;
                 let base = version.base.unwrap_or(&base);
-                agentrun_chains::hold::lay_out_version(
+                agentrun_chains::hold::lay_out(
                     version.hold,
                     version.head,
                     &drive,
@@ -1455,7 +1625,7 @@ impl LocalAssembly {
         let hold = hold?;
         fs::symlink_metadata(hold.dir().join(memory_head(name))).ok()?;
         let filled = match (held.over_device, under) {
-            (false, _) => self.filled_copy(&held.part).is_some(),
+            (false, _) => self.filled_copy(&held.part, vm.path()).is_some(),
             (true, Some(mapped)) => mapped.part.is_some(),
             (true, None) => false,
         };
@@ -1580,7 +1750,7 @@ impl LocalAssembly {
         let recording = self.recording.lock().get(&sandbox).cloned();
         let playback = match recording {
             Some(_) => agentrun_node_channel::records::backing::Playback::Off,
-            None => agentrun_node_channel::records::backing::Playback::default(),
+            None => self.settings.served_memory.playback,
         };
         let records = recording.is_some();
         let served = match recording {
@@ -1738,11 +1908,13 @@ impl LocalAssembly {
             });
         }
         let own = checkpoint.join(&self.settings.memory_file);
-        // A closure fetched without a served record holds its whole memory in the file its chain
-        // stands for, which is the base's where the checkpoint was taken as layers. The base of
-        // any other checkpoint is not its memory without the layers its hold keeps.
+        // A closure fetched with its memory holds it whole in the file its chain stands for, which
+        // is the base's where the checkpoint was taken as layers. The base of any other checkpoint
+        // is not its memory without the layers its hold keeps. A served record may name the disks
+        // or the images of a template alone.
+        let is_whole = !records && (served.as_ref()).is_none_or(|closure| closure.memory.is_none());
         let base = checkpoint.join(MEMORY_BASE);
-        let image = if served.is_none()
+        let image = if is_whole
             && crate::entry::remote::is_fetched_closure(checkpoint)
             && !own.is_file()
             && base.is_file()
@@ -1807,7 +1979,7 @@ impl LocalAssembly {
             layered = Some(self.stand_on_device(vm, node, chain)?);
         }
         if layered.is_none()
-            && served.is_none()
+            && is_whole
             && self.settings.layered_memory
             && !shared
             && fs::metadata(&image).is_ok_and(|meta| meta.is_file())
@@ -1851,6 +2023,7 @@ impl LocalAssembly {
         let slots = saved_slots(saved);
         let hold = self.open_hold(&name).ok();
         let mut spec = saved.spec().clone();
+        let laid_as = |form| METRICS.restore_disks_total.with(form).inc();
         // One root backing serves an execution: the first served disk's carries the images.
         let mut images = images;
         let mut image_nodes = None;
@@ -1867,10 +2040,7 @@ impl LocalAssembly {
             {
                 // The node is told the chain the device serves: a capture over the device
                 // references its layers.
-                super::chain_documents::record_or_warn(
-                    self.data.path(),
-                    disk.chain.manifest.as_bytes(),
-                );
+                self.recorded.record_or_warn(self.data.path(), &disk.chain);
                 laps.lap("disk_record");
                 let (base, nodes) = self.served_runs()?.open_disk(
                     vm,
@@ -1889,10 +2059,15 @@ impl LocalAssembly {
                 // Only a chain a capture held over the device is laid out over it: one a settle laid
                 // out of the disk's layers stands on its image, and a start that read the served
                 // record before the settle rewrote it opens the device bare.
-                let writer = match hold.as_ref().filter(|hold| {
+                let held = hold.as_ref().filter(|hold| {
                     hold.chain(&head)
                         .is_ok_and(|chain| chain.base().0 == ParentKind::DeviceDescriptor)
-                }) {
+                });
+                laid_as(match held {
+                    Some(_) => RestoredDisk::LayersDevice,
+                    None => RestoredDisk::Device,
+                });
+                let writer = match held {
                     Some(hold) => lay_out(
                         hold,
                         &head,
@@ -1914,12 +2089,12 @@ impl LocalAssembly {
                 fs::symlink_metadata(hold.dir().join(sealed_name(&name, slot.index, None))).is_ok()
             });
             if held.is_none() && fs::metadata(&image).is_ok_and(|meta| meta.is_file()) {
-                // A flat closure: the disk is one image, which the run links once and lays a
-                // writer over.
-                let linked = vm.file(&format!("drive-{}.image", slot.index));
-                link_file(&image, &linked)?;
+                // A flat closure: the disk is one image, which the run lays a writer over.
+                not_taken_back(checkpoint, slot.index)?;
+                laid_as(RestoredDisk::Image);
+                let base = self.base_of(vm, &image, slot.index)?;
                 let writer = drive_of(vm, slot.index)
-                    .create(BaseSource::File(&linked), size, self.settings.writer)
+                    .create(BaseSource::File(&base), size, self.settings.writer)
                     .map_err(chain_error("create a writer over a flat closure"))?;
                 name_writer(&mut spec, slot, &writer.path)?;
                 continue;
@@ -1937,23 +2112,31 @@ impl LocalAssembly {
                     location: snafu::location!(),
                 }));
             }
-            let base = self.base_of(vm, &checkpoint.join(image_name(slot.index)), slot.index)?;
-            let drive = drive_of(vm, slot.index);
-            let writer = lay_out(
-                hold,
-                &head,
-                &drive,
-                BaseSource::File(&base),
-                self.settings.writer,
-            )
-            .map_err(chain_error("lay out a held chain"))?;
+            laid_as(RestoredDisk::Layers);
+            let laid = self
+                .base_of(vm, &checkpoint.join(image_name(slot.index)), slot.index)
+                .and_then(|base| {
+                    let (drive, base) = (drive_of(vm, slot.index), BaseSource::File(&base));
+                    lay_out(hold, &head, &drive, base, self.settings.writer)
+                        .map_err(chain_error("lay out a held chain"))
+                });
+            let writer = match laid {
+                Ok(writer) => writer,
+                // A chain that went under the lay-out is told as what took it.
+                Err(error) => {
+                    not_taken_back(checkpoint, slot.index)?;
+                    return Err(error);
+                }
+            };
             name_writer(&mut spec, slot, &writer.path)?;
         }
         Ok((spec, image_nodes))
     }
 
-    /// Points each image `images` places in `spec` at an alias in `vm` of the device node that
-    /// serves it, in the order of `nodes`; the VMM's driver makes each alias a node of its device.
+    /// Has the run of `vm` open each image `images` places in `spec` through an alias in `vm` of
+    /// the device node that serves it, in the order of `nodes`; the VMM's driver makes each alias
+    /// a node of its device. The image keeps its name in the decoded store, by which a run of the
+    /// next checkpoint finds it once this run and its devices are gone.
     fn map_served_images(
         &self,
         vm: &VmDir,
@@ -1971,16 +2154,14 @@ impl LocalAssembly {
                     location: snafu::location!(),
                 })
             })?;
-            if let Some(file) = overlay.images.get_mut(*index) {
-                file.path = path;
-            }
+            overlay.served.insert(*index, path);
         }
         Ok(())
     }
 
     /// Has the recorder run of `sandbox` at `generation` map `images` from recording devices of
-    /// one root backing of their own: each image's path in `spec` becomes an alias in `vm` of its
-    /// device's node, which the VMM's driver makes a node of the device. A backing that does not
+    /// one root backing of their own, each through an alias in `vm` of its device's node, which
+    /// the VMM's driver makes a node of the device. A backing that does not
     /// open leaves every image on its file, and the recording records none of them.
     fn map_recording_images(
         &self,
@@ -2005,11 +2186,14 @@ impl LocalAssembly {
             }
         };
         for (image, node) in images.iter().zip(&nodes) {
-            let pointed = alias_image(vm, image.index, node);
-            match (pointed, overlay.images.get_mut(image.index)) {
-                (Ok(path), Some(file)) => file.path = path,
-                (Ok(_), None) => {}
-                (Err(reason), _) => {
+            if image.index >= overlay.images.len() {
+                continue;
+            }
+            match alias_image(vm, image.index, node) {
+                Ok(path) => {
+                    overlay.served.insert(image.index, path);
+                }
+                Err(reason) => {
                     tracing::warn!(%sandbox, image = image.index, %reason, "a recorder maps an image's file: its reads are not recorded");
                 }
             }
@@ -2116,9 +2300,13 @@ impl LocalAssembly {
         self.folds.settle();
     }
 
-    fn seal_in(&self, capture: &Capture) -> Result<Option<HeldChains>, BoxError> {
+    fn seal_in(
+        &self,
+        sandbox: SandboxId,
+        capture: &Capture,
+    ) -> Result<Option<HeldChains>, BoxError> {
         let name = hold_name(&capture.dir)?;
-        let slots = delta_slots(&capture.description);
+        let slots = delta_slots(&capture.description)?;
         let memory_writer = slots
             .first()
             .and_then(|slot| slot.path.parent())
@@ -2141,7 +2329,20 @@ impl LocalAssembly {
             Err(_) => Hold::create(root, &name, &capture.dir)
                 .map_err(chain_error("create a checkpoint's hold"))?,
         };
-        let result = self.seal_into(&hold, &name, capture, &slots, memory_writer.as_deref());
+        let result = {
+            let left = || self.hurries.lock().contains_key(&sandbox);
+            let folding = Folding {
+                // The stop of a move: its guest stands until the target runs it, and its rounds
+                // sent the deltas as they are.
+                policy: match capture.form {
+                    CaptureForm::Held => FoldPolicy::STOP,
+                    CaptureForm::Resumes | CaptureForm::Ends => self.settings.fold,
+                },
+                left: &left,
+            };
+            let writer = memory_writer.as_deref();
+            self.seal_into(&hold, capture, &slots, writer, folding)
+        };
         if result.is_err() {
             let _ = Hold::open(root, &name).map(Hold::release);
         }
@@ -2497,18 +2698,29 @@ impl LocalAssembly {
         })
     }
 
-    /// The filled copy of `part` the part store holds, where it holds one.
-    fn filled_copy(&self, part: &crate::flat::RemotePart) -> Option<PathBuf> {
-        let path = self
-            .data
-            .memory_parts()
-            .ok()?
-            .join(crate::flat::FilledPart::file_name(
-                part.chain, part.first, part.last,
-            ));
-        fs::metadata(&path)
-            .is_ok_and(|meta| meta.is_file())
-            .then_some(path)
+    /// The filled copy of `part` the part store holds, where it holds one that the run in `vm` can
+    /// link. One on another filesystem is copied to the run's data directory first; where that
+    /// finds no room, or fails, the run maps the part from its device.
+    fn filled_copy(&self, part: &crate::flat::RemotePart, vm: &Path) -> Option<PathBuf> {
+        let parts = self.parts.get()?;
+        let held = parts.find(part.chain, part.first, part.last, Some(vm))?;
+        let root = parts.root_for(vm);
+        if !parts.is_apart(&held, root) {
+            return Some(held.path);
+        }
+        let admit = |_| {
+            let room = self.room.read().ok()?;
+            let dir = root.parent().unwrap_or(root);
+            let has_room = room.as_ref().is_none_or(|room| room.has_room(dir));
+            has_room.then_some(())
+        };
+        match parts.bring(&held, root, admit) {
+            Ok(copy) => copy.map(|copy| copy.path),
+            Err(error) => {
+                tracing::warn!(part = %held.path.display(), %error, "a filled part was not copied to the run's data directory");
+                None
+            }
+        }
     }
 
     /// Links a held memory chain that holds the remote part `held` into `vm`, as
@@ -2552,7 +2764,7 @@ impl LocalAssembly {
             (true, None) => None,
         };
         let filled = match (held.over_device, under) {
-            (false, _) => self.filled_copy(&held.part),
+            (false, _) => self.filled_copy(&held.part, vm.path()),
             (true, Some(mapped)) => mapped.part.as_ref().map(|part| part.path.clone()),
             (true, None) => None,
         };
@@ -2665,11 +2877,12 @@ impl LocalAssembly {
     fn seal_into(
         &self,
         hold: &Hold,
-        name: &str,
         capture: &Capture,
         slots: &[DeltaSlot],
         memory_writer: Option<&Path>,
+        folding: Folding<'_>,
     ) -> Result<HeldChains, BoxError> {
+        let name = hold.name();
         let mut drives = Vec::with_capacity(slots.len());
         let spec = capture.description.spec();
         for slot in slots {
@@ -2700,13 +2913,7 @@ impl LocalAssembly {
                 }
                 continue;
             }
-            let chain = if fs::symlink_metadata(hold.dir().join(&head)).is_ok() {
-                // A seal a crash interrupted after the hold took this drive.
-                hold.chain(&head)
-                    .map_err(chain_error("read a held chain"))?
-            } else {
-                self.seal_drive(&vm, &drive, hold, &head, capture, &slot.path)?
-            };
+            let chain = self.seal_drive(&drive, hold, &head, capture, &slot.path, folding)?;
             let base = agentrun_chains::base_link(&vm, slot.index);
             if !served_base
                 && fs::symlink_metadata(&base).is_ok()
@@ -2719,6 +2926,12 @@ impl LocalAssembly {
                 drive: slot.index,
                 head,
                 layers: chain.sealed().len(),
+                base: fs::canonicalize(&base)
+                    .ok()
+                    .as_deref()
+                    .and_then(super::chain_documents::decoded_assembly)
+                    .map(|assembly| super::chain_documents::assembly_text(&assembly)),
+                scratch,
             });
         }
         let memory = match memory_writer {
@@ -2773,66 +2986,41 @@ impl LocalAssembly {
         Ok(())
     }
 
+    /// Takes the chain of `drive`, which `named` was the writer of at the launch, into `hold` as
+    /// `head`. A seal that a stop interrupted goes on.
     fn seal_drive(
         &self,
-        vm: &VmDir,
         drive: &Drive,
         hold: &Hold,
         head: &str,
         capture: &Capture,
         named: &Path,
+        folding: Folding<'_>,
     ) -> Result<DiskChain, BoxError> {
-        let named_writer = named
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let index = drive.index();
-        let mut writer = newest_writer_name(vm.path(), index);
+        let vm = drive.vm();
+        let mut writer = newest_writer_name(vm.path(), drive.index());
         if fs::symlink_metadata(vm.file(&writer)).is_err() {
-            writer = named_writer;
+            writer = named
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
         }
-        drive
-            .point_at(&writer)
-            .map_err(chain_error("name a drive's writer"))?;
+        // A drive that the hold has may have no directory any more.
+        if fs::symlink_metadata(hold.dir().join(head)).is_err() {
+            drive
+                .point_at(&writer)
+                .map_err(chain_error("name a drive's writer"))?;
+        }
+        let taking = match capture.form.disks() {
+            DiskFate::SealedInPlace => Taking::Sealed,
+            DiskFate::Cut => Taking::Cut,
+        };
         let mut updater = NodeUpdater {
             writer: vm.file(&writer),
         };
-        let (owners, cut) = match capture.form.disks() {
-            DiskFate::SealedInPlace => {
-                let sealed = drive
-                    .seal_in_place(&mut updater)
-                    .map_err(chain_error("seal a paused disk"))?;
-                let below = DiskChain::from_head(vm.path(), &sealed)
-                    .map_err(chain_error("read a sealed chain"))?;
-                let owners =
-                    build_owners(&below, vm.path()).map_err(chain_error("index a chain"))?;
-                hold.link_paused(vm.path(), &sealed, head)
-                    .map_err(chain_error("hold a sealed chain"))?;
-                (owners, false)
-            }
-            DiskFate::Cut => {
-                if fs::symlink_metadata(vm.file(head)).is_err() {
-                    ensure_parent_index(drive).map_err(chain_error("index a drive's parent"))?;
-                    Cut::run(drive, head, true, &mut updater)
-                        .map_err(chain_error("cut a drive"))?;
-                }
-                let below = DiskChain::from_head(vm.path(), head)
-                    .map_err(chain_error("read a cut chain"))?;
-                let owners =
-                    build_owners(&below, vm.path()).map_err(chain_error("index a chain"))?;
-                hold.link_chain(vm.path(), head)
-                    .map_err(chain_error("hold a cut chain"))?;
-                (owners, true)
-            }
-        };
         let root = self.root_of_path(hold.dir());
-        let (chain, folds) = fold_and_index(root, hold, head, owners, self.settings.fold)
-            .map_err(chain_error("fold a hold"))?;
-        if cut {
-            Rebase::apply(vm, index, hold, head, &folds)
-                .map_err(chain_error("rebase a running chain"))?;
-        }
-        Ok(chain)
+        take_into(root, hold, head, drive, taking, &mut updater, folding)
+            .map_err(chain_error("hold a captured disk"))
     }
 
     /// Seals a layered guest's memory writer into the hold as `<hold>.m.cow`, with its run
@@ -2849,7 +3037,7 @@ impl LocalAssembly {
             .parent()
             .ok_or_else(|| invalid("a memory writer has no directory"))?;
         let base_data = self.memory_base_data(dir, writer)?;
-        let held = capture.form == agentrun_vmm_driver::CaptureForm::Held;
+        let held = capture.form == CaptureForm::Held;
         let sealed_now = fs::symlink_metadata(hold.dir().join(&head)).is_err();
         let mut planned = None;
         if sealed_now {
@@ -2857,7 +3045,10 @@ impl LocalAssembly {
                 // A fold made while the guest ran takes the place of the layers it folds, then
                 // the plan keeps the chain's runs within the cap.
                 self.place_memory_fold(dir)?;
-                let join = if held { 0 } else { runs::JOIN_PAGES };
+                // Below the cap a join of a layer over a device would wait for the pages between
+                // two runs, which may be nowhere on this node.
+                let is_quick = !held && !memory_on_device(dir);
+                let join = if is_quick { runs::JOIN_PAGES } else { 0 };
                 // The pages the guest gave back are marked owned zero, or go back to the
                 // base where the chain is above its cap.
                 let block = agentrun_cow::delta::BLOCK;
@@ -2914,8 +3105,7 @@ impl LocalAssembly {
         {
             let source =
                 fs::canonicalize(&base).map_err(io_error("resolve a memory base", &base))?;
-            agentrun_chains::link_or_copy(&source, &kept)
-                .map_err(chain_error("link a memory base into its checkpoint"))?;
+            link_base(&source, &kept)?;
         }
         Ok(head)
     }
@@ -2923,7 +3113,8 @@ impl LocalAssembly {
     /// Folds a hold's memory chain once it is `MAX_LAYERS` deep, so the next restore's writer
     /// stands on it: the local layers above the newest remote part (or filled part), folded by
     /// the hold's tiers. Nothing a VMM maps changes: the folds replace names in the hold only.
-    /// Answers how many folds it made.
+    /// No restore stands without them, so a kill that waits does not end them. Answers how many
+    /// folds it made.
     fn fold_memory_at_the_limit(&self, hold: &Hold, head: &str) -> agentrun_chains::Result<usize> {
         let mut chain = hold.chain(head)?;
         if chain.sealed().len() < MAX_LAYERS {
@@ -2938,6 +3129,7 @@ impl LocalAssembly {
                 hold.dir(),
                 &chain,
                 window,
+                &|| false,
             )?;
             folds += 1;
             chain = hold.chain(head)?;
@@ -2992,8 +3184,10 @@ impl LocalAssembly {
 
     /// Plans the runs of the memory writer in `dir` over the chain below it and writes the
     /// plan into it: the pages its merges cover copied from the layer, the part's device or the
-    /// base that holds them, the rest marked owned zero. A chain over a served memory device of
-    /// its whole chain, whose pages only the device serves, is sealed as the VMM wrote it.
+    /// base, a file or a device, that holds them, the rest marked owned zero. A chain whose device
+    /// is gone is sealed as the VMM wrote it: a seal that a restart of the node repeats finds none,
+    /// and the guest's next capture plans the chain. A page that a device does not give fails
+    /// the capture; the guest it stopped for runs on.
     fn plan_memory(
         &self,
         dir: &Path,
@@ -3002,26 +3196,32 @@ impl LocalAssembly {
         join: u64,
         given_back: &[std::ops::Range<u64>],
     ) -> Result<Option<runs::RunPlan>, BoxError> {
-        // A served memory device ends with the VMM: the pages only it holds are read from the
-        // closure again, never copied into the layer.
-        if memory_on_device(dir) {
-            tracing::debug!(dir = %dir.display(), "a memory chain over a served device is sealed unplanned");
+        let is_over_device = memory_on_device(dir);
+        if is_over_device
+            && !agentrun_chains::device_stands(&VmDir::at(dir), MEMORY_BASE)
+                .map_err(chain_error("look for a memory chain's device"))?
+        {
+            tracing::info!(dir = %dir.display(), "a memory chain is sealed unplanned: its device is gone");
             return Ok(None);
         }
         let chain = DiskChain::from_writer(dir, MEMORY_WRITER)
             .map_err(chain_error("read a memory chain"))?;
         // A remote part's pages are read from its device, linked beside the chain: a merge
-        // copies them from there. A part whose device is not linked is sealed unplanned.
+        // copies them from there.
         let parts = chain
             .sealed()
             .iter()
             .filter(|sealed| sealed.header.part_kind == PartKind::RemoteDescriptor)
             .count();
-        if (0..parts).any(|part| {
-            fs::symlink_metadata(dir.join(agentrun_cow::part_device_name(part))).is_err()
-        }) {
-            tracing::debug!(dir = %dir.display(), "a memory chain over a part with no device is sealed unplanned");
-            return Ok(None);
+        for part in 0..parts {
+            let device = dir.join(agentrun_cow::part_device_name(part));
+            if agentrun_chains::open_present(&device)
+                .map_err(chain_error("look for a part's device"))?
+                .is_none()
+            {
+                tracing::info!(dir = %dir.display(), "a memory chain is sealed unplanned: its part's device is gone");
+                return Ok(None);
+            }
         }
         let below =
             agentrun_chains::index::maps(&chain).map_err(chain_error("read a chain's maps"))?;
@@ -3046,7 +3246,7 @@ impl LocalAssembly {
             &below,
             base,
             blocks,
-            runs::run_cap(size),
+            agentrun_vmm_driver::mappings::run_cap(size),
             join,
             given_back,
         );
@@ -3086,28 +3286,98 @@ impl LocalAssembly {
             runs = planned.runs,
             merged_from = planned.merged_from,
             copied = planned.joined_pages(),
+            is_over_device,
             "a memory layer's runs planned"
         );
         Ok(Some(planned))
     }
 
     /// Lays out a published disk under its closure's directory: the image, one sealed delta of
-    /// the layers above it, the hold and the name. A disk laid out already is left as it is.
+    /// the layers above it, which is `staged` where that is a part of it already, the hold and the
+    /// name. A disk laid out already is left as it is: its
+    /// hold has the delta and an index that names it, and the name is the image, not the file of
+    /// holes that stands in its place while the disk is served. What an attempt that stopped
+    /// short left is no proof of anything, and the next one lays the disk out anew over it.
     fn lay_out_published_in(
         &self,
         checkpoint: &Path,
         disk: &PublishedDisk,
+        staged: Option<StagedDelta>,
     ) -> Result<(), BoxError> {
         let name = hold_name(checkpoint)?;
         let drive = disk.drive;
         let head = sealed_name(&name, drive, None);
         let named = checkpoint.join(image_name(drive));
+        let (root, shard) = self.import_root(checkpoint, &name);
         if let Ok(hold) = self.open_hold(&name)
-            && hold.chain(&head).is_ok()
-            && fs::metadata(&named).is_ok_and(|meta| meta.is_file())
+            && let Ok(chain) = hold.chain(&head)
+            && index_fits(&chain)
+            && laid_image(&named, disk, shard)
         {
             return Ok(());
         }
+        let size = disk.document.virtual_size;
+        // 1. and 2. The image, and the delta of the layers above it.
+        let staged = self.stage_published_in(checkpoint, disk, staged)?;
+        seal_import(&staged)?;
+        let (staging, image) = (&staged.dir, &staged.base.0);
+        // 3. The index, built from the delta's own map.
+        let chain = DiskChain::from_head(staging, &head).map_err(chain_error("read an import"))?;
+        let owners = build_owners(&chain, staging).map_err(chain_error("index an import"))?;
+        // 4. The hold, owned by the closure's directory.
+        let hold = match Hold::open(root, &name) {
+            Ok(hold) => hold,
+            Err(_) => Hold::create(root, &name, checkpoint)
+                .map_err(chain_error("create a closure's hold"))?,
+        };
+        // A name that a finished lay-out left, whose delta has gone, would vouch for the delta
+        // that comes now before its own image is named.
+        if laid_image(&named, disk, shard) {
+            stand_hole(&named, size)?;
+        }
+        // The delta and index an earlier attempt left would stand in the way of this one's.
+        for left in [head.clone(), index_name(&head)] {
+            let path = hold.dir().join(left);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(io_error("take back an import's delta", &path)(error));
+                }
+            }
+        }
+        let chain = hold
+            .link_chain(staging, &head)
+            .map_err(chain_error("hold an import"))?;
+        write_index(hold.dir(), &head, chain.size(), &chain.inodes(), &owners)
+            .map_err(chain_error("write an import's index"))?;
+        // 5. The name, last, by one rename over what stands for it: never no name at all.
+        let link = checkpoint.join(temporary_name(&image_name(drive), "image"));
+        agentrun_chains::link_or_copy(image, &link)
+            .map_err(chain_error("name a published disk's image"))?;
+        fs::rename(&link, &named).map_err(|error| {
+            let _ = fs::remove_file(&link);
+            io_error("name a published disk's image", &named)(error)
+        })
+    }
+
+    /// The delta root that the hold `name` of the closure in `checkpoint` is in or comes in, and
+    /// that root's data directory: an import is staged beside its hold.
+    fn import_root(&self, checkpoint: &Path, name: &str) -> (&DeltaRoot, &Path) {
+        let root = (self.shards.of_hold(name)).unwrap_or_else(|| self.root_of_path(checkpoint));
+        let shard = self.shards.data_dir_of(root);
+        (root, shard.unwrap_or_else(|| self.data.path()))
+    }
+
+    /// The delta of the layers of `disk` above its image, not sealed yet: `staged` with those that
+    /// it lacks, where it is this disk's and stands beside the hold of the closure in
+    /// `checkpoint`; else a new one, in the delta root's `merging/`.
+    fn stage_published_in(
+        &self,
+        checkpoint: &Path,
+        disk: &PublishedDisk,
+        staged: Option<StagedDelta>,
+    ) -> Result<StagedDelta, BoxError> {
         let document = &disk.document;
         if disk.layers.len() != document.lowers.len() {
             return Err(invalid(format!(
@@ -3117,18 +3387,12 @@ impl LocalAssembly {
             )));
         }
         let size = document.virtual_size;
-        // The import is held in the shard of the closure's directory, staged beside its hold.
-        let root = self
-            .shards
-            .of_hold(&name)
-            .unwrap_or_else(|| self.root_of_path(checkpoint));
-        let shard = self
-            .shards
-            .data_dir_of(root)
-            .unwrap_or_else(|| self.data.path());
-        // 1. The image: the flat image of the lowest layers where it is of the disk's size,
-        //    otherwise holes of the disk's size under every layer, in the import's shard.
-        let (image, below) = match &disk.base {
+        let name = hold_name(checkpoint)?;
+        let head = sealed_name(&name, disk.drive, None);
+        let (root, shard) = self.import_root(checkpoint, &name);
+        // The flat image of the lowest layers where it is of the disk's size, otherwise holes of
+        // the disk's size under every layer, in the import's shard.
+        let base = match &disk.base {
             Some((image, layers)) if *layers <= document.lowers.len() => {
                 let image_len = fs::metadata(image)
                     .map_err(io_error("read a published disk's image", image))?
@@ -3148,130 +3412,126 @@ impl LocalAssembly {
             Some(_) => return Err(invalid("a base of more layers than the chain holds")),
             None => (holes(shard, size)?, 0),
         };
-        // 2. The delta of the layers above the image, staged in the delta root's `merging/`.
-        let staging = root.merging().join(format!(
-            ".import.{}.{}.tmp",
-            std::process::id(),
-            IMPORTS.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&staging).map_err(io_error("stage an import", &staging))?;
-        let imported = self.import_delta(&staging, &head, drive, &image, disk, below);
-        let held = imported.and_then(|()| {
-            // 3. The index, built from the delta's own map.
-            let chain =
-                DiskChain::from_head(&staging, &head).map_err(chain_error("read an import"))?;
-            let owners = build_owners(&chain, &staging).map_err(chain_error("index an import"))?;
-            // 4. The hold, owned by the closure's directory.
-            let hold = match Hold::open(root, &name) {
-                Ok(hold) => hold,
-                Err(_) => Hold::create(root, &name, checkpoint)
-                    .map_err(chain_error("create a closure's hold"))?,
-            };
-            let chain = hold
-                .link_chain(&staging, &head)
-                .map_err(chain_error("hold an import"))?;
-            write_index(hold.dir(), &head, chain.size(), &chain.inodes(), &owners)
-                .map_err(chain_error("write an import's index"))?;
-            // 5. The name, last.
-            if fs::symlink_metadata(&named).is_ok() {
-                fs::remove_file(&named).map_err(io_error("replace a disk's name", &named))?;
-            }
-            agentrun_chains::link_or_copy(&image, &named)
-                .map_err(chain_error("name a published disk's image"))?;
-            Ok(())
-        });
-        if let Err(error) = VmDir::at(&staging).remove() {
-            tracing::warn!(dir = %staging.display(), %error, "an import's staging was not removed");
-        }
-        held
+        let merging = root.merging();
+        let fits = |staged: &StagedDelta| {
+            staged.is_of(disk.drive, document)
+                && staged.base == base
+                && staged.head == head
+                && staged.dir.parent() == Some(merging.as_path())
+        };
+        let mut staged = match staged.filter(fits) {
+            Some(staged) => staged,
+            None => self.begin_import(&merging, head, disk, base)?,
+        };
+        add_layers(&mut staged, disk)?;
+        Ok(staged)
     }
 
-    /// Writes the layers of `disk` above the lowest `below` into a new delta `head` over
-    /// `image`, in `staging`, read through the chain reader, and seals it: a data run is written,
-    /// a zeroed run is an owned zero, and a run past the disk's end is no byte of it.
-    fn import_delta(
+    /// An empty delta `head` for `disk` over the image of `base`, in a directory of its own in
+    /// `merging`.
+    fn begin_import(
         &self,
-        staging: &Path,
-        head: &str,
-        drive: u32,
-        image: &Path,
+        merging: &Path,
+        head: String,
         disk: &PublishedDisk,
-        below: usize,
-    ) -> Result<(), BoxError> {
-        let base = staging.join(agentrun_chains::names::base_name(drive));
-        symlink(image, &base).map_err(io_error("name an import's base", &base))?;
-        let document = &disk.document;
-        let size = document.virtual_size;
-        let writer = agentrun_chains::Writer::create(
-            staging,
+        base: (PathBuf, usize),
+    ) -> Result<StagedDelta, BoxError> {
+        let dir = merging.join(temporary_name("import", "delta"));
+        fs::create_dir_all(&dir).map_err(io_error("stage an import", &dir))?;
+        let lowest = disk.document.lowers.get(..base.1).unwrap_or_default();
+        let staged = StagedDelta {
             head,
+            drive: disk.drive,
+            size: disk.document.virtual_size,
+            names: lowest.iter().map(|layer| layer.name).collect(),
+            base,
+            dir,
+        };
+        let below = agentrun_chains::names::base_name(staged.drive);
+        let link = staged.dir.join(&below);
+        symlink(&staged.base.0, &link).map_err(io_error("name an import's base", &link))?;
+        agentrun_chains::Writer::create(
+            &staged.dir,
+            &staged.head,
             ParentKind::RawFile,
-            &agentrun_chains::names::base_name(drive),
-            size,
+            &below,
+            staged.size,
             self.settings.writer,
         )
         .map_err(chain_error("create an import's delta"))?;
-        let mut above = document.clone();
-        above.lowers = document.lowers.get(below..).unwrap_or_default().to_vec();
-        if above.lowers.is_empty() {
-            agentrun_chains::writer::seal(&writer.path)
-                .map_err(chain_error("seal an empty import"))?;
-            return Ok(());
-        }
-        let sources = disk
-            .layers
-            .get(below..)
-            .unwrap_or_default()
-            .iter()
-            .map(|path| FileSource::open(path).map_err(BoxError::new))
-            .collect::<Result<Vec<_>, BoxError>>()
-            .map_err(import_error("open a layer"))?;
-        let reader = ChainReader::open(&above, sources)
-            .map_err(|error| import_error("open a chain")(BoxError::new(error)))?;
-        let mut engine = CowEngine::open(&writer.path, EngineOptions::default())
-            .map_err(|error| import_error("open an import's delta")(BoxError::new(error)))?;
-        crate::subsystems::disk_import::copy_layers(&reader, &mut engine, size)?;
-        engine
-            .flush()
-            .and_then(|()| engine.seal())
-            .map_err(|error| import_error("seal an import")(BoxError::new(error)))?;
-        drop(engine);
-        let mut permissions = fs::metadata(&writer.path)
-            .map_err(io_error("read an import's mode", &writer.path))?
-            .permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o440);
-        fs::set_permissions(&writer.path, permissions)
-            .map_err(io_error("set an import's mode", &writer.path))?;
-        Ok(())
+        Ok(staged)
     }
 
     /// Removes the chain directory `vms/<backend id>` names, and the name; a process's own
-    /// directory goes with each run name of `sandbox` that links it.
-    fn release_backend(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
+    /// directory goes with each run name that links it.
+    fn release_backend(&self, backend_id: BackendId) -> Result<(), BoxError> {
         let own = backend_id.to_string();
-        for root in self.shards.roots() {
-            release_in(root, sandbox, &own)?;
+        let vms = self.shards.first().vms();
+        let names = self.run_names.of(&own, self.shards.roots());
+        for path in names.map_err(io_error("list the names of the runs", &vms))? {
+            // A name an attempt of the same run made again leads to another process's directory.
+            if fs::read_link(&path).is_ok_and(|target| target == Path::new(&own)) {
+                fs::remove_file(&path).map_err(io_error("remove a run's name", &path))?;
+            }
         }
+        for root in self.shards.roots() {
+            release_in(root, &own)?;
+        }
+        self.run_names.forget(&own);
         Ok(())
     }
 }
 
-/// Removes, in `root`, the chain directory `vms/<own>` names and the name; a process's own
-/// directory goes with each run name of `sandbox` that links it.
-fn release_in(root: &DeltaRoot, sandbox: SandboxId, own: &str) -> Result<(), BoxError> {
-    let prefix = format!("{sandbox}.g");
-    if let Ok(entries) = fs::read_dir(root.vms()) {
-        for entry in entries.flatten() {
-            let linked = entry.file_name().to_str().is_some_and(|name| {
-                name.starts_with(&prefix)
-                    && fs::read_link(entry.path()).is_ok_and(|target| target == Path::new(own))
-            });
-            if linked {
-                let path = entry.path();
-                fs::remove_file(&path).map_err(io_error("remove a run's name", &path))?;
-            }
-        }
+/// Writes the layers of `disk` that `staged` does not have into it, read through the chain
+/// reader: a data run is written, a zeroed run is an owned zero, and a run past the disk's end is
+/// no byte of it.
+fn add_layers(staged: &mut StagedDelta, disk: &PublishedDisk) -> Result<(), BoxError> {
+    let from = staged.through();
+    let mut above = disk.document.clone();
+    above.lowers = above.lowers.split_off(from.min(above.lowers.len()));
+    if above.lowers.is_empty() {
+        return Ok(());
     }
+    let sources = (disk.layers.get(from..).unwrap_or_default().iter())
+        .map(|path| FileSource::open(path).map_err(BoxError::new))
+        .collect::<Result<Vec<_>, BoxError>>()
+        .map_err(import_error("open a layer"))?;
+    let reader = ChainReader::open_kept(&above, sources, PassBlocks::for_a_pass())
+        .map_err(|error| import_error("open a chain")(BoxError::new(error)))?;
+    let mut engine = open_import(staged)?;
+    crate::subsystems::disk_import::copy_layers(&reader, &mut engine, staged.size)?;
+    (engine.flush()).map_err(|error| import_error("flush an import")(BoxError::new(error)))?;
+    staged
+        .names
+        .extend(above.lowers.iter().map(|layer| layer.name));
+    Ok(())
+}
+
+/// The engine of the delta `staged`, which each step of an import opens anew.
+fn open_import(staged: &StagedDelta) -> Result<CowEngine, BoxError> {
+    open_unheld(&staged.dir.join(&staged.head))
+        .map_err(|error| import_error("open an import's delta")(BoxError::new(error)))
+}
+
+/// Seals the delta `staged`: no layer is added to it any more.
+fn seal_import(staged: &StagedDelta) -> Result<(), BoxError> {
+    let path = staged.dir.join(&staged.head);
+    if staged.through() == staged.base.1 {
+        return seal(&path)
+            .map(|_| ())
+            .map_err(chain_error("seal an empty import"));
+    }
+    (open_import(staged)?.seal())
+        .map_err(|error| import_error("seal an import")(BoxError::new(error)))?;
+    let mut permissions = fs::metadata(&path)
+        .map_err(io_error("read an import's mode", &path))?
+        .permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o440);
+    fs::set_permissions(&path, permissions).map_err(io_error("set an import's mode", &path))
+}
+
+/// Removes, in `root`, the chain directory `vms/<own>` names and the name.
+fn release_in(root: &DeltaRoot, own: &str) -> Result<(), BoxError> {
     let named = root.vms().join(own);
     let meta = match fs::symlink_metadata(&named) {
         Ok(meta) => meta,
@@ -3355,9 +3615,41 @@ fn link_base(from: &Path, to: &Path) -> Result<(), BoxError> {
     if fs::symlink_metadata(to).is_ok() {
         return Ok(());
     }
-    agentrun_chains::link_or_copy(from, to)
-        .map(drop)
-        .map_err(chain_error("link a memory base"))
+    link_base_with(from, to, &meta, agentrun_chains::link_within)
+}
+
+/// Links the base file `from`, of `meta`, as `to` by `link`. Where the file has as many names as
+/// its filesystem allows, or `to` is on another one, a base of holes gives `to` a file of holes of
+/// its own, which reads alike and takes no block. A base that holds data is refused: a copy would
+/// be a file of this run alone, no page of which in memory another run shares.
+fn link_base_with(
+    from: &Path,
+    to: &Path,
+    meta: &fs::Metadata,
+    link: impl FnOnce(&Path, &Path) -> Result<bool, agentrun_chains::ChainError>,
+) -> Result<(), BoxError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let refused = match link(from, to) {
+        Ok(true) => return Ok(()),
+        Ok(false) => boxed(EngineError::ArtifactUnavailable {
+            what: format!(
+                "the memory base {} on the filesystem of {}",
+                from.display(),
+                to.display()
+            ),
+            location: snafu::location!(),
+        }),
+        Err(error @ agentrun_chains::ChainError::LinkLimit { .. }) => {
+            chain_error("link a memory base")(error)
+        }
+        Err(error) => return Err(chain_error("link a memory base")(error)),
+    };
+    if meta.blocks() > 0 {
+        return Err(refused);
+    }
+    tracing::debug!(from = %from.display(), to = %to.display(), "a base of holes gives a run a file of its own");
+    stand_hole(to, meta.len())?;
+    fs::set_permissions(to, meta.permissions()).map_err(io_error("seal a base of holes", to))
 }
 
 /// Hard-links `from` as `to`, in place of another file of that name.
@@ -3373,15 +3665,22 @@ fn replace_link(from: &Path, to: &Path) -> Result<(), BoxError> {
     link_file(from, to)
 }
 
-/// Hard-links the filled memory part `from` as `to`, or copies it where `to` is on another
-/// filesystem: a part is filled in the first data directory, and a run may be in another.
+/// Hard-links the filled memory part `from` as `to`. A part of another filesystem was copied to
+/// the run's data directory before.
 fn link_part(from: &Path, to: &Path) -> Result<(), BoxError> {
-    if fs::symlink_metadata(to).is_ok() {
+    if fs::symlink_metadata(to).is_ok()
+        || agentrun_chains::link_within(from, to).map_err(chain_error("link a filled part"))?
+    {
         return Ok(());
     }
-    agentrun_chains::link_or_copy(from, to)
-        .map(drop)
-        .map_err(chain_error("link a filled part"))
+    Err(boxed(EngineError::ArtifactUnavailable {
+        what: format!(
+            "the filled part {} on the filesystem of {}",
+            from.display(),
+            to.display()
+        ),
+        location: snafu::location!(),
+    }))
 }
 
 /// The file a boot of `record` over `spec` stands on, which ties it to its shard: the
@@ -3433,6 +3732,10 @@ impl StartAssembly for LocalAssembly {
         if let Ok(mut judge) = self.room.write() {
             *judge = Some(room);
         }
+    }
+
+    fn take_parts_from(&self, parts: Arc<crate::flat::PartStore>) {
+        let _ = self.parts.set(parts);
     }
 
     fn run_data_dir(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> Option<PathBuf> {
@@ -3556,13 +3859,27 @@ impl StartAssembly for LocalAssembly {
         laid
     }
 
+    fn hurry(&self, sandbox: SandboxId) {
+        *self.hurries.lock().entry(sandbox).or_default() += 1;
+    }
+
+    fn hurried(&self, sandbox: SandboxId) {
+        let mut hurries = self.hurries.lock();
+        if let Some(waiting) = hurries.get_mut(&sandbox) {
+            *waiting -= 1;
+            if *waiting == 0 {
+                hurries.remove(&sandbox);
+            }
+        }
+    }
+
     fn seal(
         &self,
         sandbox: SandboxId,
         capture: &Capture,
     ) -> Result<Option<serde_json::Value>, BoxError> {
         carry_served(capture)?;
-        let Some(held) = self.seal_in(capture)? else {
+        let Some(held) = self.seal_in(sandbox, capture)? else {
             return Ok(None);
         };
         self.stand_served_holes(capture, &held)?;
@@ -3594,11 +3911,42 @@ impl StartAssembly for LocalAssembly {
             .map(|_| ())
     }
 
-    fn release(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
+    fn make_room_for_a_move(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<(), BoxError> {
+        let run = run_dir_name(sandbox, generation);
+        let root = self.root_of_vm(&run);
+        let vm = VmDir::at(&root.vms().join(&run));
+        for drive in attached_drives(&vm)? {
+            // A disk that is attached with no chain is a device, or it is read alone.
+            let Ok(chain) = drive.chain() else {
+                continue;
+            };
+            if chain.sealed().len() <= DEEP_FOR_A_MOVE {
+                continue;
+            }
+            let folds = agentrun_chains::capture::fold_running(
+                root,
+                &drive,
+                &format!("room-{run}-d{}", drive.index()),
+                Folding {
+                    policy: self.settings.fold,
+                    left: &|| self.hurries.lock().contains_key(&sandbox),
+                },
+            )
+            .map_err(chain_error("fold a running guest's disk before its move"))?;
+            tracing::info!(%sandbox, drive = drive.index(), sealed = chain.sealed().len(), folds, "a guest's disk chain is folded before its move");
+        }
+        Ok(())
+    }
+
+    fn release(&self, _sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
         if let Some(served) = &self.served {
             served.release(backend_id);
         }
-        self.release_backend(sandbox, backend_id)
+        self.release_backend(backend_id)
     }
 
     fn mapped_image(&self, backend_id: BackendId) -> Option<crate::flat::ImageId> {
@@ -3639,6 +3987,7 @@ impl StartAssembly for LocalAssembly {
         // A run laid out in its process's directory: the link goes, and what it names.
         if let Ok(target) = fs::read_link(&path) {
             fs::remove_file(&path).map_err(io_error("remove an unwound run's name", &path))?;
+            self.run_names.forget(&target.to_string_lossy());
             return VmDir::at(&root.vms().join(target))
                 .remove()
                 .map_err(chain_error("remove an unwound start's chain directory"));
@@ -3687,8 +4036,53 @@ impl StartAssembly for LocalAssembly {
         }
     }
 
+    fn chain_writes(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Result<ChainWrites, BoxError> {
+        let dir = self.run_dir(sandbox, generation);
+        let memory = dir.join(MEMORY_WRITER);
+        let mut writes = ChainWrites {
+            memory: fs::symlink_metadata(&memory).is_ok().then_some(memory),
+            image: Some(self.settings.memory_file.clone()),
+            ..ChainWrites::default()
+        };
+        let vm = VmDir::at(&dir);
+        for drive in attached_drives(&vm)? {
+            // A disk that is attached with no chain is a device, or it is read alone.
+            let Ok(writer) = drive.writer_name() else {
+                continue;
+            };
+            let chain = match DiskChain::from_writer(&dir, &writer) {
+                Ok(chain) => chain,
+                // Sealed by a capture that a restart left: the disk keeps no writer to seal.
+                Err(_) if is_sealed(&dir.join(&writer)).unwrap_or(false) => continue,
+                Err(error) => return Err(chain_error("read a run's chain")(error)),
+            };
+            let bytes = |name: &str| {
+                fs::metadata(dir.join(name)).map_or(0, |meta| {
+                    std::os::unix::fs::MetadataExt::blocks(&meta) * 512
+                })
+            };
+            let sealed = chain.sealed().iter();
+            let deltas: Vec<(u8, u64)> = std::iter::once((0, bytes(&writer)))
+                .chain(sealed.map(|delta| (delta.level(), bytes(&delta.name))))
+                .collect();
+            let map = chain.size().div_ceil(agentrun_cow::delta::BLOCK);
+            writes.seals = writes.seals.saturating_add(map + SEAL_BYTES);
+            writes.folds = writes
+                .folds
+                .saturating_add(self.settings.fold.bound(&deltas));
+        }
+        if writes.seals > 0 || writes.memory.is_some() {
+            writes.dir = Some(dir);
+        }
+        Ok(writes)
+    }
+
     fn serves_remote(&self) -> bool {
-        self.served.as_ref().is_some_and(ServedRuns::serves)
+        self.served.as_ref().is_some_and(|served| served.serves())
     }
 
     fn remote_withdrawn(&self) -> Option<String> {
@@ -3880,6 +4274,22 @@ impl StartAssembly for LocalAssembly {
             .is_some_and(|served| served.holds(sandbox, generation))
     }
 
+    fn owes_closes(&self) -> bool {
+        self.served.as_ref().is_some_and(|served| served.owes())
+    }
+
+    fn close_owed_backings(&self) -> Vec<(crate::subsystems::BackingKind, SandboxId, u64)> {
+        (self.served.as_ref()).map_or_else(Vec::new, |served| served.close_owed())
+    }
+
+    fn keep_device(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Option<crate::subsystems::KeptDevice> {
+        (self.served.as_ref()).and_then(|served| served.keep(sandbox, generation))
+    }
+
     fn release_checkpoint(&self, directory: &Path) -> Result<(), BoxError> {
         let name = hold_name(directory)?;
         match self.open_hold(&name) {
@@ -3888,8 +4298,22 @@ impl StartAssembly for LocalAssembly {
         }
     }
 
-    fn lay_out_published(&self, checkpoint: &Path, disk: &PublishedDisk) -> Result<(), BoxError> {
-        self.lay_out_published_in(checkpoint, disk)
+    fn lay_out_published(
+        &self,
+        checkpoint: &Path,
+        disk: &PublishedDisk,
+        staged: Option<StagedDelta>,
+    ) -> Result<(), BoxError> {
+        self.lay_out_published_in(checkpoint, disk, staged)
+    }
+
+    fn stage_published(
+        &self,
+        checkpoint: &Path,
+        disk: &PublishedDisk,
+        staged: Option<StagedDelta>,
+    ) -> Result<StagedDelta, BoxError> {
+        self.stage_published_in(checkpoint, disk, staged)
     }
 
     fn unlay_published(&self, checkpoint: &Path, drive: u32) -> Result<u64, BoxError> {
@@ -3951,7 +4375,7 @@ impl StartAssembly for LocalAssembly {
         fs::create_dir_all(&dir).map_err(io_error("create the template heads directory", &dir))?;
         let name = record_name(&template.reference);
         let path = dir.join(&name);
-        let staged = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+        let staged = dir.join(temporary_name(&name, "head"));
         let bytes = serde_json::to_vec_pretty(&record).map_err(|error| {
             boxed(EngineError::Record {
                 what: "a template's head record",
@@ -3998,6 +4422,58 @@ impl StartAssembly for LocalAssembly {
     ) -> Result<(), BoxError> {
         let holes = holes(self.data_dir_holding(dir), size_bytes)?;
         write_disk(dir, name, &holes, content, self.settings.writer, room)
+    }
+
+    fn held_templates(&self) -> Result<Vec<HeldTemplate>, BoxError> {
+        let dir = &self.settings.templates_dir;
+        let entries = fs::read_dir(dir).map_err(io_error("list the template records", dir))?;
+        let mut held = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(io_error("list the template records", dir))?;
+            let path = entry.path();
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let (bytes, written) = match fs::read(&path)
+                .and_then(|bytes| Ok((bytes, fs::metadata(&path)?.modified()?)))
+            {
+                Ok(read) => read,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(io_error("read a template record", &path)(error)),
+            };
+            // One that does not decode is no template: its next start removes it.
+            let Ok(record) = serde_json::from_slice::<TemplateRecord>(&bytes) else {
+                continue;
+            };
+            let bases = record
+                .spec
+                .data_disks
+                .iter()
+                .map(|disk| disk.path.as_path());
+            let images = record.images().chain(bases);
+            held.push(HeldTemplate {
+                images: images.map(Path::to_path_buf).collect(),
+                installed: written,
+                reference: record.reference,
+                record: path,
+            });
+        }
+        Ok(held)
+    }
+
+    fn let_go_template(&self, reference: &str) -> Result<bool, BoxError> {
+        let path = self.settings.templates_dir.join(record_name(reference));
+        // The file first: a look between the two finds the template whole.
+        let removed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(io_error("let a template go", &path)(error)),
+        };
+        let kept = self
+            .templates
+            .write()
+            .is_ok_and(|mut templates| templates.remove(reference).is_some());
+        Ok(removed || kept)
     }
 
     fn template_heads(&self) -> Vec<TemplateHeadRecord> {

@@ -19,6 +19,8 @@ fn digest(n: u8) -> String {
     format!("sha256:{}", format!("{n:02x}").repeat(32))
 }
 
+const HARDWARE: Option<internal::Virt> = Some(internal::Virt::Hardware);
+
 fn image(n: u8, architecture: internal::tools_image::Architecture) -> internal::ToolsImage {
     internal::ToolsImage {
         architecture,
@@ -43,6 +45,15 @@ fn kernel(
         release: "release".to_owned(),
         copy: Some(COPY.to_owned()),
         ..Default::default()
+    }
+}
+
+/// A kernel that only PVM nodes boot.
+fn pvm(n: u8) -> internal::ToolsKernel {
+    use internal::tools_kernel::{Architecture, Backend};
+    internal::ToolsKernel {
+        virt: internal::Virt::Pvm,
+        ..kernel(n, Architecture::X8664, Backend::Firecracker)
     }
 }
 
@@ -112,21 +123,31 @@ fn a_node_holds_the_tools_its_guests_boot_and_keeps_every_pushed_one() {
     let mut pinned = internal::RegisteredTemplateRef {
         artifact_id: "template-1".to_owned(),
         tools: Some(image(8, Image::X8664)),
-        kernel: Some(kernel(3, Kernel::X8664, Backend::Firecracker)),
+        kernels: Some(vec![kernel(3, Kernel::X8664, Backend::Firecracker), pvm(9)]),
         ..Default::default()
     };
     let set = files.set(
         std::slice::from_ref(&pinned),
         Some(GuestArchitecture::X86_64),
         internal::NodeBackend::Firecracker,
+        HARDWARE,
     );
     assert_eq!(set.hold, vec![pool(1), pool(8), pool(3), toolkit(7)]);
-    let keep: Vec<ObjectDigest> = [1, 2, 5, 3, 4, 6, 8]
+    let keep: Vec<ObjectDigest> = [1, 2, 5, 3, 4, 6, 8, 9]
         .into_iter()
         .map(|n| ObjectDigest::parse(&digest(n)).unwrap())
         .collect();
     assert_eq!(set.pool_keep, Some(keep));
     assert_eq!(set.toolkits_keep, Some(vec![digest(7)]));
+
+    // A PVM node boots none of the hardware nodes' kernels, and holds its own.
+    let set = files.set(
+        std::slice::from_ref(&pinned),
+        Some(GuestArchitecture::X86_64),
+        internal::NodeBackend::Firecracker,
+        Some(internal::Virt::Pvm),
+    );
+    assert_eq!(set.hold, vec![pool(1), pool(8), pool(9), toolkit(7)]);
 
     // A node of the other architecture and backend holds its own files only.
     pinned.tools = None;
@@ -134,6 +155,7 @@ fn a_node_holds_the_tools_its_guests_boot_and_keeps_every_pushed_one() {
         std::slice::from_ref(&pinned),
         Some(GuestArchitecture::Aarch64),
         internal::NodeBackend::CloudHv,
+        HARDWARE,
     );
     assert_eq!(set.hold, vec![pool(2), toolkit(7)]);
 
@@ -153,11 +175,12 @@ fn a_node_holds_the_tools_its_guests_boot_and_keeps_every_pushed_one() {
         &[],
         Some(GuestArchitecture::X86_64),
         internal::NodeBackend::Firecracker,
+        HARDWARE,
     );
     assert_eq!(set.hold, vec![pool(1)]);
 
     // A node of no architecture the releases build for holds no tools.
-    let set = files.set(&[], None, internal::NodeBackend::Simulated);
+    let set = files.set(&[], None, internal::NodeBackend::Simulated, None);
     assert_eq!(set.hold, vec![toolkit(7)]);
 }
 
@@ -167,12 +190,14 @@ fn a_push_without_a_list_lets_nothing_of_that_store_go() {
         &[],
         Some(GuestArchitecture::X86_64),
         internal::NodeBackend::Firecracker,
+        HARDWARE,
     );
     assert_eq!(set, PushedSet::default());
     let set = PushedFiles::of(&push(Some(Vec::new()), None, Some(Vec::new()))).set(
         &[],
         Some(GuestArchitecture::X86_64),
         internal::NodeBackend::Firecracker,
+        HARDWARE,
     );
     assert_eq!(set.pool_keep, Some(Vec::new()));
     assert_eq!(set.toolkits_keep, Some(Vec::new()));

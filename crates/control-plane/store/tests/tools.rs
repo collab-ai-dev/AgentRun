@@ -24,12 +24,20 @@ fn image(system: &str, architecture: &str, flavor: &str) -> Value {
 
 fn kernel(architecture: &str, switcher: Option<u32>) -> Value {
     let mut kernel = json!({
-        "architecture": architecture, "backend": "firecracker",
+        "architecture": architecture, "backend": "firecracker", "virt": "hardware",
         "digest": digest(&format!("kernel-{architecture}")), "size_bytes": 10, "release": "6.1"
     });
     if let Some(switcher) = switcher {
         kernel["switcher_revision"] = json!(switcher);
     }
+    kernel
+}
+
+/// The kernel of the PVM nodes.
+fn pvm() -> Value {
+    let mut kernel = kernel("x86_64", None);
+    kernel["virt"] = json!("pvm");
+    kernel["digest"] = json!(digest("kernel-pvm"));
     kernel
 }
 
@@ -105,7 +113,9 @@ async fn a_pin_takes_the_architecture_of_the_root_and_the_flavor_of_the_start() 
                 assert_eq!(pin["release"], release);
                 assert_eq!(pin["image"]["architecture"], architecture);
                 assert_eq!(pin["image"]["flavor"], flavor);
-                assert_eq!(pin["kernel"]["architecture"], architecture);
+                let kernels = pin["kernels"].as_array().unwrap();
+                assert_eq!(kernels.len(), 1);
+                assert_eq!(kernels[0]["architecture"], architecture);
             }
         }
         images.reverse();
@@ -159,16 +169,43 @@ async fn a_firmware_guest_is_pinned_to_its_agent_disk_or_refused() {
     let pin = &made.expect(201)["tools"];
     assert_eq!(pin["image"]["system"], "windows");
     assert_eq!(pin["image"]["flavor"], "agent");
-    assert!(pin.get("kernel").is_none_or(Value::is_null), "{pin}");
+    assert!(pin.get("kernels").is_none_or(Value::is_null), "{pin}");
     h.post(TEMPLATES, API, macos)
         .await
         .refused(409, "lifecycle_conflict");
-    let android = json!({
-        "platform": {"os": "android", "architecture": "x86_64"}, "boot": {"kind": "linux_kernel"}
-    });
-    h.post(TEMPLATES, API, version(&t, 3, android))
+}
+
+/// A release's kernel would stop Android's init: the version pins none, whatever the release has.
+#[tokio::test]
+async fn an_android_version_pins_the_plain_linux_drive_and_no_kernel() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let android = || {
+        let mut runtime = linux("x86_64");
+        runtime["platform"]["os"] = json!("android");
+        runtime
+    };
+    active(&h, "r1", &[image("windows", "x86_64", "agent")], &[]).await;
+    h.post(TEMPLATES, API, version(&t, 1, android()))
         .await
         .refused(409, "lifecycle_conflict");
+    let images = [
+        image("linux", "x86_64", "envd"),
+        image("linux", "x86_64", "plain"),
+        image("linux", "aarch64", "plain"),
+    ];
+    active(&h, "r2", &images, &[kernel("x86_64", None)]).await;
+    let made = h.post(TEMPLATES, API, version(&t, 2, android())).await;
+    let pin = &made.expect(201)["tools"];
+    assert_eq!(pin["release"], "r2");
+    assert_eq!(pin["image"], images[1]);
+    assert!(pin.get("kernels").is_none_or(Value::is_null), "{pin}");
+    let made = h
+        .post(TEMPLATES, API, version(&t, 3, linux("x86_64")))
+        .await;
+    let pin = &made.expect(201)["tools"];
+    assert_eq!(pin["image"], images[1]);
+    assert_eq!(pin["kernels"].as_array().map(Vec::len), Some(1));
 }
 
 #[tokio::test]
@@ -193,16 +230,63 @@ async fn a_sentry_start_takes_a_drive_with_a_sentry_and_its_kernel() {
     unlike.refused(400, "invalid_request");
     let said = unlike.body["message"].as_str().unwrap();
     assert!(said.contains("(23)") && said.contains("(24)"), "{said}");
-    active(&h, "r2", &images, &[kernel("x86_64", Some(24))]).await;
+    // The kernel of the PVM nodes has no switcher: the sentry version runs on none of them.
+    let kernels = [kernel("x86_64", Some(24)), pvm()];
+    active(&h, "r2", &images, &kernels).await;
     let made = h.post(TEMPLATES, API, asked(1)).await;
     let pin = &made.expect(201)["tools"];
     assert_eq!(pin["image"]["sentry_revision"], 24);
-    assert_eq!(pin["kernel"]["switcher_revision"], 24);
+    assert_eq!(pin["kernels"].as_array().unwrap().len(), 1);
+    assert_eq!(pin["kernels"][0]["switcher_revision"], 24);
     // A start that asks for no sentry takes the same release.
     let mut plain = version(&t, 2, linux("x86_64"));
     plain["start"] = start(false, false);
     let made = h.post(TEMPLATES, API, plain).await;
-    assert_eq!(made.expect(201)["tools"]["release"], "r2");
+    let pin = &made.expect(201)["tools"];
+    assert_eq!(pin["release"], "r2");
+    assert_eq!(pin["kernels"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_version_pins_a_kernel_for_each_kind_of_node_its_release_serves() {
+    let h = Harness::new();
+    let t = tenant(&h, "acme").await;
+    let images = [
+        image("linux", "x86_64", "plain"),
+        image("linux", "aarch64", "plain"),
+    ];
+    let mut cloud = pvm();
+    cloud["backend"] = json!("cloud-hv");
+    let mut arm = pvm();
+    arm["architecture"] = json!("aarch64");
+    let mut twin = pvm();
+    twin["digest"] = json!(digest("another"));
+    for kernels in [vec![cloud], vec![arm], vec![pvm(), twin]] {
+        let staged = stage(&h, "r1", &images, &kernels).await;
+        staged.refused(400, "invalid_request");
+    }
+    let kinds = |pin: &Value| -> Vec<String> {
+        let kernels = pin["kernels"].as_array().unwrap().iter();
+        kernels
+            .map(|kernel| kernel["virt"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    for (n, release, kernels, expected) in [
+        (
+            1,
+            "r1",
+            vec![pvm(), kernel("x86_64", None)],
+            vec!["hardware", "pvm"],
+        ),
+        (2, "r2", vec![kernel("x86_64", None)], vec!["hardware"]),
+        (3, "r3", vec![pvm()], vec!["pvm"]),
+    ] {
+        active(&h, release, &images, &kernels).await;
+        let made = h
+            .post(TEMPLATES, API, version(&t, n, linux("x86_64")))
+            .await;
+        assert_eq!(kinds(&made.expect(201)["tools"]), expected, "{release}");
+    }
 }
 
 #[tokio::test]
@@ -227,7 +311,7 @@ async fn a_linux_version_pins_the_kernel_of_its_own_backend_or_is_refused() {
     active(&h, "r2", &images, &[firecracker.clone(), cloud.clone()]).await;
     for (n, backend, kernel) in [(2, "cloud-hv", &cloud), (3, "firecracker", &firecracker)] {
         let made = h.post(TEMPLATES, API, of(n, backend)).await;
-        let pin = &made.expect(201)["tools"]["kernel"];
+        let pin = &made.expect(201)["tools"]["kernels"][0];
         assert_eq!(pin["digest"], kernel["digest"], "{backend}");
         assert_eq!(pin["backend"], backend);
     }

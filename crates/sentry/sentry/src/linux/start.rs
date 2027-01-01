@@ -192,6 +192,10 @@ fn make_log(log_fd: Option<i32>) -> Log {
 }
 
 /// The panic hook: a `panic` record with the thread's return addresses, then `_exit(134)`.
+///
+/// The process ends here, before the stack unwinds: no destructor sees state that the panic left
+/// half changed, and no other thread takes a lock over it. So nothing in the sentry catches a
+/// panic. The record goes to the node's operator: a panic's text names no byte of a tenant.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let message = info.to_string();
@@ -272,11 +276,8 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
     // 7. The maker: the launcher's, or the sentry's own broker.
     let maker = match o.netns_factory_fd {
         Some(fd) => Some(fd),
-        None => super::broker::start_broker(o.userns_fd).ok(),
+        None => Some(super::broker::start_broker(o.userns_fd).map_err(fail("the broker"))?),
     };
-    if let Some(m) = maker {
-        super::platform::channel_timeouts(m);
-    }
     // 8. The cgroup and the sysfs trees, while the guest's root is reachable.
     let cgroup = super::platform::open_cgroup();
     let sysfs_named: Vec<(bool, i32)> = [
@@ -474,6 +475,10 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
     let host_dyn: Arc<dyn Host> = host.clone();
     let room =
         agentrun_sentry_kernel::fs::take_room(&*host_dyn, any).map_err(fail("descriptor room"))?;
+    // The sentry's own broker started beside all of this; nothing runs before it serves.
+    if o.netns_factory_fd.is_none() {
+        host.maker.ready().map_err(fail("the broker"))?;
+    }
     // 17. Process 1, the UTS names, the start record.
     let kernel = Kernel::new(
         Arc::clone(&host_dyn),

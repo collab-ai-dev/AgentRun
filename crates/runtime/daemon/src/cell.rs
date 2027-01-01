@@ -23,11 +23,11 @@ use std::time::Duration;
 use agentrun_error::BoxError;
 use agentrun_identity::{ArchiveAttemptId, ArtifactId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
-use agentrun_node::PolicyReadSource;
 use agentrun_node::policies::{self, PolicyCatalog};
 use agentrun_node::subsystems::{
     ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, FailedCommit, ReplicaAnswer, ReplicaRound,
 };
+use agentrun_node::{DrainProgress, Engine, PolicyReadSource};
 use agentrun_node_api::cell::{
     NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer, ended_run,
     replica_answer,
@@ -35,8 +35,10 @@ use agentrun_node_api::cell::{
 use agentrun_node_api::{
     NodeApi, NodeApiSettings, PeerKey, PolicyMiss, PolicyRead, TemplateHoldings, WeakNodeApi,
 };
+use agentrun_node_channel::records::discovery::{POLICY_RECORD, Policy};
 use agentrun_node_config::{GuestProfile, NodeConfiguration, Origin, Transport as Listened};
 use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, PooledConnector};
+use ahash::AHashSet;
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
@@ -45,6 +47,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{DaemonError, Result};
@@ -469,10 +472,19 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
             memory_chain: round.memory_chain.to_string(),
             deadline_at: u64::try_from(round.deadline_ms).unwrap_or(0),
             rootfs_chain: round.rootfs_chain.map(|chain| chain.to_string()),
-            rootfs_base: None,
+            rootfs_base: round.rootfs_base.map(|base| internal::RootfsChainBase {
+                layers: base.layers,
+                image: base.image.to_string(),
+                image_size: base.size,
+            }),
+            rootfs_drive: round.rootfs_drive,
         };
-        let answer: internal::NodeArtifactPrefetchResult =
-            self.call("/internal/v1/archives:handoff-round", &request)?;
+        // The target fetches the round within the call: it lasts as long as the round may, where
+        // the client's own bound would cut off the first and largest one.
+        let path = "/internal/v1/archives:handoff-round";
+        let within = until(round.deadline_ms);
+        let answered = (self.runtime).block_on(self.client.post_within(path, &request, within))?;
+        let answer: internal::NodeArtifactPrefetchResult = self.answer(path, answered)?;
         Ok(agentrun_node::subsystems::RoundFetched {
             objects: answer.objects,
             bytes: answer.bytes,
@@ -701,7 +713,8 @@ pub fn network_capability(
     }
 }
 
-/// The host's CPU as `/proc/cpuinfo` names it; `unknown` where it does not.
+/// The host's CPU as `/proc/cpuinfo` names it, `unknown` where it does not, and its kernel's line
+/// on Meltdown: a host whose KVM is PVM runs without the mitigation, and its operators see it.
 pub fn cpu_label() -> internal::NodeCpuLabel {
     let text = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
     let field = |names: &[&str]| {
@@ -717,7 +730,7 @@ pub fn cpu_label() -> internal::NodeCpuLabel {
         vendor: field(&["vendor_id", "CPU implementer"]),
         family: field(&["cpu family", "CPU architecture"]),
         model: field(&["model", "CPU part"]),
-        meltdown: None,
+        meltdown: agentrun_capability::meltdown_line(),
         current_template: String::new(),
         qualified_templates: Vec::new(),
     }
@@ -795,28 +808,43 @@ pub fn peer_endpoint(
     let bytes = std::fs::read(record).ok()?;
     let record: agentrun_node_channel::records::peer::PeerEndpointRecord =
         serde_json::from_slice(&bytes).ok()?;
+    let stated = |addresses| internal::NodePeerEndpoint {
+        endpoint_id: record.endpoint.clone(),
+        direct_addresses: addresses,
+    };
     let address = if record.bound.ip().is_unspecified() {
         let host = advertised
             .split_once("://")
             .map_or(advertised, |(_, rest)| rest);
         let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
-        let ip: std::net::IpAddr = host.trim_matches(['[', ']']).parse().ok()?;
-        if ip.is_unspecified() {
-            return None;
-        }
+        let ip = (host.trim_matches(['[', ']']).parse::<std::net::IpAddr>())
+            .ok()
+            .filter(|ip| !ip.is_unspecified());
+        let Some(ip) = ip else {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| {
+                tracing::warn!(
+                    advertised,
+                    bound = %record.bound,
+                    "no peer can read from this node: its data plane's address is no IP address, and its peer endpoint is bound to every address; bind the endpoint to one"
+                );
+            });
+            // Its key is stated all the same: a provider serves only the members it knows.
+            return Some(stated(Vec::new()));
+        };
         std::net::SocketAddr::new(ip, record.bound.port())
     } else {
         record.bound
     };
-    Some(internal::NodePeerEndpoint {
-        endpoint_id: record.endpoint,
-        direct_addresses: vec![address.to_string()],
-    })
+    Some(stated(vec![address.to_string()]))
 }
 
 /// How often a managed node reads its cell's range members, give or take a tenth: a node posts to
 /// discovery every 2 s, so a peer that joined the cell is admitted by the providers within seconds.
 pub const MEMBERS_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The least time between two asks for digests that were just noted.
+pub const INTERESTS_APART: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// How far ahead of their earliest expiry the same members are written again: half the 120 s
 /// the cell gives an entry, well within the 125 s a member entry may hold.
@@ -1078,11 +1106,16 @@ async fn read_members(
 /// (`remote.range-interests.json`). It names the members it holds, so a cell where nothing moved
 /// answers none. It writes the members, when they changed or each minute, where the remote process
 /// reloads them (`remote.range-members.json`), so a peer of the cell reads what this node holds;
-/// and the hints answered, when they changed, beside them (`remote.range-hints.json`). A node with
-/// no peer endpoint yet asks nothing, and one whose cell does not answer asks less often.
+/// and the hints answered, when they changed, beside them (`remote.range-hints.json`). A digest the
+/// remote process records that was not posted last is asked about at once, [`INTERESTS_APART`]
+/// apart: a restore reads its checkpoint now. A node with no peer endpoint yet asks nothing, and
+/// one whose cell does not answer asks less often. Each round also tells the remote process where
+/// the operator's drain stands, as `policy` says (`remote.range-policy.json`), when that changed: a
+/// node that empties is sent no reader, and one that is empty serves none.
 pub async fn keep_members(
     client: CellClient,
     endpoint: agentrun_node_api::PeerEndpointSource,
+    policy: impl Fn() -> Policy + Send + Sync + 'static,
     members: std::path::PathBuf,
     stop: CancellationToken,
 ) {
@@ -1092,25 +1125,62 @@ pub async fn keep_members(
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
     let hints_path = run_dir.join("remote.range-hints.json");
+    let policy_path = run_dir.join(POLICY_RECORD);
+    let policy = Arc::new(policy);
+    let mut policy_written = None;
     let mut hints_written: Option<serde_json::Value> = None;
     let mut failed = 0u32;
+    let mut noted = agentrun_remote::wake::DirWake::new(
+        &run_dir,
+        &[agentrun_node_channel::records::discovery::INTERESTS_RECORD],
+    );
+    let mut posted: AHashSet<String> = AHashSet::new();
     // The nodes of a cell that starts ask one after the other.
-    let mut pause = agentrun_fact_wire::follow::spread(MEMBERS_EVERY / 2, 1.0);
+    let mut due = Instant::now() + agentrun_fact_wire::follow::spread(MEMBERS_EVERY / 2, 1.0);
+    let mut next_at = Instant::now();
     loop {
-        tokio::select! {
-            () = tokio::time::sleep(pause) => {}
+        let woken = tokio::select! {
+            () = tokio::time::sleep_until(due) => false,
+            () = noted.woken(), if failed == 0 => true,
             () = stop.cancelled() => return,
+        };
+        if woken {
+            tokio::select! {
+                () = tokio::time::sleep_until(next_at) => {}
+                () = stop.cancelled() => return,
+            }
         }
-        pause = members_pause(0);
-        let Some(own) = endpoint.get() else { continue };
+        let now = Arc::clone(&policy);
+        let now = tokio::task::spawn_blocking(move || now()).await.ok();
+        if let Some(now) = now.filter(|now| policy_written != Some(*now)) {
+            match agentrun_remote::records::store(&policy_path, &now) {
+                Ok(()) => policy_written = Some(now),
+                Err(error) => tracing::warn!(%error, "the range policy was not written"),
+            }
+        }
+        let Some(own) = endpoint.get() else {
+            if !woken {
+                due = Instant::now() + members_pause(0);
+            }
+            continue;
+        };
         let interests = {
             let run_dir = run_dir.clone();
             tokio::task::spawn_blocking(move || posted_interests(&run_dir))
                 .await
                 .unwrap_or_default()
         };
+        // The record changes too when a digest was answered.
+        if woken && (interests.iter()).all(|interest| posted.contains(&interest.manifest_digest)) {
+            continue;
+        }
+        posted = (interests.iter())
+            .map(|interest| interest.manifest_digest.clone())
+            .collect();
+        next_at = Instant::now() + INTERESTS_APART;
         let (covered, read) =
             read_members(&client, &own.endpoint_id, held.generation(), interests).await;
+        due = Instant::now() + members_pause(0);
         // The hints of the answered interests, written when they changed.
         if let Some(covered) = covered.filter(|covered| !covered.is_empty()) {
             let record = hints_record(&covered);
@@ -1123,7 +1193,7 @@ pub async fn keep_members(
         }
         let Some(read) = read else {
             failed = failed.saturating_add(1);
-            pause = members_pause(failed);
+            due = Instant::now() + members_pause(failed);
             continue;
         };
         failed = 0;
@@ -1136,6 +1206,16 @@ pub async fn keep_members(
             held.not_written();
             tracing::warn!(%error, "the range members were not written");
         }
+    }
+}
+
+/// What `engine`'s node is to its peers under the operator's drain. While guests or checkpoints
+/// are left the targets of their moves read from it, so it goes on serving them.
+pub fn provider_policy<D: agentrun_vmm_driver::Driver + 'static>(engine: &Engine<D>) -> Policy {
+    let drain = engine.drain_progress();
+    Policy {
+        leaving: drain != DrainProgress::Open,
+        draining: drain == DrainProgress::Empty && !engine.keeps_checkpoints(),
     }
 }
 

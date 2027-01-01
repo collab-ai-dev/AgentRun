@@ -15,16 +15,20 @@ use std::time::{Duration, Instant};
 use agentrun_error::BoxError;
 use agentrun_guest_wire::operations::RootfsTransport;
 use agentrun_guest_wire::{
-    HelloAck, LowerExpectation, ReadyExpectation, RestoreSeed, RootExpectation,
+    HelloAck, LowerExpectation, ReadyExpectation, RestoreSeed, RootExpectation, VolumeExpectation,
 };
 use agentrun_identity::{BackendId, ExecutionGeneration, ExecutionId, SandboxId, Tenancy};
 use agentrun_mounts::live::GuestLiveMount;
 use agentrun_vmm_driver::{ExitStatus, ExitWatch};
 
-/// A flag a call polls to learn that its attempt was cancelled. Cloning it shares it.
+use crate::guest_settings::GuestSettings;
+
+/// The flag by which a call learns that its attempt was cancelled. Cloning it shares it.
 #[derive(Clone, Default)]
 pub struct CancelFlag {
     cancelled: Arc<AtomicBool>,
+    /// Wakes the calls that wait in [`CancelFlag::ended`].
+    woken: Arc<tokio::sync::Notify>,
     /// The VMM whose exit ends the call too.
     vmm: Option<ExitWatch>,
 }
@@ -38,6 +42,21 @@ impl CancelFlag {
     /// Sets the flag.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.woken.notify_waiters();
+    }
+
+    /// Waits until the call has nothing to wait for.
+    pub async fn ended(&self) {
+        loop {
+            let woken = self.woken.notified();
+            tokio::pin!(woken);
+            // Counted before the look, so that no wake between the two is missed.
+            woken.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            woken.await;
+        }
     }
 
     /// Whether the call has nothing to wait for: its attempt was cancelled, or the VMM it
@@ -49,8 +68,11 @@ impl CancelFlag {
     /// This flag for a call to the guest of the VMM that `vmm` watches: no agent answers from a
     /// guest that is gone, so its exit ends the call and not the attempt's budget.
     pub fn or_exit(&self, vmm: ExitWatch) -> Self {
+        let woken = Arc::clone(&self.woken);
+        vmm.on_exit(move |_| woken.notify_waiters());
         CancelFlag {
             cancelled: Arc::clone(&self.cancelled),
+            woken: Arc::clone(&self.woken),
             vmm: Some(vmm),
         }
     }
@@ -74,14 +96,23 @@ impl fmt::Debug for CancelFlag {
     }
 }
 
-/// What a restored guest's hello carries: the restore's seed, and the reclaim age of a
-/// restored best-effort guest (a latency-sensitive guest keeps the age its line booted with).
+/// What a restored guest's hello carries: the restore's seed, and its class's reclaim age.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RestoreHello<'a> {
     /// The restore's seed.
     pub seed: &'a RestoreSeed,
-    /// The class's reclaim age, in milliseconds, where the guest takes one.
-    pub reclaim_min_age_ms: Option<u64>,
+    /// The class's reclaim age, in milliseconds.
+    pub reclaim_min_age_ms: u64,
+}
+
+/// What the first hello of a run says, in one value, so that no start forgets a part of it. The
+/// default says nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GuestHello<'a> {
+    /// What a restored guest takes; none for a boot.
+    pub restore: Option<RestoreHello<'a>>,
+    /// What the guest does while it rests.
+    pub settings: GuestSettings,
 }
 
 /// The run of a guest the engine addresses: the agent answers only the run it is bound to.
@@ -99,6 +130,8 @@ pub struct GuestTarget {
     pub backend_id: BackendId,
     /// The VMM's hybrid vsock socket.
     pub vsock: PathBuf,
+    /// The guest port at which the agent answers the node.
+    pub agent_port: u32,
     /// The address the guest reaches the node's servers at: its gateway, on a node with a
     /// native network.
     pub gateway: Option<std::net::IpAddr>,
@@ -213,6 +246,9 @@ pub struct GuestApplication {
     pub environment_revision: u64,
     /// Why the last launch or replacement failed.
     pub failure: Option<String>,
+    /// The last its process wrote to its standard error, where its end is why it failed: the
+    /// workload's own text, which no log takes.
+    pub last_output: Option<String>,
 }
 
 /// A replacement of the template's application under the environment version it expects.
@@ -226,6 +262,9 @@ pub struct ApplicationRestart {
     pub expected_generation: Option<u64>,
 }
 
+/// How much of a command's standard error its end carries.
+pub const STDERR_KEPT: usize = 512;
+
 /// How a command the node ran in a guest ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandEnd {
@@ -233,6 +272,8 @@ pub enum CommandEnd {
     Exited {
         /// Its exit code.
         exit_code: i64,
+        /// The last [`STDERR_KEPT`] bytes of its standard error, as text.
+        stderr: String,
     },
     /// The guest did not run it: refused, or its setup failed.
     Refused {
@@ -263,6 +304,12 @@ pub enum GuestError {
         /// What the guest answered.
         reason: String,
     },
+    /// The agent answered that it does not do what was asked, so nothing of it runs in the guest.
+    /// Only the replacement of the application tells this apart from no answer.
+    Refused {
+        /// What the agent said.
+        reason: String,
+    },
     /// The attempt that asked was cancelled.
     Cancelled,
     /// The link failed.
@@ -282,6 +329,7 @@ impl fmt::Display for GuestError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GuestError::Unanswered { reason } => write!(f, "the agent did not answer: {reason}"),
+            GuestError::Refused { reason } => write!(f, "the agent refused: {reason}"),
             GuestError::Disqualified { reason } => {
                 write!(f, "the guest disqualified itself: {reason}")
             }
@@ -294,8 +342,7 @@ impl fmt::Display for GuestError {
     }
 }
 
-/// The engine's link to guest agents.
-/// How a readiness wait was spent, as the link that waited measured it.
+/// How a readiness wait was spent, as the link that waited measured it, and what the agent said.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReadyParts {
     /// The opening exchange of the connection that answered, on the node's clock.
@@ -306,17 +353,51 @@ pub struct ReadyParts {
     pub agent_hello: Option<Duration>,
     /// The agent's ready, after its accept, on the agent's clock.
     pub agent_ready: Option<Duration>,
+    /// The hooks the guest holds, as its agent said; none where the link does not hear it.
+    pub hooks: Option<agentrun_guest_wire::operations::HookPoints>,
+}
+
+/// The connection that the steps of one start share. Dropped, it ends.
+#[derive(Default)]
+pub struct HeldLine(Option<Box<dyn FnOnce() + Send>>);
+
+impl HeldLine {
+    /// A line that `end` ends.
+    pub fn new(end: impl FnOnce() + Send + 'static) -> Self {
+        HeldLine(Some(Box::new(end)))
+    }
+}
+
+impl fmt::Debug for HeldLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HeldLine").field(&self.0.is_some()).finish()
+    }
+}
+
+impl Drop for HeldLine {
+    fn drop(&mut self) {
+        if let Some(end) = self.0.take() {
+            end();
+        }
+    }
 }
 
 pub trait GuestAgent: Send + Sync {
-    /// Waits until the agent answers the opening exchange bound to `target`, with the restore's
-    /// seed and reclaim age where the start restored a checkpoint, before `deadline`, polling
-    /// `cancel`.
+    /// Has the asks of this run's guest share a connection for as long as the answer lives: a
+    /// start asks for many things, one after the other. It ends with the start, since a capture
+    /// cuts a guest's connections without a word to the node.
+    fn hold_line(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> HeldLine {
+        let _ = (sandbox, generation);
+        HeldLine::default()
+    }
+
+    /// Waits until the agent answers the opening exchange bound to `target`, which says `hello`,
+    /// before `deadline`, polling `cancel`.
     /// A `Ready` that differs from `expected` disqualifies the guest.
     fn wait_ready(
         &self,
         target: &GuestTarget,
-        restore: Option<RestoreHello<'_>>,
+        hello: GuestHello<'_>,
         expected: &ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
@@ -327,17 +408,43 @@ pub trait GuestAgent: Send + Sync {
     fn wait_ready_timed(
         &self,
         target: &GuestTarget,
-        restore: Option<RestoreHello<'_>>,
+        hello: GuestHello<'_>,
         expected: &ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<(HelloAck, ReadyParts), GuestError> {
-        self.wait_ready(target, restore, expected, deadline, cancel)
+        self.wait_ready(target, hello, expected, deadline, cancel)
             .map(|ack| (ack, ReadyParts::default()))
+    }
+
+    /// Binds the guest's service to `binding`, before `deadline`, polling `cancel`: asked only of
+    /// a guest whose agent is one, before its first hello of a run.
+    fn bind_service(
+        &self,
+        target: &GuestTarget,
+        binding: &agentrun_agent_link::ServiceBinding,
+        deadline: Instant,
+        cancel: &CancelFlag,
+    ) -> Result<agentrun_agent_link::ServiceBound, GuestError> {
+        let _ = (target, binding, deadline, cancel);
+        Err(GuestError::Unsupported {
+            reason: "this link binds no guest's service".to_owned(),
+        })
     }
 
     /// One probe: the opening exchange of a connection, bounded by `bound`.
     fn probe(&self, target: &GuestTarget, bound: Duration) -> Result<(), GuestError>;
+
+    /// As [`GuestPlane::probe`], with whether the guest answered told to `done`: a plane that
+    /// can wait beside its caller returns before.
+    fn probe_then(
+        self: Arc<Self>,
+        target: GuestTarget,
+        bound: Duration,
+        done: Box<dyn FnOnce(bool) + Send>,
+    ) {
+        done(self.probe(&target, bound).is_ok());
+    }
 
     /// Runs the guest's hook at `point` under `key`, bounded by `bound`.
     fn run_hook(
@@ -348,13 +455,12 @@ pub trait GuestAgent: Send + Sync {
         bound: Duration,
     ) -> Result<HookOutcome, GuestError>;
 
-    /// Asks the guest to shed memory before a capture, dropping its clean page cache where
-    /// `drop_page_cache` says; each step of the guest's runs within `step_budget`. Answers each
-    /// step's outcome: one that did not end in time is no error.
+    /// Asks the guest to shed memory before a capture with `steps`, in their order, each within
+    /// `step_budget`. Answers each step's outcome: one that did not end in time is no error.
     fn prepare_capture(
         &self,
         target: &GuestTarget,
-        drop_page_cache: bool,
+        steps: &[agentrun_guest_wire::operations::ReclaimStep],
         step_budget: Duration,
     ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError>;
 
@@ -401,13 +507,37 @@ pub trait GuestAgent: Send + Sync {
         })
     }
 
-    /// Runs `argv` as root under `key` and waits for its end within `bound`; one that runs past
-    /// it is ended. A link that runs no command answers that it has no answer.
+    /// Runs `argv` as root under `key`, as [`GuestLink::run_exec`] does.
     fn run_command(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        argv: &[String],
+        bound: Duration,
+    ) -> Result<CommandEnd, GuestError> {
+        use agentrun_guest_wire::operations::{ExecRequest, RunAs, RunAsRoot};
+        let exec = ExecRequest {
+            argv: argv.to_vec(),
+            cwd: None,
+            env: None,
+            run_as: Some(RunAs::Root(RunAsRoot {})),
+            confinement: None,
+            name: None,
+            supervision: None,
+            oom_score_adj: None,
+            output_window: None,
+        };
+        self.run_exec(target, key, exec, bound)
+    }
+
+    /// Runs `exec` under `key` and waits for its end within `bound`; one that runs past it is
+    /// ended. A guest answers a key it has seen with its first answer. A link that runs no
+    /// command answers that it has no answer.
+    fn run_exec(
         &self,
         _target: &GuestTarget,
         _key: &str,
-        _argv: &[String],
+        _exec: agentrun_guest_wire::operations::ExecRequest,
         _bound: Duration,
     ) -> Result<CommandEnd, GuestError> {
         Err(GuestError::Unanswered {
@@ -694,11 +824,12 @@ pub trait GuestAgent: Send + Sync {
     }
 
     /// Runs one try of the application's readiness probe from the host, bounded by `bound`:
-    /// a TCP or HTTP probe through the guest's port forward, a command through the agent.
+    /// a TCP or HTTP probe through the guest's port forward, a command through the agent, as the
+    /// application's user and in its directory.
     fn probe_application(
         &self,
         _target: &GuestTarget,
-        _probe: &agentrun_guest_wire::operations::ApplicationProbe,
+        _application: &agentrun_guest_wire::operations::StartApplicationRequest,
         _bound: Duration,
     ) -> Result<bool, GuestError> {
         Err(GuestError::Unanswered {
@@ -730,6 +861,19 @@ pub trait GuestAgent: Send + Sync {
     ) -> Result<(), GuestError> {
         Err(GuestError::Unanswered {
             reason: "the agent link sets no memory guard".to_owned(),
+        })
+    }
+
+    /// Tells the running guest of `target` its `settings`, bounded by `bound`: a hello on a
+    /// connection of its own, since every other connection says a hello that changes nothing.
+    fn tell_settings(
+        &self,
+        _target: &GuestTarget,
+        _settings: GuestSettings,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link tells no settings".to_owned(),
         })
     }
 
@@ -928,6 +1072,23 @@ pub struct HttpAnswer {
     pub excerpt: String,
 }
 
+/// Where a guest of `os` that brings its own disk runs from: the place its agent names, and the
+/// volume there. None for a system with no such disk.
+fn system_volume(os: agentrun_vmm_ir::GuestOs) -> Option<(String, VolumeExpectation)> {
+    use agentrun_vmm_ir::GuestOs;
+
+    let (device, filesystem, source_prefix) = match os {
+        GuestOs::Windows => ("C:", "NTFS", r"\\?\Volume{"),
+        GuestOs::Macos => ("/System/Volumes/Data", "apfs", "/dev/disk"),
+        GuestOs::Linux | GuestOs::Android => return None,
+    };
+    let volume = VolumeExpectation {
+        filesystem,
+        source_prefix,
+    };
+    Some((device.to_owned(), volume))
+}
+
 /// What the `Ready` of a guest of `description` must show of it on `backend`: the root its
 /// layout gives, and a bound VM generation device where its kernel has a driver for one. The
 /// simulated backend boots no guest kernel and is held to nothing.
@@ -948,13 +1109,17 @@ pub fn ready_expectation(
     };
     let layout = description.layout();
     let root = match spec.root.layout() {
-        RootLayout::WholeDisk => RootExpectation {
-            transport: RootfsTransport::WholeDisk,
-            device: None,
-            writable: Some(true),
-            dax: false,
-            lower: LowerExpectation::Absent,
-        },
+        RootLayout::WholeDisk => {
+            let (device, volume) = system_volume(spec.runtime.os).unzip();
+            RootExpectation {
+                transport: RootfsTransport::WholeDisk,
+                device,
+                volume,
+                writable: Some(true),
+                dax: false,
+                lower: LowerExpectation::Absent,
+            }
+        }
         RootLayout::OverlayUpper => {
             let (transport, device) = match &spec.root {
                 Root::Block { .. } => (
@@ -994,6 +1159,7 @@ pub fn ready_expectation(
             RootExpectation {
                 transport,
                 device,
+                volume: None,
                 writable,
                 dax: false,
                 lower,
@@ -1003,6 +1169,7 @@ pub fn ready_expectation(
     ReadyExpectation {
         root: Some(root),
         generation_device,
+        restored: None,
     }
 }
 

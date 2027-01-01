@@ -367,15 +367,7 @@ impl MarkLedger {
             .fail();
         }
         if self.next > self.reserved {
-            let high_water = self
-                .reserved
-                .max(self.next - 1)
-                .saturating_add(RESERVATION_BLOCK)
-                .min(self.range.max_ordinal());
-            return Ok(Take::Reserve(LedgerState {
-                high_water,
-                ..self.state()
-            }));
+            return Ok(Take::Reserve(self.reservation()));
         }
         let mark = self.range.mark(self.next).context(MarksSpentSnafu {
             epoch: self.epoch.get(),
@@ -384,7 +376,31 @@ impl MarkLedger {
         Ok(Take::Mark(mark))
     }
 
-    /// Records that the store holds `state`, a reservation [`MarkLedger::take`] asked for.
+    /// The next block's reservation.
+    fn reservation(&self) -> LedgerState {
+        let high_water = self
+            .reserved
+            .max(self.next - 1)
+            .saturating_add(RESERVATION_BLOCK)
+            .min(self.range.max_ordinal());
+        LedgerState {
+            high_water,
+            ..self.state()
+        }
+    }
+
+    /// The reservation of the next block, once at most half a block is left: recorded before the
+    /// block is spent, it keeps no taker of a mark waiting.
+    pub fn next_reservation(&self) -> Option<LedgerState> {
+        let left = (self.reserved + 1).saturating_sub(self.next);
+        let is_due = !self.retiring
+            && left <= RESERVATION_BLOCK / 2
+            && self.reserved < self.range.max_ordinal();
+        is_due.then(|| self.reservation())
+    }
+
+    /// Records that the store holds `state`, a reservation of [`MarkLedger::take`] or
+    /// [`MarkLedger::next_reservation`].
     pub fn reserved(&mut self, state: &LedgerState) {
         if state.epoch == self.epoch && state.high_water > self.reserved {
             self.reserved = state.high_water;

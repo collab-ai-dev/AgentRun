@@ -592,7 +592,8 @@ impl ShardTxn<'_> {
             mut body,
         } = row;
         self.shard.check_placement(&draft.sandbox_id)?;
-        if let Some(held) = self.live_row(&draft.sandbox_id)
+        let held = self.live_row(&draft.sandbox_id);
+        if let Some(held) = &held
             && let (Some(held_snapshot), Some(snapshot)) = (
                 held.record.snapshot.as_ref(),
                 draft.record.snapshot.as_mut(),
@@ -605,21 +606,28 @@ impl ShardTxn<'_> {
             body = BodyCodec::shard(SANDBOXES, &draft.record)?;
         }
         let seq = self.mint()?;
-        self.run("write a row", |c| {
-            shard_sql::put_row(
-                c,
-                &RowColumns {
-                    sandbox_id: &draft.sandbox_id,
-                    placement_operation_id: draft.placement_operation_id.as_ref(),
-                    take_operation_id: draft.take_operation_id.as_ref(),
-                    state: draft.state,
-                    updated_at_ms: draft.updated_at_ms,
-                    seq: Some(seq),
-                    owed_at_ms: draft.record.end_owed.as_ref().map(|owed| owed.due_ms),
-                    body: body.as_bytes(),
-                },
-            )
-        })?;
+        let columns = RowColumns {
+            sandbox_id: &draft.sandbox_id,
+            placement_operation_id: draft.placement_operation_id.as_ref(),
+            take_operation_id: draft.take_operation_id.as_ref(),
+            state: draft.state,
+            updated_at_ms: draft.updated_at_ms,
+            seq: Some(seq),
+            owed_at_ms: draft.record.end_owed.as_ref().map(|owed| owed.due_ms),
+            body: body.as_bytes(),
+        };
+        let steps = held.is_some_and(|held| {
+            held.placement_operation_id == draft.placement_operation_id
+                && held.take_operation_id == draft.take_operation_id
+        });
+        if !steps {
+            self.run("write a row", |c| shard_sql::put_row(c, &columns))?;
+        } else if !self.run("write a row's step", |c| shard_sql::step_row(c, &columns))? {
+            return ConflictSnafu {
+                what: format!("the row of {} is held and not stored", draft.sandbox_id),
+            }
+            .fail();
+        }
         let sandbox = draft.sandbox_id;
         let entry = Arc::new(draft.into_entry(Some(seq)));
         self.record_change(sandbox, Some(Arc::clone(&entry)));
@@ -679,17 +687,19 @@ impl ShardTxn<'_> {
         let seq = self
             .row(&draft.record.sandbox_id)?
             .and_then(|entry| entry.seq);
+        let columns = OperationColumns {
+            operation_id: &draft.operation_id,
+            request_operation_id: draft.request_operation_id.as_ref(),
+            completed_at_ms: draft.completed_at_ms,
+            seq,
+            body: body.as_bytes(),
+        };
+        // The first write of an operation, and the one that completes it, move its index entries.
         self.run("write an operation", |c| {
-            shard_sql::put_operation(
-                c,
-                &OperationColumns {
-                    operation_id: &draft.operation_id,
-                    request_operation_id: draft.request_operation_id.as_ref(),
-                    completed_at_ms: draft.completed_at_ms,
-                    seq,
-                    body: body.as_bytes(),
-                },
-            )
+            if !shard_sql::step_operation(c, &columns)? {
+                shard_sql::put_operation(c, &columns)?;
+            }
+            Ok(())
         })?;
         Ok(draft.into_entry(seq))
     }

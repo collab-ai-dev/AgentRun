@@ -5,52 +5,84 @@
 //!
 //! A backend that owns no epoll ([`super::unix::LoopInterest`]) notes each descriptor whose wanted
 //! events changed; the device brings the VMM's event loop to what the backend wants: removals
-//! first, then one add or modify per difference, an equal one making no call. The loop watches a
-//! duplicate of each descriptor the device owns, so a descriptor the backend is done with stays
-//! open until the loop has forgotten it (the loop maps events by descriptor number). A callback of
-//! a backend descriptor forwards only the events the backend still wants (and errors and
-//! hang-ups). A descriptor the loop refuses ends its connection: the backend gets an error on it,
-//! and the guest the connection's reset.
+//! first, then one add or modify per difference, an equal one making no call. The loop watches the
+//! backend's own descriptors, which stay open until the loop has forgotten them (the loop maps
+//! events by descriptor number): a connection costs the VMM one descriptor. A callback of a
+//! backend descriptor forwards only the events the backend still wants (and errors and hang-ups).
+//! A descriptor the loop refuses ends its connection in the same turn: the guest gets the
+//! connection's reset, and the host reads the end of its stream.
 //!
 //! Once the loop has told the device of a turn's end, the device serves its queues, interrupts the
 //! guest and updates the loop once per turn, after the backend's events of the turn. The VMM's
-//! loops tell the device after every turn, before any request acts on the VM, so a pause or a
-//! snapshot finds no unserved event. A device no turn end reaches serves its queues in each
-//! callback.
+//! loops tell the device after every turn that had work for it, before any request acts on the VM,
+//! so a pause or a snapshot finds no unserved event. A device no turn end reaches serves its
+//! queues in each callback.
 
 use std::collections::HashMap;
 use std::fmt::Debug;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use event_manager::{EventOps, Events};
 use vmm_sys_util::epoll::EventSet;
 
 use super::VsockBackend;
 use super::device::{RXQ_INDEX, TXQ_INDEX, Vsock};
+use super::unix::Poller;
 use crate::devices::virtio::device::VirtioDevice;
 use crate::logger::{error, warn};
+
+/// The event data of a backend descriptor in the loop.
+const BACKEND_FD: u32 = 5;
+
+/// Whether the device had an event since the last turn's end. A VMM has one vsock device at most,
+/// and the loop's thread alone writes this.
+static OWED: Owed = Owed(AtomicBool::new(false));
+
+/// Whether a turn that ends now has work for the vsock device, which is then looked for: a turn of
+/// another device costs one load.
+pub(crate) fn turn_is_owed() -> bool {
+    OWED.take()
+}
+
+#[derive(Debug)]
+struct Owed(AtomicBool);
+
+impl Owed {
+    fn owe(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> bool {
+        self.0.load(Ordering::Relaxed) && self.0.swap(false, Ordering::Relaxed)
+    }
+}
 
 /// The device's side of the backend's descriptors in the loop.
 #[derive(Debug, Default)]
 pub struct LoopState {
-    /// The duplicate the loop watches for each backend descriptor, and its events.
-    by_fd: HashMap<RawFd, (OwnedFd, EventSet)>,
-    /// The backend descriptor of each duplicate.
-    by_dup: HashMap<RawFd, RawFd>,
+    /// What the loop watches for the backend.
+    registered: HashMap<RawFd, EventSet>,
     /// Turn ends reach the device.
     turns: bool,
     /// The backend took events this turn: the turn's end serves the queues.
     pending: bool,
 }
 
-fn duplicate(fd: RawFd) -> std::io::Result<OwnedFd> {
-    // SAFETY: F_DUPFD_CLOEXEC on a descriptor the backend holds open.
-    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
-    if dup < 0 {
-        return Err(std::io::Error::last_os_error());
+impl Poller for EventOps<'_> {
+    fn add(&mut self, fd: RawFd, evset: EventSet) -> Result<(), String> {
+        EventOps::add(self, Events::with_data_raw(fd, BACKEND_FD, evset))
+            .map_err(|err| err.to_string())
     }
-    // SAFETY: the descriptor was just made and nothing else owns it.
-    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
+
+    fn modify(&mut self, fd: RawFd, evset: EventSet) -> Result<(), String> {
+        EventOps::modify(self, Events::with_data_raw(fd, BACKEND_FD, evset))
+            .map_err(|err| err.to_string())
+    }
+
+    fn remove(&mut self, fd: RawFd) -> Result<(), String> {
+        EventOps::remove(self, Events::empty_raw(fd)).map_err(|err| err.to_string())
+    }
 }
 
 impl<B> Vsock<B>
@@ -58,82 +90,49 @@ where
     B: VsockBackend + Debug + 'static,
 {
     /// The event data of a backend descriptor in the loop.
-    pub(crate) const PROCESS_BACKEND_FD: u32 = 5;
+    pub(crate) const PROCESS_BACKEND_FD: u32 = BACKEND_FD;
 
     /// Whether the backend's descriptors are in the VMM's loop one by one.
     pub(crate) fn backend_in_loop(&mut self) -> bool {
         self.backend.loop_interest().is_some()
     }
 
-    /// Brings the loop to what the backend wants: removals first, then adds and modifies.
-    pub(crate) fn sync_loop(&mut self, ops: &mut EventOps) {
-        let Some(interest) = self.backend.loop_interest() else {
-            return;
-        };
-        if !interest.has_changes() {
-            return;
-        }
-        let (removed, changed) = interest.take_changes();
-        let state = &mut self.event_loop;
-        for fd in removed {
-            if let Some((dup, _)) = state.by_fd.remove(&fd) {
-                state.by_dup.remove(&dup.as_raw_fd());
-                if let Err(err) = ops.remove(Events::empty_raw(dup.as_raw_fd())) {
-                    warn!("vsock: cannot remove descriptor {fd} from the event loop: {err}");
-                }
-            }
-        }
-        let mut refused = Vec::new();
-        for (fd, evset) in changed {
-            match state.by_fd.get_mut(&fd) {
-                Some((_, have)) if *have == evset => {}
-                Some((dup, have)) => {
-                    let event =
-                        Events::with_data_raw(dup.as_raw_fd(), Self::PROCESS_BACKEND_FD, evset);
-                    match ops.modify(event) {
-                        Ok(()) => *have = evset,
-                        Err(err) => refused.push((fd, err.to_string())),
-                    }
-                }
-                None => {
-                    let dup = match duplicate(fd) {
-                        Ok(dup) => dup,
-                        Err(err) => {
-                            refused.push((fd, err.to_string()));
-                            continue;
-                        }
-                    };
-                    let event =
-                        Events::with_data_raw(dup.as_raw_fd(), Self::PROCESS_BACKEND_FD, evset);
-                    match ops.add(event) {
-                        Ok(()) => {
-                            state.by_dup.insert(dup.as_raw_fd(), fd);
-                            state.by_fd.insert(fd, (dup, evset));
-                        }
-                        Err(err) => refused.push((fd, err.to_string())),
-                    }
-                }
-            }
-        }
-        if refused.is_empty() {
-            return;
-        }
-        let Some(interest) = self.backend.loop_interest() else {
-            return;
-        };
-        for (fd, err) in &refused {
-            error!("vsock: the event loop refused descriptor {fd}: {err}; ending its connection");
-            interest.push_ready(*fd, EventSet::ERROR | EventSet::HANG_UP);
-        }
-        self.backend.notify(EventSet::IN);
-        self.event_loop.pending = true;
+    /// Whether turn ends reach the device.
+    #[cfg(test)]
+    pub(crate) fn takes_turns(&self) -> bool {
+        self.event_loop.turns
     }
 
-    /// An event of the loop on the duplicate `dup` of a backend descriptor.
-    pub(crate) fn notify_backend_fd(&mut self, dup: RawFd, evset: EventSet) -> Vec<u16> {
-        let Some(&fd) = self.event_loop.by_dup.get(&dup) else {
-            return Vec::new();
-        };
+    /// Brings the loop to what the backend wants.
+    pub(crate) fn sync_loop(&mut self, ops: &mut EventOps) {
+        self.settle(ops);
+    }
+
+    /// Brings `poller` to what the backend wants, ends what it refuses, and does so again until
+    /// nothing is left: a reset that the guest takes now ends its connection now.
+    pub(crate) fn settle(&mut self, poller: &mut impl Poller) {
+        while let Some(interest) = self.backend.loop_interest()
+            && interest.has_changes()
+        {
+            let (refused, closed) = interest.sync(&mut self.event_loop.registered, poller);
+            if closed {
+                self.backend.closed();
+            }
+            if refused.is_empty() {
+                continue;
+            }
+            for fd in refused {
+                self.backend.give_up(fd);
+            }
+            if self.is_activated() && self.backend.has_pending_rx() {
+                let used = self.serve_rx();
+                self.interrupt(&used);
+            }
+        }
+    }
+
+    /// An event of the loop on the backend descriptor `fd`.
+    pub(crate) fn notify_backend_fd(&mut self, fd: RawFd, evset: EventSet) -> Vec<u16> {
         let Some(interest) = self.backend.loop_interest() else {
             return Vec::new();
         };
@@ -163,24 +162,35 @@ where
             Err(err) => error!("vsock: cannot serve the tx queue: {err:?}"),
         }
         if self.backend.has_pending_rx() {
-            match self.process_rx() {
-                Ok(true) => used_queues.push(u16::try_from(RXQ_INDEX).unwrap_or(0)),
-                Ok(false) => {}
-                Err(err) => error!("vsock: cannot serve the rx queue: {err:?}"),
-            }
+            used_queues.extend(self.serve_rx());
         }
         used_queues
     }
 
+    fn serve_rx(&mut self) -> Vec<u16> {
+        match self.process_rx() {
+            Ok(true) => return vec![u16::try_from(RXQ_INDEX).unwrap_or(0)],
+            Ok(false) => {}
+            Err(err) => error!("vsock: cannot serve the rx queue: {err:?}"),
+        }
+        Vec::new()
+    }
+
+    fn interrupt(&self, used: &[u16]) {
+        if let Err(err) = self.signal_used_queues(used) {
+            error!("vsock: cannot signal the guest: {err:?}");
+        }
+    }
+
     /// At the end of each callback: a device no turn end reaches brings the loop up to date now.
     pub(crate) fn after_callback(&mut self, ops: &mut EventOps) {
+        // The first tells the device that turn ends reach it.
+        OWED.owe();
         if !self.event_loop.turns && self.backend_in_loop() {
             self.sync_loop(ops);
             if std::mem::take(&mut self.event_loop.pending) && self.is_activated() {
                 let used = self.serve_queues();
-                if let Err(err) = self.signal_used_queues(&used) {
-                    error!("vsock: cannot signal the guest: {err:?}");
-                }
+                self.interrupt(&used);
             }
         }
     }
@@ -188,18 +198,23 @@ where
     /// The loop's turn ended: serve the queues once, interrupt the guest once, update the loop
     /// once.
     pub fn end_turn(&mut self, ops: &mut EventOps) {
+        self.end_turn_of(ops);
+    }
+
+    pub(crate) fn end_turn_of(&mut self, poller: &mut impl Poller) {
         if !self.backend_in_loop() {
             return;
         }
         self.event_loop.turns = true;
-        if std::mem::take(&mut self.event_loop.pending) && self.is_activated() {
-            let used = self.serve_queues();
-            if let Err(err) = self.signal_used_queues(&used) {
-                error!("vsock: cannot signal the guest: {err:?}");
+        let mut pending = std::mem::take(&mut self.event_loop.pending);
+        if self.is_activated() {
+            pending |= self.backend.sweep();
+            if pending {
+                let used = self.serve_queues();
+                self.interrupt(&used);
             }
         }
-        self.sync_loop(ops);
-        // A refusal found by the sync serves the queues at the next turn's end.
+        self.settle(poller);
     }
 
     /// After a reset: wake the receive queue so the descriptors the backend retired close at the
@@ -213,10 +228,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
 
     use event_manager::{EventManager, SubscriberOps};
-    use std::sync::{Arc, Mutex};
 
     use super::*;
     use crate::devices::virtio::vsock::VsockUnixBackend;
@@ -230,36 +245,31 @@ mod tests {
         let mut device = Vsock::new(3, backend).unwrap();
         assert!(device.backend_in_loop());
 
-        // Activated, the backend wants its host socket watched: the loop gets a duplicate of it.
+        // Activated, the backend wants its host socket watched, and the timer of a blocked one.
         let mut event_manager = EventManager::new().unwrap();
         device.backend.activate().unwrap();
         let device = Arc::new(Mutex::new(device));
         let id = event_manager.add_subscriber(device.clone());
-        {
-            let mut ops = event_manager.event_ops(id).unwrap();
-            let mut device = device.lock().unwrap();
-            device.sync_loop(&mut ops);
-            assert_eq!(device.event_loop.by_fd.len(), 1);
-            let (dup, evset) = device.event_loop.by_fd.values().next().unwrap();
-            assert_eq!(*evset, EventSet::IN);
-            let dup = dup.as_raw_fd();
-            assert_eq!(device.event_loop.by_dup.len(), 1);
+        let mut ops = event_manager.event_ops(id).unwrap();
+        let mut device = device.lock().unwrap();
+        device.sync_loop(&mut ops);
+        let watched: Vec<RawFd> = device.event_loop.registered.keys().copied().collect();
+        assert_eq!(watched.len(), 2);
 
-            // A host connection makes the duplicate readable; the event reaches the backend.
-            let _client = UnixStream::connect(&path).unwrap();
-            let used = device.notify_backend_fd(dup, EventSet::IN);
+        // A host connection makes the socket readable; the event reaches the backend, which
+        // wants the accepted stream: the next sync adds it, itself and no copy.
+        let _client = UnixStream::connect(&path).unwrap();
+        for fd in watched {
+            let used = device.notify_backend_fd(fd, EventSet::IN);
             assert!(used.is_empty());
-            // The accepted stream is wanted now; the next sync adds it.
-            device.sync_loop(&mut ops);
-            assert_eq!(device.event_loop.by_fd.len(), 2);
-
-            // A reset forgets every descriptor at the next sync.
-            device.backend.reset();
-            device.sync_loop(&mut ops);
-            assert!(device.event_loop.by_fd.is_empty());
-            assert!(device.event_loop.by_dup.is_empty());
         }
-        let _ = UnixListener::bind(dir.as_path().join("unused"));
+        device.sync_loop(&mut ops);
+        assert_eq!(device.event_loop.registered.len(), 3);
+
+        // A reset forgets every descriptor at the next sync.
+        device.backend.reset();
+        device.sync_loop(&mut ops);
+        assert!(device.event_loop.registered.is_empty());
     }
 
     #[test]
@@ -280,9 +290,20 @@ mod tests {
         let id = event_manager.add_subscriber(device.clone());
         let mut ops = event_manager.event_ops(id).unwrap();
         let mut device = device.lock().unwrap();
+        assert!(!device.takes_turns());
         device.end_turn(&mut ops);
-        assert!(device.event_loop.turns);
-        // The turn's end brought the loop up to the backend's host socket.
-        assert_eq!(device.event_loop.by_fd.len(), 1);
+        assert!(device.takes_turns());
+        // The turn's end brought the loop up to the backend's host socket and its timer.
+        assert_eq!(device.event_loop.registered.len(), 2);
+    }
+
+    #[test]
+    fn test_a_turn_is_owed_once() {
+        let owed = Owed(AtomicBool::new(false));
+        assert!(!owed.take());
+        owed.owe();
+        owed.owe();
+        assert!(owed.take());
+        assert!(!owed.take());
     }
 }

@@ -16,8 +16,8 @@ use agentrun_error::BoxError;
 use agentrun_identity::{ExecutionGeneration, MountSessionId, OperationId, SandboxId, Tenancy};
 use agentrun_mounts::{
     AdmissionRequest, AttachmentPhase, AttachmentRecord, CaptureKind, Declaration, LedgerResult,
-    LiveFsCapture, MountError, MountLedger, MountName, MountSet, RemountGeneration, SessionPhase,
-    SessionRecord, SourceKind, StartKind, Unattended,
+    LiveFsCapture, MountError, MountLedger, MountName, MountSet, RemountGeneration, ScratchShape,
+    SessionIdentity, SessionPhase, SessionRecord, SourceKind, StartKind, Unattended,
 };
 use agentrun_node_store::{
     BodyCodec, MountAttachmentRow, MountSessionRow, NodeDatabase, NodeTxn, NodeView, WriterUse,
@@ -293,6 +293,26 @@ impl MountPlane for PlaneMounts {
                 Some(refusal) => refusal.to_string(),
                 None => error.to_string(),
             })
+    }
+
+    fn evict_scratch_bases(
+        &self,
+        is_named: &dyn Fn(&str) -> bool,
+    ) -> Result<(usize, u64), BoxError> {
+        let sessions = self.plane.ledger().sessions()?;
+        let held: ahash::AHashSet<ScratchShape> = sessions
+            .iter()
+            .filter_map(|session| match session.identity {
+                SessionIdentity::ScratchBase { shape } => Some(shape),
+                _ => None,
+            })
+            .collect();
+        let in_use = |shape: ScratchShape| held.contains(&shape) || is_named(&shape.base_name());
+        let bases = self.plane.providers().scratch();
+        let evicted = bases
+            .evict_unused(&in_use, std::time::Instant::now())
+            .map_err(BoxError::new)?;
+        Ok((evicted.bases.len(), evicted.bytes))
     }
 
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {

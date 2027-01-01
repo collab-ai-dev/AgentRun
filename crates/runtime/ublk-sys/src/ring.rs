@@ -69,6 +69,11 @@ impl ControlRing {
         })
     }
 
+    /// Whether the ring takes one more entry before it is submitted.
+    pub fn has_room(&mut self) -> bool {
+        !self.ring.submission().is_full()
+    }
+
     /// Queues command `op` (`UBLK_U_CMD_*`) with `buffer` as its in or out buffer (its address
     /// and length replace the command's), answered later under `token`. The buffer is at most
     /// 65,535 bytes.
@@ -212,10 +217,10 @@ impl std::fmt::Debug for IoRing {
 }
 
 impl IoRing {
-    /// A ring of `entries` submissions (twice as many completions).
-    pub fn new(entries: u32) -> io::Result<Self> {
+    /// A ring of `entries` submissions and `completions` completions.
+    pub fn new(entries: u32, completions: u32) -> io::Result<Self> {
         let ring = IoUring::builder()
-            .setup_cqsize(entries.saturating_mul(2))
+            .setup_cqsize(completions)
             .build(entries)?;
         Ok(IoRing {
             ring,
@@ -276,6 +281,11 @@ impl IoRing {
         sq.capacity() - sq.len()
     }
 
+    /// The submissions that the kernel has yet to take.
+    pub fn queued(&mut self) -> usize {
+        self.ring.submission().len()
+    }
+
     /// Submits what is queued and waits for at least `want` completions.
     pub fn submit_and_wait(&mut self, want: usize) -> io::Result<usize> {
         let submitted = loop {
@@ -284,8 +294,9 @@ impl IoRing {
                 other => break other,
             }
         };
-        if submitted.is_ok() {
-            // The kernel holds each submitted request's file now.
+        if submitted.is_ok() && self.queued() == 0 {
+            // The kernel holds each submitted request's file now. Short of memory it takes a
+            // part of them, and the rest still names its files by their numbers.
             self.holds.clear();
         }
         submitted
@@ -297,6 +308,11 @@ impl IoRing {
             user_data: cqe.user_data(),
             result: cqe.result(),
         }));
+    }
+
+    /// Whether completions wait in the kernel because the ring had no room for them.
+    pub fn has_overflowed(&mut self) -> bool {
+        self.ring.submission().cq_overflow()
     }
 }
 

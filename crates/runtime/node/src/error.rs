@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_error::{
-    BoxError, Disposition, ErrorExt, InternalCode, PublicCode, StatusCode, stack_trace_debug,
+    BoxError, Disposition, ErrorExt, InternalCode, PUBLIC_DETAIL_MAX, PublicCode, StatusCode,
+    stack_trace_debug,
 };
 use agentrun_identity::{OperationId, SandboxId};
 use agentrun_launch::{LaunchError, Refusal, RefusalCode};
@@ -110,12 +111,23 @@ pub enum EngineError {
     #[snafu(display("the node is recovering {what}"))]
     Recovering {
         what: String,
+        /// When it is worth another call: the next try of what is recovered.
+        after: Duration,
         #[snafu(implicit)]
         location: Location,
     },
 
     #[snafu(display("the guest of {sandbox} is not ready: {reason}"))]
     GuestNotReady {
+        sandbox: SandboxId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// The guest of a startup build was whole when it was ready, and is not at its capture.
+    #[snafu(display("the guest of the startup build {sandbox} is not captured: {reason}"))]
+    BuildSpoiled {
         sandbox: SandboxId,
         reason: String,
         #[snafu(implicit)]
@@ -140,6 +152,9 @@ pub enum EngineError {
     StartFailed {
         sandbox: SandboxId,
         reason: String,
+        /// The last the application wrote to its standard error: told to who asked for the
+        /// start, and to no log.
+        output: Option<String>,
         #[snafu(implicit)]
         location: Location,
     },
@@ -179,7 +194,9 @@ pub enum EngineError {
         location: Location,
     },
 
-    #[snafu(display("the guest of {sandbox} aborted the capture in its hook: {reason}"))]
+    /// What the sandbox's own application asks for: another node would do no better, and nothing
+    /// is tried again.
+    #[snafu(display("the guest of {sandbox} aborted the operation in its hook: {reason}"))]
     HookAborted {
         sandbox: SandboxId,
         reason: String,
@@ -320,6 +337,19 @@ pub enum EngineError {
     },
 
     #[snafu(display(
+        "{what} is refused: it may write {asked_mib} MiB on the filesystem of {dir}, which is \
+         {missing_mib} MiB short of that under its refusal watermark capacity.disk.refuse_above"
+    ))]
+    NoRoom {
+        what: &'static str,
+        dir: String,
+        asked_mib: u64,
+        missing_mib: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display(
         "{what} is refused: its data directory {shard} is on a filesystem {used_percent} % used, \
          above its refusal watermark capacity.disk.refuse_above ({refuse_percent} %)"
     ))]
@@ -371,6 +401,14 @@ pub enum EngineError {
     #[snafu(display("sandbox {sandbox} is archived: its resume takes the archived path"))]
     Archived {
         sandbox: SandboxId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("only an explicit resume resumes {sandbox}: {why}"))]
+    OnlyExplicit {
+        sandbox: SandboxId,
+        why: &'static str,
         #[snafu(implicit)]
         location: Location,
     },
@@ -500,8 +538,38 @@ impl EngineError {
         InvalidRequestSnafu { what: what.into() }.build()
     }
 
+    /// `what`, whose bytes are the ones its name says, does not decode. Another copy of it has the
+    /// same bytes, so no later try and no other node of this build reads it; a version this build
+    /// does not know is one that another node may read.
+    pub(crate) fn undecoded(
+        what: impl std::fmt::Display,
+        error: &agentrun_artifact_format::FormatError,
+    ) -> Self {
+        let text = format!("{what} does not decode: {error}");
+        match error.status_code() {
+            StatusCode::Internal(InternalCode::NodeInfeasible) => {
+                EngineError::refused(Refusal::new(RefusalCode::NodeInfeasible, text))
+            }
+            StatusCode::Internal(InternalCode::Unsupported) => {
+                UnsupportedSnafu { what: text }.build()
+            }
+            _ => ArtifactUnavailableSnafu { what: text }.build(),
+        }
+    }
+
     pub(crate) fn recovering(what: impl Into<String>) -> Self {
-        RecoveringSnafu { what: what.into() }.build()
+        Self::recovering_for(what, None)
+    }
+
+    /// The refusal of a call that is worth another one after `wait`, where that is known.
+    pub(crate) fn recovering_for(what: impl Into<String>, wait: Option<Duration>) -> Self {
+        RecoveringSnafu {
+            what: what.into(),
+            after: wait
+                .unwrap_or(RECOVERING_RETRY_AFTER)
+                .max(RECOVERING_RETRY_AFTER),
+        }
+        .build()
     }
 
     pub(crate) fn ambiguous(what: impl Into<String>) -> Self {
@@ -563,10 +631,12 @@ impl ErrorExt for EngineError {
                 return StatusCode::Public(PublicCode::OwnerUnavailable.answer());
             }
             EngineError::GuestNotReady { .. } => I::GuestNotReady,
+            EngineError::BuildSpoiled { .. } => I::BuildSpoiled,
             EngineError::StartFailed { .. }
             | EngineError::EnvdNotReady { .. }
             | EngineError::EnvdRefused { .. }
-            | EngineError::SdkCommand { .. } => I::StartFailed,
+            | EngineError::SdkCommand { .. }
+            | EngineError::HookAborted { .. } => I::StartFailed,
             EngineError::SnapshotNotReady { .. } => {
                 return StatusCode::Public(PublicCode::SnapshotNotReady.answer());
             }
@@ -576,7 +646,6 @@ impl ErrorExt for EngineError {
             EngineError::NotCapturable { .. } => {
                 return StatusCode::Public(PublicCode::NotCapturable.answer());
             }
-            EngineError::HookAborted { .. } => I::Conflict,
             EngineError::ArtifactUnavailable { .. } => I::ArtifactUnavailable,
             EngineError::Recorded { code, .. } => *code,
             EngineError::PolicyRevoked { .. } => I::NetworkUnavailable,
@@ -604,7 +673,7 @@ impl ErrorExt for EngineError {
                 }
             }
             EngineError::WarmNotReady { .. } => I::WarmNotReady,
-            EngineError::DiskFull { .. } => I::DiskFull,
+            EngineError::DiskFull { .. } | EngineError::NoRoom { .. } => I::DiskFull,
             EngineError::RootFull { .. } => I::RootFull,
             // No wire code names a launch over two data directories: a conflict of its files.
             EngineError::SplitRoots { .. } => I::Conflict,
@@ -615,7 +684,7 @@ impl ErrorExt for EngineError {
                     I::ArtifactUnavailable
                 }
             }
-            EngineError::Archived { .. } => {
+            EngineError::Archived { .. } | EngineError::OnlyExplicit { .. } => {
                 return StatusCode::Public(PublicCode::ExplicitResumeRequired.answer());
             }
             EngineError::ArchiveSettling { .. } => I::ArchiveSettling,
@@ -653,14 +722,23 @@ impl ErrorExt for EngineError {
             EngineError::NotCapturable { reason, .. } => Some(reason.clone()),
             EngineError::DiskVersions { what, .. } => Some(what.clone()),
             EngineError::HookAborted { reason, .. } => {
-                Some(format!("the guest's hook refused the capture: {reason}"))
+                Some(format!("the guest's hook aborted the operation: {reason}"))
             }
-            EngineError::StartFailed { reason, .. } => {
-                Some(format!("the application did not start: {reason}"))
-            }
+            EngineError::StartFailed { reason, output, .. } => Some(match output {
+                // The end of what it wrote says more than its beginning, which a bound would keep.
+                Some(output) => format!(
+                    "the application did not start: {reason}; it wrote: {}",
+                    last_of(output, PUBLIC_DETAIL_MAX.saturating_sub(64 + reason.len()))
+                ),
+                None => format!("the application did not start: {reason}"),
+            }),
             EngineError::EnvdNotReady { reason, .. } => {
                 Some(format!("the SDK daemon did not come up: {reason}"))
             }
+            EngineError::BuildSpoiled { reason, .. } => Some(format!(
+                "the build's guest was ready and is no longer whole, so nothing was captured: \
+                 {reason}; the next build boots another guest"
+            )),
             EngineError::SdkCommand { reason, .. } => Some(format!(
                 "the SDK could run no command in the template: {reason}"
             )),
@@ -682,9 +760,8 @@ impl ErrorExt for EngineError {
 
     fn retry_after(&self) -> Option<Duration> {
         match self {
-            EngineError::Recovering { .. } | EngineError::Halted { .. } => {
-                Some(RECOVERING_RETRY_AFTER)
-            }
+            EngineError::Recovering { after, .. } => Some(*after),
+            EngineError::Halted { .. } => Some(RECOVERING_RETRY_AFTER),
             EngineError::Refused { refusal, .. } => {
                 refusal.retry_after_ms().map(Duration::from_millis)
             }
@@ -712,6 +789,15 @@ pub(crate) fn with_causes(error: &dyn std::error::Error) -> String {
         cause = under.source();
     }
     text
+}
+
+/// The last `max` bytes of `text`, from the start of a character.
+fn last_of(text: &str, max: usize) -> &str {
+    let mut from = text.len().saturating_sub(max);
+    while !text.is_char_boundary(from) {
+        from += 1;
+    }
+    &text[from..]
 }
 
 #[cfg(test)]

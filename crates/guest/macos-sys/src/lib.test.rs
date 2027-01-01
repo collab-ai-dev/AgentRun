@@ -30,6 +30,7 @@ fn the_frameworks_link_and_name_distinct_types() {
     let ids = [
         CFStringGetTypeID(),
         CFArrayGetTypeID(),
+        CFDictionaryGetTypeID(),
         CFBooleanGetTypeID(),
         CFNumberGetTypeID(),
         AXUIElementGetTypeID(),

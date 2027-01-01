@@ -31,8 +31,8 @@ mod probe;
 
 pub use capability::{CapabilityKind, FeatureSpec, HostCapability, ProbeSource, Process};
 pub use decision::{CapabilityDecision, Choice, ProbeOutcome, Setting, decide};
-pub use doctor::{DoctorReport, DoctorRow};
+pub use doctor::{DoctorReport, DoctorRow, GuestLine, GuestState, HostLines};
 pub use error::Error;
 pub use family::{CAPABILITY_ENABLED, CapabilityFamily};
-pub use host::HostCapabilities;
+pub use host::{HostCapabilities, meltdown_line};
 pub use probe::{Access, HostProber, PathAccess, ProbeContext, Prober, VmmAccount};

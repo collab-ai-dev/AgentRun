@@ -570,6 +570,7 @@ fn a_kept_copy_under_an_unarchive_is_not_evicted() {
     // An attempt in flight keeps it too.
     let attempt = node.engine().core.attempts.enter(
         archived,
+        crate::Starts::Another(None),
         std::time::Instant::now() + std::time::Duration::from_secs(60),
     );
     let report = node.engine().relieve_disk();

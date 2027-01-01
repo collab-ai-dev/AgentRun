@@ -1,0 +1,39 @@
+---
+id: 318
+title: "The Linux suites do not look inside a hub for leftovers, and no test guards the order of a restore's memory slots and events"
+type: test-infra
+labels: [type/test-infra, area/node, area/vmm, priority/p3]
+status: open
+opened: 2027-01-01
+milestone: none
+---
+
+## Summary
+
+Two things that would break silently have no gate: what the suites leave in the kernel beside whole namespaces, and the order in which Firecracker's restore registers memory slots and I/O events.
+
+## Motivation
+
+A leak of one conntrack entry or permanent neighbour for each guest shows after days. An event registered before a memory slot makes each later slot wait for the kernel. Evidence (sandbox-lab), kernel 7.0: a restore's load took 13.5 ms with that order and 8.3 ms without.
+
+## Current behavior
+
+- `scripts/linux-suites.sh` compares the names of namespaces, tables, block devices, links, cgroups and mounts before and after. It does not count conntrack entries, rules, routes, neighbours, or links inside a namespace. `scripts/privileged-tests.sh` compares nothing.
+- Firecracker keeps its I/O events until the last memory slot is set (`upstream/firecracker/src/vmm/src/vstate/ioevents.rs`). No test or script would notice a later patch that breaks this.
+
+## Proposed solution
+
+Add to the snapshot of the suites the counts of conntrack entries, rules, routes and permanent neighbours of the host, and at the end of a drill compare a node's hub with its book: links, neighbours and entries that belong to no slot fail it. For the order, one restore under a trace of `ioctl`, which fails on a memory slot or a vCPU that follows the first I/O event.
+
+## Alternatives considered
+
+- A unit test of the VMM for the order: it would check the list of kept events and not what reaches the kernel.
+
+## Acceptance criteria
+
+- [ ] A test that leaves a permanent neighbour or a conntrack entry behind fails the suites.
+- [ ] The order's check passes on the present VMM and fails with the patch taken out.
+
+## References
+
+- `scripts/managed-cell-acceptance.sh`: the checks at the end of a drill.

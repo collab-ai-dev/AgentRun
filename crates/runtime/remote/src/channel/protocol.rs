@@ -83,6 +83,7 @@ pub fn request_kind(request: &request::Request) -> &'static str {
         R::AcknowledgePublication(_) => "acknowledge_publication",
         R::Store(_) => "store",
         R::FetchFiles(_) => "fetch_files",
+        R::FetchWaited(_) => "fetch_waited",
         R::FetchDocument(_) => "fetch_document",
         R::AbortUploads(_) => "abort_uploads",
         R::HeldManifests(_) => "held_manifests",

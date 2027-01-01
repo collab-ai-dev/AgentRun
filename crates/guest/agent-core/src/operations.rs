@@ -25,7 +25,16 @@ pub(crate) fn check(request: &AgentRequest) -> Result<(), AgentError> {
     }
 }
 
+/// The name of the template's application, which the agent supervises itself: its report stands
+/// beside those of the named executions.
+pub const APPLICATION_NAME: &str = "template-start";
+
 fn check_exec(request: &ExecRequest) -> Result<(), AgentError> {
+    if request.name.as_deref() == Some(APPLICATION_NAME) {
+        return Err(invalid(format!(
+            "`{APPLICATION_NAME}` is the name of the template's application"
+        )));
+    }
     check_process(&request.argv, request.cwd.as_deref(), &request.env)?;
     check_user(&request.run_as)?;
     crate::supervise::check(request)

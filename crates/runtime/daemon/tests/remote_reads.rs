@@ -308,7 +308,7 @@ fn start_as<P: agentrun_remote::driver::DevicePlane + 'static>(
     let process = runtime.block_on(async {
         let composed = compose(&settings, composition, plane).await.unwrap();
         let listener = bind_socket(&settings.unit.socket()).unwrap();
-        RemoteProcess::start(composed.parts, listener, || {})
+        RemoteProcess::start(composed.parts, listener, |_| {})
             .await
             .unwrap()
     });
@@ -365,18 +365,12 @@ fn the_node_stores_fills_and_flattens_through_the_remote_process() {
         .memory
         .objects
         .iter()
-        .filter_map(|object| {
-            let ObjectName::Content(digest) = object.name else {
-                return None;
-            };
-            Some(JobObject {
-                source: published.memory.identity().to_string(),
-                blob: object.name.to_string(),
-                copy: published.grant(&object.name),
-                digest,
-                size: object.size,
-                extents: Vec::new(),
-            })
+        .map(|object| JobObject {
+            source: published.memory.identity().to_string(),
+            name: object.name,
+            copy: published.grant(&object.name),
+            size: object.size,
+            extents: Vec::new(),
         })
         .collect();
     assert!(!objects.is_empty());
@@ -419,6 +413,7 @@ fn the_node_stores_fills_and_flattens_through_the_remote_process() {
             tenant_id: tenant(),
             grants: published.grants.clone(),
             roots: hydrated,
+            chunks: false,
             output: output.clone(),
             onto: None,
             keep_writable: false,
@@ -439,7 +434,12 @@ fn the_node_stores_fills_and_flattens_through_the_remote_process() {
 
 /// The ublk plane of this host, where the driver opens and offers user copy; none otherwise.
 #[cfg(target_os = "linux")]
-fn ublk_plane(root: &Path) -> Option<agentrun_remote::driver::ublk::UblkPlane> {
+fn ublk_plane(
+    root: &Path,
+) -> Option<agentrun_remote::driver::stocked::StockedPlane<agentrun_remote::driver::ublk::UblkPlane>>
+{
+    use agentrun_remote::driver::stock::{PASS_YIELD, PlaneStock, STOCK_DIR, StockSettings};
+    use agentrun_remote::driver::stocked::StockedPlane;
     use agentrun_ublk::ControlCommands;
     if std::fs::OpenOptions::new()
         .read(true)
@@ -467,10 +467,26 @@ fn ublk_plane(root: &Path) -> Option<agentrun_remote::driver::ublk::UblkPlane> {
         cachestat: false,
     };
     std::fs::create_dir_all(root.join("marks")).unwrap();
-    Some(
-        agentrun_remote::driver::ublk::UblkPlane::start(2, 4, None, caps, &root.join("marks"))
-            .unwrap(),
-    )
+    let marks = root.join("marks");
+    let plane = agentrun_remote::driver::ublk::UblkPlane::start(2, 4, None, caps, &marks).unwrap();
+    let plane = std::sync::Arc::new(plane);
+    // Nothing is kept ready: each start adds its own device.
+    let shape = agentrun_ublk::DeviceShape::DEFAULT;
+    let settings = StockSettings {
+        policy: agentrun_ublk::StockPolicy {
+            high_watermark: 0,
+            ..agentrun_ublk::StockPolicy::default()
+        },
+        memory: shape,
+        memory_floor: 0,
+        disk: shape,
+        disk_floor: 0,
+        max_shapes: 4,
+        pass_yield: PASS_YIELD,
+        records: root.join("system").join(STOCK_DIR),
+    };
+    let stock = PlaneStock::open(plane.stock_parts(&root.join("run")), settings);
+    Some(StockedPlane::new(plane, stock, None))
 }
 
 /// A cold restore's backings over real ublk devices: the root reads as the published disk,
@@ -516,9 +532,6 @@ fn a_cold_restore_stands_on_the_remote_process_devices() {
             artifact: None,
             grants: published.grants.clone(),
             owner_path: PathBuf::new(),
-            playback_budget_bytes: 0,
-            boot_hint: Vec::new(),
-            held_base: None,
             lowers: Vec::new(),
             image_reads: None,
             device_root: None,
@@ -593,7 +606,6 @@ fn a_cold_restore_stands_on_the_remote_process_devices() {
             queues: 2,
             queue_depth: 64,
             max_io_bytes: 256 << 10,
-            resume: None,
             part: None,
             base: None,
         }),
@@ -747,7 +759,6 @@ fn a_memory_device_reads_from_the_origin_alone() {
                 queues: 1,
                 queue_depth: 64,
                 max_io_bytes: 256 << 10,
-                resume: None,
                 part: None,
                 base: None,
             }),
@@ -905,7 +916,6 @@ fn a_restore_reads_its_memory_from_the_holder_it_was_told() {
                 queues: 1,
                 queue_depth: 64,
                 max_io_bytes: 256 << 10,
-                resume: None,
                 part: None,
                 base: None,
             }),

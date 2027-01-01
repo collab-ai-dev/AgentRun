@@ -163,6 +163,38 @@ fn a_guest_whose_memory_grows_gives_the_age_to_its_agent() {
 }
 
 #[test]
+fn the_page_reporting_order_follows_the_most_memory_the_guest_can_have() {
+    let order = |spec: VmSpec, page_reporting: PageReporting, base: &str| {
+        let line = BootLine {
+            page_reporting,
+            ..BootLine::default()
+        };
+        let words = words(&d(spec), base, &line);
+        let named = words
+            .iter()
+            .find_map(|word| word.strip_prefix("page_reporting.page_reporting_order="));
+        named.map(str::to_owned)
+    };
+    let counted = PageReporting::BySize(Some(65_530));
+    let fixed = linux_spec(DIR).unwrap();
+    let grows = resizable_spec(DIR).unwrap();
+    let boots_with = grows.boot.boot_mem_mib() << 20;
+    let most = grows.boot.mem_max_mib().unwrap() << 20;
+    // The fixture's two sizes pick different orders at this count.
+    assert!(counted.order(boots_with) < counted.order(most));
+    assert_eq!(
+        order(grows, counted, ""),
+        Some(counted.order(most).to_string())
+    );
+    assert_eq!(
+        order(fixed.clone(), PageReporting::Fixed(9), ""),
+        Some("9".to_owned())
+    );
+    let base = "page_reporting.page_reporting_order=3";
+    assert_eq!(order(fixed, counted, base), None);
+}
+
+#[test]
 fn android_keeps_selinux_and_debugfs_unless_told() {
     let mut spec = linux_spec(DIR).unwrap();
     spec.runtime.os = GuestOs::Android;

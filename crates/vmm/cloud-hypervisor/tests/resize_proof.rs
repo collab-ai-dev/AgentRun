@@ -86,7 +86,10 @@ fn the_memory_proof_plugs_a_step_unplugs_it_and_ends_its_vmm() {
     let answer = node
         .driver
         .prove_memory_resize(&node.dir.path().join("vmlinux"));
-    assert!(answer.grow && answer.shrink && answer.booted, "{answer:?}");
+    assert!(
+        answer.grow && answer.shrink && answer.is_final,
+        "{answer:?}"
+    );
     assert_eq!(answer.hint(), None);
     let known = node.host.last();
     let api = known.process.api.clone();
@@ -134,7 +137,7 @@ fn a_memory_proof_whose_vmm_does_not_start_proves_nothing() {
         .prove_memory_resize(&node.dir.path().join("vmlinux"));
     assert!(!answer.grow && !answer.shrink, "{answer:?}");
     // Proved again at the next start: nothing of the guest kernel is known.
-    assert!(!answer.booted, "{answer:?}");
+    assert!(!answer.is_final, "{answer:?}");
     assert!(
         answer.found.starts_with("the proof's VMM did not start: "),
         "{}",
@@ -155,7 +158,7 @@ fn the_proofs_take_the_binary_the_kernel_the_tree_and_the_memory_answer() {
         grow: true,
         shrink: true,
         found: String::new(),
-        booted: true,
+        is_final: true,
     };
     // The node's tree has no `vms/` group yet: no leaf takes a threaded child.
     let facts = node.driver.resize_facts(&both);
@@ -170,7 +173,7 @@ fn the_proofs_take_the_binary_the_kernel_the_tree_and_the_memory_answer() {
         grow: true,
         shrink: false,
         found: String::new(),
-        booted: true,
+        is_final: true,
     };
     let facts = node.driver.resize_facts(&grow_only);
     assert_eq!(facts.threaded_cpu, Ok(()));

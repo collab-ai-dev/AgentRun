@@ -7,7 +7,7 @@ use crate::abi::{UBLK_U_CMD_ADD_DEV, UBLK_U_IO_FETCH_REQ};
 
 fn ring() -> Option<IoRing> {
     // A sandbox may refuse io_uring; the ring's checks are then not reachable.
-    IoRing::new(8).ok()
+    IoRing::new(8, 16).ok()
 }
 
 #[test]

@@ -11,3 +11,6 @@
 
 # recipe: switcher
 0003-add-the-address-space-switcher.patch
+
+# recipe: android
+0004-binder-find-the-process-to-freeze-in-the-caller-s-PI.patch

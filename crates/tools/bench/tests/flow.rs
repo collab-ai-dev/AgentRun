@@ -110,9 +110,11 @@ fn the_codec_flow_check_writes_a_complete_report() {
         labels,
         vec![
             "crc32c 4 KiB",
+            "crc32c by instruction 4 KiB",
             "lz4 compress 4 KiB",
             "lz4 decompress 4 KiB",
             "crc32c 64 KiB",
+            "crc32c by instruction 64 KiB",
             "lz4 compress 64 KiB",
             "lz4 decompress 64 KiB",
         ]
@@ -135,7 +137,7 @@ fn the_codec_flow_check_writes_a_complete_report() {
         assert!(cell["iterations_per_sample"].as_u64().unwrap() >= 1);
         let bytes = cell["bytes"].as_u64().unwrap();
         assert!(bytes == 4096 || bytes == 65536);
-        if cell["operation"] == "crc32c" {
+        if cell["operation"].as_str().unwrap().starts_with("crc32c") {
             assert!(cell["ratio"].is_null());
         } else {
             let ratio = number(&cell["ratio"]);
@@ -195,6 +197,7 @@ fn the_report_goes_to_a_file_when_asked() {
     assert!(status.success(), "{stderr}");
     assert!(stdout.is_empty());
     let report: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(report["results"][0]["cells"].as_array().unwrap().len(), 3);
+    // One size of each operation: the checksum two ways, and LZ4 both ways.
+    assert_eq!(report["results"][0]["cells"].as_array().unwrap().len(), 4);
     std::fs::remove_dir_all(&dir).unwrap();
 }

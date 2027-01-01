@@ -1060,6 +1060,7 @@ impl Node {
                     Arc::new(Manager::none()),
                     token,
                     RunMode::EMBEDDED,
+                    None,
                 ) {
                     eprintln!("the network process ended: {error}");
                 }
@@ -1234,7 +1235,7 @@ impl Node {
     }
 
     /// The node file's path.
-    fn node_file(&self) -> String {
+    pub fn node_file(&self) -> String {
         self.root
             .join(OWN_FILES)
             .join("node.toml")

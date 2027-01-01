@@ -1,5 +1,6 @@
-//! A Windows desktop through the guest's one-shot helper: the request on its standard input, its
-//! descriptor, and each way it may refuse.
+//! A desktop guest. A Windows desktop through the guest's one-shot helper: the request on its
+//! standard input, its descriptor, and each way it may refuse; the Windows diagnostics the same
+//! way; the screen, the pointer and the accessibility tree from the node.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -8,13 +9,16 @@ mod support;
 use std::time::Duration;
 
 use agentrun_desktop_protocol::BrowserDesktop;
+use agentrun_desktop_protocol::bounds::WINDOWS_DIAGNOSTIC_SECTIONS;
+use agentrun_sdk::data_plane::DataPlaneTarget;
 use agentrun_sdk::{
-    BrowserOrigin, Client, DesktopGrant, DesktopState, Error, ErrorExt, HelperExit, SandboxId,
-    new_desktop_grant,
+    AccessibilityAnswer, AccessibilityRequest, BrowserOrigin, Client, DataPlaneCode, DesktopGrant,
+    DesktopState, ElementPath, Endpoint, Error, ErrorExt, HelperExit, PointerAction, PointerButton,
+    PointerRequest, SandboxId, ScreenPoint, WindowsDiagnostics, new_desktop_grant,
 };
 use serde_json::json;
 use support::agent::{DESKTOP_PIN, Hello};
-use support::{Mock, Reply, SANDBOX, error, ok, ticket};
+use support::{Counter, Mock, Reply, SANDBOX, error, ok, retry_after, ticket};
 
 fn id() -> SandboxId {
     SandboxId::parse(SANDBOX).unwrap()
@@ -187,4 +191,215 @@ async fn a_helper_that_never_ends_is_ended() {
     while mock.seen.lock().killed.is_empty() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn windows_diagnostics_are_the_twelve_sections_or_a_refusal() {
+    let (mock, client, _) = guest().await;
+    let sections = WINDOWS_DIAGNOSTIC_SECTIONS
+        .map(|name| json!({"name": name, "output": "", "error": "disabled", "truncated": false}));
+    let mut found = json!({"version": 1, "collected_utc": "2026-12-01T00:00:00Z",
+        "sections": sections});
+    let answers = |body: &serde_json::Value| {
+        // PowerShell ends its output with a line end.
+        let body = format!("{body}\r\n").into_bytes();
+        mock.seen.lock().desktop.instead = Some((0, body, ""));
+    };
+    answers(&found);
+    let collected = client.windows_diagnostics(&id()).await.unwrap();
+    assert_eq!(collected.sections.len(), 12);
+    assert_eq!(collected.sections[5].error.as_deref(), Some("disabled"));
+    assert_eq!(
+        mock.seen.lock().desktop.inputs,
+        [WindowsDiagnostics::input()]
+    );
+    found["sections"].as_array_mut().unwrap().pop();
+    answers(&found);
+    let short = client.windows_diagnostics(&id()).await.unwrap_err();
+    assert!(matches!(short, Error::Desktop { .. }), "{short}");
+}
+
+/// A node that answers desktop routes by `answer`, which counts from 1.
+async fn node(answer: impl Fn(usize) -> Reply + Send + Sync + 'static) -> (Mock, Client) {
+    let counter = Counter::default();
+    let mock = Mock::start(move |request| match request.path.rsplit('/').next() {
+        Some("screen" | "pointer" | "accessibility") => answer(counter.next()),
+        _ => error(404, "not_found", false),
+    })
+    .await;
+    let client = Client::builder(mock.endpoint()).token("tenant-token");
+    (mock, client.build().unwrap())
+}
+
+fn target(mock: &Mock) -> DataPlaneTarget {
+    let endpoint = Endpoint::parse(&mock.endpoint()).unwrap();
+    DataPlaneTarget::new(id(), endpoint, "atk1.first.ticket", u64::MAX / 2)
+}
+
+fn picture(etag: &str) -> Reply {
+    Reply::Bytes {
+        status: 200,
+        headers: vec![("etag", etag.to_string())],
+        body: b"\x89PNG\r\n\x1a\n....".to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn a_screen_is_read_again_and_sent_only_when_it_changed() {
+    let (mock, client) = node(|call| match call {
+        1 => retry_after(429, "connection_limit", 1),
+        2 => picture("\"one\""),
+        3 => Reply::Bytes {
+            status: 304,
+            headers: vec![("etag", "\"one\"".to_string())],
+            body: Vec::new(),
+        },
+        4 => picture("\"two\""),
+        _ => ok(json!({"no": "picture"})),
+    })
+    .await;
+    let mut target = target(&mock);
+    let first = client.screen(&mut target).await.unwrap();
+    assert_eq!(first.etag.as_deref(), Some("\"one\""));
+    assert!(!format!("{first:?}").contains("PNG"));
+    let same = client.screen_if_changed(&mut target, &first).await;
+    assert_eq!(same.unwrap(), None);
+    let next = client.screen_if_changed(&mut target, &first).await;
+    assert_eq!(next.unwrap().unwrap().etag.as_deref(), Some("\"two\""));
+    let refused = client.screen(&mut target).await.unwrap_err();
+    assert!(refused.to_string().contains("no PNG"), "{refused}");
+
+    let asked = mock.requests();
+    assert_eq!(asked[0].path, format!("/v1/sandboxes/{SANDBOX}/screen"));
+    assert_eq!(
+        asked[0].header("authorization"),
+        Some("Bearer atk1.first.ticket")
+    );
+    let known: Vec<_> = asked.iter().map(|r| r.header("if-none-match")).collect();
+    let one = Some("\"one\"");
+    assert_eq!(known, [None, None, one, one, None]);
+}
+
+#[tokio::test]
+async fn a_click_is_sent_again_only_when_nothing_was_done() {
+    let done = || Reply::Bytes {
+        status: 204,
+        headers: Vec::new(),
+        body: Vec::new(),
+    };
+    let (mock, client) = node(move |call| match call {
+        1 => retry_after(429, "connection_limit", 1),
+        2 => done(),
+        3 => error(504, "outcome_unknown", false),
+        4 => Reply::Hangup,
+        _ => error(409, "unsupported", false),
+    })
+    .await;
+    let mut target = target(&mock);
+    let tap = |x| PointerRequest {
+        actions: vec![PointerAction::Tap {
+            at: ScreenPoint { x, y: 20 },
+            button: PointerButton::Left,
+            hold_ms: None,
+        }],
+    };
+    client.pointer(&mut target, &tap(10)).await.unwrap();
+    assert_eq!(mock.requests().len(), 2);
+    for ends in [3, 4] {
+        client.pointer(&mut target, &tap(10)).await.unwrap_err();
+        assert_eq!(mock.requests().len(), ends, "sent once");
+    }
+    let none = client.pointer(&mut target, &tap(10)).await.unwrap_err();
+    assert_eq!(
+        none.code(),
+        Some(agentrun_sdk::BodyCode::DataPlane(
+            DataPlaneCode::Unsupported
+        ))
+    );
+
+    let asked = mock.requests();
+    assert_eq!(asked[0].method, "POST");
+    assert_eq!(asked[0].header("content-type"), Some("application/json"));
+    assert_eq!(
+        asked[0].json(),
+        json!({"actions": [{"kind": "tap", "at": {"x": 10, "y": 20}, "button": "left"}]})
+    );
+    // None of its actions is sent where one breaks a bound.
+    let empty = PointerRequest {
+        actions: Vec::new(),
+    };
+    client.pointer(&mut target, &empty).await.unwrap_err();
+    assert_eq!(mock.requests().len(), 5);
+}
+
+#[tokio::test]
+async fn a_read_of_the_elements_is_sent_again_and_a_press_that_may_be_done_is_not() {
+    let tree = json!({"answer": "tree", "application": {"pid": 412, "name": "Finder"},
+        "elements": [], "truncated": false});
+    let answers = tree.clone();
+    let (mock, client) = node(move |call| match call {
+        1 => Reply::Hangup,
+        2 => error(503, "owner_unavailable", true),
+        3 | 7 => ok(answers.clone()),
+        4 => error(504, "outcome_unknown", false),
+        5 => error(409, "guest_refused", false),
+        _ => ok(json!({"answer": "done"})),
+    })
+    .await;
+    let mut target = target(&mock);
+    let read = AccessibilityRequest::Tree {
+        application: None,
+        depth: 8,
+        elements: 500,
+    };
+    let answer = client.accessibility(&mut target, &read).await.unwrap();
+    assert!(
+        matches!(answer, AccessibilityAnswer::Tree { application, .. } if application.pid == 412)
+    );
+    // An owner that went away is looked up in between, with a request of its own.
+    let route = format!("/v1/sandboxes/{SANDBOX}/accessibility");
+    let asked = || {
+        let mut asked = mock.requests();
+        asked.retain(|request| request.path == route);
+        asked
+    };
+    assert_eq!(asked().len(), 3);
+    assert_eq!(asked()[2].method, "POST");
+    assert_eq!(
+        asked()[2].json(),
+        json!({"operation": "tree", "application": null, "depth": 8, "elements": 500})
+    );
+
+    let press = AccessibilityRequest::Press {
+        element: ElementPath {
+            application: 412,
+            indexes: vec![0, 3],
+            role: "AXButton".to_string(),
+        },
+    };
+    let unknown = client.accessibility(&mut target, &press).await;
+    assert!(!unknown.unwrap_err().is_retryable());
+    let gone = client.accessibility(&mut target, &press).await.unwrap_err();
+    assert_eq!(
+        gone.code(),
+        Some(agentrun_sdk::BodyCode::DataPlane(
+            DataPlaneCode::GuestRefused
+        ))
+    );
+    assert_eq!(asked().len(), 5, "each was sent once");
+    let done = client.accessibility(&mut target, &press).await.unwrap();
+    assert_eq!(done, AccessibilityAnswer::Done {});
+    // An answer to another question is none.
+    let other = client.accessibility(&mut target, &press).await.unwrap_err();
+    assert!(matches!(other, Error::Desktop { .. }), "{other}");
+
+    // One that breaks a bound is not sent.
+    let before = mock.requests().len();
+    let deep = AccessibilityRequest::Tree {
+        application: None,
+        depth: 65,
+        elements: 1,
+    };
+    assert!(client.accessibility(&mut target, &deep).await.is_err());
+    assert_eq!(mock.requests().len(), before);
 }

@@ -86,6 +86,8 @@ pub struct KernelPart {
     pub passcred_ends: Arc<AtomicU32>,
     /// The counter of the autobinds of made namespaces.
     pub autobind: AtomicU32,
+    /// The made network namespaces each user holds.
+    pub places: Arc<netns::Places>,
 }
 
 impl KernelPart {
@@ -98,6 +100,7 @@ impl KernelPart {
             look: AtomicBool::new(false),
             passcred_ends: Arc::new(AtomicU32::new(0)),
             autobind: AtomicU32::new(0),
+            places: Arc::default(),
         })
     }
 }
@@ -133,12 +136,33 @@ pub fn set_namespace(thread: &Thread, ns: Arc<NetNamespace>) -> Option<Arc<NetNa
     thread.net.ns.swap(Some(ns))
 }
 
+/// Takes a thread that ended out of its network namespace; answers the reference it held, to drop
+/// with no lock held.
+pub fn leave_namespace(thread: &Thread) -> Option<Arc<NetNamespace>> {
+    thread.net.ns.swap(None)
+}
+
 /// A new network namespace through the maker: its helper's channel, or the maker's errno
-/// (`ENOSPC` past 64 helpers, `ENOMEM` when the maker is gone).
-pub fn new_namespace(kernel: &Kernel) -> SysResult<Arc<NetNamespace>> {
+/// (`ENOSPC` past 64 helpers, `ENOMEM` when the maker is gone). `user` is the maker's user where
+/// it has no `CAP_SYS_ADMIN` over the sandbox: it holds a part of the helpers and no more
+/// (`ENOSPC`). Before the answer that there is no place, one look over the files in flight: a
+/// message that nobody can receive may hold a namespace.
+pub fn new_namespace(kernel: &Kernel, user: Option<u32>) -> SysResult<Arc<NetNamespace>> {
+    let made = make_namespace(kernel, user);
+    if made.as_ref().err() != Some(&Errno::ENOSPC) || kernel.net.flight.lock().is_empty() {
+        return made;
+    }
+    look(kernel);
+    make_namespace(kernel, user)
+}
+
+/// One try to make a network namespace.
+fn make_namespace(kernel: &Kernel, user: Option<u32>) -> SysResult<Arc<NetNamespace>> {
     let host = kernel.host();
+    let place = user.map(|u| kernel.net.places.take(u)).transpose()?;
     let channel = host.net_netns_make()?;
-    Ok(NetNamespace::made(HostFd::new(channel, Arc::clone(host))))
+    let channel = HostFd::new(channel, Arc::clone(host));
+    Ok(NetNamespace::made(channel, place))
 }
 
 /// A message the sentry sends to the guest.
@@ -262,7 +286,7 @@ pub trait HostNet {
     fn net_netns_socket(&self, channel: i32, family: i32, ty: i32, protocol: i32)
     -> SysResult<i32>;
 
-    /// A socket `ioctl` that reads a value: `TIOCOUTQ` (an `int`), `SIOCGSTAMP` (a `timeval`)
+    /// A socket `ioctl` that reads a value: `TIOCOUTQ`, `SIOCATMARK` and `SIOCOUTQNSD` (an `int`), `SIOCGSTAMP` (a `timeval`)
     /// and the network device reads (a 40-byte `ifreq`, passed and taken back whole). A host
     /// that serves none answers `ENOTTY`.
     fn net_ioctl(&self, _fd: i32, _request: u32, _arg: &mut [u8]) -> SysResult<()> {
@@ -283,6 +307,19 @@ pub fn file_ended(kernel: &Kernel, file: Arc<OpenFile>) {
     drop(file);
     if touched {
         look(kernel);
+    }
+}
+
+/// Lets the last close of `file` end without a wait, its unsent bytes going out behind it, as the
+/// kernel closes the sockets of a process that ends. A linger of no time stays: it is a reset.
+pub fn closes_at_once(kernel: &Kernel, file: &OpenFile) {
+    if let (Some(s), Some(raw)) = (tokens::socket_of(file), file.raw())
+        && s.kind.is_tcp()
+        && s.lingers.load(Ordering::Acquire)
+    {
+        let _ = kernel
+            .host()
+            .net_setsockopt(raw, consts::SOL_SOCKET, consts::SO_LINGER, &[0; 8]);
     }
 }
 

@@ -31,13 +31,13 @@ use agentrun_vmm_driver::{
     Driver, DriverError, MemoryForm, MemorySource, NetworkAttachment, ResizeRequest,
     RestoreRequest, RoundRequest, StartRequest, Vm,
 };
-use agentrun_vmm_ir::test_support::{linux_spec, networked_spec, resizable_spec};
+use agentrun_vmm_ir::test_support::{linux_spec, macos_spec, networked_spec, resizable_spec};
 use agentrun_vmm_ir::{
-    FsAttachment, HostPath, JailNetwork, JailShape, KvmAbiClass, OWNER_MANIFEST_FILE, OwnerClaim,
-    OwnerKey, RestoreMode, VmDescription, VmSpec,
+    FsAttachment, GuestOs, HostPath, JailNetwork, JailShape, KvmAbiClass, OWNER_MANIFEST_FILE,
+    OwnerClaim, OwnerKey, RestoreMode, VmDescription, VmSpec,
 };
 use serde_json::{Value, json};
-use support::{FakeHost, Reply};
+use support::{FakeHost, Known, Reply};
 
 const UID_BASE: u32 = 1_000_000;
 const GENERATION: u64 = 4;
@@ -578,6 +578,7 @@ fn a_stocked_vmm_is_prepared_ahead_and_taken_by_a_create() {
         json!({"vcpus": 1, "block": 2, "net": 1, "net_ctl": 1, "vsock": 1, "rng": 1, "balloon": 1})
     );
     assert_eq!(node.driver.stock_ready(), 1);
+    assert_eq!(*unit.process.oom_score.lock(), Some(500));
     // A create that knows only its chain directory gets a VMM spawned for it: a stocked VMM's
     // ruleset reaches no directory but its own.
     let spawned = node.host.processes.lock().len();
@@ -706,6 +707,81 @@ fn a_restarted_node_ends_the_stock_its_predecessor_left() {
             .unwrap()
             .count(),
         0
+    );
+}
+
+/// Three stocked VMMs of `node`, which exit only once all of them were killed.
+fn stock_of_three(node: &Node) -> Vec<Known> {
+    for _ in 0..3 {
+        node.driver.refill_once();
+    }
+    let known = node.host.processes.lock().clone();
+    assert_eq!(known.len(), 3);
+    for (at, unit) in known.iter().enumerate() {
+        let mut with = known.clone();
+        with.remove(at);
+        *unit.process.exits_with.lock() = with.into_iter().map(|other| other.process).collect();
+    }
+    known
+}
+
+fn keeps_three(config: &mut CloudHypervisorConfig) {
+    config.pool.low_watermark = 3;
+    config.pool.high_watermark = 4;
+}
+
+/// VMMs that end their KVM VMs together share the kernel's wait: a node that ends one after
+/// another waits for each.
+#[test]
+fn a_stopped_node_leaves_no_stocked_vmm_and_kills_them_all_before_the_first_wait() {
+    let node = node_with(keeps_three);
+    let stock = stock_of_three(&node);
+    node.driver.end_pool();
+    for unit in &stock {
+        assert!(unit.process.exit().status().is_some());
+    }
+    assert_eq!(
+        fs::read_dir(node.path("sys").join("vms")).unwrap().count(),
+        0
+    );
+    // A node that stops builds no more.
+    assert_eq!(node.driver.refill_once(), 0);
+}
+
+#[test]
+fn leftovers_are_killed_whole_before_the_first_wait() {
+    let node = node_with(keeps_three);
+    let stock = stock_of_three(&node);
+    let restarted = CloudHypervisorDriver::new(
+        config(node.dir.path(), &node.key),
+        std::sync::Arc::new(node.host.clone()),
+    )
+    .unwrap();
+    assert_eq!(restarted.reclaim_pool_leftovers().unwrap(), 3);
+    for unit in &stock {
+        assert!(unit.process.exit().status().is_some());
+    }
+}
+
+#[test]
+fn leftovers_that_do_not_exit_hold_a_start_for_one_bound() {
+    let node = node_with(keeps_three);
+    for unit in stock_of_three(&node) {
+        unit.process.survives_kill.store(true, Ordering::Release);
+    }
+    let mut settings = config(node.dir.path(), &node.key);
+    let bound = Duration::from_millis(400);
+    settings.timeouts.kill_exit = bound;
+    let restarted =
+        CloudHypervisorDriver::new(settings, std::sync::Arc::new(node.host.clone())).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(restarted.reclaim_pool_leftovers().unwrap(), 0);
+    let took = started.elapsed();
+    assert!(took >= bound && took < bound * 2, "{took:?}");
+    // Their directories stay, for the start after this one.
+    assert_eq!(
+        fs::read_dir(node.path("sys").join("vms")).unwrap().count(),
+        3
     );
 }
 
@@ -1020,8 +1096,14 @@ fn hot_work_leaves_the_refill_the_cpus_it_does_not_use() {
         };
     });
     let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-    // The stock's floor is 3: the refill builds the CPUs one hot operation leaves, up to it.
-    let beside = cpus.saturating_sub(1).clamp(1, 3);
+    // With one ready the stock is not empty, so the refill of the other two keeps to the CPUs that
+    // one hot operation leaves.
+    while node.driver.stock_ready() < 3 {
+        assert!(node.driver.refill_once() > 0);
+    }
+    let _taken = [(); 2].map(|()| node.take_linux());
+    assert_eq!(node.driver.stock_ready(), 1);
+    let beside = cpus.saturating_sub(1).clamp(1, 2);
     node.driver.begin_hot_work();
     assert_eq!(node.driver.refill_once(), beside);
     node.driver.end_hot_work();
@@ -1033,7 +1115,7 @@ fn hot_work_leaves_the_refill_the_cpus_it_does_not_use() {
             break;
         }
     }
-    assert_eq!(rest, 3 - beside);
+    assert_eq!(rest, 2 - beside);
     assert_eq!(node.driver.stock_ready(), 3);
 }
 
@@ -1483,11 +1565,11 @@ fn a_checkpoint_whose_vmm_dies_in_its_seal_is_sealed_by_the_node_and_stands() {
         })
     };
     let dir = node.capture_dir("died");
-    let checkpointed = node
+    let captured = node
         .driver
         .checkpoint(
             op(),
-            vm,
+            &vm,
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
@@ -1496,7 +1578,7 @@ fn a_checkpoint_whose_vmm_dies_in_its_seal_is_sealed_by_the_node_and_stands() {
         )
         .unwrap();
     killer.join().unwrap();
-    assert_eq!(checkpointed.capture.disks[0].fate, DiskFate::SealedInPlace);
+    assert_eq!(captured.disks[0].fate, DiskFate::SealedInPlace);
     let writer = node.path("chain").join("drive-0.cow");
     assert!(is_sealed(&writer).unwrap(), "the node sealed the writer");
     assert_eq!(
@@ -1508,21 +1590,21 @@ fn a_checkpoint_whose_vmm_dies_in_its_seal_is_sealed_by_the_node_and_stands() {
             .exists(),
         "the checkpoint stands"
     );
-    assert!(checkpointed.exit.wait(Duration::from_secs(1)).is_some());
+    assert!(node.driver.kill(op(), vm).unwrap().already_exited);
 }
 
 #[test]
-fn a_checkpoint_ends_its_vm() {
+fn a_checkpoint_stops_its_vm_and_its_caller_ends_it() {
     let node = node();
     let vm = node.create(&node.linux()).unwrap();
     let run_dir = vm.run_dir().to_path_buf();
     let known = node.host.process(vm.pid());
     let dir = node.capture_dir("end");
-    let checkpointed = node
+    let captured = node
         .driver
         .checkpoint(
             op(),
-            vm,
+            &vm,
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
@@ -1530,25 +1612,192 @@ fn a_checkpoint_ends_its_vm() {
             },
         )
         .unwrap();
-    assert_eq!(checkpointed.capture.form, CaptureForm::Ends);
-    assert_eq!(
-        checkpointed.exit.wait(Duration::from_secs(1)),
-        Some(agentrun_vmm_driver::ExitStatus::KILLED)
+    assert_eq!(captured.form, CaptureForm::Ends);
+    assert!(
+        node.driver.wait_ended(&vm, Duration::ZERO).is_none(),
+        "the VM is its caller's to end"
     );
+    let ended = node.driver.kill(op(), vm).unwrap();
+    assert_eq!(ended.status, agentrun_vmm_driver::ExitStatus::KILLED);
     assert!(!run_dir.exists());
     node.driver.leaf_pass();
     assert!(known.leaf.removed.load(Ordering::Acquire));
 }
 
+/// The capture of `vm` into `dir` that its caller ends the VM after, memory as an image.
+fn checkpoint_into(
+    node: &Node,
+    vm: &ChVm,
+    dir: &Path,
+) -> agentrun_vmm_driver::Result<agentrun_vmm_driver::Capture> {
+    let request = CaptureRequest {
+        dir,
+        memory: MemoryForm::Image,
+        deadline: Instant::now() + Duration::from_secs(10),
+    };
+    node.driver.checkpoint(op(), vm, request)
+}
+
+/// The writer that drive `drive` of the node's one VM stands on: the target of its name.
+fn stands_on(node: &Node, drive: usize) -> PathBuf {
+    fs::canonicalize(node.path("chain").join(format!("drive-{drive}.cow"))).unwrap()
+}
+
+#[test]
+fn a_checkpoint_whose_second_seal_fails_runs_the_guest_on_writers_that_take_writes() {
+    let node = node();
+    let (description, data) = with_versioned_disk(&node);
+    let vm = node.create(&description).unwrap();
+    let api = api(&node, &vm);
+    let root = stands_on(&node, 0);
+    let before = api.endpoints().len();
+    // The first drive is sealed; the second's seal finds no room for its map.
+    api.script("vm.local-cow-update", Reply::Late(Duration::ZERO));
+    api.script(
+        "vm.local-cow-update",
+        Reply::Status(500, "no space left on device".into()),
+    );
+    let dir = node.capture_dir("full");
+    let error = checkpoint_into(&node, &vm, &dir).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::StillRunning, "{error}");
+    assert_eq!(
+        api.endpoints()[before..],
+        [
+            "vm.pause",
+            "vm.snapshot",
+            "vm.local-cow-update",
+            "vm.local-cow-update",
+            "vm.local-cow-update",
+            "vm.resume"
+        ]
+    );
+    // The last update moved the sealed drive to a writer over its seal; the other's stands.
+    let update = body(&api, "vm.local-cow-update");
+    assert_eq!(
+        (&update["id"], &update["switch"]),
+        (&json!("d1"), &json!(true))
+    );
+    assert_ne!(stands_on(&node, 0), root);
+    for drive in [0, data] {
+        assert!(
+            !is_sealed(&stands_on(&node, drive)).unwrap(),
+            "drive {drive}"
+        );
+    }
+    assert_eq!(vm.phase(), VmPhase::Running);
+    assert!(!dir.join("memory-ranges").exists());
+
+    // The same VM is captured again once there is room.
+    let again = node.capture_dir("again");
+    checkpoint_into(&node, &vm, &again).unwrap();
+    assert_eq!(vm.phase(), VmPhase::Held);
+}
+
+#[test]
+fn a_guest_whose_drive_stays_on_its_seal_is_not_run_again() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    // The manifest cannot be written after the seal, and the move off the seal is refused.
+    let dir = node.capture_dir("unmoved");
+    fs::create_dir(dir.join(agentrun_vmm_cloud_hypervisor::restore::SANDBOX_MANIFEST_FILE))
+        .unwrap();
+    api.script("vm.local-cow-update", Reply::Late(Duration::ZERO));
+    api.script(
+        "vm.local-cow-update",
+        Reply::Status(500, "the drive update failed".into()),
+    );
+    let error = checkpoint_into(&node, &vm, &dir).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate, "{error}");
+    assert!(!api.endpoints().iter().any(|asked| asked == "vm.resume"));
+}
+
+#[test]
+fn a_stop_for_the_disks_alone_seals_each_and_the_guest_can_run_again() {
+    let node = node();
+    let (description, data) = with_versioned_disk(&node);
+    let vm = node.create(&description).unwrap();
+    let api = api(&node, &vm);
+    let before = api.endpoints().len();
+    let dir = node.capture_dir("disks");
+    node.driver.checkpoint_disks(op(), &vm, &dir).unwrap();
+    assert_eq!(
+        api.endpoints()[before..],
+        ["vm.pause", "vm.local-cow-update", "vm.local-cow-update"]
+    );
+    assert_eq!(vm.phase(), VmPhase::Held);
+    for drive in [0, data] {
+        assert!(
+            is_sealed(&stands_on(&node, drive)).unwrap(),
+            "drive {drive}"
+        );
+    }
+    let capture = agentrun_vmm_driver::Capture {
+        form: CaptureForm::Ends,
+        dir: dir.clone(),
+        files: Vec::new(),
+        memory: MemoryForm::Image,
+        memory_bytes: 0,
+        disks: Vec::new(),
+        description,
+        given_back: Vec::new(),
+        drops_scratch: false,
+    };
+    node.driver.resume_held(op(), &vm, &capture).unwrap();
+    for drive in [0, data] {
+        assert!(
+            !is_sealed(&stands_on(&node, drive)).unwrap(),
+            "drive {drive}"
+        );
+    }
+    assert_eq!(api.endpoints().last().unwrap(), "vm.resume");
+    assert_eq!(vm.phase(), VmPhase::Running);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn a_guest_that_a_dead_node_left_in_a_capture_runs_again() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    let dir = node.capture_dir("cut-short");
+    checkpoint_into(&node, &vm, &dir).unwrap();
+    let restarted = CloudHypervisorDriver::new(
+        config(node.dir.path(), &node.key),
+        std::sync::Arc::new(node.host.clone()),
+    )
+    .unwrap();
+    let found = restarted.discover().unwrap();
+    let adopted = restarted
+        .adopt(&found.owned[0], &adoption_expectation())
+        .unwrap();
+    assert_eq!(adopted.phase(), VmPhase::Suspended);
+    assert!(is_sealed(&stands_on(&node, 0)).unwrap());
+    restarted.resume_stopped(op(), &adopted, &dir).unwrap();
+    assert!(!is_sealed(&stands_on(&node, 0)).unwrap());
+    assert_eq!(api.endpoints().last().unwrap(), "vm.resume");
+    assert_eq!(adopted.phase(), VmPhase::Running);
+    assert!(!dir.exists());
+    // Asked again of a guest that runs, it changes nothing.
+    let stands = stands_on(&node, 0);
+    restarted.resume_stopped(op(), &adopted, &dir).unwrap();
+    assert_eq!(stands_on(&node, 0), stands);
+    assert_eq!(adopted.phase(), VmPhase::Running);
+}
+
 // ---- restore
 
 fn checkpoint_of(node: &Node) -> PathBuf {
-    let vm = node.create(&node.linux()).unwrap();
+    checkpoint_of_guest(node, &node.linux())
+}
+
+fn checkpoint_of_guest(node: &Node, description: &VmDescription) -> PathBuf {
+    let vm = node.create(description).unwrap();
     let dir = node.capture_dir("base");
     node.driver
         .checkpoint(
             op(),
-            vm,
+            &vm,
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
@@ -1556,7 +1805,44 @@ fn checkpoint_of(node: &Node) -> PathBuf {
             },
         )
         .unwrap();
+    node.driver.kill(op(), vm).unwrap();
     dir
+}
+
+/// A Windows guest reads its time from a page that the VMM fills: a counter that goes on from the
+/// capture would hold its clock back by the time the checkpoint lay stored.
+#[test]
+fn a_restored_windows_guest_s_counter_takes_the_stored_time_with_it() {
+    let node = node_with(|config| {
+        let firmware = config.netns_path.with_file_name("firmware.fd");
+        fs::write(&firmware, b"firmware").unwrap();
+        config.firmware = Some(firmware);
+    });
+    node.make_writer();
+    let mut spec = macos_spec(&node.chain_dir()).unwrap();
+    spec.runtime.os = GuestOs::Windows;
+    let description = node.description(spec);
+    let checkpoint = checkpoint_of_guest(&node, &description);
+    let claim = node.claim();
+    let memory = checkpoint.join("memory-ranges");
+    let vm = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim, NetworkAttachment::None),
+                checkpoint: &checkpoint,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    let restore = api(&node, &vm).calls("vm.restore").remove(0);
+    // The VMM's own rule, which nothing is said of.
+    assert_eq!(restore.body.get("clock_continues"), None);
 }
 
 #[test]
@@ -1697,6 +1983,8 @@ fn a_restore_of_layers_lends_the_run_table_and_the_layers() {
     let api = api(&node, &vm);
     let restore = api.calls("vm.restore").remove(0);
     assert_eq!(restore.body["memory_layers"], 1);
+    // The base below the layer is told as an image's is.
+    assert!(restore.body["memory_runs"].is_array());
     assert_eq!(
         restore.fds.len(),
         3,
@@ -1755,14 +2043,14 @@ fn a_restore_in_a_burst_is_advised_random_and_later_normal() {
     assert!(restore.get("pagemap").is_none());
     assert!(restore.get("memory_runs").is_none());
     node.driver.guest_answered(&vm);
-    node.driver.housekeep(Instant::now());
+    let normal = node.driver.read_advice().normal();
+    normal.pass(Instant::now());
     assert_eq!(
         api.calls("vm.memory-read-advice").len(),
         1,
         "not before 30 s"
     );
-    node.driver
-        .housekeep(Instant::now() + Duration::from_secs(31));
+    normal.pass(Instant::now() + Duration::from_secs(31));
     assert_eq!(
         body(&api, "vm.memory-read-advice"),
         json!({"advice": "normal"})
@@ -2047,7 +2335,7 @@ fn a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after() 
     node.driver
         .checkpoint(
             op(),
-            vm,
+            &vm,
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
@@ -2055,6 +2343,7 @@ fn a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after() 
             },
         )
         .unwrap();
+    node.driver.kill(op(), vm).unwrap();
     let memory = dir.join("memory-ranges");
     let claim = node.claim();
     // Copy-on-write was asked: a shared memory is restored by a copy all the same.
@@ -2648,6 +2937,7 @@ fn adoption_expectation() -> AdoptionExpectation {
         io_engine: None,
         track_dirty_pages: None,
         vmm_uid: None,
+        to_end: false,
     }
 }
 
@@ -2790,7 +3080,7 @@ fn an_adopted_vm_finds_the_sets_its_journal_holds() {
 }
 
 #[test]
-fn a_vmm_that_does_not_answer_or_whose_vm_is_not_live_is_not_adopted() {
+fn a_vm_that_is_not_live_is_refused_and_a_vmm_that_does_not_answer_is_asked_again() {
     let node = node();
     let vm = node.create(&node.linux()).unwrap();
     let restarted = CloudHypervisorDriver::new(
@@ -2808,15 +3098,24 @@ fn a_vmm_that_does_not_answer_or_whose_vm_is_not_live_is_not_adopted() {
         matches!(&error, DriverError::AdoptionRefused { reason, .. } if reason.contains("Shutdown")),
         "{error}"
     );
-    // A VMM whose process lives and whose API does not answer.
+    // One that is to end is bound whatever its guest is.
+    let to_end = AdoptionExpectation {
+        to_end: true,
+        ..adoption_expectation()
+    };
+    restarted.adopt(&found.owned[0], &to_end).unwrap();
+    // A VMM whose process lives and whose API does not answer: nothing is proved of its guest.
     api(&node, &vm).stop();
     let error = restarted
         .adopt(&found.owned[0], &adoption_expectation())
         .unwrap_err();
     assert!(
-        matches!(&error, DriverError::AdoptionRefused { reason, .. } if reason.contains("vm.info")),
+        matches!(&error, DriverError::Failed { reason, .. } if reason.contains("vm.info")),
         "{error}"
     );
+    let bound = restarted.adopt(&found.owned[0], &to_end).unwrap();
+    restarted.kill(op(), bound).unwrap();
+    assert!(restarted.discover().unwrap().owned.is_empty());
 }
 
 // ---- the node class

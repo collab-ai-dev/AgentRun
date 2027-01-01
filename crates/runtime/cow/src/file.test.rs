@@ -37,6 +37,30 @@ fn open(path: &Path) -> (File, PositionalIo) {
 }
 
 #[test]
+fn a_file_is_a_delta_no_delta_or_a_damaged_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    let header = header(1 << 20);
+    let file = create_delta(&path, &header).unwrap();
+    assert_eq!(delta_header(&file).unwrap(), Some(header));
+    // A raw disk, whatever its first bytes, and a file shorter than a header.
+    let raw = dir.path().join("raw");
+    fs::write(&raw, vec![7; 8192]).unwrap();
+    assert_eq!(delta_header(&File::open(&raw).unwrap()).unwrap(), None);
+    fs::write(&raw, b"ARCOW001").unwrap();
+    assert_eq!(delta_header(&File::open(&raw).unwrap()).unwrap(), None);
+    assert_eq!(
+        delta_header(&File::open(dir.path()).unwrap()).unwrap(),
+        None
+    );
+    // One bit of the header off, and a version that this build does not know.
+    file.write_all_at(&[0xff], 8).unwrap();
+    delta_header(&file).unwrap_err();
+    file.write_all_at(b"ARCOW999", 0).unwrap();
+    delta_header(&file).unwrap_err();
+}
+
+#[test]
 fn a_new_delta_has_its_header_and_exact_sparse_length() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("w.cow");
@@ -60,6 +84,34 @@ fn a_new_delta_has_its_header_and_exact_sparse_length() {
 }
 
 #[test]
+fn a_delta_made_uncached_is_the_same_file_with_nothing_of_it_in_the_page_cache() {
+    let dir = crate::testkit::extent_dir();
+    let header = header(1 << 20);
+    let (cached, uncached) = (dir.path().join("a.cow"), dir.path().join("b.cow"));
+    create_delta(&cached, &header).unwrap();
+    let file = create_uncached_delta(&uncached, &header).unwrap();
+    // Linux only: a read that may not wait for the disk finds no page. It comes first, since any
+    // other read leaves one.
+    #[cfg(target_os = "linux")]
+    {
+        let mut bytes = [0u8; 512];
+        let read = rustix::io::preadv2(
+            &file,
+            &mut [std::io::IoSliceMut::new(&mut bytes)],
+            0,
+            rustix::io::ReadWriteFlags::NOWAIT,
+        );
+        assert_eq!(read, Err(rustix::io::Errno::AGAIN));
+    }
+    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::read(&uncached).unwrap(),
+        std::fs::read(&cached).unwrap()
+    );
+    assert!(create_uncached_delta(&uncached, &header).is_err());
+}
+
+#[test]
 fn a_writer_map_rebuilds_from_its_allocation_and_recorded_zeros() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("w.cow");
@@ -79,6 +131,91 @@ fn a_writer_map_rebuilds_from_its_allocation_and_recorded_zeros() {
     if !RECORDS_DATA {
         // The allocation alone records the writes.
         assert_eq!(written_blocks(&file, &header).unwrap(), vec![4..6]);
+    }
+}
+
+/// What a rebuild tells of the blocks, in the order it tells it.
+fn recovered(path: &Path, header: &DeltaHeader) -> Vec<(Range<u64>, Ownership)> {
+    let (file, io) = open(path);
+    let mut runs = Vec::new();
+    recover_writer(&file, &io, header, &mut |blocks, ownership| {
+        runs.push((blocks, ownership));
+        Ok(())
+    })
+    .unwrap();
+    runs
+}
+
+#[test]
+fn a_rebuild_tells_of_the_changed_blocks_only() {
+    let dir = crate::testkit::extent_dir();
+    let path = dir.path().join("w.cow");
+    let size = 12 * MAP_PAGE * BLOCK;
+    let header = header(size);
+    let file = create_delta(&path, &header).unwrap();
+    assert!(recovered(&path, &header).is_empty());
+    // Zeros in map pages 0 and 9, one run over the end of a page, and data in page 3.
+    file.write_all_at(&[2; 3], HEADER + 5).unwrap();
+    file.write_all_at(&[2; 8], HEADER + 9 * MAP_PAGE - 4)
+        .unwrap();
+    write_block(&file, &header, 3 * MAP_PAGE + 1, 7);
+    let mut runs = recovered(&path, &header);
+    runs.sort_by_key(|(blocks, _)| blocks.start);
+    // The filesystem may cut a run in two at a page of its own.
+    let mut joined: Vec<(Range<u64>, Ownership)> = Vec::new();
+    for (blocks, ownership) in runs {
+        match joined.last_mut() {
+            Some((last, same)) if last.end == blocks.start && *same == ownership => {
+                last.end = blocks.end;
+            }
+            _ => joined.push((blocks, ownership)),
+        }
+    }
+    let data = 3 * MAP_PAGE + 1;
+    assert_eq!(
+        joined,
+        vec![
+            (5..8, Ownership::Zero),
+            (data..data + 1, Ownership::Data),
+            (9 * MAP_PAGE - 4..9 * MAP_PAGE + 4, Ownership::Zero),
+        ]
+    );
+}
+
+#[test]
+fn a_rebuild_refuses_a_map_byte_that_is_no_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    let header = header(1 << 20);
+    let file = create_delta(&path, &header).unwrap();
+    for (at, byte) in [(4u64, 3u8), (256, 1)] {
+        file.write_all_at(&[byte], HEADER + at).unwrap();
+        let (file, io) = open(&path);
+        let error = rebuild_writer_map(&file, &io, &header).unwrap_err();
+        assert!(
+            matches!(error, crate::EngineError::Format { .. }),
+            "{error:?}"
+        );
+        file.write_all_at(&[0], HEADER + at).unwrap();
+        rebuild_writer_map(&file, &io, &header).unwrap();
+    }
+}
+
+/// Linux only: elsewhere a filesystem may report a hole as data.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_nobody_wrote_to_holds_only_its_header() {
+    let dir = crate::testkit::extent_dir();
+    for (name, write) in [
+        ("map", HEADER + 3),
+        ("payload", header(1 << 30).payload_offset()),
+    ] {
+        let path = dir.path().join(name);
+        let header = header(1 << 30);
+        let file = create_delta(&path, &header).unwrap();
+        assert!(holds_only_its_header(&file, &header).unwrap());
+        file.write_all_at(&[1], write).unwrap();
+        assert!(!holds_only_its_header(&file, &header).unwrap(), "{name}");
     }
 }
 
@@ -282,4 +419,54 @@ fn a_descriptor_holds_its_map_and_part_and_no_payload() {
     assert_eq!(load_sealed_map(&file, &io, &read).unwrap(), map);
     // The name stands: a second write is refused.
     assert!(write_descriptor(&path, &descriptor, &map).is_err());
+}
+
+/// A file's reads, counted.
+#[derive(Debug)]
+struct CountedReads(PositionalIo, std::sync::atomic::AtomicUsize);
+
+impl FileIo for CountedReads {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.read_at(buf, offset)
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<usize> {
+        self.0.write_at(buf, offset)
+    }
+
+    fn punch_hole(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        self.0.punch_hole(offset, len)
+    }
+
+    fn allocate(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        self.0.allocate(offset, len)
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        self.0.sync_data()
+    }
+}
+
+#[test]
+fn a_sealed_map_of_many_short_runs_is_read_sixteen_pages_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    let pages = 128;
+    let header = header(pages * MAP_PAGE * BLOCK);
+    create_delta(&path, &header).unwrap();
+    let (file, io) = open(&path);
+    // Every second map page has one block that is owned.
+    for page in (0..pages).step_by(2) {
+        write_block(&file, &header, page * MAP_PAGE + 7, 1);
+    }
+    let sealed = seal_file(&file, &io).unwrap();
+    let counted = CountedReads(io, Default::default());
+    let map = load_sealed_map(&file, &counted, &sealed).unwrap();
+    for page in 0..pages {
+        let owned = map.get(page * MAP_PAGE + 7) == Some(Ownership::Data);
+        assert_eq!(owned, page % 2 == 0, "page {page}");
+    }
+    let reads = counted.1.into_inner();
+    assert!(reads <= 1 + 8, "the CRC table and eight reads: {reads}");
 }

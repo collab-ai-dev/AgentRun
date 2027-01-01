@@ -14,13 +14,13 @@ use agentrun_cow::file::{create_delta, write_map_pages, write_seal_tail};
 use snafu::{ResultExt, ensure};
 
 use crate::chain::{DiskChain, read_exact};
-use crate::error::{DeltaSnafu, FormatSnafu, IoSnafu, RefusedSnafu, Result};
+use crate::error::{DeltaSnafu, FoldLeftSnafu, FormatSnafu, IoSnafu, RefusedSnafu, Result};
 use crate::index::sealed_map;
 use crate::names::temporary_name;
 use crate::root::{make_read_only, remove_name, rename};
 use crate::versions::IMPORTED_LEVEL;
 
-/// The default fan-in of a fold tier (`local_cow.fold_fanin`).
+/// The fan-in of a fold tier unless the node file names another (`local_cow.fold_fanin`).
 pub const FOLD_FANIN: usize = 4;
 
 /// The largest copy a fold makes at once: 1 MiB.
@@ -59,6 +59,26 @@ pub struct FoldWindow {
 }
 
 impl FoldPolicy {
+    /// The policy of `local_cow.fold_fanin` and `local_cow.hold_most`. A hold deeper than a
+    /// restore lays out is refused, as is a fold of less than two deltas.
+    pub fn new(fanin: usize, hold_most: usize) -> Result<Self> {
+        ensure!(
+            fanin >= 2 && (1..=crate::hold::LAY_OUT_MOST).contains(&hold_most),
+            RefusedSnafu {
+                reason: "a fold takes 2 deltas or more, and a hold keeps 1 to 30",
+            }
+        );
+        Ok(FoldPolicy { fanin, hold_most })
+    }
+
+    /// The policy of a capture that a stopped guest waits for, whose deltas others may have
+    /// already: every delta stays the file it is, and only a hold that no restore could lay out
+    /// folds its oldest ones. The next capture folds what this one left.
+    pub const STOP: FoldPolicy = FoldPolicy {
+        fanin: usize::MAX,
+        hold_most: crate::hold::LAY_OUT_MOST,
+    };
+
     /// The folds a capture runs on a chain whose deltas have `levels` (newest first), in order,
     /// each window a position in the chain as the folds before it left it. A window is the whole
     /// first run of at least `fanin` deltas of the lowest level that has one, so one fold may
@@ -101,6 +121,21 @@ impl FoldPolicy {
         }
         windows
     }
+
+    /// The most bytes that the folds of [`FoldPolicy::plan`] write for a chain whose deltas have
+    /// these levels and hold these bytes on the disk, newest first: a fold holds at most what the
+    /// deltas that it takes hold together, and a later fold may take it in again.
+    pub fn bound(&self, deltas: &[(u8, u64)]) -> u64 {
+        let (levels, mut bytes): (Vec<u8>, Vec<u64>) = deltas.iter().copied().unzip();
+        let mut written = 0u64;
+        for FoldWindow { newest, oldest } in self.plan(&levels) {
+            let taken = bytes.iter().skip(newest).take(oldest - newest + 1);
+            let fold = taken.fold(0u64, |sum, bytes| sum.saturating_add(*bytes));
+            written = written.saturating_add(fold);
+            bytes.splice(newest..=oldest, [fold]);
+        }
+        written
+    }
 }
 
 /// The level of a fold whose highest delta has `highest`: one more, and never an import's unless
@@ -129,6 +164,34 @@ pub struct Fold {
     pub copied_blocks: u64,
 }
 
+/// How the folds of a capture are made: by what policy, and until when. A fold may take seconds,
+/// and it saves space for a chain that lives on; once `left` says that nobody has a use for that,
+/// it is given up and the chain stays as it is.
+#[derive(Clone, Copy)]
+pub struct Folding<'a> {
+    /// The deltas that are folded.
+    pub policy: FoldPolicy,
+    /// Whether the folds are to be left. It is asked before each piece of a copy.
+    pub left: &'a dyn Fn() -> bool,
+}
+
+impl From<FoldPolicy> for Folding<'_> {
+    fn from(policy: FoldPolicy) -> Self {
+        Folding {
+            policy,
+            left: &|| false,
+        }
+    }
+}
+
+impl std::fmt::Debug for Folding<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Folding")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One folded delta, open for reads.
 struct Source {
     path: PathBuf,
@@ -139,14 +202,15 @@ struct Source {
 
 /// Folds the deltas of `window` of `chain` (walked in `dir`) into one: written in `merging`,
 /// renamed into `dir` under the newest folded delta's name; the other folded names in `dir` go.
-/// A fold that fails removes its output at once and leaves `dir` as it was.
+/// A fold that fails, or that `left` ends, removes its output at once and leaves `dir` as it was.
 pub fn fold_window(
     merging: &Path,
     dir: &Path,
     chain: &DiskChain,
     window: FoldWindow,
+    left: &dyn Fn() -> bool,
 ) -> Result<Fold> {
-    let staged = stage_fold(merging, dir, chain, window)?;
+    let staged = stage_fold(merging, dir, chain, window, left)?;
     let to = dir.join(&staged.fold.name);
     let fold = staged.place(&to)?;
     for name in &fold.folded[1..] {
@@ -168,7 +232,7 @@ pub fn fold_apart(
     window: FoldWindow,
     to: &Path,
 ) -> Result<Fold> {
-    let staged = stage_fold(merging, dir, chain, window)?;
+    let staged = stage_fold(merging, dir, chain, window, &|| false)?;
     // A help and no promise: without it the rename does the same.
     if let Ok(file) = File::open(&staged.path) {
         let _ = agentrun_block_sys::begin_write_back(&file);
@@ -199,6 +263,7 @@ fn stage_fold(
     dir: &Path,
     chain: &DiskChain,
     window: FoldWindow,
+    left: &dyn Fn() -> bool,
 ) -> Result<StagedFold> {
     let folded = chain
         .sealed()
@@ -246,7 +311,7 @@ fn stage_fold(
         remote: None,
     };
     let staged = merging.join(temporary_name(&newest.name, "fold"));
-    let result = write_fold(&staged, &header, &sources).and_then(|copied_blocks| {
+    let result = write_fold(&staged, &header, &sources, left).and_then(|copied_blocks| {
         let inode = std::fs::metadata(&staged)
             .context(IoSnafu {
                 op: "stat a fold",
@@ -264,6 +329,7 @@ fn stage_fold(
             return Err(error);
         }
     };
+    crate::METRICS.folded(copied_blocks * BLOCK);
     Ok(StagedFold {
         path: staged,
         fold: Fold {
@@ -319,7 +385,12 @@ pub fn place_kept_fold(dir: &Path, head: &str, kept: &Path) -> Result<bool> {
 
 /// Writes the fold of `sources` (newest first) at `path`: each map page after the runs it covers
 /// are copied, then the map CRC table, then the sealed header. Returns the blocks copied.
-fn write_fold(path: &Path, header: &DeltaHeader, sources: &[Source]) -> Result<u64> {
+fn write_fold(
+    path: &Path,
+    header: &DeltaHeader,
+    sources: &[Source],
+    left: &dyn Fn() -> bool,
+) -> Result<u64> {
     let file = create_delta(path, header).context(DeltaSnafu)?;
     let io = PositionalIo::new(file.try_clone().context(IoSnafu {
         op: "duplicate a descriptor",
@@ -385,6 +456,7 @@ fn write_fold(path: &Path, header: &DeltaHeader, sources: &[Source]) -> Result<u
                 ahead += next.blocks;
                 announced += 1;
             }
+            ensure!(!left(), FoldLeftSnafu);
             copy_run(&sources[run.source], &io, path, &layout, run, &mut buffer)?;
             ahead -= run.blocks;
             copied += run.blocks;

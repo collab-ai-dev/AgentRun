@@ -1,9 +1,12 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
-use super::{ChainReader, OpenLayer, overlay};
+use agentrun_artifact_format::{DiskLayer, Extent};
+
+use super::{ChainReader, OpenLayer, merged, overlay};
+use crate::error::Refusal;
 use crate::lsmt::{LayerEncoder, SegmentMapping};
 use crate::source::{ByteSource, SliceError};
 use crate::zfile::{ReadScratch, ZFileEncoder};
@@ -30,8 +33,9 @@ fn spans(view: &[SegmentMapping]) -> Vec<(u64, u64, u64, bool, u8)> {
 
 #[test]
 fn a_later_layer_overwrites_what_it_covers() {
-    let base = overlay(&[], &[m(0, 100, 8, false), m(200, 50, 0, true)], 0);
-    let view = overlay(&base, &[m(10, 20, 8, false), m(90, 120, 30, true)], 1);
+    let base = [m(0, 100, 8, false), m(200, 50, 0, true)];
+    let upper = [m(10, 20, 8, false), m(90, 120, 30, true)].map(|m| m.with_tag(1));
+    let view = overlay(&base, &upper);
     assert_eq!(
         spans(&view),
         vec![
@@ -42,6 +46,54 @@ fn a_later_layer_overwrites_what_it_covers() {
             (210, 40, 0, true, 0),
         ]
     );
+}
+
+#[test]
+fn many_layers_merge_as_if_each_were_laid_on_in_turn() {
+    // A small generator with a fixed start: runs of 1 to 9 sectors with gaps of 0 to 40, and
+    // one layer of many short runs among them.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |below: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state % below
+    };
+    const SECTORS: u64 = 2_000;
+    for layers in [1usize, 2, 3, 8, 40, 128] {
+        let mut views = Vec::new();
+        // What each sector shows: its layer, its place in the layer, or a zero of the layer.
+        let mut model: Vec<Option<(u8, u64, bool)>> = vec![None; SECTORS as usize];
+        for tag in 0..layers {
+            let gap = if tag == layers / 3 { 2 } else { 41 };
+            let (mut view, mut at, mut media) = (Vec::new(), next(gap), 8);
+            while at < SECTORS {
+                let length = (1 + next(9)).min(SECTORS - at);
+                let zeroed = next(4) == 0;
+                view.push(m(at, length, media, zeroed).with_tag(tag as u8));
+                for sector in at..at + length {
+                    let place = if zeroed { 0 } else { media + sector - at };
+                    model[sector as usize] = Some((tag as u8, place, zeroed));
+                }
+                media += if zeroed { 0 } else { length };
+                at += length + next(gap);
+            }
+            views.push(view);
+        }
+        let view = merged(views);
+        assert!(view.windows(2).all(|two| two[0].end() <= two[1].offset()));
+        let mut shown = vec![None; SECTORS as usize];
+        for piece in &view {
+            for sector in piece.offset()..piece.end() {
+                let place = match piece.zeroed() {
+                    true => 0,
+                    false => piece.media_offset() + sector - piece.offset(),
+                };
+                shown[sector as usize] = Some((piece.tag(), place, piece.zeroed()));
+            }
+        }
+        assert_eq!(shown, model, "{layers} layers");
+    }
 }
 
 fn layer(runs: &[(u64, Option<u8>, u64)]) -> Vec<u8> {
@@ -116,6 +168,72 @@ impl ByteSource for Noted {
             .push(offset..offset + buf.len() as u64);
         self.bytes.as_slice().read_exact_at(offset, buf)
     }
+}
+
+/// An object whose first byte reads damaged until it is let go, and that notes what its opener
+/// says of its format.
+struct Told {
+    bytes: Vec<u8>,
+    damaged: Cell<bool>,
+    checked: Cell<bool>,
+}
+
+impl ByteSource for Told {
+    type Error = SliceError;
+
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+        self.bytes.as_slice().read_exact_at(offset, buf)?;
+        if offset == 0 && self.damaged.get() {
+            buf[0] ^= 0xff;
+        }
+        Ok(())
+    }
+
+    fn withdraw(&self, offset: u64, _length: u64) -> Result<(), SliceError> {
+        if offset == 0 {
+            self.damaged.set(false);
+        }
+        Ok(())
+    }
+
+    fn format_checked(&self) {
+        self.checked.set(true);
+    }
+}
+
+#[test]
+fn an_opener_tells_the_source_of_a_layer_that_checks_every_byte() {
+    let raw = layer(&[(0, Some(1), 1 << 20)]);
+    let packed = zfile(&raw, 16_384);
+    let told = |bytes: Vec<u8>, damaged: bool| Told {
+        bytes,
+        damaged: Cell::new(damaged),
+        checked: Cell::new(false),
+    };
+    for (bytes, checks) in [(raw, false), (packed.clone(), true)] {
+        for damaged in [false, true] {
+            // A damaged start, which makes a ZFile look like none, is let go and read again.
+            let source = told(bytes.clone(), damaged);
+            let layer = OpenLayer::open(&source).unwrap();
+            assert_eq!(layer.zfile().is_some(), checks);
+            assert_eq!(source.checked.get(), checks);
+            assert!(!source.damaged.get());
+        }
+    }
+    // A layer file inside its object leaves bytes around it that it does not check.
+    let mut archive = vec![7u8; 512];
+    archive.extend_from_slice(&packed);
+    let source = told(archive, false);
+    let payload = Extent {
+        offset: 512,
+        length: packed.len() as u64,
+    };
+    assert!(OpenLayer::open_payload(&source, payload).is_ok());
+    assert!(!source.checked.get());
 }
 
 #[test]
@@ -595,4 +713,94 @@ fn lacking_now_makes_no_look_that_may_wait_and_takes_what_it_cannot_tell_as_lack
     // The look that may wait finds the untold span held.
     assert!(chain.lacking(untold.0, untold.1).is_empty());
     assert!(source.waits.get() > 0);
+}
+
+/// What a document says of the layer file `raw`, stored as `object`.
+fn described(raw: &[u8], object: &[u8]) -> DiskLayer {
+    let open = OpenLayer::open(raw.to_vec()).unwrap();
+    DiskLayer {
+        media_type: "application/octet-stream".to_owned(),
+        name: name(1),
+        encoded_size: object.len() as u64,
+        payload: Extent {
+            offset: 0,
+            length: object.len() as u64,
+        },
+        layer_size: raw.len() as u64,
+        index: open.lsmt().index(),
+        index_entries: open.lsmt().index_entries(),
+    }
+}
+
+#[test]
+fn a_layer_is_what_its_document_says_before_its_index_is_read() {
+    let raw = layer(&[(0, Some(1), 1 << 20), (2 << 20, Some(2), 4096)]);
+    for object in [raw.clone(), zfile(&raw, 16_384)] {
+        let good = described(&raw, &object);
+        OpenLayer::open_described(object.clone(), &good, DISK).unwrap();
+
+        let asked = RefCell::new(Vec::new());
+        let refused = |described: &DiskLayer, disk: u64| {
+            asked.borrow_mut().clear();
+            let source = Asked {
+                bytes: &object,
+                asked: &asked,
+            };
+            let error = OpenLayer::open_described(source, described, disk).unwrap_err();
+            error.refusal().unwrap()
+        };
+        let index = Extent {
+            length: good.index.length + 16,
+            ..good.index
+        };
+        let longer = DiskLayer {
+            index,
+            index_entries: good.index_entries + 1,
+            ..good.clone()
+        };
+        assert_eq!(refused(&longer, DISK), Refusal::Index);
+        if object == raw {
+            let index = good.index.offset..good.index.offset + good.index.length;
+            let read = |range: &Range<u64>| range.start < index.end && index.start < range.end;
+            assert!(!asked.borrow().iter().any(read), "{:?}", asked.borrow());
+        }
+        let shorter = DiskLayer {
+            layer_size: good.layer_size - 512,
+            ..good.clone()
+        };
+        assert_eq!(refused(&shorter, DISK), Refusal::Layout);
+        let another = DiskLayer {
+            encoded_size: good.encoded_size + 1,
+            ..good.clone()
+        };
+        assert_eq!(refused(&another, DISK), Refusal::Layout);
+        assert!(asked.borrow().is_empty());
+        // A layer of a smaller disk leaves the chain's end to what lies beneath it.
+        assert_eq!(refused(&good, DISK * 2), Refusal::VirtualSize);
+        assert_eq!(refused(&good, DISK / 2), Refusal::VirtualSize);
+    }
+    let small = OpenLayer::open(raw).unwrap();
+    let error = ChainReader::from_layers(DISK * 2, vec![small]).unwrap_err();
+    assert_eq!(error.refusal(), Some(Refusal::VirtualSize));
+}
+
+/// Bytes that note what is read of them.
+#[derive(Debug)]
+struct Asked<'a> {
+    bytes: &'a [u8],
+    asked: &'a RefCell<Vec<Range<u64>>>,
+}
+
+impl ByteSource for Asked<'_> {
+    type Error = SliceError;
+
+    fn len(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SliceError> {
+        let end = offset + buf.len() as u64;
+        self.asked.borrow_mut().push(offset..end);
+        self.bytes.read_exact_at(offset, buf)
+    }
 }

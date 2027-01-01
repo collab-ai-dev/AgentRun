@@ -502,6 +502,9 @@ pub struct FakeProcess {
     watch: ExitWatch,
     /// A kill that does not end it.
     pub survives_kill: AtomicBool,
+    pub killed: AtomicBool,
+    /// Those it exits with: none of them exits before each was killed.
+    pub exits_with: Mutex<Vec<Arc<FakeProcess>>>,
     pub oom_score: Mutex<Option<i32>>,
 }
 
@@ -523,9 +526,19 @@ impl VmmProcess for FakeProcess {
     }
 
     fn kill(&self) -> std::io::Result<()> {
-        if !self.survives_kill.load(Ordering::Acquire) {
-            self.api.stop();
-            self.exit.fire(ExitStatus::KILLED);
+        self.killed.store(true, Ordering::Release);
+        if self.survives_kill.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let with = self.exits_with.lock().clone();
+        if with
+            .iter()
+            .all(|other| other.killed.load(Ordering::Acquire))
+        {
+            for process in with.iter().map(Arc::as_ref).chain([self]) {
+                process.api.stop();
+                process.exit.fire(ExitStatus::KILLED);
+            }
         }
         Ok(())
     }
@@ -689,6 +702,8 @@ impl ChHost for FakeHost {
             exit,
             watch,
             survives_kill: AtomicBool::new(false),
+            killed: AtomicBool::new(false),
+            exits_with: Mutex::default(),
             oom_score: Mutex::new(None),
         });
         let threads = if request.resizable {
@@ -724,6 +739,14 @@ impl ChHost for FakeHost {
         }
         self.removed_leaves.lock().push(leaf.path().to_path_buf());
         Ok(())
+    }
+
+    fn write_share(&self, leaf: &CgroupLeaf, share: CpuShare) -> std::io::Result<()> {
+        let of = (self.processes.lock().iter())
+            .find(|known| known.leaf_path == leaf.path())
+            .map(|known| Arc::clone(&known.leaf));
+        of.ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?
+            .write_share(share)
     }
 
     fn adopt(&self, _leaf: &CgroupLeaf, pid: u32, start_ticks: u64) -> std::io::Result<Spawned> {

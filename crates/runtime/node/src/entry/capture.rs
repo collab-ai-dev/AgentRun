@@ -24,6 +24,10 @@ use crate::restore::describe;
 pub(crate) struct Captured {
     pub capture: Capture,
     pub directory: PathBuf,
+    /// The format of the VM's state that the capture holds.
+    pub format: agentrun_vmm_ir::RestoreFormatKey,
+    /// When a running move asked its VMM to stop the guest.
+    pub stopped: Option<std::time::Instant>,
 }
 
 /// The final and the staging directory of a capture of `backend` (the run of `sandbox` at
@@ -117,15 +121,21 @@ pub(crate) fn in_doubt_error(sandbox: SandboxId) -> ErrorRecord {
     )
 }
 
-/// The checkpoint record of a capture of `entry`.
+/// The checkpoint record of a capture of `entry`. The scratch disks that the capture dropped and
+/// what the guest was started with are named in the checkpoint first, so that its files say it too.
 pub(crate) fn checkpoint_record(
     entry: &SandboxEntry,
     operation: OperationId,
     captured: &Captured,
     disk_chain: Option<serde_json::Value>,
-) -> CheckpointRecord {
+) -> Result<CheckpointRecord> {
     let record = &entry.record;
-    CheckpointRecord {
+    let scratch = crate::entry::capture_mounts::dropped_scratch(entry, &captured.capture);
+    if let Some(disks) = &scratch {
+        crate::entry::carried_scratch::write(&captured.directory, disks)?;
+    }
+    crate::entry::carried_start::write(&captured.directory, record)?;
+    Ok(CheckpointRecord {
         sandbox_id: entry.sandbox_id,
         operation_id: operation,
         directory: captured.directory.display().to_string(),
@@ -138,16 +148,21 @@ pub(crate) fn checkpoint_record(
         after_restore: record.after_restore,
         agent_wire: record.agent_wire,
         cpu_template: record.cpu_template.clone(),
+        restore_format: captured.format.clone(),
+        guest_link: crate::restore::saved_link(
+            &captured.directory,
+            captured.capture.description.spec(),
+        ),
         memory_base: record.memory_base,
         tenancy: record.tenancy.0,
         generation: record.execution_generation.0,
         disk_chain,
         memory_chain: None,
         toolkits: crate::entry::toolkits::row_toolkits(entry),
-        scratch: crate::entry::capture_mounts::dropped_scratch(entry, &captured.capture),
+        scratch,
         envd: crate::envd::CapturedEnvd::of(record),
         layout: sealed_layout(&captured.directory),
-    }
+    })
 }
 
 /// The files of a sealed closure, as its record keeps them; none where the directory does not
@@ -212,6 +227,24 @@ pub(crate) fn record_checkpoint_with<D: Driver + 'static>(
     Ok(guard)
 }
 
+/// Takes the manifest out of a checkpoint whose guest is to run again. Without it no start of the
+/// node takes the checkpoint for a whole one: its memory would go with disks that the guest wrote
+/// after it. Its other files stay until the guest runs.
+pub(crate) fn unmake_checkpoint<D: Driver + 'static>(core: &Core<D>, directory: &Path) {
+    let files = [
+        core.driver.checkpoint_manifest_file(),
+        Some(crate::entry::disk_pause::DISK_CHECKPOINT_FILE),
+    ];
+    for file in files.into_iter().flatten() {
+        match fs::remove_file(directory.join(file)) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                tracing::warn!(directory = %directory.display(), file, %error, "a checkpoint that is taken back keeps its manifest");
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Removes a checkpoint's files: its backend's, then its directory.
 pub(crate) fn remove_checkpoint<D: Driver + 'static>(
     core: &Core<D>,
@@ -234,67 +267,3 @@ pub(crate) fn remove_checkpoint<D: Driver + 'static>(
         _ => Ok(()),
     }
 }
-
-/// Has the running guest of `sandbox` trim its disks before a capture of `operation`, so the
-/// blocks it deleted are in no checkpoint, seal or publication: one `fstrim` within the startup
-/// build's trim budget. A trim never fails its capture: one that did not run, or was not
-/// answered, is counted and logged.
-pub(crate) fn trim_before_capture<D: Driver + 'static>(
-    core: &Core<D>,
-    sandbox: SandboxId,
-    operation: OperationId,
-) {
-    use agentrun_guest_wire::operations::{ReclaimResult, ReclaimStep};
-
-    use crate::metrics::{METRICS, PHASES, PhaseLabel};
-    let Some(entry) = core.row(&sandbox) else {
-        return;
-    };
-    if entry.state != agentrun_node_store::NodeState::Running {
-        return;
-    }
-    let Some((backend, generation)) = core.live.filed(&sandbox) else {
-        return;
-    };
-    let Some(target) = core.target(&entry, backend, generation) else {
-        return;
-    };
-    let plan = &core.settings.startup_build;
-    let request = crate::entry::startup::trim_request(generation.0, plan);
-    let started = std::time::Instant::now();
-    let answered = core.guest.reclaim(
-        &target,
-        &format!("{operation}:capture-trim"),
-        &request,
-        crate::entry::startup::reclaim_bound(plan.trim_budget, 1),
-    );
-    PHASES.observe(PhaseLabel::CaptureTrim, started.elapsed());
-    match answered {
-        Ok(outcomes) => match outcomes
-            .iter()
-            .find(|done| done.step == ReclaimStep::Fstrim)
-        {
-            Some(done) => {
-                METRICS
-                    .capture_trim_bytes_total
-                    .add(done.bytes.unwrap_or(0));
-                if done.outcome != ReclaimResult::Ran {
-                    METRICS.capture_trims_unfinished_total.inc();
-                    tracing::info!(%sandbox, outcome = ?done.outcome, "a capture's trim did not run to its end");
-                }
-            }
-            None => {
-                METRICS.capture_trims_failed_total.inc();
-                tracing::info!(%sandbox, "a capture's trim answered no fstrim");
-            }
-        },
-        Err(error) => {
-            METRICS.capture_trims_failed_total.inc();
-            tracing::info!(%sandbox, %error, "a capture's trim was not answered");
-        }
-    }
-}
-
-#[cfg(test)]
-#[path = "capture.test.rs"]
-mod tests;

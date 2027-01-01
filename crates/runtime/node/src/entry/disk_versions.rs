@@ -438,7 +438,7 @@ fn replayed<T: serde::de::DeserializeOwned>(
 
 fn guest_refusal(disk: &str, error: &GuestError) -> EngineError {
     match error {
-        GuestError::Unanswered { reason } => busy(format!(
+        GuestError::Unanswered { reason } | GuestError::Refused { reason } => busy(format!(
             "the guest did not write the disk {disk} back in time: {reason}; nothing was cut"
         )),
         GuestError::Cancelled => busy("the write-back of the disk was cancelled"),
@@ -868,7 +868,7 @@ impl<D: Driver + 'static> Engine<D> {
                 "sandbox {sandbox} is paused: a version is taken of a running sandbox"
             )));
         }
-        crate::entry::check_accepts(&entry, crate::entry::Command::Snapshot)?;
+        crate::entry::check_accepts(core, &entry, crate::entry::Command::Snapshot)?;
         crate::entry::check_run(&entry, mutation.run)?;
         let Some(filed) = core.live.filed(&sandbox) else {
             return Err(EngineError::recovering(format!(
@@ -1589,7 +1589,10 @@ impl<D: Driver + 'static> Engine<D> {
         let store = match core.stores.opened(sandbox) {
             Some(store) => store,
             None => {
-                let Some(entry) = core.row_any(&sandbox)? else {
+                // The store of one that ended is being removed: opened here it would stay in the map
+                // with no directory.
+                let row = core.row_any(&sandbox)?;
+                let Some(entry) = row.filter(|entry| entry.state != NodeState::Ended) else {
                     return Ok(Compaction::default());
                 };
                 let Some(kept) = section_of(&entry.record)? else {
@@ -1814,9 +1817,18 @@ impl<D: Driver + 'static> Engine<D> {
     /// anything. A guest that runs already is a success, and one that does not run again is
     /// left to the next start: its row says what it is.
     pub(crate) fn resume_stopped_cuts(&self) -> usize {
+        self.resume_stopped_cuts_of(None)
+    }
+
+    /// [`Engine::resume_stopped_cuts`] of `only`, whose lock the caller holds, or of every
+    /// sandbox.
+    pub(crate) fn resume_stopped_cuts_of(&self, only: Option<SandboxId>) -> usize {
         let core = &self.core;
         let mut resumed = 0;
         for (sandbox, _, _) in core.live.sandboxes() {
+            if only.is_some_and(|only| only != sandbox) {
+                continue;
+            }
             let Some(entry) = core.row(&sandbox) else {
                 continue;
             };

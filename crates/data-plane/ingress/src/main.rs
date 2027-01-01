@@ -204,8 +204,7 @@ async fn run(flags: Flags, config: IngressConfig) -> Result<(), String> {
         let _ = keeper_stop.wait_for(|stop| *stop).await;
     }));
     let reloading = tokio::spawn(reloader.run(hangup, stop_rx.clone()));
-    let listener = tokio::net::TcpListener::bind(listen)
-        .await
+    let listener = agentrun_dp_ingress::listen(listen)
         .map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     let mut signals = Signals::catch().map_err(|e| format!("cannot catch signals: {e}"))?;
     tracing::info!(%listen, ready = owners.ready(), "serving the public ingress");

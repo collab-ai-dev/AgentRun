@@ -97,6 +97,7 @@ fn an_image_disk_is_fetched_once_into_the_decoded_store() {
         digest: "sha256:image".to_owned(),
         size: 1 << 30,
         name: String::new(),
+        source: None,
     };
     let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Image(image));
     node.engine()
@@ -169,6 +170,7 @@ fn an_object_the_origin_lacks_is_a_node_fault_and_writes_nothing() {
         digest: "sha256:missing".to_owned(),
         size: 1 << 30,
         name: String::new(),
+        source: None,
     };
     let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Image(image));
     let id = sandbox();
@@ -195,6 +197,7 @@ fn starts_of_one_template_share_its_pull() {
         digest: "sha256:image".to_owned(),
         size: 5,
         name: String::new(),
+        source: None,
     };
     let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Image(image));
     let starts: Vec<_> = (0..3)
@@ -236,6 +239,7 @@ fn a_pull_that_finds_every_place_of_its_origin_taken_is_busy() {
                 digest: "sha256:first".to_owned(),
                 size: 1,
                 name: String::new(),
+                source: None,
             });
             node.engine()
                 .create_pulling(node.template_request(sandbox(), "t0a1b2c3/first:1"), pull)
@@ -247,6 +251,7 @@ fn a_pull_that_finds_every_place_of_its_origin_taken_is_busy() {
         digest: "sha256:second".to_owned(),
         size: 1,
         name: String::new(),
+        source: None,
     });
     let error = node
         .engine()
@@ -380,14 +385,15 @@ fn a_boot_of_a_held_template_holds_the_files_its_reference_pins() {
                 "agent_wire": "1.0",
                 "copy": tools.copy,
             },
-            "kernel": {
+            "kernels": [{
                 "architecture": "x86_64",
                 "backend": "firecracker",
+                "virt": "hardware",
                 "digest": kernel.digest.to_string(),
                 "size_bytes": kernel.size,
                 "release": "6.1.0",
                 "copy": kernel.copy,
-            },
+            }],
         }))
         .unwrap()
     };
@@ -440,7 +446,7 @@ fn files_held_ahead_of_a_start_are_not_fetched_again_by_its_pull() {
             copies: std::collections::BTreeMap::new(),
             lower_manifests: Vec::new(),
             tools: None,
-            kernel: None,
+            kernels: Vec::new(),
             start_vm: None,
         },
         root: disk.document.clone(),
@@ -681,10 +687,10 @@ fn a_restore_that_cannot_serve_its_template_s_images_holds_nothing_ahead_of_the_
     );
 }
 
-/// A template a restore maps from served devices is pulled on a thread of its own, once while
-/// its pull runs: the node holds it once the pull lands, and the next restore pulls nothing.
+/// A template held whole is pulled no more: a restore over it fetches nothing and maps its
+/// decoded files.
 #[test]
-fn a_template_pulled_in_the_background_is_held_once_its_pull_lands() {
+fn a_restore_over_a_template_held_whole_maps_its_decoded_files() {
     let node = FakeNode::served();
     let (disk, _) = node.publish_chain(1 << 30, 1, false);
     let pull = node.template_pull(
@@ -694,23 +700,9 @@ fn a_template_pulled_in_the_background_is_held_once_its_pull_lands() {
             document: disk.document,
         },
     );
-    *node.remote.delay.lock() = Duration::from_millis(200);
     let engine = node.engine();
-    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
-    // A second restore while the pull runs starts no other.
-    assert!(engine.core.pulls.background.lock().contains(PULLED));
-    engine.pull_in_background(pull.clone(), Duration::from_secs(10));
-    let until = std::time::Instant::now() + Duration::from_secs(10);
-    while !engine.core.pulls.background.lock().is_empty() {
-        assert!(
-            std::time::Instant::now() < until,
-            "the background pull did not land"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    engine.pull_wanted(&pull, Duration::from_secs(10)).unwrap();
     assert!(engine.holds_template(PULLED));
-    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
-    // The template is held: a restore over it pulls nothing and maps its decoded files.
     let mut served = empty_closure();
     assert!(
         !engine
@@ -877,4 +869,51 @@ fn a_template_whose_images_a_restore_cannot_serve_is_not_held_at_its_head() {
         !answer(&pmem, true, true),
         "pmem images no served device maps"
     );
+}
+
+#[test]
+fn a_pull_that_panics_gives_its_place_back_and_the_next_start_pulls() {
+    let node = FakeNode::with(Default::default(), |settings| {
+        settings.template_pulls = 1;
+    });
+    let path = node.dir.path().join("origin-first");
+    std::fs::write(&path, b"x").unwrap();
+    (node.remote.objects.lock()).insert("sha256:first".to_owned(), path);
+    let template = "t0a1b2c3/first:1";
+    let start = || {
+        let mut pull = node.template_pull(template, ORIGIN, TemplateDisk::Holes);
+        pull.disk = TemplateDisk::Image(RemoteFile {
+            digest: "sha256:first".to_owned(),
+            size: 1,
+            name: String::new(),
+            source: None,
+        });
+        node.engine()
+            .create_pulling(node.template_request(sandbox(), template), pull)
+    };
+    node.remote.panics.store(1, Ordering::SeqCst);
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start));
+    assert!(died.is_err(), "the pull panicked");
+    // The one place of the origin is free, and nobody waits for the pull that is gone.
+    start().unwrap();
+}
+
+#[test]
+fn a_pull_that_would_fill_the_disk_is_refused_before_a_byte_is_fetched() {
+    let node = FakeNode::local();
+    let (disk, _) = node.publish_chain(1 << 30, 1, false);
+    let start = |node: &FakeNode| {
+        let document = disk.document.clone();
+        let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Chain { document });
+        let request = node.template_request(sandbox(), PULLED);
+        node.engine().create_pulling(request, pull)
+    };
+    // The disk has less left under its mark than the layers take.
+    node.disk.set(1 << 40, 1 << 10);
+    let error = start(&node).unwrap_err();
+    assert_eq!(refusal(&error).0, RefusalCode::NodeBusy, "{error}");
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+    node.disk.set(1 << 40, 1 << 39);
+    start(&node).unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
 }

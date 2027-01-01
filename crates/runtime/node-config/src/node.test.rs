@@ -25,6 +25,8 @@ fn the_defaults_are_the_documented_ones_and_valid() {
     assert_eq!(node.max_concurrent_restores, 1_024);
     assert_eq!(node.stop_drain_secs, 10);
     assert_eq!(node.heartbeat_interval_secs, 5);
+    assert_eq!(node.progress_stall_secs, 300);
+    assert_eq!(node.slow_start_ms, 1_000);
     assert_eq!(node.consumer_replicas, 3);
     assert_eq!(node.landlock, Choice::Off);
     assert_eq!(node.control_request_timeout_secs, 5);
@@ -35,7 +37,9 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         LaneSettings {
             starts: 0,
             reads: 16,
+            ends: 32,
             mutations: 64,
+            captures: 64,
             background: 8,
             versions: 64,
         }
@@ -94,6 +98,15 @@ fn every_node_bound_is_checked_at_its_edges() {
         ("node.stop_drain_secs", |n, bad| {
             n.stop_drain_secs = if bad { 301 } else { 300 }
         }),
+        ("node.progress_stall_secs", |n, bad| {
+            n.progress_stall_secs = if bad { 59 } else { 60 }
+        }),
+        ("node.progress_stall_secs", |n, bad| {
+            n.progress_stall_secs = if bad { 3_601 } else { 3_600 }
+        }),
+        ("node.slow_start_ms", |n, bad| {
+            n.slow_start_ms = if bad { 9 } else { 10 }
+        }),
         ("node.heartbeat_interval_secs", |n, bad| {
             n.heartbeat_interval_secs = if bad { 0 } else { 1 }
         }),
@@ -116,6 +129,10 @@ fn every_node_bound_is_checked_at_its_edges() {
             n.runtime_threads = u32::from(!bad)
         }),
         ("node.lanes.reads", |n, bad| n.lanes.reads = u32::from(!bad)),
+        ("node.lanes.ends", |n, bad| n.lanes.ends = u32::from(!bad)),
+        ("node.lanes.captures", |n, bad| {
+            n.lanes.captures = u32::from(!bad)
+        }),
         ("node.lanes.mutations", |n, bad| {
             n.lanes.mutations = u32::from(!bad)
         }),

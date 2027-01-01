@@ -4,8 +4,9 @@
 # A sandbox's class decides how its VM gives way on the host: a latency-sensitive VMM is weighted
 # by its vCPUs, a best-effort one runs on idle CPU only, is the first the kernel ends when the
 # host runs out of memory, its guest gives back untouched file pages sooner, and its disk is held
-# to the class's per-vCPU ceiling. The drill checks a boot and a restore of a startup snapshot
-# prepared at the default class, then a pause and a resume of the restored best-effort one.
+# to the class's per-vCPU ceiling. A restored guest's reclaim waits for new file pages. The drill
+# checks a boot and a restore of a startup snapshot prepared at the default class, then a pause
+# and a resume of the restored best-effort one.
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT. A
 # failed step never stops the run; only a missing precondition does. The exit status is 1 when any
@@ -324,18 +325,29 @@ await_leaf() { # <leaf> <file> <value>
 # not. A restored guest's reclaim is stopped until its file pages grow, and keeps the age it
 # starts with. A guest without the module says so, so the failure names why instead of
 # comparing an empty string.
+#
+# The agent's own context goes first, where it has one: it takes the module's place once that
+# stopped, and the module then stays off.
 guest_age() { # <sandbox-id>
   tenant exec "$1" -- sh -c '
-    if [ -r /sys/module/damon_reclaim/parameters/min_age ]; then
+    age=/sys/kernel/mm/damon/admin/kdamonds/0/contexts/0/schemes/0/access_pattern/age/min
+    if [ -r "$age" ]; then
+      echo $(( $(cat "$age") * 100000 ))
+    elif [ -r /sys/module/damon_reclaim/parameters/min_age ]; then
       cat /sys/module/damon_reclaim/parameters/min_age
     else
       echo reclaim-module-absent
     fi' 2>> "${report_dir}/cli.log"
 }
 
-# Whether the guest's reclaim runs: Y or N, or absent.
+# Whether the guest's reclaim runs: Y or N, or absent. The agent's own context goes first here too.
 guest_reclaims() { # <sandbox-id>
-  tenant exec "$1" -- sh -c 'cat /sys/module/damon_reclaim/parameters/enabled 2>/dev/null || echo absent' \
+  tenant exec "$1" -- sh -c '
+    case "$(cat /sys/kernel/mm/damon/admin/kdamonds/0/state 2>/dev/null)" in
+      on) echo Y ;;
+      off) echo N ;;
+      *) cat /sys/module/damon_reclaim/parameters/enabled 2>/dev/null || echo absent ;;
+    esac' \
     2>> "${report_dir}/cli.log" | tr -d '\r'
 }
 
@@ -350,6 +362,68 @@ await_guest_age() { # <sandbox-id> <microseconds>
     sleep 1
   done
   printf '%s\n' "${age:-absent}"
+}
+
+# A restored guest's reclaim is stopped: its pages look untouched to it, and it would push them out
+# only for the guest to read them back. New file pages start it at the agent's next look, 30 s
+# apart.
+expect_held_reclaim() { # <what> <sandbox-id>
+  local what="$1" id="$2"
+  if [[ -z "${id}" ]]; then
+    acc_fail "${what}: no sandbox whose reclaim to read"
+    return
+  fi
+  acc_expect "${what}: the guest's reclaim is stopped" N "$(guest_reclaims "${id}")"
+  grow_file_pages "${what}" "${id}"
+  tenant exec "${id}" -- rm -f /root/pages >> "${report_dir}/cli.log" 2>&1
+}
+
+# Writes 32 MiB of file pages, twice what a reclaim starts at, and waits until the guest's reclaim
+# runs.
+grow_file_pages() { # <what> <sandbox-id>
+  local what="$1" id="$2" runs="" i
+  succeeds "${what}: a file of 32 MiB is written" tenant exec "${id}" -- \
+    sh -c 'dd if=/dev/zero of=/root/pages bs=1M count=32 2>/dev/null'
+  for (( i = 0; i < 75; i++ )); do
+    runs="$(guest_reclaims "${id}")"
+    [[ "${runs}" == Y ]] && break
+    sleep 1
+  done
+  acc_expect "${what}: the guest's reclaim runs once its file pages grew" Y "${runs:-absent}"
+}
+
+# The names that the kernel caches for the guest's workload, in bytes.
+guest_names() { # <sandbox-id>
+  tenant exec "$1" -- awk '$1 == "slab_reclaimable" {print $2}' /sys/fs/cgroup/user/memory.stat \
+    2>> "${report_dir}/cli.log" | tr -d '\r'
+}
+
+# Meets 10,000 names in the guest, about 20 MiB of the kernel's caches, and reads for a minute how
+# much of them it gave back at rest: at least 8 MiB where its create asked for it, else less.
+expect_names() { # <what> <sandbox-id> <given|kept>
+  local what="$1" id="$2" wanted="$3" held now back=0 found=kept i
+  if [[ -z "${id}" ]]; then
+    acc_fail "${what}: no sandbox whose names to read"
+    return
+  fi
+  succeeds "${what}: 10,000 files are made" tenant exec "${id}" -- sh -c \
+    'd="$(mktemp -d /root/names.XXXXXX)" && cd "$d" && i=0 && while [ $i -lt 10000 ]; do : > "f$i"; i=$((i + 1)); done; sync'
+  held="$(guest_names "${id}")"
+  if ! [[ "${held}" =~ ^[0-9]+$ ]] || (( held < 8 << 20 )); then
+    acc_fail "${what}: the guest holds ${held:-no figure} bytes of names after 10,000 files"
+    return
+  fi
+  for (( i = 0; i < 30; i++ )); do
+    sleep 2
+    now="$(guest_names "${id}")"
+    [[ "${now}" =~ ^[0-9]+$ ]] || continue
+    (( held - now > back )) && back=$(( held - now ))
+    if (( back >= 8 << 20 )); then
+      found=given
+      break
+    fi
+  done
+  acc_expect "${what}: of $(( held >> 20 )) MiB of names, $(( back >> 20 )) MiB went" "${wanted}" "${found}"
 }
 
 # Writes the probe and times it, in ms. It ends with sync(2), not an fsync of the file: the
@@ -445,17 +519,43 @@ create "a best-effort restore" --template acceptance --startup --class best-effo
 restored_be="${created}"
 expect_class "restored latency_sensitive" "${restored_ls}" latency_sensitive
 expect_class "restored best_effort" "${restored_be}" best_effort
+expect_held_reclaim "restored latency_sensitive" "${restored_ls}"
+expect_held_reclaim "restored best_effort" "${restored_be}"
 expect_disk_limit "restored latency_sensitive" "${restored_ls}" latency_sensitive
 expect_disk_limit "restored best_effort" "${restored_be}" best_effort
 
 acc_note "a paused and resumed best-effort sandbox is still best-effort, limits included"
 if [[ -n "${restored_be}" ]]; then
+  # A reclaim that finds nothing more stops by itself a minute later, so the pause follows at once.
+  grow_file_pages "before the pause" "${restored_be}"
   succeeds "pause the restored best-effort sandbox" tenant pause "${restored_be}"
   succeeds "resume the restored best-effort sandbox" tenant resume "${restored_be}"
+  acc_expect "resumed best_effort: the guest's reclaim still runs" Y "$(guest_reclaims "${restored_be}")"
 fi
 expect_class "resumed best_effort" "${restored_be}" best_effort
 expect_disk_limit "resumed best_effort" "${restored_be}" best_effort
 
-for id in "${boot_ls}" "${boot_be}" "${restored_ls}" "${restored_be}"; do
+acc_note "a guest gives back the names it met at rest where its create asked for it"
+rest=(--idle-reclaim-after-secs 5 --idle-reclaim-min-growth-mib 8 --idle-reclaim-max-cpu-millicores 200)
+create "a boot that gives its names back" --template acceptance --vcpus 1 --mem-mib 512 "${rest[@]}"
+boot_rests="${created}"
+create "a restore that gives its names back" --template acceptance --startup "${rest[@]}"
+restored_rests="${created}"
+expect_names "booted, asked" "${boot_rests}" given
+expect_names "restored, asked" "${restored_rests}" given
+if [[ -n "${restored_rests}" ]]; then
+  succeeds "pause the resting sandbox" tenant pause "${restored_rests}"
+  succeeds "resume the resting sandbox" tenant resume "${restored_rests}"
+fi
+expect_names "resumed, asked" "${restored_rests}" given
+expect_names "booted, asked for nothing" "${boot_ls}" kept
+refusal="$(curl -sS -X POST -H "Authorization: Bearer $(cat "${secrets}/tenant-token")" -H "content-type: application/json" \
+  --data '{"source": {"kind": "boot", "template": "acceptance", "vcpus": 1, "mem_mib": 512}, "idle_reclaim": {"after_secs": 5, "min_growth_mib": 0}}' \
+  -w '\n%{http_code}' "${endpoint}/v1/sandboxes" 2>&1)"
+printf '%s\n' "${refusal}" >> "${report_dir}/cli.log"
+acc_expect "a growth of 0 is refused" 400 "$(tail -n 1 <<< "${refusal}")"
+acc_expect "its refusal names idle_reclaim" 1 "$(grep -c idle_reclaim <<< "${refusal}")"
+
+for id in "${boot_ls}" "${boot_be}" "${restored_ls}" "${restored_be}" "${boot_rests}" "${restored_rests}"; do
   [[ -n "${id}" ]] && succeeds "delete ${id}" tenant delete "${id}"
 done

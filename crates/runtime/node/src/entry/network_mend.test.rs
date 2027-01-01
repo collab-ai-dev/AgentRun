@@ -429,6 +429,36 @@ fn an_admission_the_plane_does_not_take_back_after_a_restart_is_stated_again() {
 }
 
 #[test]
+fn a_run_whose_slot_is_gone_goes_on_as_another_that_has_one() {
+    let (mut node, id) = node();
+    refuse(&node, true);
+    node.restart();
+    assert_eq!(phase(&node, id), BindingPhase::Pending);
+    let of = |node: &FakeNode| {
+        let view = node.engine().get(id).unwrap();
+        (view.state(), view.generation().0)
+    };
+    let before = of(&node);
+    assert_eq!(before.0, NodeState::Running);
+
+    // It cannot be captured now: it runs on, and the next pass asks again.
+    node.network.lost_slots.store(before.1, Ordering::SeqCst);
+    refuse(&node, false);
+    let fails = FakeFault::CaptureFails(agentrun_vmm_driver::Disposition::NotApplied);
+    node.host.inject(fails);
+    let now = Instant::now();
+    assert_eq!(node.engine().mend_networks_at(now), 0);
+    assert_eq!(of(&node), before);
+
+    let later = now + AGAIN.1;
+    assert_eq!(node.engine().mend_networks_at(later), 1);
+    assert_eq!(of(&node), (NodeState::Running, before.1 + 1));
+    has_its_network(&node, id);
+    assert_eq!(node.engine().mend_networks_at(later + 2 * AGAIN.1), 0);
+    assert_eq!(of(&node), (NodeState::Running, before.1 + 1), "once");
+}
+
+#[test]
 fn a_binding_that_an_update_closed_is_not_opened_again_for_its_run() {
     let (mut node, id) = node();
     node.network.fail_steps.lock().push(PolicyStep::Publish);

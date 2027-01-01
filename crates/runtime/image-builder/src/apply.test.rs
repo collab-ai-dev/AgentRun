@@ -543,6 +543,14 @@ fn attribute_names_decode_and_filter() {
         b"system.posix_acl_access",
         b"\x02\0\0\0"
     ));
+    // As ext4 stores it on its disk, and one cut short.
+    for wrong in [
+        &b"\x01\0\0\0\x01\0\x06\0"[..],
+        b"\x02\0\0\0\x01\0\x06\0",
+        b"",
+    ] {
+        assert!(!representable_xattr(b"system.posix_acl_default", wrong));
+    }
     assert!(!representable_xattr(b"system.other", b""));
     assert!(!representable_xattr(b"user.", b""));
     assert!(!representable_xattr(b"user.x", &vec![0; 70_000]));

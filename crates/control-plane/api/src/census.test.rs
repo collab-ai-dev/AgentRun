@@ -104,6 +104,50 @@ fn an_older_checkpoint_covers_a_newer_revision() {
 }
 
 #[test]
+fn a_class_whose_nodes_the_version_has_no_kernel_for_is_not_waited_for() {
+    use internal::{TemplateTools, ToolsKernel, Virt};
+
+    let of_kind = |name: &str, template: &str, kind| {
+        let mut one = nodes(name, 1, 1, &[template]).remove(0);
+        one.0.kind = Some(kind);
+        with(&one, |_, traits| traits.kind = Some(kind))
+    };
+    let cell = [
+        of_kind("nodea", "t1", NodeKind::Hardware),
+        of_kind("nodeb", "t2", NodeKind::Pvm),
+    ];
+    let mut record = version(&[]);
+    let pinned = |kinds: &[Virt]| {
+        let kernel = |virt: &Virt| ToolsKernel {
+            virt: *virt,
+            ..Default::default()
+        };
+        let mut tools = TemplateTools::default();
+        tools.image.agent_wire = "1.0".to_owned();
+        tools.kernels = Some(kinds.iter().map(kernel).collect());
+        tools
+    };
+    for (kinds, classes) in [
+        (
+            &[Virt::Hardware, Virt::Pvm][..],
+            &["fc 1 t1", "fc 1 t2"][..],
+        ),
+        (&[Virt::Hardware], &["fc 1 t1"]),
+        (&[Virt::Pvm], &["fc 1 t2"]),
+    ] {
+        record.tools = Some(pinned(kinds));
+        let (_, named) = read(&record, &cell, VirtRequirement::Any);
+        let named: Vec<_> = named.iter().map(|(class, ..)| class.as_str()).collect();
+        assert_eq!(named, classes, "{kinds:?}");
+    }
+    let (_, named) = read(&record, &cell, VirtRequirement::Hardware);
+    assert!(
+        named.is_empty(),
+        "no kernel of the version boots there: {named:?}"
+    );
+}
+
+#[test]
 fn a_checkpoint_that_is_not_ready_covers_nothing() {
     let cell = nodes("nodea", 2, 1, &["t1"]);
     let mut record = version(&[(class("fc", 1, "t1"), 1, 1, false)]);

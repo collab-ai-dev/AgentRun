@@ -57,7 +57,12 @@ runner="target.${host}.runner=[$(IFS=,; echo "${words[*]}")]"
 # filter (empty for every test of the target).
 suites=(
     "agentrun-net|--test kernel|"
+    "agentrun-net|--test hub_start|"
     "agentrun-ublk|--test device|"
+    "agentrun-ublk|--test broken_ring|"
+    "agentrun-ublk|--test block_slots|"
+    "agentrun-ublk|--test requests|"
+    "agentrun-ublk|--test recovery|"
     "agentrun-uffd-sys|--lib|"
     "agentrun-pager|--test paging|"
     "agentrun-vmm-driver|--test cgroup|"

@@ -6,12 +6,13 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agentrun_node_config::RemoteSection;
-use agentrun_remote_reads::{EngineSettings, FloorRules, SchedulerSettings};
+use agentrun_node_config::{RemoteSection, Switch};
+use agentrun_remote_reads::{EngineSettings, FloorRules, ReadTerms, SchedulerSettings};
 use agentrun_ublk::DeviceShape;
 
 use crate::bound::BoundSettings;
 use crate::driver::DriverSettings;
+use crate::driver::instances::IdleDevices;
 use crate::keeper::KeeperSettings;
 use crate::peer::{AdmissionLimits, ProviderSettings};
 use crate::process::RemoteUnit;
@@ -38,6 +39,8 @@ pub struct ProcessSettings {
     pub hydration_dirs: Vec<PathBuf>,
     /// Whether a fill checks a whole object against its digest (`hydration.verify_digest`).
     pub verify_digest: bool,
+    /// `capacity.disk.evict_above`, in percent.
+    pub evict_above_percent: u64,
     /// `capacity.disk.refuse_above`, in percent.
     pub refuse_above_percent: u64,
     /// `capacity.disk.usage_refresh_secs`.
@@ -46,12 +49,15 @@ pub struct ProcessSettings {
     pub metrics_listen: SocketAddr,
     /// The read engine's settings: the `[remote]` floors, ceiling and budgets.
     pub engine: EngineSettings,
+    /// The share of a request's timeout after which the origin's silent body is given up
+    /// (`remote_read.body_stall_percent`).
+    pub body_stall_percent: u32,
     /// Whether the startup floor follows the origin (`remote.startup_floor_follows`).
     pub floor_follows: bool,
 }
 
-/// The read engine's settings of `remote`: each floor 0 is its default (startup 8, fill and
-/// publish 1), the startup floor's rules are the node file's, and the window budget is in MiB.
+/// The read engine's settings of `remote`: each floor 0 is its default (startup 8, memory fills 64
+/// or what the budget has beside the others, disk fills and uploads 1), the startup floor's rules are the node file's, and the window budget is in MiB.
 /// A read of one origin is hedged at `hedge_quantile` (`remote_read.hedge.quantile`).
 pub fn engine_settings(
     remote: &agentrun_node_config::RemoteSettings,
@@ -69,7 +75,11 @@ pub fn engine_settings(
             defaults.background_budget,
         ),
         startup_floor: floor(remote.startup_floor, defaults.startup_floor),
-        fill_floor: floor(remote.fill_floor, defaults.fill_floor),
+        memory_fill_floor: narrow(
+            u64::from(remote.memory_fill_floor_used()),
+            defaults.memory_fill_floor,
+        ),
+        disk_fill_floor: floor(remote.disk_fill_floor, defaults.disk_fill_floor),
         publish_floor: floor(remote.publish_floor, defaults.publish_floor),
         floor_rules: FloorRules {
             window: Duration::from_millis(remote.floor_window_ms.max(1)),
@@ -85,6 +95,18 @@ pub fn engine_settings(
         window_budget: remote.window_budget_mib.saturating_mul(1 << 20),
         hedge_quantile,
         ..EngineSettings::default()
+    }
+}
+
+/// How every broker of the process reads, from `remote_read`.
+pub fn read_terms(read: &agentrun_node_config::RemoteReadSettings) -> ReadTerms {
+    ReadTerms {
+        hedge: read.hedge.enabled,
+        background_peer_first: read.background_peer_first,
+        max_window_bytes: read.stream.max_window_bytes,
+        readahead: read.stream.readahead,
+        readahead_percent: narrow(u64::from(read.stream.readahead_percent), 100),
+        guest_deadline: Duration::from_secs(read.guest_read_deadline_secs),
     }
 }
 
@@ -106,11 +128,12 @@ impl ProcessSettings {
             peer_serves: u64::from(provider.limits.max_requests),
             device_queues: u64::from(device.queues),
             max_vcpus,
+            max_sandboxes: section.node.max_sandboxes,
             encode_threads: u64::from(section.snapshot.encode_threads),
             decoded_cache_mib: remote.decoded_cache_mib,
             window_budget_mib: remote.window_budget_mib,
             background_budget: u64::from(remote.background_budget),
-            response_piece_mib: remote.response_piece_mib,
+            demand_ceiling: u64::from(remote.demand_ceiling),
             serving_threads: u64::from(remote.serving_threads),
             background_threads: u64::from(remote.background_threads),
             ..BoundSettings::default()
@@ -119,7 +142,7 @@ impl ProcessSettings {
             run_dir: section.node.run_dir.clone(),
             system_dir: section.node.system_dir.clone(),
         };
-        let refuse_above = section.capacity.disk.refuse_above.clamp(0.0, 1.0);
+        let percent = |share: f64| (share.clamp(0.0, 1.0) * 100.0).round() as u64;
         ProcessSettings {
             range_identity: block
                 .range_identity_path
@@ -142,12 +165,22 @@ impl ProcessSettings {
                     ),
                     max_io_bytes: narrow(device.max_io_bytes, DeviceShape::DEFAULT.max_io_bytes),
                 },
-                background_peer_first: section.remote_read.background_peer_first,
+                reads: read_terms(section.remote_read),
                 max_image_devices: narrow(
                     u64::from(block.lower_device.max_devices),
                     crate::driver::MAX_IMAGE_DEVICES,
                 ),
+                playback_bytes: match (block.playback, block.playback_budget_mib) {
+                    (Switch::Off, _) => 0,
+                    (Switch::On, 0) => crate::driver::images::PLAYED_BYTES,
+                    (Switch::On, mib) => mib.saturating_mul(1 << 20),
+                },
                 memory_read_ahead_kib: remote.memory_read_ahead_kib,
+                image_read_ahead_kib: remote.image_read_ahead_kib,
+                idle: IdleDevices {
+                    most: section.pool.ublk.disk.started_high_watermark as usize,
+                    time: Duration::from_secs(section.pool.ublk.disk.started_idle_secs),
+                },
             },
             provider_enabled: provider.enabled,
             provider_bind: provider.bind_addr,
@@ -173,10 +206,12 @@ impl ProcessSettings {
                 ),
                 ..engine_settings(remote, section.remote_read.hedge.quantile)
             },
+            body_stall_percent: section.remote_read.body_stall_percent,
             floor_follows: remote.startup_floor_follows,
             verify_digest: section.hydration.verify_digest,
             metrics_listen: remote.metrics_listen,
-            refuse_above_percent: (refuse_above * 100.0).round() as u64,
+            evict_above_percent: percent(section.capacity.disk.evict_above),
+            refuse_above_percent: percent(section.capacity.disk.refuse_above),
             measure_every: Duration::from_secs(section.capacity.disk.usage_refresh_secs.max(1)),
         }
     }

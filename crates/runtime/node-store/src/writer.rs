@@ -18,9 +18,9 @@ use crate::degraded::DegradedState;
 use crate::error::{DegradedSnafu, LockOrderSnafu, Result, SqliteSnafu, StoreError};
 use crate::metrics::{METRICS, WriterUse};
 
-/// Every this many holds, a writer reads the size of its log.
+/// Every this many holds, a writer has the checkpoint thread look at the logs.
 const WAL_CHECK_HOLDS: u64 = 256;
-/// A log at or above this size wakes the checkpoint connection.
+/// A log at or above this size is checkpointed before the next period.
 pub(crate) const WAL_WAKE_BYTES: u64 = 4 << 20;
 
 thread_local! {
@@ -39,7 +39,6 @@ pub(crate) fn wal_path_of(path: &Path) -> PathBuf {
 pub struct StoreWriter {
     name: Arc<str>,
     kind: DatabaseKind,
-    wal_path: PathBuf,
     conn: Mutex<Connection>,
     holds: AtomicU64,
     holds_by_use: [AtomicU64; WriterUse::CARDINALITY],
@@ -60,7 +59,6 @@ impl StoreWriter {
     pub(crate) fn new(
         name: Arc<str>,
         kind: DatabaseKind,
-        path: &Path,
         conn: Connection,
         degraded: Arc<DegradedState>,
         signal: Arc<CheckpointSignal>,
@@ -68,7 +66,6 @@ impl StoreWriter {
         StoreWriter {
             name,
             kind,
-            wal_path: wal_path_of(path),
             conn: Mutex::new(conn),
             holds: AtomicU64::new(0),
             holds_by_use: [const { AtomicU64::new(0) }; WriterUse::CARDINALITY],
@@ -140,7 +137,8 @@ impl StoreWriter {
             by_use.fetch_add(1, Ordering::Relaxed);
         }
         if count.is_multiple_of(WAL_CHECK_HOLDS) {
-            self.check_wal();
+            // The look reads the file system, which nobody does while it holds a writer.
+            self.signal.look();
         }
         self.count_held(true);
         WriterHold {
@@ -164,15 +162,6 @@ impl StoreWriter {
             DatabaseKind::Shard => (step(shards), node),
             DatabaseKind::Node => (shards, step(node)),
         });
-    }
-
-    fn check_wal(&self) {
-        // A metadata read of the log: no I/O on the database itself.
-        if let Ok(meta) = std::fs::metadata(&self.wal_path)
-            && meta.len() >= WAL_WAKE_BYTES
-        {
-            self.signal.wake();
-        }
     }
 
     /// Classifies a failed write: a refusal of the filesystem degrades the store.

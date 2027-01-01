@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use agentrun_sdk::Client;
 use agentrun_sdk::data_plane::ExecRequest;
 use agentrun_sdk::models::{CreateSandboxRequest, WarmProfileRequest};
+use clap::Parser as _;
 use serde_json::{Value, json};
 
 use crate::ensure;
@@ -740,6 +741,40 @@ fn level_density(node: &Node, settings: &Settings, report: &mut Value) -> Outcom
     eprintln!("density: KiB of MemAvailable per idle sandbox, per batch: {per_sandbox:?}");
     report["batch"] = json!(settings.density_batch);
     report["kib_per_sandbox"] = json!(per_sandbox);
+    Ok(())
+}
+
+/// The levels bench's own pause level against one node, for as long as a test may take.
+pub fn measure_pause() -> Outcome {
+    let mut node = Node::new(NodeSetup::standalone("node-a"))?;
+    node.start()?;
+    let endpoint = format!("http://{}", node.api);
+    let args = agentrun_bench::levels::args::LevelArgs::parse_from([
+        "agentrun-bench",
+        "--level=pause",
+        "--warmup=1",
+        "--samples=3",
+        "--paused-secs=1",
+        "--paired-network=false",
+        "--vcpus=1",
+        "--mem-mib=512",
+        "--template",
+        TEMPLATE,
+        "--endpoint",
+        &endpoint,
+        "--token",
+        crate::node::TENANT_TOKEN,
+    ]);
+    let report = agentrun_bench::levels::run::run(&args, None).ctx("the pause level")?;
+    ensure!(report.failure.is_none(), "{:?}", report.failure);
+    for step in ["pause", "resume", "first-command"] {
+        let count = report.populations.get(step).map(|spans| spans.count);
+        ensure!(count == Some(3), "{step}: {:?}", report.populations);
+    }
+    // The wait between the two is no part of either.
+    let resumed = report.wall().map(|spans| spans.p50_us);
+    let own = report.populations.get("resume").map(|spans| spans.p50_us);
+    ensure!(resumed == own, "the level's own figure is {resumed:?}");
     Ok(())
 }
 

@@ -44,7 +44,9 @@ pub struct StockView {
 /// The stock of one tenant and key, as a state report counts it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StockCount {
-    /// Idle stock no offer holds.
+    /// Idle stock no offer holds. One whose guest a probe asks is among them: it is idle again
+    /// within milliseconds, or ends and is missed then. Were it missed now, a refill that comes
+    /// meanwhile would build one more, which nothing ends.
     pub ready: usize,
     /// Idle stock an offer holds.
     pub held: usize,
@@ -392,6 +394,18 @@ impl WarmStock {
         }
     }
 
+    /// Claims `sandbox` for the node's own `claim`: no other claim and no live offer holds it.
+    pub(crate) fn claim_idle(&self, sandbox: &SandboxId, claim: StockClaim) -> bool {
+        let mut inner = self.inner.lock();
+        let idle = (inner.entries.get_mut(sandbox))
+            .filter(|entry| entry.claim.is_none() && entry.held_for.is_none());
+        let Some(entry) = idle else {
+            return false;
+        };
+        entry.claim = Some(claim);
+        true
+    }
+
     /// Claims an idle sandbox for `claim`; answers what held it where it is not idle.
     pub(crate) fn claim(
         &self,
@@ -463,8 +477,24 @@ impl WarmStock {
         self.inner.lock().offers.get(operation).copied()
     }
 
+    /// Whether the stock of `tenant`'s `key` is frozen, so that a take of it restores a guest.
+    pub(crate) fn is_frozen(&self, tenant: TenantId, key: &str) -> bool {
+        let inner = self.inner.lock();
+        (inner.order.get(&(tenant, key.to_owned())))
+            .and_then(|order| order.iter().next())
+            .and_then(|first| inner.entries.get(first))
+            .is_some_and(|entry| entry.frozen)
+    }
+
+    /// The running stock that a round of the probe may ask.
+    pub(crate) fn idle(&self) -> usize {
+        (self.inner.lock().entries.values())
+            .filter(|entry| !entry.frozen)
+            .count()
+    }
+
     /// Idle stock due for a probe at `now_ms` (not probed for `period_ms`), oldest probe first,
-    /// at most `most`.
+    /// at most `most`. What a live offer holds is promised, and is due once the offer ended.
     pub(crate) fn due_for_probe(&self, now_ms: i64, period_ms: i64, most: usize) -> Vec<SandboxId> {
         let inner = self.inner.lock();
         let mut due: Vec<(i64, SandboxId)> = inner
@@ -472,6 +502,7 @@ impl WarmStock {
             .iter()
             .filter(|(_, entry)| {
                 entry.claim.is_none()
+                    && entry.held_for.is_none()
                     && !entry.frozen
                     && now_ms.saturating_sub(entry.probed_at_ms) >= period_ms
             })
@@ -518,7 +549,7 @@ impl WarmStock {
         for entry in inner.entries.values() {
             let count = counts.entry((entry.tenant, entry.key.clone())).or_default();
             match (entry.claim, entry.held_for) {
-                (None, None) => count.ready += 1,
+                (None | Some(StockClaim::Probe), None) => count.ready += 1,
                 (None, Some(_)) => count.held += 1,
                 _ => {}
             }

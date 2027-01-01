@@ -248,7 +248,8 @@ impl AgentSentry {
     }
 
     /// The boot's start: with a tenant root, a sentry starts now; a failure is logged and the
-    /// first execution tries again. Blocks.
+    /// first execution tries again. Blocks, on a birth thread as every start of the sentry: the
+    /// orphan collector would reap a child of a thread that ends.
     pub fn boot_start(&self) {
         if !self.inner.settings.tenant_root {
             return;

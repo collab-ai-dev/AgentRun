@@ -20,7 +20,7 @@ fn demand(vcpus: u32, memory_mib: u64) -> SandboxDemand {
 }
 
 #[test]
-fn the_worked_example_charges_2872_mib_and_limits_the_leaf_to_2264() {
+fn the_worked_example_charges_2872_mib() {
     let policy = default_policy();
     assert_eq!(policy.overhead().memory_mib(2, 2_048).unwrap(), 103);
     assert_eq!(policy.overhead().vmm_resident_mib(2, 2_048).unwrap(), 88);
@@ -30,7 +30,6 @@ fn the_worked_example_charges_2872_mib_and_limits_the_leaf_to_2264() {
     assert_eq!(charge.sandboxes(), 1);
     assert_eq!(charge.disk_mib(), 4_096);
     assert_eq!(charge.network_slots(), 1);
-    assert_eq!(policy.vmm_memory_max_mib(2, 2_048, 128).unwrap(), 2_264);
 }
 
 #[test]
@@ -56,6 +55,18 @@ fn the_overhead_times_a_fractional_factor_rounds_up() {
         policy.running(&demand(2, 2_048)).unwrap().memory_mib(),
         2_048 + 155
     );
+}
+
+#[test]
+fn a_guest_of_a_pvm_host_is_charged_for_its_shadow_pages() {
+    let shape = demand(4, 8_192);
+    let charged = |policy: ChargePolicy| policy.running(&shape).unwrap().memory_mib();
+    let factor = default_policy().memory_overcommit.charge(8 * 21).unwrap();
+    assert_eq!(
+        charged(default_policy().with_shadow_pages(21)),
+        charged(default_policy()) + factor
+    );
+    assert_eq!(default_policy().with_shadow_pages(0), default_policy());
 }
 
 #[test]

@@ -11,6 +11,8 @@ pub mod sync_io;
 use std::fmt::Debug;
 use std::fs::File;
 
+use vmm_sys_util::eventfd::EventFd;
+
 pub use self::async_io::{AsyncFileEngine, AsyncIoError};
 pub use self::format::{DiskImageFormat, VmdkFileEngine, VmdkIoError};
 pub use self::sync_io::{SyncFileEngine, SyncIoError};
@@ -47,6 +49,8 @@ impl BlockIoError {
     pub fn is_throttling_err(&self) -> bool {
         match self {
             BlockIoError::Async(AsyncIoError::IoUring(err)) => err.is_throttling_err(),
+            #[cfg(feature = "local-cow")]
+            BlockIoError::LocalCow(local_cow::LocalCowError::Full) => true,
             _ => false,
         }
     }
@@ -113,6 +117,17 @@ impl FileEngine {
         Ok(())
     }
 
+    /// The event that wakes the queue's thread as requests end, of an engine whose requests run
+    /// beside that thread.
+    pub fn completion_evt(&self) -> Option<&EventFd> {
+        match self {
+            FileEngine::Async(engine) => Some(engine.completion_evt()),
+            #[cfg(feature = "local-cow")]
+            FileEngine::LocalCow(engine) => Some(engine.completion_evt()),
+            FileEngine::Sync(_) | FileEngine::Vmdk(_) => None,
+        }
+    }
+
     pub fn file(&self) -> &File {
         match self {
             FileEngine::Async(engine) => engine.file(),
@@ -156,13 +171,7 @@ impl FileEngine {
                 }),
             },
             #[cfg(feature = "local-cow")]
-            FileEngine::LocalCow(engine) => match engine.read(offset, mem, &[(addr, count)]) {
-                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
-                Err(err) => Err(RequestError {
-                    req,
-                    error: BlockIoError::LocalCow(err),
-                }),
-            },
+            FileEngine::LocalCow(engine) => engine.push_read(offset, mem, &[(addr, count)], req),
         }
     }
 
@@ -197,13 +206,7 @@ impl FileEngine {
                 }),
             },
             #[cfg(feature = "local-cow")]
-            FileEngine::LocalCow(engine) => match engine.write(offset, mem, &[(addr, count)]) {
-                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
-                Err(err) => Err(RequestError {
-                    req,
-                    error: BlockIoError::LocalCow(err),
-                }),
-            },
+            FileEngine::LocalCow(engine) => engine.push_write(offset, mem, &[(addr, count)], req),
         }
     }
 
@@ -234,13 +237,7 @@ impl FileEngine {
                 }),
             },
             #[cfg(feature = "local-cow")]
-            FileEngine::LocalCow(engine) => match engine.flush() {
-                Ok(()) => Ok(FileEngineOk::Executed(RequestOk { req, count: 0 })),
-                Err(err) => Err(RequestError {
-                    req,
-                    error: BlockIoError::LocalCow(err),
-                }),
-            },
+            FileEngine::LocalCow(engine) => engine.push_flush(req),
         }
     }
 
@@ -269,13 +266,7 @@ impl FileEngine {
                 error: BlockIoError::Vmdk(VmdkIoError::WriteNotSupported),
             }),
             #[cfg(feature = "local-cow")]
-            FileEngine::LocalCow(engine) => match engine.zero(range.0, range.1, true) {
-                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
-                Err(err) => Err(RequestError {
-                    req,
-                    error: BlockIoError::LocalCow(err),
-                }),
-            },
+            FileEngine::LocalCow(engine) => engine.push_zero(range, req),
         }
     }
 
@@ -284,9 +275,11 @@ impl FileEngine {
             FileEngine::Async(engine) => engine.drain(discard).map_err(BlockIoError::Async),
             FileEngine::Sync(_engine) => Ok(()),
             FileEngine::Vmdk(_engine) => Ok(()),
-            // Requests run whole on the queue's thread: nothing is in flight.
             #[cfg(feature = "local-cow")]
-            FileEngine::LocalCow(_engine) => Ok(()),
+            FileEngine::LocalCow(engine) => {
+                engine.drain(discard);
+                Ok(())
+            }
         }
     }
 
@@ -298,7 +291,10 @@ impl FileEngine {
             FileEngine::Sync(engine) => engine.flush().map_err(BlockIoError::Sync),
             FileEngine::Vmdk(engine) => engine.flush().map_err(BlockIoError::Vmdk),
             #[cfg(feature = "local-cow")]
-            FileEngine::LocalCow(engine) => engine.flush().map_err(BlockIoError::LocalCow),
+            FileEngine::LocalCow(engine) => {
+                engine.drain(discard);
+                engine.flush().map_err(BlockIoError::LocalCow)
+            }
         }
     }
 }

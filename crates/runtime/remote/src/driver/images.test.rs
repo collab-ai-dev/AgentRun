@@ -1,33 +1,20 @@
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
 use agentrun_artifact_format::{DiskChainDocument, Extent, ImageReads, ImageRecord};
 use agentrun_identity::ChainIdentity;
+use agentrun_pager::PrefaultStop;
+use agentrun_remote_reads::{
+    CHUNK, ChunkStore, Engine, EngineSettings, ObjectRef, RemoteSource, RequestClass, SparseCache,
+};
 use agentrun_ublk::BlockBacking;
 
-use super::{HeldImage, image_key, plan_reads, record_in};
-
-#[test]
-fn a_plan_reads_the_record_in_its_order_cut_to_the_image() {
-    let reads = [
-        Extent {
-            offset: 8 << 20,
-            length: 8192,
-        },
-        Extent {
-            offset: 0,
-            length: 3 << 20,
-        },
-        Extent {
-            offset: (16 << 20) - 4096,
-            length: 1 << 20,
-        },
-    ];
-    let plan = plan_reads(&reads, 16 << 20);
-    assert_eq!(plan.first(), Some(&((8 << 20)..((8 << 20) + 8192))));
-    // A long run is read in pieces of at most a prefault read, in order.
-    assert!(plan.iter().all(|range| range.end - range.start <= 1 << 20));
-    assert_eq!(plan.last(), Some(&(((16 << 20) - 4096)..(16 << 20))));
-    let bytes: u64 = plan.iter().map(|range| range.end - range.start).sum();
-    assert_eq!(bytes, 8192 + (3 << 20) + 4096);
-}
+use super::{HeldImage, PLAYED_BYTES, Played, Plays, image_key, plan_of, play, resolved};
+use crate::error::Result;
+use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
+use crate::hot::DiskMap;
+use crate::testkit::{MemorySource, content, disk_chain};
 
 #[test]
 fn a_held_image_reads_its_file_and_refuses_another_size() {
@@ -81,7 +68,7 @@ fn a_held_image_answers_a_cached_read_now() {
 
 #[test]
 fn a_record_is_found_by_its_image_and_checked_against_its_chain() {
-    let (text, _) = crate::testkit::disk_chain(4 << 20, &[]);
+    let (text, _) = disk_chain(4 << 20, &[(0, 4096)]);
     let document = DiskChainDocument::decode(text.as_bytes())
         .unwrap()
         .into_parts()
@@ -113,23 +100,103 @@ fn a_record_is_found_by_its_image_and_checked_against_its_chain() {
                 reads: past,
             },
         ],
-    }
-    .freeze()
-    .unwrap();
+    };
     assert_eq!(
-        record_in(reads.bytes(), image, &document).unwrap(),
-        Some(fits)
+        plan_of(Some(&reads), image, &document),
+        ("recorded", fits.as_slice())
     );
-    // A record that ends past its image's disk is dropped whole.
-    assert_eq!(record_in(reads.bytes(), other, &document).unwrap(), None);
+    // A record that ends past its image's disk is dropped whole, and an image that no record
+    // names, or a start with no document, plays the image's own list.
+    let own = ("prefetch", document.prefetch.as_slice());
+    assert_eq!(own.1.len(), 1);
+    assert_eq!(plan_of(Some(&reads), other, &document), own);
     let unnamed = ChainIdentity::of_bytes(b"a third image");
-    assert_eq!(record_in(reads.bytes(), unnamed, &document).unwrap(), None);
-    // Bytes that are no document are refused.
-    assert!(record_in(b"{}", image, &document).is_err());
+    assert_eq!(plan_of(Some(&reads), unnamed, &document), own);
+    assert_eq!(plan_of(None, image, &document), own);
     // The key names the image and the read admission, nothing of who reads it.
     let admission = serde_json::json!({"class": "startup"});
     assert_eq!(image_key(&text, None), image_key(&text, None));
     assert_eq!(image_key(&text, None).len(), 32);
     assert_ne!(image_key(&text, None), image_key(&text, Some(&admission)));
     assert_ne!(image_key(&text, None), image_key("another", None));
+}
+
+/// A disk whose bytes lie in its one layer at the same offsets.
+struct Flat;
+
+impl DiskMap for Flat {
+    fn extents(&self, offset: u64, length: u64) -> Result<Vec<(usize, Range<u64>)>> {
+        Ok(vec![(0, offset..offset + length)])
+    }
+}
+
+/// An image of one layer of `bytes`, whose own list names a block of every second chunk.
+fn played(index: usize, bytes: &[u8]) -> Played {
+    let size = bytes.len() as u64;
+    let prefetch: Vec<(u64, u64)> = (0..size / (2 * CHUNK))
+        .map(|at| (at * 2 * CHUNK, 4096))
+        .collect();
+    let (text, _) = disk_chain(size, &prefetch);
+    let (document, _) = DiskChainDocument::decode(text.as_bytes())
+        .unwrap()
+        .into_parts();
+    Played {
+        plays: Plays::Image(index),
+        chain: ChainIdentity::of_bytes(bytes),
+        document,
+        objects: vec![ObjectRef::new(content(bytes), size)],
+        map: Arc::new(Flat),
+        stop: PrefaultStop::default(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_whose_layer_is_lost_or_whose_device_stops_leaves_the_others_to_play() {
+    let dir = tempfile::tempdir().unwrap();
+    let layer = |seed: u8| vec![seed; 2 << 20];
+    let (whole, lost, stopped) = (layer(1), layer(2), layer(3));
+    let source = MemorySource::with([
+        (content(&whole), whole.clone()),
+        (content(&stopped), stopped.clone()),
+    ]);
+    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&dir.path().join("sparse")));
+    let fills = Fills::new(
+        Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
+        None,
+        FillSources {
+            engine: Engine::new(EngineSettings::default()),
+            cache: Some(cache),
+            sources: vec![Arc::clone(&source) as Arc<dyn RemoteSource>],
+            peers: None,
+            complete: Vec::new(),
+        },
+        FillSettings {
+            verify_digest: false,
+            reads: agentrun_remote_reads::ReadTerms::default(),
+        },
+        tokio::runtime::Handle::current(),
+    );
+    let broker = fills.broker(RequestClass::DiskFill).unwrap();
+    let images = [played(0, &lost), played(1, &stopped), played(2, &whole)];
+    images[1].stop.stop();
+    // A budget of three blocks leaves the first three chunks that the list names.
+    let short = resolved(1, &images, 3 * 4096, None);
+    assert_eq!(short[2].requests.len(), 3);
+    assert_eq!(short[2].cut_bytes, 61 * 4096);
+    let playing = resolved(1, &images, PLAYED_BYTES, None);
+    assert_eq!(playing.len(), 3);
+    assert_eq!(playing[2].requests.len(), 64);
+    play(1, &broker, playing).await;
+    let held =
+        |image: &Played| (0..64).all(|at| broker.holds(&image.objects[0], at * 2 * CHUNK, CHUNK));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !held(&images[2]) {
+        assert!(
+            std::time::Instant::now() < until,
+            "the image was not played"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(!broker.holds(&images[1].objects[0], 0, CHUNK));
+    assert!(source.fetches.load(Ordering::Relaxed) >= 64);
 }

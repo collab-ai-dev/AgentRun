@@ -4,9 +4,9 @@
 //! The request claims its key before it runs. A second request with the same key and content
 //! waits for that outcome; different content is `conflict`. An answer is remembered within the
 //! wire's bounds (entries, bytes, the largest answer); a failure that changed nothing is not; an
-//! outcome that cannot be known stays `indeterminate` until the key is forgotten. A remembered
-//! start names its execution, so a retry attaches from the first byte; the key is forgotten with
-//! that execution.
+//! outcome that cannot be known stays `indeterminate`. A remembered start names its execution, so
+//! a retry attaches from the first byte. The key outlives that execution's record: a retry past
+//! it is refused and never runs the command again.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -183,14 +183,6 @@ impl RememberedTable {
                 self.entries
                     .insert(key.to_string(), Entry::Indeterminate { digest });
             }
-        }
-    }
-
-    /// Forgets `key`: its execution was forgotten.
-    pub fn forget(&mut self, key: &str) {
-        if let Some(Entry::Answered { bytes, .. }) = self.entries.remove(key) {
-            self.bytes = self.bytes.saturating_sub(bytes);
-            self.answered.retain(|answered| answered != key);
         }
     }
 

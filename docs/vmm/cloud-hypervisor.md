@@ -45,7 +45,7 @@ no thread.
 
 | Required features | Desktop features (macOS) |
 |---|---|
-| `mapped_memory_chain`, `direct_memory_snapshot`, `memory_layers`, `written_pages_from_dirty_log`, `cold_memory_layers`, `net_tx_rate_limit`, `vcpu_cgroup`, `virtio_mem_whole_region`, `rate_limit_update`, `tap_mac_refused`, `memory_read_advice`, `restore_memory_runs`, `restore_owned_net_queues`, `restore_clock_continues`, `vm_ahead`, `threads_ahead`, `restore_irq_routes_at_once`, `memory_rounds`, `cold_memory_rounds`, `memory_skip_zero`, `local_cow_update`, `local_cow_settle_bound`, `no_guest_flush` (the local COW engine is a build feature, `local-cow`, not a listed string) | `pci_bar_window_move`, `pci_bar_window_restore`, `display_framebuffer`, `virtio_input` |
+| `mapped_memory_chain`, `direct_memory_snapshot`, `memory_layers`, `written_pages_from_dirty_log`, `cold_memory_layers`, `net_tx_rate_limit`, `vcpu_cgroup`, `virtio_mem_whole_region`, `rate_limit_update`, `tap_mac_refused`, `memory_read_advice`, `restore_memory_runs`, `restore_owned_net_queues`, `restore_clock_continues`, `vm_ahead`, `threads_ahead`, `restore_irq_routes_at_once`, `memory_rounds`, `cold_memory_rounds`, `memory_skip_zero`, `local_cow_update`, `local_cow_settle_bound`, `no_guest_flush` (the local COW engine is a build feature, `local-cow`, not a listed string) | `pci_bar_window_move`, `pci_bar_window_restore`, `display_framebuffer`, `virtio_input`, `virtio_early_queue_enable`, `vsock_config_any_width`, `vsock_rx_chained_buffers` |
 
 ## The calls the node makes
 
@@ -74,7 +74,7 @@ deletes the VM before the answer, so no half-restored VM remains.
 | `memory_chained` | For a memory device, and for every private (`CopyOnWrite`) restore | `pagemap` |
 | `memory_runs` | Where the restore maps a memory file of this host and the node knows its runs ([Memory runs](#memory-runs)) | `CopyOnWrite`, `resume: false` |
 | `net_fds`, `net_queues_owned: true` | For each NIC ([Owned TAP queue](#owned-tap-queue)) | `resume: false` |
-| `clock_continues: true` | For a Linux or Android guest ([Clock at restore](#clock-at-restore)) | `resume: false` |
+| `clock_continues: true` | For every guest but Windows ([Clock at restore](#clock-at-restore)) | `resume: false` |
 | `irq_routes_at_once: true` | Always ([Interrupt routes at once](#interrupt-routes-at-once)) | `resume: false` |
 | `memory_layers: N`, `pagemap: true` | As [Memory layers](#memory-layers) and [Written pages](#written-pages) say | `CopyOnWrite`, `resume: false` |
 
@@ -88,7 +88,8 @@ restore.
 drive files. It never copies: a memory file can be gigabytes. A file that cannot be linked fails the restore.
 
 3. It rewrites `config.json` for this VM: `fs` becomes empty; `vsock.socket` becomes this VMM's own directory plus the vsock
-socket's name; a desktop guest's framebuffer and pointer sockets move the same way; `cpus.profile` becomes this node's
+socket's name; a desktop guest's framebuffer and pointer sockets move the same way, each pointer by its ID and kind, and a checkpoint and a VM that
+disagree on them refuse the restore; `cpus.profile` becomes this node's
 profile file, and a checkpoint and a node that disagree on having a profile refuse the restore (the VMM saves `"Host"`, or
 no profile, where none applied, else `{"File": <path>}`; any other shape refuses); the tools drive's path
 moves to the slot of the guest's boot; the root disk's path, `image_type`, `direct` and `backing_files` follow this node's
@@ -131,7 +132,7 @@ TAP the jail reuses for the next guest.
 | API | `DiskConfig.image_type: "LocalCow"`; the disk config the node sends: `{"id": "rootfs", "path": ..., "readonly": false, "direct": false, "guest_block_size": 4096, "image_type": "LocalCow", "backing_files": true, "sparse": true}`. `readonly`, `direct=true` and disabled `io_uring` are refused: the delta's header chooses direct I/O. A read-only raw image is sent with `"sparse": false`: it takes no discard, and the VMM's probe of it would only warn. |
 | Queues | One engine per queue over one shared image; ring depth 1 to 128; 128 pending slots per queue (a full set answers `WouldBlock`); requests above 64 MiB refused; a read marks its guest ranges dirty |
 | Submission | Every drain of a virtqueue ends with a dispatch of the engine, even after an error, so accepted requests progress and data, flush and zero requests are admitted in guest order |
-| Engine failure | A ring completion error sets a failed flag and fabricates no completion (the kernel may still hold the buffers); the next pause's metadata sync fails "Local COW I/O failed", so the pause fails ([Pause failure](#pause-failure)) |
+| Engine failure | A fatal engine (a failed sync, or a kernel that takes no submission any more) sets a failed flag. Its requests that the kernel never took fail; no completion is made up for one the kernel holds, whose buffers it may still use. The next pause's metadata sync fails "Local COW I/O failed", so the pause fails ([Pause failure](#pause-failure)) |
 | Update | `PUT vm.local-cow-update {"id": "<drive>", "seal": true}` seals the writer where it is; `{"id": "<drive>", "switch": true, "path": "<child>"}` moves the drive to the child, sealing the writer first if it was written since its seal. Exactly one verb; no descriptor. `settle_ms` (at most and by default 30,000) bounds the drain of the drive's own requests; a request held for longer refuses the update, and the drive keeps its writer |
 | Update barrier | The VMM thread puts the change in a slot shared by the drive's queues and wakes the parked workers; each engine joins (refused if it holds a request); the engine that completes the count applies the change; the others leave at their next wake. The manager waits at most 10 s for the join, then withdraws the change. |
 | Running cut | A drive of a running guest is paused alone for the update with the block device's own pause: the VMM thread waits for its active requests for at most `settle_ms` (upstream's 30 s where the caller names none; the join after it up to 10 s), syncs metadata and parks its workers, serves the update, and always resumes the drive. The vCPUs never stop. A drain or a join that does not finish within its bound refuses the cut. |
@@ -269,9 +270,10 @@ its drivers work:
 | Queue enable before `FEATURES_OK` | A write of 1 to `queue_enable` (common config offset `0x1c`) before `FEATURES_OK` enables the queue; activation still waits for `DRIVER_OK` and uses the features acked then. Applies to every virtio-pci device. |
 | Vsock for the macOS driver | Any read of the 8-byte config (`guest_cid`, little-endian) with `offset + len <= 8` is answered; an RX buffer chained to more descriptors is accepted, and only the first buffer after the header is used, the packet sized to it |
 | Display | `VmConfig.display {id, pci_segment, pci_device_id, path, size}`: a bochs-display compatible PCI device, vendor:device `1234:1111`, revision 2, class `0x0380`, subsystem `1af4:1100`; BAR 0 the framebuffer (32-bit, prefetchable, `size` bytes, size-aligned), BAR 2 the registers (32-bit, 0x1000 bytes), both from the 32-bit allocator. DISPI registers at BAR 2 offset 0x500: 16 registers of 16 bits, aligned 2-byte accesses; index 0 reads `0xB0C5`, index `0xA` reads `size >> 16`; other indexes keep what is written; other offsets read 0. The framebuffer is `path`, an existing regular file of exactly `size` bytes (a power of two from 1 MiB to 256 MiB), mapped shared as a KVM memory slot: guest writes cost no exit, and the host reads the pixels from the file. A BAR 0 move remaps the slot. The snapshot holds the registers, never the pixels. Feature `display_framebuffer`. |
-| Pointer input | `VmConfig.input [{id, kind: "Tablet" |
+| Pointer input | `VmConfig.input [{id, kind: "Tablet" or "Mouse", socket}]`: a virtio-input device whose events the host sends to the datagram socket `socket`, which the device binds; a path that is taken refuses the VM. A datagram is 1 to 512 whole events of 8 bytes (type, code, value). A tablet reports `ABS_X` and `ABS_Y` (0 to 32767), the three buttons, `BTN_TOOL_FINGER` and `BTN_TOUCH`; a mouse `REL_X`, `REL_Y`, `REL_WHEEL` and the three buttons. While the guest has no free buffer the device reads no datagram, so a sender that does not wait finds the socket full. Feature `virtio_input`. |
 
-The node's display and pointer use is in [guest/desktop-services.md](../guest/desktop-services.md#macos).
+A desktop guest has both, the tablet (`pointer0`) before the mouse (`pointer1`): their order fixes their PCI slots, so a checkpoint restores into the same two. The node's display and
+pointer use is in [guest/desktop-services.md](../guest/desktop-services.md#screen-and-pointer).
 
 ## Memory read advice
 
@@ -281,7 +283,7 @@ The node's display and pointer use is in [guest/desktop-services.md](../guest/de
 | With no VM | The advice is kept. The next restore that maps its memory file advises every guest RAM region after mapping it (`MADV_RANDOM` or `MADV_NORMAL`), and each pmem device made later advises the file it maps as the guest memory was last advised, or as the kept advice says |
 | With a VM | All guest RAM regions and every pmem device's mapping at once |
 | Failure | A failed `madvise` fails the restore or the device; at run time 500 |
-| Use | The node's rule of [node/memory/layers.md](../node/memory/layers.md#mapping): `random` before `vm.restore` while at least `vmm.cloud_hv.burst_restores_at` (10) restores of this driver are unanswered, this one included, for a restore that maps its memory from local files; `normal` 30 s after its guest answered, one VMM every 10 ms in answer order. A VMM that cannot be told keeps `random` for its life and is counted. 0 turns the advice off. A memory that a device serves takes no advice on this backend |
+| Use | The node's rule of [node/memory/layers.md](../node/memory/layers.md#mapping): `random` before `vm.restore` while at least `vmm.cloud_hv.burst_restores_at` (10) restores of this driver are unanswered, this one included, and, for a memory that devices serve, at least 64 unanswered restores map each of its devices; `normal` 30 s after its guest answered and once the driver has left the burst, one VMM every 10 ms in answer order. A VMM that cannot be told keeps `random` for its life and is counted. 0 turns the advice off |
 | Feature | `memory_read_advice` |
 
 Measured (M-312): in a burst of 100 creates over 2 templates whose root images were not cached, create p50 61 against 497 ms
@@ -313,9 +315,12 @@ slept 175 s of 278 s there (M-282). Feature `restore_owned_net_queues`.
 ## Clock at restore
 
 With `clock_continues`, a restore sets the guest's saved kvm-clock without its wall-time flag (x86_64), so neither the clock
-nor the TSC advances by the time the snapshot lay stored. The node sends it for a guest whose bootstrap is the Linux agent's
-(Linux and Android); that agent sets the wall clock from the restore seed ([contracts/guest-wire.md](../contracts/guest-wire.md#the-restore-seed)).
-A Windows or macOS restore keeps the VMM's advance, and its agent sets the clock when its service is bound again. Without it, a
+nor the TSC advances by the time the snapshot lay stored. The guest's profile asks for it: Linux, Android and macOS do. Their
+agent sets the wall clock, from the restore seed ([contracts/guest-wire.md](../contracts/guest-wire.md#the-restore-seed)) or when the
+macOS service is bound again. A Windows restore keeps the VMM's advance. A macOS guest needs it for its life: its kernel waits for
+its other processors with a deadline about 32 s ahead, and a clock that jumped past one ends the guest in a panic. Evidence
+(sandbox-lab): of 48 macOS guests resumed about 70 s after a capture in the middle of their login, 3 panicked with the advance, and
+of 66 none without it; the median create from a startup checkpoint took 318 to 364 ms with it and 29 to 34 ms without. Without it, a
 Linux guest woken hours later served no device for about 24 ms. Measured (M-313): in bursts of 1,000, the guest's setup took
 8-10 ms against 137-167 ms and create p50 189-305 against 592-682 ms. Feature `restore_clock_continues`.
 
@@ -350,6 +355,27 @@ With `irq_routes_at_once`, a route change during the restore updates the VM's on
 the restore builds its devices, the VMM gives KVM the unmasked routes in one call, before any vCPU runs. KVM refusing the table
 deletes the VM and answers 500. The VMM refuses the option with `resume: true` (400). Each route change otherwise waits for an
 SRCU grace period, about 20 a restore: 7-15 s in all a burst before, 1.1 s after (M-315). Feature `restore_irq_routes_at_once`.
+
+## Memory given back
+
+On a host whose transparent huge pages are `always`, a discard of one part of a guest's 2 MiB page frees nothing until the host
+runs short: the kernel unmaps the part and keeps the page whole. Before the balloon's `MADV_DONTNEED` of a range that holds a
+part of such a page, `MADV_FREE` over the range has the kernel split it at once. A range of whole huge pages takes no such call, a
+page that cannot be split stays whole, and shared memory still has its file punched. The process flag `--given-back-huge-pages`
+leaves the pages whole; the node passes it where `machine.given_back_huge_pages` is set. No feature names it: nothing but the
+time at which the memory leaves depends on it.
+
+## Vsock resets that are owed
+
+**Problem.** The device tells a restored guest of each connection of its snapshot by a reset. Upstream puts the resets into a queue of 256
+packets and drops the rest without a word, so a guest with more connections kept the others open for ever.
+
+| Item | Specification |
+|---|---|
+| Behavior | What is owed stands beside the queue, and the queue is filled again from it as the guest takes packets |
+| State | None: no interface, no saved state and no feature string changes |
+| Seccomp | None |
+| Proof | The unit test of the patch restores a device with more connections than its queue holds |
 
 ## Build settings
 

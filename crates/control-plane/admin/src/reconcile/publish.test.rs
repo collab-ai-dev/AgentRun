@@ -21,6 +21,7 @@ fn sealed() -> SealedArtifactDescriptor {
             family: "fc".to_owned(),
             revision: 1,
             virt: None,
+            guest_link: None,
         },
         ..SealedArtifactDescriptor::default()
     }
@@ -83,7 +84,7 @@ fn plan() -> TemplatePublishPlan {
                 tools: Some(TemplateTools {
                     release: "2026.11".to_owned(),
                     image: ToolsImage::default(),
-                    kernel: None,
+                    kernels: None,
                 }),
                 ..NodePublishStartup::default()
             }),

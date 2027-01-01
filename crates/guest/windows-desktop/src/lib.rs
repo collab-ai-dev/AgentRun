@@ -7,8 +7,9 @@
 //! - [`record`] and [`store`]: the ownership record (a password's digest, never the password)
 //!   and the exclusive lock that serializes helpers.
 //! - [`system`]: the system calls a setup makes; `win32` (Windows only) makes them: the local
-//!   account, the instance certificate, the RDP listener with TLS and network-level
-//!   authentication (`RdpListener`), the sessions and the image's marker.
+//!   account, the RDP listener with TLS and network-level authentication, the certificate
+//!   Windows makes for it, the sessions and the image's marker.
+//! - [`services`]: a service brought to a state, with its bounded wait.
 //! - [`helper`]: the request on standard input, the answer on standard output, the exit.
 //!
 //! The screen and the pointer are the node's, from the VM's devices; no desktop service runs in
@@ -19,6 +20,7 @@
 mod error;
 pub mod helper;
 pub mod record;
+pub mod services;
 pub mod setup;
 pub mod store;
 pub mod system;
@@ -30,11 +32,11 @@ pub use error::Error;
 /// The system the helper runs on.
 #[cfg(windows)]
 pub fn native_system() -> impl system::DesktopSystem {
-    win32::WindowsDesktop
+    win32::WindowsDesktop::default()
 }
 
 /// The system the helper runs on: away from Windows, every call is refused.
 #[cfg(not(windows))]
 pub fn native_system() -> impl system::DesktopSystem {
-    system::Unsupported
+    system::Unsupported::default()
 }

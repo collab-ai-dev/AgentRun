@@ -1,16 +1,26 @@
 //! The service: the dispatcher and its status, the listeners bound within `LISTEN_TIMEOUT` with
 //! rising checkpoints, the accept loops with the host CID check, and the installation.
+//!
+//! A stop is heard from the start on. It wakes the accept threads, ends the executions and then
+//! reports the service stopped, so that a stopped service has done all it does. A listener that
+//! breaks ends the service with its error: a service that nobody can reach must not look as if it
+//! runs.
 
 use std::ffi::c_void;
 use std::io;
+use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use agentrun_guest_wire::transport::{AGENT_PORT, FORWARD_PORT, MANAGEMENT_PORT};
-use parking_lot::Mutex;
-use windows_sys::Win32::Foundation::{ERROR_CALL_NOT_IMPLEMENTED, NO_ERROR};
+use parking_lot::{Condvar, Mutex};
+use windows_sys::Win32::Foundation::{
+    ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR,
+};
+use windows_sys::Win32::Networking::WinSock::WSAETIMEDOUT;
+use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, CreateServiceW,
     OpenSCManagerW, OpenServiceW, QueryServiceStatus, RegisterServiceCtrlHandlerExW, SC_HANDLE,
@@ -30,7 +40,10 @@ use crate::bounds::Bounds;
 use crate::command_line::wide;
 use crate::error::{Error, ListenSnafu, ListenTimeoutSnafu, system as system_error};
 use crate::forward::{dial, serve_forward};
-use crate::listen::{StartupClock, StartupError, bind_with_retry};
+use crate::listen::{
+    Disposition, StartupClock, StartupError, WAIT_HINT, accept_disposition, accept_pause,
+    bind_with_retry,
+};
 use crate::profile::Port;
 use crate::server::Agent;
 use crate::service::{
@@ -41,34 +54,62 @@ use crate::transport::Transport;
 /// The service's status handle, once registered.
 static STATUS: OnceLock<usize> = OnceLock::new();
 
-/// Set when the manager asks the service to stop.
-static STOPPING: AtomicBool = AtomicBool::new(false);
+/// Whether the service stops, and what tells the thread that waits for it. It is held while a
+/// status goes to the manager: a start that is being stopped never reports that it goes on.
+static STOPPING: Mutex<bool> = Mutex::new(false);
+static STOP_ASKED: Condvar = Condvar::new();
 
-/// The listeners, which a stop closes to end the accept loops.
-static LISTENERS: Mutex<Vec<Arc<VsockListener>>> = Mutex::new(Vec::new());
+/// How long the accept threads have to end after a stop, within the wait the manager is asked for.
+const STOP_DEADLINE: Duration = Duration::from_secs(40);
 
-/// Reports the service's state to the manager.
+/// How often a thread that still accepts is woken: a call before it waits wakes nothing.
+const WAKE_EVERY: Duration = Duration::from_millis(10);
+
+/// Reports the service's state to the manager; `failure` is a stopped service's own error.
 #[allow(unsafe_code)]
-fn report(state: u32, exit_code: u32, checkpoint: u32, wait_hint: Duration) {
+fn report(state: u32, failure: Option<u32>, checkpoint: u32, wait_hint: Duration) {
     let Some(&handle) = STATUS.get() else {
         return;
     };
     let status = SERVICE_STATUS {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
-        dwControlsAccepted: if state == SERVICE_RUNNING {
+        // A start waits for the vsock device for up to two minutes: it too can be stopped.
+        dwControlsAccepted: if matches!(state, SERVICE_START_PENDING | SERVICE_RUNNING) {
             SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
         } else {
             0
         },
-        dwWin32ExitCode: exit_code,
-        dwServiceSpecificExitCode: 0,
+        dwWin32ExitCode: failure.map_or(NO_ERROR, |_| ERROR_SERVICE_SPECIFIC_ERROR),
+        dwServiceSpecificExitCode: failure.unwrap_or(0),
         dwCheckPoint: checkpoint,
         dwWaitHint: u32::try_from(wait_hint.as_millis()).unwrap_or(u32::MAX),
     };
     // SAFETY: the handle came from the registration and stays valid for the process; the
     // status outlives the call.
     unsafe { SetServiceStatus(handle as SERVICE_STATUS_HANDLE, &status) };
+}
+
+/// Reports that the service still starts or runs, unless it was asked to stop.
+fn report_alive(state: u32, checkpoint: u32, wait_hint: Duration) {
+    let stopping = STOPPING.lock();
+    if !*stopping {
+        report(state, None, checkpoint, wait_hint);
+    }
+}
+
+/// Asks the service to stop, and tells the manager so.
+fn stop() {
+    let mut stopping = STOPPING.lock();
+    if !*stopping {
+        *stopping = true;
+        report(SERVICE_STOP_PENDING, None, 1, WAIT_HINT);
+        STOP_ASKED.notify_all();
+    }
+}
+
+fn is_stopping() -> bool {
+    *STOPPING.lock()
 }
 
 /// The manager's control requests.
@@ -80,12 +121,21 @@ extern "system" fn control(
 ) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
-            report(SERVICE_STOP_PENDING, NO_ERROR, 1, Duration::from_secs(5));
             stop();
             NO_ERROR
         }
         SERVICE_CONTROL_INTERROGATE => NO_ERROR,
         _ => ERROR_CALL_NOT_IMPLEMENTED,
+    }
+}
+
+/// The code by which a service that failed says why: the last Winsock error, where one ended it.
+fn failure_code(error: &Error) -> u32 {
+    match error {
+        Error::Listen { code, .. } | Error::ListenTimeout { code, .. } if *code != 0 => {
+            code.cast_unsigned()
+        }
+        _ => 1,
     }
 }
 
@@ -99,22 +149,18 @@ extern "system" fn service_main(_count: u32, _arguments: *mut PWSTR) {
         return;
     }
     let _ = STATUS.set(handle as usize);
-    report(SERVICE_START_PENDING, NO_ERROR, 1, Duration::from_secs(3));
+    report_alive(SERVICE_START_PENDING, 1, WAIT_HINT);
     let clock = ServiceClock {
         started: Instant::now(),
     };
     let served = serve(&clock, || {
-        report(SERVICE_RUNNING, NO_ERROR, 0, Duration::ZERO);
+        report_alive(SERVICE_RUNNING, 0, Duration::ZERO);
     });
-    let exit = match served {
-        Ok(()) => NO_ERROR,
-        Err(error) => {
-            note(&format!("the service failed: {error}"));
-            // ERROR_SERVICE_SPECIFIC_ERROR is not needed: any nonzero code says it failed.
-            1
-        }
-    };
-    report(SERVICE_STOPPED, exit, 0, Duration::ZERO);
+    let failure = served.err().map(|error| {
+        note(&format!("the service failed: {error}"));
+        failure_code(&error)
+    });
+    report(SERVICE_STOPPED, failure, 0, Duration::ZERO);
 }
 
 /// Runs the service under the service control manager until it is stopped.
@@ -149,14 +195,6 @@ pub fn run_foreground() -> Result<(), Error> {
     serve(&clock, || note("listening"))
 }
 
-/// Stops the service: the listeners close and the accept loops end.
-pub fn stop() {
-    STOPPING.store(true, Ordering::Release);
-    for listener in LISTENERS.lock().iter() {
-        listener.close();
-    }
-}
-
 struct ServiceClock {
     started: Instant,
 }
@@ -171,14 +209,18 @@ impl StartupClock for ServiceClock {
     }
 
     fn checkpoint(&self, number: u32, wait_hint: Duration) {
-        report(SERVICE_START_PENDING, NO_ERROR, number, wait_hint);
+        report_alive(SERVICE_START_PENDING, number, wait_hint);
+    }
+
+    fn is_stopping(&self) -> bool {
+        is_stopping()
     }
 }
 
 /// Binds the listeners and serves until the service stops.
 fn serve(clock: &ServiceClock, ready: impl FnOnce()) -> Result<(), Error> {
     let bounds = Bounds::DEFAULT;
-    let listeners = bind_with_retry(&bounds, clock, || {
+    let bound = bind_with_retry(&bounds, clock, || {
         startup()?;
         let family = provider_family();
         // An attempt that fails drops what it bound before the next.
@@ -186,58 +228,123 @@ fn serve(clock: &ServiceClock, ready: impl FnOnce()) -> Result<(), Error> {
         let forward = VsockListener::bind(family, FORWARD_PORT)?;
         let management = VsockListener::bind(family, MANAGEMENT_PORT)?;
         Ok([Arc::new(work), Arc::new(forward), Arc::new(management)])
-    })
-    .map_err(|error| match error {
-        StartupError::Fatal(failure) => ListenSnafu {
-            action: failure.action,
-            code: failure.code,
+    });
+    let listeners = match bound {
+        Ok(listeners) => listeners,
+        Err(StartupError::Stopped) => return Ok(()),
+        Err(StartupError::Fatal(failure)) => {
+            return ListenSnafu {
+                action: failure.action,
+                code: failure.code,
+            }
+            .fail();
         }
-        .build(),
-        StartupError::TimedOut(failure) => ListenTimeoutSnafu {
-            seconds: bounds.listen_timeout.as_secs(),
-            action: failure.action,
-            code: failure.code,
+        Err(StartupError::TimedOut(failure)) => {
+            return ListenTimeoutSnafu {
+                seconds: bounds.listen_timeout.as_secs(),
+                action: failure.action,
+                code: failure.code,
+            }
+            .fail();
         }
-        .build(),
-    })?;
+    };
     let agent = Agent::new(WindowsPlatform, bounds);
     agent.mark_ready();
-    *LISTENERS.lock() = listeners.to_vec();
     ready();
-    let [work, forward, management] = listeners;
-    let loops = [
-        (work, Some(Port::Agent)),
-        (forward, None),
-        (management, Some(Port::Management)),
-    ];
+    let ports = [Some(Port::Agent), None, Some(Port::Management)];
     let mut threads = Vec::new();
-    for (listener, port) in loops {
+    for (listener, port) in listeners.iter().zip(ports) {
         let agent = agent.clone();
+        let listener = Arc::clone(listener);
         let thread = std::thread::Builder::new()
             .name("agentrun-accept".to_string())
             .stack_size(bounds.thread_stack)
-            .spawn(move || accept_loop(&agent, &listener, port))
+            .spawn(move || {
+                let ended = accept_loop(&agent, &listener, port);
+                // One that ended by its listener ends the others.
+                stop();
+                ended
+            })
             .map_err(system_error("start an accept thread"))?;
         threads.push(thread);
     }
+    {
+        let mut stopping = STOPPING.lock();
+        while !*stopping {
+            STOP_ASKED.wait(&mut stopping);
+        }
+    }
+    for listener in &listeners {
+        listener.close();
+    }
+    agent.end_executions();
+    end_accepts(threads)
+}
+
+/// Waits for the accept threads of a service that stops, waking each that still waits for a
+/// connection. Answers the error that ended one, if one did.
+#[allow(unsafe_code)]
+fn end_accepts(threads: Vec<JoinHandle<Result<(), i32>>>) -> Result<(), Error> {
+    let asked = Instant::now();
+    loop {
+        let waiting: Vec<_> = threads.iter().filter(|t| !t.is_finished()).collect();
+        if waiting.is_empty() {
+            break;
+        }
+        if asked.elapsed() >= STOP_DEADLINE {
+            return ListenSnafu {
+                action: "end the accepts",
+                code: WSAETIMEDOUT,
+            }
+            .fail();
+        }
+        for thread in waiting {
+            // SAFETY: the handle is of a thread not joined yet; the call only ends its pending
+            // synchronous I/O, and answers an error where it has none.
+            unsafe { CancelSynchronousIo(thread.as_raw_handle()) };
+        }
+        std::thread::sleep(WAKE_EVERY);
+    }
     for thread in threads {
-        let _ = thread.join();
+        if let Ok(Err(code)) = thread.join() {
+            return ListenSnafu {
+                action: "accept a connection",
+                code,
+            }
+            .fail();
+        }
     }
     Ok(())
 }
 
-/// Accepts connections from the host until the service stops; a forward when `port` is none.
-fn accept_loop(agent: &Agent<WindowsPlatform>, listener: &VsockListener, port: Option<Port>) {
+/// Accepts connections from the host until the service stops, or the listener is gone, which
+/// answers its error; a forward when `port` is none.
+fn accept_loop(
+    agent: &Agent<WindowsPlatform>,
+    listener: &VsockListener,
+    port: Option<Port>,
+) -> Result<(), i32> {
     let bounds = *agent.bounds();
+    let mut failures: u32 = 0;
     loop {
         let accepted = listener.accept(bounds.io_timeout);
-        if STOPPING.load(Ordering::Acquire) {
-            return;
+        if is_stopping() {
+            return Ok(());
         }
         let (stream, peer) = match accepted {
-            Ok(accepted) => accepted,
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(100));
+            Ok(accepted) => {
+                failures = 0;
+                accepted
+            }
+            Err(code) if accept_disposition(code) == Disposition::Fatal => return Err(code),
+            Err(code) => {
+                failures = failures.saturating_add(1);
+                if failures.is_power_of_two() {
+                    super::note(&format!(
+                        "no connection could be accepted {failures} times in a row: error {code}"
+                    ));
+                }
+                std::thread::sleep(accept_pause(failures));
                 continue;
             }
         };
@@ -267,12 +374,13 @@ fn accept_loop(agent: &Agent<WindowsPlatform>, listener: &VsockListener, port: O
             }
             None => {
                 let slot = agent.admit_forward();
+                let refusal = agent.forward_refusal(slot.as_ref());
                 let stream = Arc::clone(&stream);
                 std::thread::Builder::new()
                     .name("agentrun-forward".to_string())
                     .stack_size(bounds.thread_stack)
                     .spawn(move || {
-                        serve_forward(stream, slot.is_none(), bounds.io_timeout, dial);
+                        serve_forward(stream, refusal, bounds.io_timeout, dial);
                         drop(slot);
                     })
             }
@@ -325,6 +433,10 @@ pub fn install() -> Result<(), Error> {
     let name = wide(SERVICE_NAME);
     let display = wide(DISPLAY_NAME);
     let binary = wide(&binary_path());
+    // The account is always named: a null one would leave what the service had, and an image's
+    // own may be another. The local system has no password.
+    let account = wide("LocalSystem");
+    let password = wide("");
     // SAFETY: the name is NUL-ended; a missing service answers null.
     let existing = unsafe { OpenServiceW(manager.0, name.as_ptr(), SERVICE_ALL_ACCESS) };
     let existing = (!existing.is_null()).then(|| ScHandle(existing));
@@ -341,8 +453,7 @@ pub fn install() -> Result<(), Error> {
     };
     let service = match (install_step(state)?, existing) {
         (InstallStep::Update, Some(service)) => {
-            // SAFETY: the service is open; every string is NUL-ended or null (unchanged), and
-            // a null account keeps LocalSystem.
+            // SAFETY: the service is open; every string is NUL-ended or null (unchanged).
             let changed = unsafe {
                 ChangeServiceConfigW(
                     service.0,
@@ -353,8 +464,8 @@ pub fn install() -> Result<(), Error> {
                     null(),
                     null_mut(),
                     null(),
-                    null(),
-                    null(),
+                    account.as_ptr(),
+                    password.as_ptr(),
                     display.as_ptr(),
                 )
             };
@@ -364,8 +475,7 @@ pub fn install() -> Result<(), Error> {
             service
         }
         _ => {
-            // SAFETY: the manager is open; every string is NUL-ended or null; a null account
-            // is LocalSystem.
+            // SAFETY: the manager is open; every string is NUL-ended or null.
             let created = unsafe {
                 CreateServiceW(
                     manager.0,
@@ -379,8 +489,8 @@ pub fn install() -> Result<(), Error> {
                     null(),
                     null_mut(),
                     null(),
-                    null(),
-                    null(),
+                    account.as_ptr(),
+                    password.as_ptr(),
                 )
             };
             if created.is_null() {

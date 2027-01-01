@@ -53,7 +53,6 @@ pub(super) fn probe(prober: &HostProber, capability: C) -> ProbeOutcome {
     let context = &prober.context;
     match capability {
         C::Kvm => judge::judge_kvm(open_rw(Path::new("/dev/kvm")), &kvm_modules()),
-        C::VhostVsock => opens(Path::new("/dev/vhost-vsock")),
         C::VmmAccounts => vmm_accounts(prober),
         C::Firecracker => firecracker(prober),
         C::CloudHypervisor => {
@@ -79,7 +78,6 @@ pub(super) fn probe(prober: &HostProber, capability: C) -> ProbeOutcome {
                 Err(error) => ProbeOutcome::absent(error),
             }
         }
-        C::NetworkTools => network_tools(prober),
         C::Conntrack => match read_sysctl("/proc/sys/net/netfilter/nf_conntrack_max") {
             Some(max) => ProbeOutcome::present(format!("nf_conntrack_max is {max}")),
             None => {
@@ -147,9 +145,7 @@ pub(super) fn probe(prober: &HostProber, capability: C) -> ProbeOutcome {
 pub(super) fn warnings(prober: &HostProber) -> Vec<String> {
     let mut warnings = Vec::new();
     warnings.extend(judge::kvm_warning(&kvm_modules()));
-    if let Ok(line) = std::fs::read_to_string("/sys/devices/system/cpu/vulnerabilities/meltdown") {
-        warnings.extend(judge::meltdown_warning(&line));
-    }
+    warnings.extend(crate::meltdown_line().and_then(|line| judge::meltdown_warning(&line)));
     warnings.extend(neighbour_limits(prober).1);
     warnings
 }
@@ -175,12 +171,17 @@ fn read_sysctl(path: &str) -> Option<i64> {
     judge::parse_sysctl(&std::fs::read_to_string(path).ok()?)
 }
 
-fn kvm_modules() -> KvmModules {
-    let loaded = |name: &str| Path::new("/sys/module").join(name).exists();
-    let release = rustix::system::uname()
+/// The running kernel's release.
+pub(super) fn kernel_release() -> String {
+    rustix::system::uname()
         .release()
         .to_string_lossy()
-        .into_owned();
+        .into_owned()
+}
+
+fn kvm_modules() -> KvmModules {
+    let loaded = |name: &str| Path::new("/sys/module").join(name).exists();
+    let release = kernel_release();
     let pvm_installed = std::fs::read_to_string(format!("/lib/modules/{release}/modules.dep"))
         .is_ok_and(|text| text.contains("kvm-pvm.ko") || text.contains("kvm_pvm.ko"));
     KvmModules {
@@ -191,6 +192,7 @@ fn kvm_modules() -> KvmModules {
         vendorless: cfg!(target_arch = "aarch64"),
         pvm_installed,
         cmdline: std::fs::read_to_string("/proc/cmdline").unwrap_or_default(),
+        meltdown: crate::meltdown_line(),
     }
 }
 
@@ -317,24 +319,6 @@ fn controllers(prober: &HostProber, wanted: &[&str]) -> ProbeOutcome {
     }
 }
 
-fn network_tools(prober: &HostProber) -> ProbeOutcome {
-    let search_path = prober
-        .context
-        .search_path
-        .clone()
-        .or_else(|| std::env::var_os("PATH"))
-        .unwrap_or_default();
-    let missing: Vec<&str> = ["nft", "ss"]
-        .into_iter()
-        .filter(|tool| judge::find_in_path(tool, &search_path).is_none())
-        .collect();
-    if missing.is_empty() {
-        ProbeOutcome::present("nft and ss are installed")
-    } else {
-        ProbeOutcome::absent(format!("{} not found", missing.join(" and ")))
-    }
-}
-
 /// The neighbour limits of the profile's families, and the warnings below their soft limits.
 fn neighbour_limits(prober: &HostProber) -> (ProbeOutcome, Vec<String>) {
     let context = &prober.context;
@@ -352,7 +336,6 @@ fn neighbour_limits(prober: &HostProber) -> (ProbeOutcome, Vec<String>) {
             family,
             read_sysctl(&format!("{directory}/gc_thresh2")),
             read_sysctl(&format!("{directory}/gc_thresh3")),
-            context.neighbour_stock,
         );
         holds &= judgement.holds;
         found.push(judgement.found);

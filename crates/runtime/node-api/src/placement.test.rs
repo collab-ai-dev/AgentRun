@@ -91,6 +91,7 @@ fn engine_refusals_travel_as_typed_rejections() {
     );
     let recovering = engine(EngineError::Recovering {
         what: "inventory".to_owned(),
+        after: agentrun_node::RECOVERING_RETRY_AFTER,
         location: snafu::location!(),
     });
     let busy = reply_of_error("op", &recovering, phase);
@@ -481,8 +482,12 @@ fn a_full_frames_queue_ends_the_channel() {
         woken: Arc::new(Notify::new()),
     };
     let payload = || wire::node_frame::Payload::TicketAck(wire::TicketAck::default());
-    assert!(attached.push(payload()));
-    assert!(!attached.push(payload()));
+    let frame = || Queued {
+        payload: payload(),
+        ended: None,
+    };
+    assert!(attached.push(frame()));
+    assert!(!attached.push(frame()));
     assert!(attached.ended.load(Ordering::SeqCst));
 }
 

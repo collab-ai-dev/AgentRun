@@ -10,6 +10,7 @@
 //! range broker's foreground places bound the fetches. A loop that waited for a permit would
 //! stop reading events, and an unread removal is the one thing that must not happen.
 
+use std::ops::Range;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -252,7 +253,7 @@ impl<F: FaultSource> Pager<F> {
                     let mut guard = ready.context(IoSnafu { op: "wait on the userfaultfd" })?;
                     self.set_mark();
                     events.clear();
-                    match self.uffd.read_events(&mut events, EVENTS_PER_READ) {
+                    match self.read_and_record(&mut events) {
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             self.clear_mark();
                             guard.clear_ready();
@@ -297,9 +298,8 @@ impl<F: FaultSource> Pager<F> {
                                 let pager = Arc::clone(self);
                                 tasks.spawn(async move { pager.fault(page).await });
                             }
-                            UffdEvent::Remove { start, end } | UffdEvent::Unmap { start, end } => {
-                                self.remove(start, end);
-                            }
+                            // Recorded as they were read.
+                            UffdEvent::Remove { .. } | UffdEvent::Unmap { .. } => {}
                             other => {
                                 tasks.abort_all();
                                 return Err(PagerError::refused(
@@ -331,12 +331,26 @@ impl<F: FaultSource> Pager<F> {
         }
     }
 
-    /// A removal: its whole pages join the removal set and leave the served set, and the
-    /// journal records them, under the install lock taken for write.
-    fn remove(&self, start: u64, end: u64) {
-        let ranges = self.regions.whole_pages(start, end);
+    /// Reads the events that wait and records their removals, under the install lock taken for
+    /// write. The guest's discard goes on once its event is read: an install between that and the
+    /// record would find its page neither removed nor present and bring the discarded bytes back.
+    fn read_and_record(&self, events: &mut Vec<UffdMsg>) -> std::io::Result<usize> {
         let _write = self.install.write().unwrap_or_else(|e| e.into_inner());
-        for range in ranges {
+        let read = self.uffd.read_events(events, EVENTS_PER_READ)?;
+        for event in events.iter() {
+            if let UffdEvent::Remove { start, end } | UffdEvent::Unmap { start, end } =
+                event.event()
+            {
+                self.remove(start, end);
+            }
+        }
+        Ok(read)
+    }
+
+    /// A removal: its whole pages join the removal set and leave the served set, and the
+    /// journal records them. The caller holds the install lock for write.
+    fn remove(&self, start: u64, end: u64) {
+        for range in self.regions.whole_pages(start, end) {
             self.removed.insert(range.clone());
             self.served.remove(range.clone());
             let appended = self
@@ -368,7 +382,11 @@ impl<F: FaultSource> Pager<F> {
             pages: range.end - range.start,
             ..span
         };
-        !matches!(self.install_zero(&span), Installed::Deferred)
+        // A failure is the task's to answer: it meets it again.
+        matches!(
+            self.install_zero(&span),
+            Ok(Installed::Done | Installed::Gone)
+        )
     }
 
     fn plan(&self, page: u64) -> Option<Span> {
@@ -416,7 +434,7 @@ impl<F: FaultSource> Pager<F> {
                 ..span
             };
             let installed = if span.source.is_zero() {
-                self.install_zero(&span)
+                self.install_zero(&span)?
             } else {
                 self.install_data(&span).await?
             };
@@ -439,28 +457,41 @@ impl<F: FaultSource> Pager<F> {
         }
     }
 
-    /// Zeros need no removal check: they cannot bring back what was discarded.
-    fn install_zero(&self, span: &Span) -> Installed {
+    /// Zeros need no removal check before their install: they cannot bring back what was
+    /// discarded.
+    fn install_zero(&self, span: &Span) -> Result<Installed> {
         let Some(host) = self.regions.host_of(span.first) else {
-            return Installed::Gone;
+            return Ok(Installed::Gone);
         };
         let out = self.uffd.zeropage(host, span.pages * PAGE_SIZE, 0);
         let done = out.done / PAGE_SIZE;
         if done > 0 {
-            self.served.insert(span.first..span.first + done);
+            self.count_served(span.first..span.first + done);
             self.metrics.zeroed(done);
         }
         match out.errno {
-            None => Installed::Done,
-            Some(EAGAIN) if done == 0 => Installed::Deferred,
-            Some(EAGAIN) => Installed::Done,
+            None => Ok(Installed::Done),
+            Some(EAGAIN) if done == 0 => Ok(Installed::Deferred),
+            Some(EAGAIN) => Ok(Installed::Done),
             Some(EEXIST) => {
-                self.served.insert(span.first + done..span.first + done + 1);
+                self.count_served(span.first + done..span.first + done + 1);
                 self.wake_page(span.first + done);
-                Installed::Done
+                Ok(Installed::Done)
             }
-            Some(_) => Installed::Gone,
+            Some(ESRCH) | Some(ENOENT) => Ok(Installed::Gone),
+            Some(errno) => Err(PagerError::refused(
+                "an install",
+                format!("UFFDIO_ZEROPAGE answered errno {errno}"),
+            )),
         }
+    }
+
+    /// Counts the pages of `range`, just filled with zeros, as served, but for those a removal took
+    /// since: the kernel holds them no more, and a fault on one counted here would be woken for ever
+    /// and never answered. A page removed before is left out with them: its fault is resolved again.
+    fn count_served(&self, range: Range<u64>) {
+        let _read = self.install.read().unwrap_or_else(|e| e.into_inner());
+        self.served.insert_unless(range, &self.removed);
     }
 
     /// Reads a data span at foreground priority and installs each decoded piece as it arrives

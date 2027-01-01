@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use agentrun_agent_state::AgentBounds;
 use agentrun_guest_wire::operations::{
-    AgentRequest, GuestFrame, HostFrame, RequestFrame, RootfsTransport,
+    AgentRequest, GuestFrame, HostFrame, IdleReclaim, RequestFrame, RestoreSeed, RootfsTransport,
 };
 use agentrun_guest_wire::{AgentErrorCode, GuestWireVersion, Hello, IdempotencyKey, Keepalive};
 use serde_json::json;
@@ -27,6 +27,8 @@ async fn a_hello_is_answered_with_hello_ack_and_ready() {
             wire: GuestWireVersion { major: 1, minor: 2 },
             restore: None,
             reclaim_min_age_ms: None,
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
         })
         .await;
     assert_eq!(ack.wire, GuestWireVersion::CURRENT);
@@ -52,6 +54,8 @@ async fn a_host_of_another_major_hears_unsupported_and_the_agent_closes() {
             wire: GuestWireVersion { major: 2, minor: 0 },
             restore: None,
             reclaim_min_age_ms: None,
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
         })
         .await;
     assert_eq!(ack.wire, GuestWireVersion::CURRENT);
@@ -86,6 +90,8 @@ async fn a_second_hello_answers_conflict() {
             wire: GuestWireVersion::CURRENT,
             restore: None,
             reclaim_min_age_ms: None,
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
         }))
         .await;
     match client.next().await {
@@ -127,6 +133,52 @@ async fn a_restore_seed_is_taken_before_ready_and_named_by_it() {
     assert_eq!(seeds[1].set_clock_unix_nanos, None);
 }
 
+/// Waits until the agent ends the connection of `client`, whatever it says before.
+async fn ends(client: &mut Client) {
+    let ended = async { while client.next().await.is_some() {} };
+    let ended = tokio::time::timeout(support::WAIT, ended).await;
+    ended.expect("the connection of an earlier run stays open");
+}
+
+/// A guest whose agent is a service is bound to its new run on another port. Its captured run's
+/// connections have nobody at their other end, and a copy must not answer for what its original
+/// was asked.
+#[tokio::test]
+async fn a_run_bound_on_another_port_is_named_and_ends_the_captured_one() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let run = |key: &'static str| {
+        let agent = agent.clone();
+        async move {
+            let mut client = Client::connect(&agent);
+            let ready = client.hello().await;
+            let payload = json!({"argv": ["echo", "once"]});
+            client.request(key, "execute", Some(payload)).await;
+            client.next().await.unwrap();
+            (client, ready.restored)
+        }
+    };
+    let (mut captured, restored) = run("asked").await;
+    assert_eq!(restored, None);
+    let started = || record.spawns.lock().len();
+    assert_eq!(started(), 1);
+
+    // The same sandbox again: it remembers what it was asked.
+    *agent.platform().bound_restore.lock() = Some("first".into());
+    agent.bound_to_new_run(false);
+    ends(&mut captured).await;
+    let (mut resumed, restored) = run("asked").await;
+    assert_eq!(restored.as_deref(), Some("first"));
+    assert_eq!(started(), 1, "the answer is remembered");
+
+    // A copy: its own requests start from nothing.
+    *agent.platform().bound_restore.lock() = Some("second".into());
+    agent.bound_to_new_run(true);
+    ends(&mut resumed).await;
+    let (_copy, restored) = run("asked").await;
+    assert_eq!(restored.as_deref(), Some("second"));
+    assert_eq!(started(), 2);
+}
+
 #[tokio::test]
 async fn a_guest_that_cannot_take_its_seed_answers_an_error_in_place_of_ready() {
     let (agent, record) = agent(AgentBounds::DEFAULT);
@@ -144,6 +196,59 @@ async fn a_guest_that_cannot_take_its_seed_answers_an_error_in_place_of_ready() 
     let mut client = Client::connect(&agent);
     let (_, then) = client.seeded_hello("not-a-machine-id", 1).await;
     assert!(matches!(then, Some(GuestFrame::Error(_))));
+}
+
+/// A boot and a take of stock carry no seed, and are told what a restore is told. Every other
+/// connection says a hello that names neither setting, and changes nothing.
+#[tokio::test]
+async fn what_a_hello_says_of_a_resting_guest_is_taken_with_a_seed_and_without() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let ask = IdleReclaim {
+        after_secs: 60,
+        ..IdleReclaim::OFF
+    };
+    let seed = RestoreSeed {
+        machine_id: MACHINE.to_owned(),
+        wall_clock_unix_nanos: 1,
+    };
+    for (hello, taken) in [
+        (
+            Hello::restore(seed, None).resting(Some(10), Some(IdleReclaim::OFF)),
+            vec!["lists 10", "caches 0"],
+        ),
+        (Hello::fresh().resting(None, Some(ask)), vec!["caches 60"]),
+        (Hello::fresh().resting(Some(0), None), vec!["lists 0"]),
+        (Hello::fresh(), vec![]),
+    ] {
+        let (_, ready) = Client::connect(&agent).hello_with(hello).await;
+        assert!(matches!(ready, Some(GuestFrame::Ready(_))), "{ready:?}");
+        assert_eq!(std::mem::take(&mut *record.resting.lock()), taken);
+    }
+    assert_eq!(record.seeds.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn what_a_guest_cannot_do_at_rest_is_an_answer_and_never_is_no_ask() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    agent.platform().rests.store(false, Ordering::Release);
+    let ask = IdleReclaim {
+        after_secs: 60,
+        ..IdleReclaim::OFF
+    };
+    let mut client = Client::connect(&agent);
+    let (ack, then) = client
+        .hello_with(Hello::fresh().resting(None, Some(ask)))
+        .await;
+    assert_eq!(ack.wire, GuestWireVersion::CURRENT);
+    let Some(GuestFrame::Error(error)) = then else {
+        panic!("no error: {then:?}");
+    };
+    assert_eq!(error.error.code, AgentErrorCode::Unsupported);
+    assert_eq!(client.next().await, None);
+    let (_, ready) = Client::connect(&agent)
+        .hello_with(Hello::fresh().resting(None, Some(IdleReclaim::OFF)))
+        .await;
+    assert!(matches!(ready, Some(GuestFrame::Ready(_))), "{ready:?}");
 }
 
 #[tokio::test]
@@ -433,4 +538,94 @@ async fn connections_past_the_bound_take_only_lifecycle_and_control_work() {
         .request("c", "close_session", Some(json!({"session_id": 9})))
         .await;
     assert_eq!(recovery.refusal(id).await.code, AgentErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn a_connection_of_the_reserve_takes_ordinary_work_once_there_is_room() {
+    let bounds = AgentBounds {
+        connections: 1,
+        recovery_connections: 1,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let mut first = Client::connect(&agent);
+    first.hello().await;
+    let mut second = Client::connect(&agent);
+    second.hello().await;
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id = second.request("p", "probe", None).await;
+    assert_eq!(second.answer(id).await.operation, "alive");
+    // It left its place in the reserve, which another takes.
+    let mut third = Client::connect(&agent);
+    third.hello().await;
+    let id = third.request("p", "probe", None).await;
+    assert_eq!(
+        third.refusal(id).await.code,
+        AgentErrorCode::ResourceExhausted
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_that_says_no_hello_is_left_and_one_that_did_is_not() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut silent = Client::connect(&agent);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let began = tokio::time::Instant::now();
+    assert_eq!(silent.next().await, None);
+    assert_eq!(began.elapsed(), Duration::from_secs(10));
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let id = client.request("p", "probe", None).await;
+    let mut keepalives = Vec::new();
+    let answer = client.outcome(id, &mut keepalives).await.unwrap();
+    assert_eq!(answer.operation, "alive");
+}
+
+/// A request that waits for another of its key holds no place that new work could take.
+#[tokio::test]
+async fn a_request_that_waits_for_its_key_holds_no_job() {
+    let bounds = AgentBounds {
+        jobs: 2,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let start = Some(serde_json::json!({"argv": ["gated", "exit", "0"]}));
+    let a = client.request("k", "execute", start.clone()).await;
+    let b = client.request("k", "execute", start).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id = client.request("p", "probe", None).await;
+    assert_eq!(client.answer(id).await.operation, "alive");
+    agent.platform().gate.notify_one();
+    let mut others = Vec::new();
+    client.outcome(a, &mut others).await.unwrap();
+    client.outcome(b, &mut others).await.unwrap();
+}
+
+/// Clients that take every place of theirs leave the node's own port as it is.
+#[tokio::test]
+async fn the_node_s_places_are_no_client_s() {
+    let bounds = AgentBounds {
+        connections: 1,
+        recovery_connections: 1,
+        node_connections: 1,
+        node_recovery_connections: 1,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let _clients = (agent.admit_connection(), agent.admit_connection());
+    assert!(agent.admit_connection().is_none());
+    let slot = agent.admit_node_connection().unwrap();
+    assert!(!slot.recovery_only());
+    let mut node = Client::served(&agent, slot);
+    node.hello().await;
+    let id = node.request("p", "probe", None).await;
+    assert_eq!(node.answer(id).await.operation, "alive");
+    let id = node
+        .request("t", "thaw_guest", Some(json!({"generation": 1})))
+        .await;
+    assert_eq!(node.answer(id).await.operation, "guest_thawed");
+    assert!(agent.admit_node_connection().unwrap().recovery_only());
 }

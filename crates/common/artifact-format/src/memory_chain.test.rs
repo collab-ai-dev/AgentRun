@@ -111,3 +111,42 @@ fn rules_of_generations_are_kept() {
     too_deep.max_generation_depth = 1;
     assert!(too_deep.freeze().is_err());
 }
+
+#[test]
+fn a_generation_or_a_state_that_serves_nothing_is_refused() {
+    type Change = fn(&mut MemoryChainDocument);
+    let cases: [(&str, Change); 7] = [
+        ("no owned page", |d| {
+            d.generations[1].owned_pages = 0;
+            d.generations[1].zero_pages = 0;
+        }),
+        ("or of no page", |d| {
+            d.generations[1].data = GenerationData::Raw {
+                object: object(b"nothing", 0),
+            };
+        }),
+        ("shorter than its framing", |d| {
+            if let GenerationData::Zfile { object, .. } = &mut d.generations[0].data {
+                object.size = 1024 + 9 * 160 - 1;
+            }
+        }),
+        ("empty for a VMM", |d| d.state.size = 0),
+        ("a state for a round", |d| d.vmm = VmmIdentity::rounds()),
+        ("printable ASCII", |d| d.vmm.cpu_template = "T2\n".into()),
+        ("printable ASCII", |d| {
+            d.vmm.snapshot_format = "\u{1b}[31m".into();
+        }),
+    ];
+    for (reason, change) in cases {
+        let mut changed = document();
+        change(&mut changed);
+        let error = changed.freeze().unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}, not {reason}");
+    }
+    // The chain of a handoff's round names no VMM and no state.
+    let mut round = document();
+    round.vmm = VmmIdentity::rounds();
+    round.state.size = 0;
+    assert!(round.freeze().unwrap().document().vmm.is_rounds());
+    assert!(!document().vmm.is_rounds());
+}

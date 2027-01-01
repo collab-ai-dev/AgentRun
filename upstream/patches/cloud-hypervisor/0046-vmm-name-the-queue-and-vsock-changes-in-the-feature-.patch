@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Thu, 31 Dec 2026 12:50:00 +0800
+Subject: [PATCH] vmm: name the queue and vsock changes in the feature list
+
+A macOS guest needs three carried changes that the binary did not name:
+a virtio queue enabled before FEATURES_OK, the vsock configuration read
+at any width, and vsock receive buffers in a chain of descriptors.
+Without them the guest comes up with no disk or no agent, which a
+manager could only see as a boot that never ends.
+
+Each has its string now: virtio_early_queue_enable,
+vsock_config_any_width, vsock_rx_chained_buffers.
+
+Tests: vmm/src/carried.rs.
+---
+ vmm/src/carried.rs | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index ef900d0..709fac6 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -65,6 +65,12 @@
+     "local_cow_settle_bound",
+     // A drive may offer its guest no flush (`no_guest_flush`).
+     "no_guest_flush",
++    // A virtio queue enabled before `FEATURES_OK` is enabled.
++    "virtio_early_queue_enable",
++    // The vsock device's configuration is read at any width.
++    "vsock_config_any_width",
++    // A vsock receive buffer may be a chain of descriptors.
++    "vsock_rx_chained_buffers",
+ ];
+ 
+ /// The feature strings of the carried changes.

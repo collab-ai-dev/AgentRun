@@ -47,6 +47,7 @@ struct Frozen {
 pub struct Freezer {
     system: Box<dyn FreezeSystem>,
     frozen: Mutex<Vec<Frozen>>,
+    checks: agentrun_agent_core::HoldCount,
 }
 
 impl std::fmt::Debug for Freezer {
@@ -97,6 +98,7 @@ impl Freezer {
         Freezer {
             system,
             frozen: Mutex::new(Vec::new()),
+            checks: agentrun_agent_core::HoldCount::default(),
         }
     }
 
@@ -119,6 +121,12 @@ impl Freezer {
         !self.frozen.lock().is_empty()
     }
 
+    /// What freezes hold of the liveness checks, from before the first filesystem stops until the
+    /// last one goes on.
+    pub fn check_holds(&self) -> agentrun_agent_core::CheckHolds {
+        self.checks.now()
+    }
+
     /// Freezes the guest's writable filesystems. Blocks while each writes back.
     pub fn quiesce(&self) -> Result<QuiesceGuestResponse, AgentError> {
         let mut frozen = self.frozen.lock();
@@ -139,11 +147,12 @@ impl Freezer {
                 "the guest has no writable filesystem on a disk to freeze",
             ));
         }
+        self.checks.begin();
         for point in points {
             match self.system.freeze(&point) {
                 Ok(held) => frozen.push(Frozen { point, held }),
                 Err(error) => {
-                    let failed = thaw_all(&*self.system, &mut frozen);
+                    let failed = self.thaw_all(&mut frozen);
                     let left = if failed.is_empty() {
                         String::new()
                     } else {
@@ -167,7 +176,7 @@ impl Freezer {
     pub fn thaw(&self) -> Result<ThawGuestResponse, AgentError> {
         let mut frozen = self.frozen.lock();
         let points: Vec<String> = frozen.iter().map(|frozen| frozen.point.clone()).collect();
-        let failed = thaw_all(&*self.system, &mut frozen);
+        let failed = self.thaw_all(&mut frozen);
         if !failed.is_empty() {
             return Err(agentrun_agent_core::internal(format!(
                 "cannot thaw {}",
@@ -177,6 +186,15 @@ impl Freezer {
         Ok(ThawGuestResponse {
             thawed: points.into_iter().rev().collect(),
         })
+    }
+
+    /// Thaws `frozen`; the checks go on once nothing of it is left. Answers what stays frozen.
+    fn thaw_all(&self, frozen: &mut Vec<Frozen>) -> Vec<String> {
+        let failed = thaw_all(&*self.system, frozen);
+        if frozen.is_empty() {
+            self.checks.end();
+        }
+        failed
     }
 }
 

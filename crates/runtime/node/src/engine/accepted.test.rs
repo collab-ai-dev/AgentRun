@@ -22,6 +22,7 @@ fn placed(node: &FakeNode, operation: OperationId) -> PlacedCreate {
         guest_mib: 2_048,
         class: SandboxClass::LatencySensitive,
         builds_stock: false,
+        restores: false,
     }
 }
 
@@ -179,4 +180,27 @@ fn equal_revisions_state_equal_rooms() {
     assert_eq!(third.1.view, second.1.view);
     drop(accepted);
     assert!(read().1.revision > third.1.revision);
+}
+
+#[test]
+fn an_accepted_restore_holds_a_place_of_the_gate_until_it_is_over() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.max_concurrent_restores = 1;
+    });
+    let engine = node.engine();
+    let restore = |restores| PlacedCreate {
+        restores,
+        ..placed(&node, op())
+    };
+    let accepted = engine.accept_create(&restore(true)).unwrap();
+    assert!(accepted.holds_place());
+    let committed = engine.ledger_view().accepts;
+    let refused = engine.accept_create(&restore(true)).unwrap_err();
+    assert_eq!(refused.code(), RefusalCode::CapacityUnavailable);
+    assert_eq!(engine.ledger_view().accepts, committed, "it holds no room");
+    // A boot takes no place.
+    assert!(!engine.accept_create(&restore(false)).unwrap().holds_place());
+    drop(accepted);
+    assert_eq!(engine.restores_held(), 0);
+    assert!(engine.accept_create(&restore(true)).is_ok());
 }

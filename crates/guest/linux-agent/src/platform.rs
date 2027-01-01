@@ -12,7 +12,8 @@ use agentrun_agent_core::{
 use agentrun_agent_state::SeedPlan;
 use agentrun_guest_wire::AgentError;
 use agentrun_guest_wire::operations::{
-    AgentRequest, AgentResponse, BootMarks, FileStatRequest, FileStatResponse, RootfsState,
+    AgentRequest, AgentResponse, BootMarks, FileStatRequest, FileStatResponse, IdleReclaim,
+    RootfsState,
 };
 use parking_lot::Mutex;
 
@@ -72,7 +73,7 @@ pub struct LinuxGuest {
     /// The clock `uptime_us` falls back to off Linux.
     pub started: Instant,
     /// The sandbox environment the agent holds and publishes.
-    pub environment: crate::application::HeldEnvironment,
+    pub environment: Arc<crate::application::HeldEnvironment>,
     /// The template's application.
     pub application: Arc<crate::application::Application<crate::application::LinuxAppHost>>,
     /// Where a request's paths land: in a sentry guest, the tenant tree.
@@ -83,6 +84,10 @@ pub struct LinuxGuest {
     pub resize: crate::memory::Resize,
     /// The reclaim steps before a capture.
     pub reclaim: crate::reclaim::Reclaim,
+    /// The CPUs' free lists, which a resting guest empties.
+    pub free_lists: Arc<crate::free_lists::FreeLists>,
+    /// The kernel's caches, which a resting guest gives back where it is told to.
+    pub idle_caches: Arc<crate::idle_caches::IdleCaches>,
     /// The diagnostics recorder.
     pub diagnostics: crate::diagnostics::Recorder,
     /// The agent's own sentry, in a sentry guest: every execution and session runs in it.
@@ -183,35 +188,51 @@ pub struct Metadata {
     pub server: tokio::sync::Mutex<Option<MetadataServer>>,
     /// Where the redirect is attached: the root of the guest's hierarchy, where there is one.
     pub cgroup: Option<String>,
-    /// The redirect, while it is attached.
-    pub redirect: Mutex<Option<std::os::fd::OwnedFd>>,
+    /// The redirects of IPv4 and of IPv6 sockets, while they are attached.
+    pub redirect: Mutex<Option<[std::os::fd::OwnedFd; 2]>>,
 }
 
 impl Metadata {
     /// Serves `document`; the first document starts the server and its redirect.
     pub async fn serve(&self, document: String) -> Result<AgentResponse, AgentError> {
+        #[cfg(target_os = "linux")]
+        let attach = |cgroup: &str, port| crate::metadata::attach_redirect(cgroup, port);
+        #[cfg(not(target_os = "linux"))]
+        let attach = |_: &str, _| Err(std::io::ErrorKind::Unsupported.into());
+        self.serve_with(document, attach).await
+    }
+
+    /// [`Metadata::serve`], its redirect attached by `attach`. A redirect that does not attach
+    /// fails the call and keeps the server: the next call tries it again beside the same listener.
+    async fn serve_with(
+        &self,
+        document: String,
+        attach: impl Fn(&str, u16) -> std::io::Result<[std::os::fd::OwnedFd; 2]>,
+    ) -> Result<AgentResponse, AgentError> {
         let mut server = self.server.lock().await;
-        match server.as_ref() {
-            Some(server) => server.replace(document),
+        let port = match server.as_ref() {
+            Some(server) => {
+                server.replace(document);
+                server.port()
+            }
             None => {
                 let started = MetadataServer::start(document, token())
                     .await
                     .map_err(|error| {
                         agentrun_agent_core::internal(format!("cannot serve the metadata: {error}"))
                     })?;
-                #[cfg(target_os = "linux")]
-                if let Some(cgroup) = &self.cgroup {
-                    match crate::metadata::attach_redirect(cgroup, started.port()) {
-                        Ok(program) => *self.redirect.lock() = Some(program),
-                        Err(error) => {
-                            return Err(agentrun_agent_core::internal(format!(
-                                "cannot redirect the metadata address: {error}"
-                            )));
-                        }
-                    }
-                }
-                *server = Some(started);
+                server.insert(started).port()
             }
+        };
+        if let Some(cgroup) = &self.cgroup
+            && self.redirect.lock().is_none()
+        {
+            let programs = attach(cgroup, port).map_err(|error| {
+                agentrun_agent_core::internal(format!(
+                    "cannot redirect the metadata address: {error}"
+                ))
+            })?;
+            *self.redirect.lock() = Some(programs);
         }
         Ok(AgentResponse::MetadataServed)
     }
@@ -253,6 +274,16 @@ impl GuestPlatform for LinuxGuest {
         Ok(())
     }
 
+    fn trim_free_lists_every(&self, secs: u32) {
+        self.free_lists.look_every(secs);
+    }
+
+    fn reclaim_idle_caches(&self, when: IdleReclaim) -> Result<(), AgentError> {
+        self.idle_caches
+            .tell(when)
+            .map_err(agentrun_agent_core::unsupported)
+    }
+
     fn spawn(&self, spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {
         crate::spawn::start(&self.births, &self.launcher, self.sentry.as_ref(), spec)
     }
@@ -284,35 +315,43 @@ impl GuestPlatform for LinuxGuest {
                 Ok(AgentResponse::MemoryGuardSet)
             }
             AgentRequest::GetMetrics => {
-                Ok(AgentResponse::Metrics(collect(self.uptime_us(), &self.oom)))
+                let mut metrics = collect(self.uptime_us(), &self.oom);
+                metrics.supervised.extend(self.application.supervised());
+                Ok(AgentResponse::Metrics(metrics))
             }
-            AgentRequest::SetEnvironment(request) => self
-                .environment
-                .set(&request)
-                .map(AgentResponse::EnvironmentSet),
+            AgentRequest::SetEnvironment(request) => {
+                // Its file is written, on a thread that may wait for the disk; an update that was
+                // begun runs to its end.
+                let environment = Arc::clone(&self.environment);
+                return Box::pin(async move {
+                    tokio::task::spawn_blocking(move || environment.set(&request))
+                        .await
+                        .map_err(|error| {
+                            agentrun_agent_core::internal(format!(
+                                "the update of the environment broke off: {error}"
+                            ))
+                        })?
+                        .map(AgentResponse::EnvironmentSet)
+                });
+            }
             AgentRequest::GetApplication => {
-                let environment = self.environment.get();
-                Ok(AgentResponse::Application(
-                    self.application.status(&environment),
-                ))
+                Ok(AgentResponse::Application(self.application.status()))
             }
             AgentRequest::StartApplication(request) => {
                 let application = Arc::clone(&self.application);
-                let environment = self.environment.get();
                 return Box::pin(async move {
                     application
-                        .start(request, &environment)
+                        .start(request)
                         .await
                         .map(AgentResponse::Application)
                 });
             }
             AgentRequest::RestartApplication(request) => {
                 let application = Arc::clone(&self.application);
-                let environment = self.environment.get();
                 let key = operation.idempotency_key.to_string();
                 return Box::pin(async move {
                     application
-                        .restart(&key, &request, &environment)
+                        .restart(&key, &request)
                         .await
                         .map(AgentResponse::Application)
                 });
@@ -453,8 +492,11 @@ impl GuestPlatform for LinuxGuest {
         self.environment.get().entries.into_iter().collect()
     }
 
-    fn checks_held(&self) -> bool {
-        self.seed.freezer.holds()
+    fn check_holds(&self) -> agentrun_agent_core::CheckHolds {
+        self.seed
+            .freezer
+            .check_holds()
+            .and(self.seed.hold.check_holds())
     }
 
     fn note(&self, line: &str) {

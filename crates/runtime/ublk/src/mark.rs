@@ -1,6 +1,7 @@
 //! Device marks: proof that the process that added a device still lives, and the sweep that
 //! deletes the unstarted devices of processes that do not.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
@@ -8,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agentrun_ublk_sys::abi::UBLK_S_DEV_DEAD;
+use parking_lot::Mutex;
 use rustix::fs::FlockOperation;
 use snafu::ResultExt;
 
@@ -76,10 +78,104 @@ pub struct MarkFile {
     _file: File,
 }
 
+/// The directory that a process's node keeps its state in, as the process's mark states it. With
+/// that directory the last record goes by which anyone could serve the process's devices again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NodeHome {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl NodeHome {
+    fn of(path: &Path) -> io::Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let path = fs::canonicalize(path)?;
+        let is = fs::metadata(&path)?;
+        Ok(NodeHome {
+            path,
+            dev: is.dev(),
+            ino: is.ino(),
+        })
+    }
+
+    /// The lines of a mark's file after its first, which is the process's ID.
+    fn text(&self) -> String {
+        format!("{} {}\n{}\n", self.dev, self.ino, self.path.display())
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines().skip(1);
+        let (dev, ino) = lines.next()?.split_once(' ')?;
+        let path = PathBuf::from(lines.next()?);
+        path.is_absolute().then_some(NodeHome {
+            path,
+            dev: dev.parse().ok()?,
+            ino: ino.parse().ok()?,
+        })
+    }
+
+    /// Whether the directory was removed. One that is only out of sight, on a filesystem that is
+    /// not mounted now, was not; and where the host does not say, it was not either.
+    fn is_removed(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let mut at = self.path.as_path();
+        loop {
+            match fs::symlink_metadata(at) {
+                // Its filesystem is there: it is itself, or another one took its name, or its
+                // name is free.
+                Ok(is) if is.dev() == self.dev => {
+                    return at != self.path || is.ino() != self.ino;
+                }
+                Ok(_) => return false,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return false,
+            }
+            let Some(above) = at.parent() else {
+                return false;
+            };
+            at = above;
+        }
+    }
+}
+
+/// Refuses a directory that everybody may write: who can lock or remove a mark there decides which
+/// started devices are deleted.
+fn refuse_shared(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let is = fs::metadata(dir).context(IoSnafu {
+        op: format!("look at {}", dir.display()),
+    })?;
+    if is.mode() & 0o002 == 0 {
+        return Ok(());
+    }
+    MarkSnafu {
+        reason: format!(
+            "{} is writable by everybody (mode {:o})",
+            dir.display(),
+            is.mode() & 0o7777
+        ),
+    }
+    .fail()
+}
+
 impl MarkFile {
     /// Mints this process's mark and creates its file in `dir`: under another name, locked, then
-    /// linked into place without replacing, so no sweep ever finds it unlocked.
-    pub fn create(dir: &Path) -> Result<Self> {
+    /// linked into place without replacing, so no sweep ever finds it unlocked. The file states
+    /// where the process's node keeps its state, in `home` where one is given.
+    pub fn create(dir: &Path, home: Option<&Path>) -> Result<Self> {
+        let home = home.map(|home| {
+            NodeHome::of(home).context(IoSnafu {
+                op: format!("look at {}", home.display()),
+            })
+        });
+        let home = home.transpose()?.map(|home| home.text());
+        refuse_shared(dir)?;
+        let text = format!(
+            "{}\n{}",
+            std::process::id(),
+            home.as_deref().unwrap_or_default()
+        );
         for _ in 0..8 {
             let mark = DeviceMark::mint()?;
             let path = dir.join(mark.file_name());
@@ -93,7 +189,7 @@ impl MarkFile {
                     op: format!("create {}", staging.display()),
                 })?;
             let linked = lock(&file)
-                .and_then(|()| file.write_all(&std::process::id().to_string().into_bytes()))
+                .and_then(|()| file.write_all(text.as_bytes()))
                 .and_then(|()| fs::hard_link(&staging, &path));
             let _ = fs::remove_file(&staging);
             match linked {
@@ -138,6 +234,13 @@ impl MarkFile {
             _ => Ok(()),
         }
     }
+}
+
+/// Whether the node of the process that minted `mark` is gone from the host for good: its mark's
+/// file in `dir` says where the node kept its state, and that directory was removed.
+pub fn node_is_gone(dir: &Path, mark: DeviceMark) -> bool {
+    let text = fs::read_to_string(dir.join(mark.file_name())).unwrap_or_default();
+    NodeHome::parse(&text).is_some_and(|home| home.is_removed())
 }
 
 /// Where a mark's lock stands.
@@ -207,6 +310,99 @@ pub fn take_mark(
         state = probe_mark(dir, mark)?;
     }
     Ok(state)
+}
+
+/// What this process may do with a device of another process's mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MayDelete {
+    /// The mark's holder is gone, and this process holds the mark now.
+    Yes,
+    /// Another process holds the mark: it lives, or it deletes the same devices. Ask again later.
+    NotNow,
+    /// The mark has no file: nothing tells whose its devices are, and they are never touched.
+    Never,
+}
+
+/// The marks whose devices this process may delete: its own, and those of gone processes whose
+/// lock it took. A device is stopped before it is deleted, and in between it looks like one that
+/// was never started, which another node's sweep deletes too where the mark's lock is free. So a
+/// process that has devices of a mark in hand keeps the lock until it ends.
+#[derive(Debug)]
+pub struct HeldMarks {
+    own: DeviceMark,
+    dir: PathBuf,
+    held: Mutex<Vec<HeldMark>>,
+}
+
+#[derive(Debug)]
+struct HeldMark {
+    file: MarkFile,
+    /// Devices of the mark are in this process's hands, and not only looked at by its sweep.
+    kept: bool,
+}
+
+impl HeldMarks {
+    /// `own` alone, the marks' files in `dir`.
+    pub fn new(own: DeviceMark, dir: PathBuf) -> Self {
+        HeldMarks {
+            own,
+            dir,
+            held: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// This process's own mark.
+    pub fn own(&self) -> DeviceMark {
+        self.own
+    }
+
+    /// The marks' files.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Whether this process holds `mark`.
+    pub fn holds(&self, mark: DeviceMark) -> bool {
+        mark == self.own || self.held.lock().iter().any(|held| held.file.mark() == mark)
+    }
+
+    /// Whether devices of `mark` may be deleted here, its lock taken where it is free: until this
+    /// process ends where it is to `keep` it, else until [`HeldMarks::settle`].
+    pub fn may_delete(&self, mark: DeviceMark, keep: bool) -> Result<MayDelete> {
+        if mark == self.own {
+            return Ok(MayDelete::Yes);
+        }
+        // Held here is asked first and under the lock: a second look at the file from this
+        // process finds the lock held.
+        let mut held = self.held.lock();
+        if let Some(held) = held.iter_mut().find(|held| held.file.mark() == mark) {
+            held.kept |= keep;
+            return Ok(MayDelete::Yes);
+        }
+        Ok(match take_mark(&self.dir, mark, std::thread::sleep)? {
+            MarkState::NoFile => MayDelete::Never,
+            MarkState::Held => MayDelete::NotNow,
+            MarkState::Free(file) => {
+                held.push(HeldMark { file, kept: keep });
+                MayDelete::Yes
+            }
+        })
+    }
+
+    /// Ends a sweep: the file of each mark that no device of the host carries goes, `borne`
+    /// naming those that one does (none known: no file goes), and the lock of each other mark
+    /// that is not kept is free again for the node it may belong to.
+    pub fn settle(&self, borne: Option<&BTreeSet<u64>>) {
+        let mut held = self.held.lock();
+        for mark in std::mem::take(&mut *held) {
+            let is_borne = borne.is_none_or(|borne| borne.contains(&mark.file.mark().value()));
+            if !is_borne {
+                let _ = mark.file.remove();
+            } else if mark.kept {
+                held.push(mark);
+            }
+        }
+    }
 }
 
 /// Whether `path` still names the file `file` is open on.

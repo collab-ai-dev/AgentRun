@@ -2,7 +2,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 use agentrun_artifact_format::{MemoryChainDocument, PageRun};
-use agentrun_pager::{PrefaultLimit, PrefaultPool};
+use agentrun_pager::{PrefaultDevice, PrefaultLimit, PrefaultPool, PrefaultStop};
 use agentrun_remote_reads::{CompleteDirectory, Naming};
 
 use super::{order, plan, prefault, reads};
@@ -41,7 +41,10 @@ fn a_recorded_order_is_played_back_in_its_order() {
     let mut spec = memory_spec(dir.path(), 1, "i");
     for playback in [SpecPlayback::Recorded, SpecPlayback::RecordedOrNewest] {
         spec.playback = playback;
-        assert_eq!(plan(&spec, &document, &chain, true), vec![9..11, 1..4]);
+        assert_eq!(
+            plan(&spec, &document, &chain, None, true),
+            vec![9..11, 1..4]
+        );
         assert_eq!(order(&spec, &document), "recorded");
     }
 }
@@ -52,13 +55,13 @@ fn without_a_recorded_order_the_newest_generation_s_data_is_played_back() {
     let (document, chain) = opened(dir.path(), Vec::new());
     let mut spec = memory_spec(dir.path(), 1, "i");
     spec.playback = SpecPlayback::RecordedOrNewest;
-    let newest = plan(&spec, &document, &chain, true);
+    let newest = plan(&spec, &document, &chain, None, true);
     assert!(!newest.is_empty());
     assert_eq!(order(&spec, &document), "newest_generation");
     spec.playback = SpecPlayback::NewestGeneration;
-    assert_eq!(plan(&spec, &document, &chain, true), newest);
+    assert_eq!(plan(&spec, &document, &chain, None, true), newest);
     spec.playback = SpecPlayback::Recorded;
-    assert!(plan(&spec, &document, &chain, true).is_empty());
+    assert!(plan(&spec, &document, &chain, None, true).is_empty());
 }
 
 #[test]
@@ -67,10 +70,10 @@ fn a_recorder_a_take_back_and_an_unknown_choice_play_nothing_back() {
     let (document, chain) = opened(dir.path(), vec![run(9, 2)]);
     let mut spec = memory_spec(dir.path(), 1, "i");
     spec.playback = SpecPlayback::RecordedOrNewest;
-    assert!(plan(&spec, &document, &chain, false).is_empty());
+    assert!(plan(&spec, &document, &chain, None, false).is_empty());
     for playback in [SpecPlayback::Off, SpecPlayback::Unknown] {
         spec.playback = playback;
-        assert!(plan(&spec, &document, &chain, true).is_empty());
+        assert!(plan(&spec, &document, &chain, None, true).is_empty());
     }
 }
 
@@ -82,7 +85,7 @@ fn the_plan_is_cut_at_the_spec_s_budget() {
     spec.playback = SpecPlayback::Recorded;
     // One page of budget rounds up to a MiB: 256 pages, more than the chain holds.
     spec.playback_budget_pages = 1;
-    let planned: u64 = plan(&spec, &document, &chain, true)
+    let planned: u64 = plan(&spec, &document, &chain, None, true)
         .iter()
         .map(|r| r.end - r.start)
         .sum();
@@ -103,8 +106,15 @@ fn a_prefault_reads_every_range_of_its_plan() {
     device.write_all(&vec![7u8; 4 << 20]).unwrap();
     let ranges: Vec<_> = (0..4u64).map(|i| i << 20..(i + 1) << 20).collect();
     let pool = PrefaultPool::new(2, std::time::Duration::from_secs(2));
-    let device = Arc::new(device.reopen().unwrap());
-    let prefaulted = prefault(&device, &ranges, limit(3), &pool, None);
+    let device: Arc<dyn PrefaultDevice> = Arc::new(device.reopen().unwrap());
+    let prefaulted = prefault(
+        &device,
+        &ranges,
+        limit(3),
+        &pool,
+        None,
+        &PrefaultStop::default(),
+    );
     assert!(prefaulted.failed.is_none());
     assert_eq!(prefaulted.reads, 4);
     assert_eq!(prefaulted.bytes, 4 << 20);
@@ -118,8 +128,15 @@ fn a_prefault_stops_at_a_read_that_fails() {
     // The second range lies past the device's end.
     let ranges = vec![0..4096, 1 << 20..(1 << 20) + 4096];
     let pool = PrefaultPool::new(1, std::time::Duration::from_secs(2));
-    let device = Arc::new(device.reopen().unwrap());
-    let prefaulted = prefault(&device, &ranges, limit(1), &pool, None);
+    let device: Arc<dyn PrefaultDevice> = Arc::new(device.reopen().unwrap());
+    let prefaulted = prefault(
+        &device,
+        &ranges,
+        limit(1),
+        &pool,
+        None,
+        &PrefaultStop::default(),
+    );
     assert!(prefaulted.failed.is_some());
     assert_eq!(prefaulted.reads, 1);
 }
@@ -143,11 +160,18 @@ fn a_prefault_reads_a_read_once_it_has_landed() {
     ];
     let landed = agentrun_pager::Landed::new(2, &warms);
     let pool = PrefaultPool::new(2, std::time::Duration::from_secs(2));
-    let device = Arc::new(device.reopen().unwrap());
+    let device: Arc<dyn PrefaultDevice> = Arc::new(device.reopen().unwrap());
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         let prefaulting = scope.spawn(|| {
-            let prefaulted = prefault(&device, &ranges, limit(2), &pool, Some(&landed));
+            let prefaulted = prefault(
+                &device,
+                &ranges,
+                limit(2),
+                &pool,
+                Some(&landed),
+                &PrefaultStop::default(),
+            );
             done.store(true, std::sync::atomic::Ordering::SeqCst);
             prefaulted
         });
@@ -182,8 +206,7 @@ async fn a_playback_warm_fetches_under_the_granted_copy() {
     // Only the durable origin holds the chain, under its grants' copy.
     let origin =
         crate::testkit::MemorySource::origin(chain.objects.clone(), crate::testkit::copy());
-    let cache: Arc<dyn ChunkStore> =
-        Arc::new(SparseCache::new(&dir.path().join("sparse")).unwrap());
+    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&dir.path().join("sparse")));
     let broker = RangeBroker::new(
         Engine::new(EngineSettings::default()),
         BrokerConfig {
@@ -209,6 +232,7 @@ async fn a_playback_warm_fetches_under_the_granted_copy() {
         std::thread::spawn(move || {
             crate::chains::open_memory_with(
                 &text,
+                None,
                 |objects| {
                     let wanted: Vec<_> = objects
                         .iter()

@@ -27,6 +27,7 @@ snafu.workspace = true
 # The TUN ioctls rustix does not wrap.
 libc.workspace = true
 rustix = { workspace = true, features = ["net", "process", "thread", "mount", "fs"] }
+tracing.workspace = true
 
 [dev-dependencies]
 # The kernel tests bind the transparent listener a worker binds.

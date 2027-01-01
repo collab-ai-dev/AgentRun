@@ -17,37 +17,40 @@ use std::fs;
 use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
 use agentrun_identity::{BackendId, BackendKind, OperationId};
-use agentrun_telemetry::FailureTracker;
 use agentrun_vmm_driver::cpu_template::{CpuTemplateCatalog, CpuTemplateSet, derived_set, qualify};
 use agentrun_vmm_driver::discovery::{
-    AdoptionExpectation, DiscoveredVm, Discovery, check_adoption, classify, remove_run_dir,
-    scan_run_dirs, write_owner_manifest,
+    AdoptionExpectation, DiscoveredVm, Discovery, check_adoption, classify, end_nameless,
+    remove_run_dir, scan_run_dirs, write_owner_manifest,
 };
 use agentrun_vmm_driver::jail::account::{AccountConfig, share_file};
 use agentrun_vmm_driver::jail::capture_dir::{self, CAPTURE_DIR};
 use agentrun_vmm_driver::jail::cgroup::{
-    CgroupLeaf, LeafKeeper, ShareSchedule, left_by_others, owed_share,
+    CgroupLeaf, KILLED_LEAF_EMPTY, LeafKeeper, LeafWork, end_left, left_by_others, owed_share,
 };
 use agentrun_vmm_driver::jail::device_nodes::give_served_devices;
-use agentrun_vmm_driver::jail::priority::{POOL_OOM_SCORE_ADJ, Priority};
+use agentrun_vmm_driver::jail::priority::{Priority, SPAWNED_OOM_SCORE_ADJ, STOCK_OOM_SCORE_ADJ};
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR, VSOCK_SOCKET};
-use agentrun_vmm_driver::pool::{HotPace, POOL_MARKER_FILE, PoolMarker, ProcessPool};
+use agentrun_vmm_driver::pool::{
+    BuildOutcome, HotPace, POOL_MARKER_FILE, PoolMarker, ProcessPool, Take,
+};
+use agentrun_vmm_driver::pool_metrics::{METRICS as POOL_METRICS, SpawnStep};
 use agentrun_vmm_driver::spawn::{SpawnDiagnostics, spawn_wait_error, wait_for_api_socket};
-use agentrun_vmm_driver::timeouts::CHECKPOINT_SURVIVOR_LOG_EVERY;
+use agentrun_vmm_driver::stock::{Stock, StockKeeper, StockUnit};
+use agentrun_vmm_driver::unfinished::{Unfinished, remove_own_dir};
 use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::{VMM_LOG_FILE, warn_tail};
 use agentrun_vmm_driver::{
-    BalloonRequest, BootLine, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest,
-    Driver, DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemoryForm, MemoryImageLayout,
-    MetricSample, ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, Round,
-    RoundRequest, ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps, UsageRead,
-    VmShape,
+    BalloonRequest, BootLine, Capture, CaptureForm, CaptureRequest, CreateRequest, Driver,
+    DriverError, Ended, ExitStatus, ExitWatch, GivenBack, HandleBack, MemoryForm,
+    MemoryImageLayout, ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result,
+    Round, RoundRequest, ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps,
+    UsageRead, VmShape,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, FsAttachment, GuestOs, HostPath, JailNetwork, JailShape, MemoryState,
@@ -55,21 +58,22 @@ use agentrun_vmm_ir::{
 };
 use parking_lot::Mutex;
 
-use crate::advice::{METRICS, ReadAdvice};
+use crate::advice::ReadAdvice;
 use crate::api::ApiClient;
 use crate::api::endpoint;
 use crate::api::model::{
-    CreateVmAheadBody, FsConfig, MemoryReadAdviceBody, PciDeviceInfo, ReadAdvice as Advice,
-    RemoveDeviceBody, ResizeBody, ThreadsAhead, VmInfo, VmState, VmmPing,
+    CreateVmAheadBody, FsConfig, PciDeviceInfo, RemoveDeviceBody, ResizeBody, ThreadsAhead, VmInfo,
+    VmState, VmmPing,
 };
 use crate::config::CloudHypervisorConfig;
+use crate::desktop::{DesktopDevices, POINTERS, framebuffer, make_display_dir};
 use crate::error::ChError;
-use crate::host::{ChHost, LeafControl, SpawnRequest, Spawned};
+use crate::host::{ChHost, SpawnRequest, Spawned};
 use crate::spawn::{
-    POINTER_SOCKET, VmmCommand, delta_dirs, descriptor_plan, own_delta_dir, plan_ruleset,
-    staged_api_socket, staged_pointer_socket, staged_vsock_socket,
+    VmmCommand, delta_dirs, descriptor_plan, own_delta_dir, plan_ruleset, staged_api_socket,
+    staged_vsock_socket,
 };
-use crate::translate::{self, DesktopDevices, Translation};
+use crate::translate::{self, Translation};
 use crate::vm::{ChVm, VmPhase, VmRecord};
 
 /// The owner manifest schema this driver writes.
@@ -88,11 +92,21 @@ pub(crate) struct Taken {
     pub(crate) api: ApiClient,
     /// Whether the VMM came from the stock, prepared ahead.
     pub(crate) stocked: bool,
+    /// The OOM score it runs at.
+    pub(crate) oom_score_adj: i32,
     /// The delta directories its spawn made of its own (`vms/<backend id>` of each delta root),
     /// which go with it until a start claims it and keeps the one its VM is laid out in.
     pub(crate) own_dirs: Vec<PathBuf>,
     /// A copy of the VMM's KVM VM descriptor, taken at a stock's build.
     pub(crate) kvm_vm: Option<OwnedFd>,
+    /// How long its spawn waited for its API socket to listen.
+    pub(crate) awaited: Duration,
+}
+
+impl StockUnit for Taken {
+    fn exit(&self) -> ExitWatch {
+        self.spawned.process.exit()
+    }
 }
 
 /// What the driver shares with its background threads.
@@ -104,14 +118,16 @@ pub(crate) struct Inner {
     pub(crate) format_key: RestoreFormatKey,
     pub(crate) templates: RwLock<CpuTemplateSet>,
     pub(crate) sequence: Arc<AtomicU64>,
-    /// The ready leaves and the retired ones, kept on a thread of their own (`ch-leaves`).
+    /// The ready leaves, the retired ones and the owed CPU shares, kept on a thread of their own
+    /// (`ch-leaves`).
     pub(crate) keeper: Arc<LeafKeeper<CgroupLeaf>>,
     pub(crate) advice: ReadAdvice,
+    /// The stock's failed builds, told of at 1, 2, 4, 8... in a row and at the end of them.
+    failures: agentrun_telemetry::FailureTracker,
     /// The read-ahead of the flat memory images restores map.
     pub(crate) read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead,
-    pub(crate) shares: Mutex<ShareSchedule<BackendId>>,
-    pub(crate) leaves: Mutex<Vec<(BackendId, Arc<dyn LeafControl>)>>,
-    pub(crate) pool: Mutex<ProcessPool<Taken>>,
+    /// The stocked VMMs and the workers that keep them (`ch-refill-<n>`).
+    pub(crate) stock: Arc<Stock<Taken>>,
     /// The data runs of the memory files restores map, found once per file.
     pub(crate) data_runs: agentrun_vmm_driver::data_runs::DataRunCache,
     /// Closes the KVM VMs released VMMs held.
@@ -119,11 +135,10 @@ pub(crate) struct Inner {
     /// The VMMs starts took before laying their disks out, until each start's create or restore
     /// claims its own.
     pub(crate) taken: Mutex<Vec<Taken>>,
-    pub(crate) refilling: AtomicBool,
-    pub(crate) stopping: AtomicBool,
-    pub(crate) survivors: FailureTracker,
     /// What the node's start-up proofs proved: the settings' until they answer.
     pub(crate) proofs: RwLock<agentrun_vmm_ir::HostProofs>,
+    /// The restores' loads, told of where one runs late.
+    pub(crate) slow: agentrun_vmm_driver::slow_steps::SlowSteps,
 }
 
 /// The Cloud Hypervisor driver.
@@ -153,6 +168,7 @@ impl CloudHypervisorDriver {
         }
         let format_key =
             RestoreFormatKey::cloud_hypervisor(config.kvm_abi, config.binary_version.line)
+                .and_then(|key| key.of_guests(config.guest_mark.as_deref()))
                 .map_err(|error| {
                     DriverError::unsupported("the restore format key", error.to_string())
                 })?;
@@ -179,22 +195,29 @@ impl CloudHypervisorDriver {
             let cgroups = config.cgroups.clone();
             let maker = Arc::clone(&host);
             let remover = Arc::clone(&host);
+            let writer = Arc::clone(&host);
             // A ready leaf is named by the backend ID minted when it is made, and is plain.
-            LeafKeeper::new(
-                config.ready_leaves,
-                Box::new(move || {
+            let work = LeafWork {
+                make: Box::new(move || {
                     let id = mint_id(&sequence, start).map_err(std::io::Error::other)?;
                     let leaf = cgroups.leaf(id);
                     maker.make_leaf(&leaf)?;
                     Ok((id, leaf))
                 }),
-                Box::new(move |leaf: &CgroupLeaf| remover.remove_leaf(leaf)),
-            )
+                remove: Box::new(move |leaf: &CgroupLeaf| remover.remove_leaf(leaf)),
+                share: Box::new(move |leaf, share| writer.write_share(leaf, share)),
+            };
+            LeafKeeper::new(config.ready_leaves, work)
         };
         Ok(CloudHypervisorDriver {
             inner: Arc::new(Inner {
                 proofs: RwLock::new(config.proofs),
-                advice: ReadAdvice::new(config.burst_restores_at),
+                slow: agentrun_vmm_driver::slow_steps::SlowSteps::new(),
+                advice: ReadAdvice::new(config.burst_restores_at, config.timeouts.control),
+                failures: agentrun_telemetry::FailureTracker::new(
+                    "the VMM stock's refill",
+                    Duration::from_secs(30),
+                ),
                 read_ahead: agentrun_vmm_driver::read_ahead::ReadAhead::new(
                     config.burst_restores_at,
                 ),
@@ -205,20 +228,12 @@ impl CloudHypervisorDriver {
                 templates: RwLock::new(templates),
                 sequence,
                 keeper,
-                shares: Mutex::new(ShareSchedule::default()),
-                leaves: Mutex::new(Vec::new()),
-                pool: Mutex::new(pool),
+                stock: Stock::new(pool),
                 data_runs: agentrun_vmm_driver::data_runs::DataRunCache::new(
                     crate::restore::find_extents,
                 ),
                 closer: crate::kvm_vm::VmCloser::default(),
                 taken: Mutex::new(Vec::new()),
-                refilling: AtomicBool::new(false),
-                stopping: AtomicBool::new(false),
-                survivors: FailureTracker::new(
-                    "a VMM alive after its checkpoint's SIGKILL",
-                    CHECKPOINT_SURVIVOR_LOG_EVERY,
-                ),
             }),
         })
     }
@@ -233,25 +248,36 @@ impl CloudHypervisorDriver {
         self.inner.templates()
     }
 
-    /// Writes every CPU share due now and tells each due VMM `normal`: the work of the node's
-    /// pool thread, off every create's path.
-    pub fn housekeep(&self, now: Instant) {
-        self.inner.housekeep(now);
+    /// The read advice of restore bursts, and the VMMs still to be told to read normally.
+    pub fn read_advice(&self) -> &ReadAdvice {
+        &self.inner.advice
     }
 
     /// Stops the background refill, and ends every stocked VMM and every VMM a start took and
     /// has not claimed; the leaf keeper stops after them and removes what it holds.
+    ///
+    /// The node's copies of their KVM VMs go before the first kill. This process exits next, and
+    /// the kernel would close the copies it still holds one after another, each after a wait of
+    /// its own; without them the VMMs end their VMs themselves, together, and share one wait.
     pub fn shutdown(&self) {
-        self.inner.stopping.store(true, Ordering::Release);
-        let mut drained = self.inner.pool.lock().drain();
+        let started = Instant::now();
+        let mut drained = self.inner.stock.stop();
         drained.append(&mut self.inner.taken.lock());
+        for unit in &mut drained {
+            unit.kvm_vm = None;
+        }
+        let ended = drained.len();
         self.inner.end_units(drained);
+        if ended > 0 {
+            tracing::info!(ended, took = ?started.elapsed(), "ended the process stock");
+        }
         self.inner.keeper.stop();
         self.inner.keeper.drain();
+        self.inner.advice.normal().stop();
     }
 
-    /// One pass of the leaf keeper on the calling thread: at most one removal of a retired
-    /// leaf, then at most one make.
+    /// One pass of the leaf keeper on the calling thread: every CPU share due, then at most one
+    /// removal of a retired leaf and at most one make.
     pub fn leaf_pass(&self) -> bool {
         self.inner.keeper.run_pass()
     }
@@ -268,13 +294,13 @@ impl CloudHypervisorDriver {
 
     /// The ready stocked VMMs.
     pub fn stock_ready(&self) -> usize {
-        self.inner.pool.lock().ready(STOCK_SHAPE)
+        self.inner.stock.ready(STOCK_SHAPE)
     }
 
     /// Builds stocked VMMs now, on this thread, up to the pool's deficit; answers how many were
     /// built.
     pub fn refill_once(&self) -> usize {
-        self.inner.refill_once()
+        self.inner.stock.pass(&*self.inner)
     }
 }
 
@@ -292,7 +318,7 @@ impl Inner {
 
     /// Retires the leaves another start of this backend left that no run directory names:
     /// recovery has removed the run directories of gone VMMs by now, and discovery adopts the
-    /// rest.
+    /// rest. A process still in such a leaf is one that nothing can reach any more: it is ended.
     fn retire_leftover_leaves(&self) {
         let names = match self.config.cgroups.leaf_names() {
             Ok(names) => names,
@@ -305,10 +331,11 @@ impl Inner {
             &names,
             BackendKind::CloudHypervisor,
             self.config.backend_start,
-            |id| self.run_dir(id).path().exists(),
+            // A look that fails keeps the leaf.
+            |id| self.run_dir(id).path().try_exists().unwrap_or(true),
         );
         self.keeper
-            .retire_left(left.into_iter().map(|id| self.leaf(id)).collect());
+            .retire_left(end_left(left.into_iter().map(|id| self.leaf(id))));
     }
 
     pub(crate) fn run_dir(&self, backend_id: BackendId) -> RunDir {
@@ -351,47 +378,35 @@ impl Inner {
         } else {
             delta_dirs.clone()
         };
-        let undo = || {
-            let _ = run_dir.remove();
-            remove_own_dirs(&own_dirs);
-        };
-        // A ready leaf the spawn never reached goes back to no one: retired, as every leaf a
-        // failed spawn held.
-        let retire = |killed: bool| self.keeper.retire(leaf.clone(), killed);
-        // The ruleset grants only what exists at the spawn: the run directory, and each delta
-        // directory with its `capture/`, are made first.
-        if let Err(error) = run_dir
+        // From here a step that fails takes back all that was made. A ready leaf the spawn never
+        // reached goes back to no one: it is retired, as every leaf a failed spawn held.
+        let mut unfinished = Unfinished::new(
+            &self.keeper,
+            run_dir.clone(),
+            leaf.clone(),
+            own_dirs.clone(),
+        );
+        // The ruleset grants only what exists at the spawn: the run directory, each delta
+        // directory with its `capture/` and a desktop guest's display directory are made first.
+        run_dir
             .create(None)
             .and_then(|()| make_delta_dirs(&delta_dirs, chain_dir.is_none()))
-        {
-            undo();
-            if ready_leaf {
-                retire(false);
-            }
-            return Err(not_applied(error));
-        }
-        let planned = match plan_ruleset(
+            .and_then(|()| match &self.config.ruleset.display_dir {
+                Some(root) => make_display_dir(root, &run_dir),
+                None => Ok(()),
+            })
+            .map_err(not_applied)?;
+        let ruleset = plan_ruleset(
             &self.config.ruleset,
             &run_dir,
             &delta_dirs,
             self.config.cpu_profile_dir.as_deref(),
-        )
-        .and_then(|planned| {
-            descriptor_plan(self.config.max_sandbox_connections).map(|plan| (planned, plan))
-        }) {
-            Ok(planned) => planned,
-            Err(error) => {
-                undo();
-                if ready_leaf {
-                    retire(false);
-                }
-                return Err(error);
-            }
-        };
-        let (ruleset, descriptors) = planned;
-        let command = VmmCommand::new(&self.config.binary, &run_dir);
+        )?;
+        let descriptors = descriptor_plan(self.config.max_sandbox_connections)?;
+        let command = VmmCommand::new(&self.config.binary, &run_dir)
+            .given_back_huge_pages(self.config.given_back_huge_pages);
         let started = Instant::now();
-        let spawned = match self.host.spawn(&SpawnRequest {
+        let request = SpawnRequest {
             backend_id,
             run_dir: &run_dir,
             leaf: &leaf,
@@ -402,20 +417,25 @@ impl Inner {
             make_dirs: &ruleset.make_dirs,
             account: self.config.account,
             nofile: descriptors.nofile,
-        }) {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                undo();
-                retire(false);
-                return Err(DriverError::retry_after(
-                    "the VMM's spawn",
-                    Duration::from_millis(1),
-                    format!("the VMM could not be spawned: {error}"),
-                ));
-            }
         };
-        let socket = staged_api_socket(&run_dir);
+        let spawned = self.host.spawn(&request).map_err(|error| {
+            DriverError::retry_after(
+                "the VMM's spawn",
+                Duration::from_millis(1),
+                format!("the VMM could not be spawned: {error}"),
+            )
+        })?;
+        let listens_from = Instant::now();
         let exit = spawned.process.exit();
+        unfinished.runs({
+            let (process, exit) = (Arc::clone(&spawned.process), exit.clone());
+            let bound = self.config.timeouts.kill_exit;
+            Box::new(move || {
+                let _ = process.kill();
+                exit.wait(bound).is_some()
+            })
+        });
+        let socket = staged_api_socket(&run_dir);
         if let Err(error) = wait_for_api_socket(
             &socket,
             started,
@@ -428,20 +448,21 @@ impl Inner {
                 Some(leaf.path()),
                 Some(&run_dir.vmm_dir().join(VMM_LOG_FILE)),
             );
-            let _ = spawned.process.kill();
-            let exited = exit.wait(self.config.timeouts.kill_exit).is_some();
-            undo();
-            retire(!exited);
             return Err(spawn_wait_error(error, &diagnostics));
         }
+        let awaited = listens_from.elapsed();
+        POOL_METRICS.spawn_step(SpawnStep::Socket, awaited);
+        unfinished.finish();
         Ok(Taken {
             backend_id,
             run_dir,
             spawned,
             api: ApiClient::new(socket),
             stocked: false,
+            oom_score_adj: SPAWNED_OOM_SCORE_ADJ,
             own_dirs,
             kvm_vm: None,
+            awaited,
         })
     }
 
@@ -452,30 +473,23 @@ impl Inner {
         if self.config.ruleset.delta_roots.is_empty() {
             return Ok(None);
         }
-        let mut stocked = None;
-        if !shape.resizable {
-            let take = self.pool.lock().take(STOCK_SHAPE, Instant::now());
-            if let agentrun_vmm_driver::pool::Take::Slot(taken) = take {
-                // A stocked VMM that died while it waited is ended and the take spawns inline.
-                if taken.spawned.process.exit().status().is_none() {
-                    let _ = fs::remove_file(taken.run_dir.pool_marker());
-                    stocked = Some(taken);
-                } else {
-                    self.end_units(vec![taken]);
-                }
-            }
-        }
+        let stocked = if shape.resizable {
+            Take::Miss
+        } else {
+            self.stock.take(STOCK_SHAPE)
+        };
         let taken = match stocked {
-            Some(taken) => taken,
-            None => self.spawn(shape.resizable, None, true)?,
+            Take::Slot(taken) => taken,
+            Take::Miss => self.spawn(shape.resizable, None, true)?,
         };
         let backend_id = taken.backend_id;
         self.taken.lock().push(taken);
         Ok(Some(backend_id))
     }
 
-    /// Ends a VMM a start took and started no VM in: its directories go.
-    pub(crate) fn give_back_process(&self, backend_id: BackendId) {
+    /// Ends a VMM a start took and started no VM in: its directories go. It was given no TAP
+    /// queue yet.
+    pub(crate) fn give_back_process(&self, backend_id: BackendId) -> GivenBack {
         let taken = {
             let mut taken = self.taken.lock();
             taken
@@ -483,9 +497,11 @@ impl Inner {
                 .position(|unit| unit.backend_id == backend_id)
                 .map(|at| taken.swap_remove(at))
         };
-        if let Some(unit) = taken {
-            self.end_units(vec![unit]);
-        }
+        let Some(unit) = taken else {
+            return GivenBack::Claimed;
+        };
+        self.end_units(vec![unit]);
+        GivenBack::Ended
     }
 
     /// Takes the VMM for a VM's start: the one the start took before it laid its disks out
@@ -590,19 +606,21 @@ impl Inner {
             .map_err(|error| DriverError::io("create", Disposition::NotApplied, error))
     }
 
-    /// Ends units together: every end starts before any wait. A unit's own delta directories
-    /// go with it, and its held KVM VM goes to a closer thread, exited or not.
+    /// Ends units together: every end starts before any wait, and one bound holds them all. A
+    /// unit's own delta directories go with it, and its held KVM VM goes to a closer thread,
+    /// exited or not.
     pub(crate) fn end_units(&self, units: Vec<Taken>) {
         for unit in &units {
             let _ = unit.spawned.process.kill();
         }
+        let killed = Instant::now();
         for unit in units {
-            let exited = unit
-                .spawned
-                .process
-                .exit()
-                .wait(self.config.timeouts.kill_exit)
-                .is_some();
+            let left = self
+                .config
+                .timeouts
+                .kill_exit
+                .saturating_sub(killed.elapsed());
+            let exited = unit.spawned.process.exit().wait(left).is_some();
             if exited {
                 let _ = unit.run_dir.remove();
                 remove_own_dirs(&unit.own_dirs);
@@ -640,11 +658,11 @@ impl Inner {
             .exit()
             .wait(self.config.timeouts.kill_exit)
             .is_some();
-        self.shares.lock().ended(&taken.backend_id);
+        // Also where the run directory stays: nobody else knows of the leaf.
+        self.keeper.retire(self.leaf(taken.backend_id), !exited);
         let disposition = if !exited {
             Disposition::Indeterminate
         } else if taken.run_dir.remove().is_ok() {
-            self.keeper.retire(self.leaf(taken.backend_id), false);
             remove_own_dirs(&taken.own_dirs);
             Disposition::NotApplied
         } else {
@@ -725,16 +743,15 @@ impl Inner {
         Ok(set)
     }
 
-    /// A macOS guest's framebuffer file.
-    pub(crate) fn framebuffer(
+    /// A macOS guest's desktop devices; none for any other guest.
+    pub(crate) fn desktop_of(
         &self,
         taken: &Taken,
         description: &VmDescription,
-    ) -> Option<PathBuf> {
+    ) -> Option<DesktopDevices> {
         (description.spec().runtime.os == GuestOs::Macos)
             .then(|| self.desktop(&taken.run_dir, taken.backend_id))
             .flatten()
-            .map(|desktop| desktop.framebuffer)
     }
 
     /// A handle given back as the VMM it runs on, for a start to abandon.
@@ -748,23 +765,22 @@ impl Inner {
             },
             api: vm.api,
             stocked: false,
+            oom_score_adj: SPAWNED_OOM_SCORE_ADJ,
             own_dirs: Vec::new(),
             kvm_vm: vm.kvm_vm.into_inner(),
+            awaited: Duration::ZERO,
         }
     }
 
-    /// Makes a macOS guest's framebuffer before its VMM maps it, and names it in the VM's run
-    /// directory, where the node finds the screen; nothing for any other guest. The file goes
-    /// with the run directory.
+    /// Makes a macOS guest's framebuffer before its VMM maps it, where the VM's run directory
+    /// names it and the node finds the screen; nothing for any other guest. The file goes with
+    /// the run directory.
     pub(crate) fn make_framebuffer(
         &self,
         taken: &Taken,
         description: &VmDescription,
     ) -> Result<()> {
-        let Some(desktop) = (description.spec().runtime.os == GuestOs::Macos)
-            .then(|| self.desktop(&taken.run_dir, taken.backend_id))
-            .flatten()
-        else {
+        let Some(desktop) = self.desktop_of(taken, description) else {
             return Ok(());
         };
         // The VMM's own group reads and writes it; the node, unprivileged in a test, keeps its own.
@@ -778,19 +794,14 @@ impl Inner {
         } else {
             None
         };
-        make_framebuffer(
-            &desktop.framebuffer,
-            desktop.framebuffer_bytes,
-            group,
-            &taken.run_dir,
-        )
+        make_framebuffer(&desktop.framebuffer, desktop.framebuffer_bytes, group)
     }
 
     fn desktop(&self, run_dir: &RunDir, backend_id: BackendId) -> Option<DesktopDevices> {
         self.config.desktop.as_ref().map(|desktop| DesktopDevices {
-            framebuffer: desktop.display_dir.join(format!("{backend_id}.fb")),
+            framebuffer: framebuffer(&desktop.display_dir, backend_id),
             framebuffer_bytes: desktop.framebuffer_bytes,
-            pointer_socket: staged_pointer_socket(run_dir),
+            vmm_dir: run_dir.vmm_dir(),
         })
     }
 
@@ -843,7 +854,7 @@ impl Inner {
             DriverError::io("the leaf's memory.max", Disposition::NotApplied, error)
         })?;
         let priority = Priority::of(spec.priority, spec.size.vcpus());
-        if let Some(score) = priority.oom_score_write(POOL_OOM_SCORE_ADJ) {
+        if let Some(score) = priority.oom_score_write(taken.oom_score_adj) {
             taken
                 .spawned
                 .process
@@ -896,28 +907,29 @@ impl Inner {
             attached_fs: description.spec().filesystems.clone(),
         };
         write_owner_manifest(taken.run_dir.path(), &manifest)?;
-        self.shares
-            .lock()
-            .claim(taken.backend_id, priority.share, Instant::now());
-        self.leaves
-            .lock()
-            .push((taken.backend_id, Arc::clone(&taken.spawned.leaf)));
+        // Only now: a taken process has one of the two files at each moment, so a start after a
+        // crash finds it. Where both stand, the manifest is the one that counts.
+        let _ = fs::remove_file(taken.run_dir.pool_marker());
+        self.keeper
+            .owe_share(self.leaf(taken.backend_id), priority.share);
         Ok(manifest)
     }
 
     /// Moves the sockets and the log the VMM made in `vmm/` into the run directory and removes
     /// `vmm/`; the API client follows its socket.
     pub(crate) fn take_sockets(&self, taken: &mut Taken, desktop: bool) -> Result<()> {
-        let mut names = vec![API_SOCKET, VSOCK_SOCKET];
-        if taken.run_dir.vmm_dir().join(VMM_LOG_FILE).exists() {
-            names.push(VMM_LOG_FILE);
-        }
+        let mut sockets = vec![API_SOCKET, VSOCK_SOCKET];
         if desktop {
-            names.push(POINTER_SOCKET);
+            sockets.extend(POINTERS.map(|pointer| pointer.socket));
         }
-        taken.run_dir.take_vmm_files(&names).map_err(|error| {
-            DriverError::io("the VMM's sockets", Disposition::NotApplied, error)
-        })?;
+        let log = taken.run_dir.vmm_dir().join(VMM_LOG_FILE).exists();
+        let files: &[&str] = if log { &[VMM_LOG_FILE] } else { &[] };
+        taken
+            .run_dir
+            .take_vmm_files(&sockets, files)
+            .map_err(|error| {
+                DriverError::io("the VMM's sockets", Disposition::NotApplied, error)
+            })?;
         taken.api.moved(taken.run_dir.api_socket());
         Ok(())
     }
@@ -939,6 +951,7 @@ impl Inner {
                 rounds: crate::rounds::MemoryRounds::default(),
                 phase,
                 advised_random,
+                unanswered: None,
             })),
             signalled: std::sync::atomic::AtomicBool::new(false),
             kvm_vm: Mutex::new(taken.kvm_vm),
@@ -1132,13 +1145,14 @@ impl Inner {
     /// goes to a closer thread.
     pub(crate) fn release(&self, vm: &ChVm) {
         let backend_id = vm.backend_id;
-        self.shares.lock().ended(&backend_id);
-        self.leaves.lock().retain(|(id, _)| *id != backend_id);
-        self.advice.forget(backend_id);
+        let leaf = self.leaf(backend_id);
+        self.keeper.forget_share(&leaf);
+        self.advice.normal().forget(backend_id);
+        drop(vm.record.lock().unanswered.take());
         if let Err(error) = vm.run_dir.remove() {
             tracing::warn!(backend_id = %backend_id, %error, "a run directory cannot be removed");
         }
-        self.keeper.retire(self.leaf(backend_id), false);
+        self.keeper.retire(leaf, false);
         if let Some(held) = vm.kvm_vm.lock().take() {
             self.closer.close(held);
         }
@@ -1299,8 +1313,10 @@ impl Inner {
     // ---- discovery and adoption
 
     fn discover(&self) -> Result<Discovery> {
-        let entries = scan_run_dirs(&self.config.system_dir.join(VMS_DIR), API_SOCKET)
-            .map_err(|error| DriverError::io("discover", Disposition::NotApplied, error))?;
+        let entries = scan_run_dirs(&self.config.system_dir.join(VMS_DIR), API_SOCKET, &|id| {
+            self.leaf(id).process()
+        })
+        .map_err(|error| DriverError::io("discover", Disposition::NotApplied, error))?;
         classify(entries, &self.config.owner_key, self.host.view())
     }
 
@@ -1310,6 +1326,11 @@ impl Inner {
             expect.vmm_uid = Some(self.config.account.account(found.manifest.pid)?.uid);
         }
         check_adoption(found, &self.config.owner_key, &expect, self.host.view())?;
+        let refused = |reason: String| DriverError::AdoptionRefused {
+            backend_id: found.backend_id.to_string(),
+            reason,
+            location: snafu::location!(),
+        };
         let leaf = self.leaf(found.backend_id);
         let spawned = self
             .host
@@ -1318,35 +1339,46 @@ impl Inner {
                 found.manifest.pid,
                 found.manifest.process_start_ticks,
             )
-            .map_err(|error| DriverError::AdoptionRefused {
-                backend_id: found.backend_id.to_string(),
-                reason: format!("the process cannot be bound: {error}"),
-                location: snafu::location!(),
+            .map_err(|error| {
+                // Only a process that is gone is proof: a node short of descriptors asks again.
+                if error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) {
+                    refused("the process is gone".into())
+                } else {
+                    DriverError::io("adopt", Disposition::NotApplied, error)
+                }
             })?;
         let run_dir = self.run_dir(found.backend_id);
         // The sets its journal holds, not given back: a journal that cannot be read is one that
         // cannot be given back, never an empty one.
-        let sets = crate::rounds::read_journal(run_dir.path())
-            .map_err(|error| DriverError::io("adopt", Disposition::NotApplied, error))?;
-        // The VMM answers, and says where its guest stands: a process that holds its claim and
-        // not its API, or a VM that is not running or paused, is not adopted.
-        let api = ApiClient::new(run_dir.api_socket());
-        let refused = |reason: String| DriverError::AdoptionRefused {
-            backend_id: found.backend_id.to_string(),
-            reason,
-            location: snafu::location!(),
+        let sets = match crate::rounds::read_journal(run_dir.path()) {
+            Err(error) if !expect.to_end => {
+                return Err(DriverError::io("adopt", Disposition::NotApplied, error));
+            }
+            sets => sets.unwrap_or_default(),
         };
+        // The VMM says where its guest stands: a VM that is not running or paused is not adopted.
+        // One that does not answer has a busy or a stopped API thread, which proves nothing of its
+        // guest: it is asked again, and is bound unasked where it is bound to be ended.
+        let api = ApiClient::new(run_dir.api_socket());
         let phase = match api.get::<VmInfo>(
             endpoint::INFO,
             Instant::now() + self.config.timeouts.control,
         ) {
             Ok(info) if info.state == VmState::Running => VmPhase::Running,
             Ok(info) if info.state == VmState::Paused => VmPhase::Suspended,
+            // Its guest is of no account any more.
+            Ok(_) if expect.to_end => VmPhase::Running,
             Ok(info) => return Err(refused(format!("the VMM reports {:?}", info.state))),
+            Err(error) if expect.to_end => {
+                tracing::warn!(backend_id = %found.backend_id, %error, "a VMM that is to end does not answer `vm.info`");
+                VmPhase::Running
+            }
             Err(error) => {
-                return Err(refused(format!(
-                    "the VMM does not answer `vm.info`: {error}"
-                )));
+                return Err(DriverError::failed(
+                    "adopt",
+                    Disposition::NotApplied,
+                    format!("the VMM does not answer `vm.info`: {error}"),
+                ));
             }
         };
         let spec = found.manifest.spec.spec();
@@ -1358,57 +1390,93 @@ impl Inner {
         {
             tracing::warn!(backend_id = %found.backend_id, %error, vcpus = spec.size.vcpus(), "an adopted VM's vCPU cap was not written");
         }
-        self.shares.lock().adopted(
-            found.backend_id,
+        self.keeper.adopt_share(
+            self.leaf(found.backend_id),
             owed_share(spec.priority, spec.size.vcpus()),
         );
-        self.leaves
-            .lock()
-            .push((found.backend_id, Arc::clone(&spawned.leaf)));
         let taken = Taken {
             backend_id: found.backend_id,
             api,
             run_dir,
             spawned,
             stocked: false,
+            oom_score_adj: SPAWNED_OOM_SCORE_ADJ,
             own_dirs: Vec::new(),
             kvm_vm: None,
+            awaited: Duration::ZERO,
         };
         let vm = Self::handle(taken, found.manifest.clone(), phase, false);
         vm.record.lock().rounds = crate::rounds::MemoryRounds::of_journal(sets);
         // A cut that the dead control process left half made is finished or taken back now; one
         // that nobody can tell of is asked again before the VM's next cut, which it refuses.
-        let _ = self.settle_drives(&vm, "adopt");
+        if !expect.to_end {
+            let _ = self.settle_drives(&vm, "adopt");
+        }
         Ok(vm)
     }
 
+    fn end_nameless(&self, backend_id: BackendId) -> Result<()> {
+        if backend_id.start() == self.config.backend_start {
+            return Err(DriverError::unsupported(
+                "end_nameless",
+                "this start knows its own VMMs",
+            ));
+        }
+        let leaf = self.leaf(backend_id);
+        end_nameless(&leaf, self.run_dir(backend_id).path(), KILLED_LEAF_EMPTY)?;
+        self.keeper.retire(leaf, false);
+        let own: Vec<PathBuf> = self
+            .config
+            .ruleset
+            .delta_roots
+            .iter()
+            .map(|root| own_delta_dir(root, backend_id))
+            .collect();
+        remove_own_dirs(&own);
+        Ok(())
+    }
+
+    /// Every leftover is killed before the first wait, and one bound holds all the waits: VMMs
+    /// that end their KVM VMs together share the kernel's wait for it.
     fn reclaim_pool_leftovers(&self) -> Result<usize> {
+        let started = Instant::now();
         let found = self.discover()?;
-        let mut ended = 0;
+        let mut bound = Vec::with_capacity(found.pool_leftovers.len());
         for leftover in &found.pool_leftovers {
             let leaf = self.leaf(leftover.backend_id);
-            if let Some(marker) = leftover.marker
-                && self.host.view().start_ticks(marker.pid) == Some(marker.start_ticks)
-            {
-                match self.host.adopt(&leaf, marker.pid, marker.start_ticks) {
-                    Ok(spawned) => {
-                        let _ = spawned.process.kill();
-                        if spawned
-                            .process
-                            .exit()
-                            .wait(self.config.timeouts.kill_exit)
-                            .is_none()
-                        {
-                            tracing::warn!(backend_id = %leftover.backend_id, "a stocked VMM survives its SIGKILL");
+            let process = match leftover.marker {
+                Some(marker)
+                    if self.host.view().start_ticks(marker.pid) == Some(marker.start_ticks) =>
+                {
+                    match self.host.adopt(&leaf, marker.pid, marker.start_ticks) {
+                        Ok(spawned) => {
+                            let _ = spawned.process.kill();
+                            Some(spawned.process)
+                        }
+                        Err(error) => {
+                            tracing::warn!(backend_id = %leftover.backend_id, %error, "a stocked VMM cannot be bound");
                             continue;
                         }
-                        self.keeper.retire(leaf.clone(), false);
-                    }
-                    Err(error) => {
-                        tracing::warn!(backend_id = %leftover.backend_id, %error, "a stocked VMM cannot be bound");
-                        continue;
                     }
                 }
+                _ => None,
+            };
+            bound.push((leftover, leaf, process));
+        }
+        let killed = Instant::now();
+        let mut ended = 0;
+        for (leftover, leaf, process) in bound {
+            if let Some(process) = process {
+                let left = self
+                    .config
+                    .timeouts
+                    .kill_exit
+                    .saturating_sub(killed.elapsed());
+                if process.exit().wait(left).is_none() {
+                    tracing::warn!(backend_id = %leftover.backend_id, "a stocked VMM survives its SIGKILL");
+                    continue;
+                }
+                self.keeper.retire(leaf, false);
             }
             remove_run_dir(&leftover.run_dir).map_err(|error| {
                 DriverError::io("reclaim_pool_leftovers", Disposition::Indeterminate, error)
@@ -1424,39 +1492,10 @@ impl Inner {
             remove_own_dirs(&own);
             ended += 1;
         }
+        if ended > 0 {
+            tracing::info!(ended, took = ?started.elapsed(), "ended what the last process left in stock");
+        }
         Ok(ended)
-    }
-
-    // ---- background work
-
-    fn housekeep(&self, now: Instant) {
-        let due = self.shares.lock().take_due(now);
-        if !due.is_empty() {
-            let leaves = self.leaves.lock();
-            for (id, share) in due {
-                if let Some((_, leaf)) = leaves.iter().find(|(leaf_id, _)| *leaf_id == id)
-                    && let Err(error) = leaf.write_share(share)
-                {
-                    tracing::warn!(backend_id = %id, %error, "a leaf keeps its start weight");
-                }
-            }
-        }
-        // One VMM per pace interval.
-        if let Some(pending) = self.advice.next_due(now) {
-            let body = MemoryReadAdviceBody {
-                advice: Advice::Normal,
-            };
-            let told = pending.api.put(
-                endpoint::MEMORY_READ_ADVICE,
-                &body,
-                &[],
-                Instant::now() + self.config.timeouts.control,
-            );
-            if let Err(error) = told {
-                METRICS.advice_failed();
-                tracing::warn!(backend_id = %pending.backend_id, %error, "a VMM keeps random read advice for its life");
-            }
-        }
     }
 
     // ---- the stock
@@ -1466,6 +1505,13 @@ impl Inner {
     pub(crate) fn build_unit(&self) -> Result<Taken> {
         let mut taken = self.spawn(false, None, false)?;
         taken.stocked = true;
+        // One that keeps its first score has its claim write it.
+        if (taken.spawned.process)
+            .set_oom_score_adj(STOCK_OOM_SCORE_ADJ)
+            .is_ok()
+        {
+            taken.oom_score_adj = STOCK_OOM_SCORE_ADJ;
+        }
         let control = self.config.timeouts.control;
         let result = (|| -> std::result::Result<(), ChError> {
             taken.api.put(
@@ -1517,93 +1563,43 @@ impl Inner {
         Ok(taken)
     }
 
-    fn refill_once(&self) -> usize {
-        let reservations = self.pool.lock().plan_builds(Instant::now());
-        let mut built = 0;
-        for reservation in reservations {
-            let started = Instant::now();
-            let outcome = match self.build_unit() {
-                Ok(slot) => {
-                    built += 1;
-                    agentrun_vmm_driver::pool::BuildOutcome::Built {
-                        slot,
-                        took: started.elapsed(),
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "a stocked VMM could not be built");
-                    agentrun_vmm_driver::pool::BuildOutcome::Failed
-                }
-            };
-            let back = self
-                .pool
-                .lock()
-                .settle(reservation, outcome, Instant::now());
-            if let Some(unit) = back {
-                self.end_units(vec![unit]);
-            }
-        }
-        let surplus = self.pool.lock().tick(Instant::now());
-        self.end_units(surplus);
-        built
-    }
-
     fn start_refill(self: &Arc<Self>) -> Result<()> {
-        if self.refilling.swap(true, Ordering::AcqRel) {
-            return Ok(());
-        }
         // Recovery's inventory has removed the run directories of gone VMMs: what another
         // start left with none is retired, and the keeper starts before the refill's workers.
         self.retire_leftover_leaves();
         self.keeper.start("ch-leaves").map_err(|error| {
             DriverError::io("start_pool_refill", Disposition::NotApplied, error)
         })?;
-        let workers = self.config.pool.refill_concurrency.max(1);
-        for worker in 0..workers {
-            let inner = Arc::clone(self);
-            std::thread::Builder::new()
-                .name(format!("ch-refill-{worker}"))
-                .spawn(move || {
-                    while !inner.stopping.load(Ordering::Acquire) {
-                        if worker == 0 {
-                            inner.housekeep(Instant::now());
-                        }
-                        // One reservation a worker: every reservation planned is settled, since
-                        // one dropped holds its place for good.
-                        let reservation = inner.pool.lock().plan_build(Instant::now());
-                        let Some(reservation) = reservation else {
-                            if worker == 0 {
-                                let surplus = inner.pool.lock().tick(Instant::now());
-                                inner.end_units(surplus);
-                            }
-                            std::thread::sleep(Duration::from_millis(10));
-                            continue;
-                        };
-                        let started = Instant::now();
-                        let outcome = match inner.build_unit() {
-                            Ok(slot) => agentrun_vmm_driver::pool::BuildOutcome::Built {
-                                slot,
-                                took: started.elapsed(),
-                            },
-                            Err(error) => {
-                                tracing::warn!(%error, "a stocked VMM could not be built");
-                                agentrun_vmm_driver::pool::BuildOutcome::Failed
-                            }
-                        };
-                        let back = inner
-                            .pool
-                            .lock()
-                            .settle(reservation, outcome, Instant::now());
-                        if let Some(unit) = back {
-                            inner.end_units(vec![unit]);
-                        }
-                    }
-                })
-                .map_err(|error| {
-                    DriverError::io("start_pool_refill", Disposition::NotApplied, error)
-                })?;
+        self.stock
+            .start(
+                "ch-refill",
+                self.config.pool.refill_concurrency.max(1),
+                &Arc::downgrade(self),
+            )
+            .map_err(|error| DriverError::io("start_pool_refill", Disposition::NotApplied, error))
+    }
+}
+
+impl StockKeeper<Taken> for Inner {
+    fn build(&self, _: JailShape) -> BuildOutcome<Taken> {
+        let started = Instant::now();
+        match self.build_unit() {
+            Ok(slot) => {
+                self.failures.success();
+                // The wait for the socket grows with the load of the CPUs and says nothing of the
+                // kernel's locks, which the pace is for.
+                let took = started.elapsed().saturating_sub(slot.awaited);
+                BuildOutcome::Built { slot, took }
+            }
+            Err(error) => {
+                self.failures.failure(&error);
+                BuildOutcome::Failed
+            }
         }
-        Ok(())
+    }
+
+    fn end(&self, units: Vec<Taken>) {
+        self.end_units(units);
     }
 }
 
@@ -1699,13 +1695,7 @@ fn keep_own_dir(taken: &mut Taken, kept: usize) {
 /// Removes a VMM's own delta directories and what a start laid out in them.
 pub(crate) fn remove_own_dirs(dirs: &[PathBuf]) {
     for dir in dirs {
-        match fs::remove_dir_all(dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                tracing::warn!(dir = %dir.display(), %error, "a VMM's delta directory was not removed");
-            }
-        }
+        remove_own_dir(dir);
     }
 }
 
@@ -1744,7 +1734,7 @@ pub(crate) fn delta_dir_of(description: &VmDescription) -> Option<PathBuf> {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Release);
+        self.advice.normal().stop();
     }
 }
 
@@ -1829,28 +1819,15 @@ impl Driver for CloudHypervisorDriver {
         Some(UsageRead::new(move || leaf.usage().ok()))
     }
 
-    fn vm_oom_kills(&self, vm: &ChVm) -> Option<u64> {
-        vm.leaf.oom_kills().ok()
+    fn usage_of_all(&self) -> Option<UsageRead> {
+        let vms = self.config().cgroups.vms();
+        Some(UsageRead::new(move || {
+            agentrun_vmm_driver::jail::usage::read_usage(&vms).ok()
+        }))
     }
 
-    fn collect_metrics(&self, out: &mut Vec<MetricSample>) {
-        let pool = self.inner.pool.lock();
-        let jail = || vec![("jail", STOCK_SHAPE.as_str().to_string())];
-        out.push(MetricSample {
-            name: "process_pool_available",
-            labels: jail(),
-            value: pool.ready(STOCK_SHAPE) as f64,
-        });
-        out.push(MetricSample {
-            name: "process_pool_target",
-            labels: jail(),
-            value: pool.target(STOCK_SHAPE).unwrap_or(0) as f64,
-        });
-        out.push(MetricSample {
-            name: "process_pool_refilling",
-            labels: jail(),
-            value: pool.building(STOCK_SHAPE) as f64,
-        });
+    fn vm_oom_kills(&self, vm: &ChVm) -> Option<u64> {
+        vm.leaf.oom_kills().ok()
     }
 
     fn create(&self, op: OperationId, request: CreateRequest<'_>) -> Result<ChVm> {
@@ -1900,12 +1877,19 @@ impl Driver for CloudHypervisorDriver {
     }
 
     fn guest_answered(&self, vm: &ChVm) {
-        self.inner.shares.lock().answered(&vm.backend_id);
-        let advised = vm.record.lock().advised_random;
+        let leaf = self.inner.leaf(vm.backend_id);
+        self.inner.keeper.guest_answered(&leaf);
+        let (advised, unanswered) = {
+            let mut record = vm.record.lock();
+            (
+                std::mem::take(&mut record.advised_random),
+                record.unanswered.take(),
+            )
+        };
+        drop(unanswered);
         if advised {
-            self.inner
-                .advice
-                .answered(vm.backend_id, vm.api.clone(), Instant::now());
+            let (api, exit) = (vm.api.clone(), vm.process.exit());
+            (self.inner.advice.normal()).answered(vm.backend_id, api, exit, Instant::now());
         }
     }
 
@@ -1950,7 +1934,7 @@ impl Driver for CloudHypervisorDriver {
             if !(vm.signalled() && status == ExitStatus::KILLED) {
                 warn_tail(
                     &vm.backend_id.to_string(),
-                    "a kill found the VMM exited",
+                    &format!("a kill found that the VMM {status}"),
                     &vm.run_dir.vmm_log(),
                 );
             }
@@ -1993,11 +1977,11 @@ impl Driver for CloudHypervisorDriver {
     fn checkpoint(
         &self,
         op: OperationId,
-        vm: ChVm,
+        vm: &ChVm,
         request: CaptureRequest<'_>,
-    ) -> std::result::Result<Checkpointed, HandleBack<ChVm>> {
+    ) -> Result<Capture> {
         let _ = op;
-        self.inner.checkpoint(vm, &request)
+        self.inner.capture(vm, &request, CaptureForm::Ends)
     }
 
     fn checkpoint_held(
@@ -2015,13 +1999,14 @@ impl Driver for CloudHypervisorDriver {
         self.inner.resume_held(vm, capture)
     }
 
-    fn end_keeping_disks(
-        &self,
-        op: OperationId,
-        vm: ChVm,
-    ) -> std::result::Result<Ended, HandleBack<ChVm>> {
-        // The run directory holds no disk: the writers stay in their chains.
-        self.kill(op, vm)
+    fn resume_stopped(&self, op: OperationId, vm: &ChVm, dir: &Path) -> Result<()> {
+        let _ = op;
+        self.inner.resume_stopped(vm, dir)
+    }
+
+    fn checkpoint_disks(&self, op: OperationId, vm: &ChVm, dir: &Path) -> Result<()> {
+        let _ = op;
+        self.inner.checkpoint_disks(vm, dir)
     }
 
     fn cut_root(&self, op: OperationId, vm: &ChVm) -> Result<agentrun_vmm_driver::RootCut> {
@@ -2207,6 +2192,14 @@ impl Driver for CloudHypervisorDriver {
         self.inner.adopt(found, expect)
     }
 
+    fn end_nameless(&self, backend_id: BackendId) -> Result<()> {
+        self.inner.end_nameless(backend_id)
+    }
+
+    fn end_pool(&self) {
+        self.shutdown();
+    }
+
     fn reclaim_pool_leftovers(&self) -> Result<usize> {
         self.inner.reclaim_pool_leftovers()
     }
@@ -2216,11 +2209,11 @@ impl Driver for CloudHypervisorDriver {
     }
 
     fn begin_hot_work(&self) {
-        self.inner.pool.lock().begin_hot_work();
+        self.inner.stock.begin_hot_work();
     }
 
     fn end_hot_work(&self) {
-        self.inner.pool.lock().end_hot_work(Instant::now());
+        self.inner.stock.end_hot_work();
     }
 
     /// A Cloud Hypervisor VMM takes its TAP queues over its API socket at the start, so a take
@@ -2236,23 +2229,17 @@ impl Driver for CloudHypervisorDriver {
         self.inner.take_process(shape)
     }
 
-    fn give_back_process(&self, op: OperationId, backend_id: BackendId) {
+    fn give_back_process(&self, op: OperationId, backend_id: BackendId) -> GivenBack {
         let _ = op;
-        self.inner.give_back_process(backend_id);
+        self.inner.give_back_process(backend_id)
     }
 }
 
 /// Makes the framebuffer file `path` a display device maps: a new regular file of exactly
-/// `bytes`, user 0's and `group`'s (where one is given), read and written by both alone, and
-/// links it from `run_dir`. A file an earlier attempt of the same VMM left goes first, so the size
-/// is always the one asked.
+/// `bytes`, user 0's and `group`'s (where one is given), read and written by both alone. A file
+/// an earlier attempt of the same VMM left goes first, so the size is always the one asked.
 #[cfg(target_os = "linux")]
-pub(crate) fn make_framebuffer(
-    path: &Path,
-    bytes: u64,
-    group: Option<u32>,
-    run_dir: &RunDir,
-) -> Result<()> {
+pub(crate) fn make_framebuffer(path: &Path, bytes: u64, group: Option<u32>) -> Result<()> {
     use rustix::fs::{Gid, Mode, OFlags, Uid};
     let made = (|| -> io::Result<()> {
         remove_if_there(path)?;
@@ -2266,9 +2253,7 @@ pub(crate) fn make_framebuffer(
             rustix::fs::fchown(&file, Some(Uid::ROOT), Some(Gid::from_raw(gid)))?;
         }
         rustix::fs::fchmod(&file, Mode::from_raw_mode(0o660))?;
-        let link = run_dir.framebuffer();
-        remove_if_there(&link)?;
-        std::os::unix::fs::symlink(path, &link)
+        Ok(())
     })();
     made.map_err(|error| {
         DriverError::io(
@@ -2281,13 +2266,8 @@ pub(crate) fn make_framebuffer(
 
 /// A desktop guest's framebuffer is made on Linux alone, where its VMM runs.
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn make_framebuffer(
-    path: &Path,
-    bytes: u64,
-    group: Option<u32>,
-    run_dir: &RunDir,
-) -> Result<()> {
-    let _ = (path, bytes, group, run_dir);
+pub(crate) fn make_framebuffer(path: &Path, bytes: u64, group: Option<u32>) -> Result<()> {
+    let _ = (path, bytes, group);
     Err(DriverError::unsupported(
         "make the display's framebuffer",
         "a desktop guest runs on Linux alone",

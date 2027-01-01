@@ -16,7 +16,7 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn touch(&self, sandbox: SandboxId, mutation: Mutation) -> Result<SandboxView> {
         let core = &self.core;
         core.check_alive()?;
-        let _lock = core.lock(sandbox, Access::Mutate)?;
+        let _lock = core.lock(sandbox, Access::Beside)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
             if entry.record.digest != Some(mutation.digest) {
                 return Err(EngineError::IdempotencyConflict {
@@ -28,7 +28,7 @@ impl<D: Driver + 'static> Engine<D> {
             return Ok(self.view(live_row(core, sandbox)?));
         }
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Touch)?;
+        check_accepts(core, &entry, Command::Touch)?;
         check_run(&entry, mutation.run)?;
         let now = core.now_ms();
         let mut touched = entry.to_draft();

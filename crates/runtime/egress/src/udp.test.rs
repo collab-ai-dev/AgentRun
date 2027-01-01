@@ -64,6 +64,19 @@ fn a_tuple_has_one_session_whose_mailbox_holds_two_datagrams() {
     assert!(sessions.is_empty());
 }
 
+#[tokio::test]
+async fn a_datagram_offered_as_its_session_ends_is_the_sessions_or_a_new_one_s() {
+    let mut sessions = Sessions::default();
+    let tuple = tuple("10.0.0.2:5000", "192.0.2.1:7000");
+    let mut mailbox = sessions.open(tuple, b"first".to_vec());
+    assert_eq!(mailbox.recv().await.unwrap(), b"first");
+    assert_eq!(sessions.offer(tuple, b"late".to_vec()), Offered::Delivered);
+    assert_eq!(close(&mut mailbox).await, [b"late".to_vec()]);
+    let later = sessions.offer(tuple, b"later".to_vec());
+    assert_eq!(later, Offered::New(b"later".to_vec()));
+    assert!(sessions.is_empty());
+}
+
 #[test]
 fn a_datagram_is_judged_by_the_denials_the_node_and_the_policy() {
     let judge = |policy: Policy| Judge {

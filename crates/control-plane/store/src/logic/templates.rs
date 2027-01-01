@@ -1456,7 +1456,7 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
             flat_disk: record.flat_disk,
             flat_memory: record.flat_memory,
             tools: record.tools.as_ref().map(|t| t.image.clone()),
-            kernel: record.tools.as_ref().and_then(|t| t.kernel.clone()),
+            kernels: record.tools.as_ref().and_then(|t| t.kernels.clone()),
             durable_location: record.durable_location.clone(),
             copies: record.copies.clone(),
             lower_manifests: record.lower_manifests.clone(),

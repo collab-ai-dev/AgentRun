@@ -42,19 +42,46 @@ impl GenerationBitmap {
         {
             *last = (1u64 << (pages % 64)) - 1;
         }
+        GenerationBitmap::ranked(pages, words)
+    }
+
+    /// A bitmap of `pages` pages from its words, the first page's first; none are short of it, and
+    /// bits past the last page are left out.
+    pub fn from_words(pages: u64, words: impl IntoIterator<Item = u64>) -> Self {
+        let mut words: Vec<u64> = words.into_iter().take(word_count(pages)).collect();
+        words.resize(word_count(pages), 0);
+        if let Some(last) = words.last_mut()
+            && !pages.is_multiple_of(64)
+        {
+            *last &= (1u64 << (pages % 64)) - 1;
+        }
+        GenerationBitmap::ranked(pages, words)
+    }
+
+    /// The bitmap of `words`, with their rank index.
+    fn ranked(pages: u64, words: Vec<u64>) -> Self {
         let mut ranks = Vec::with_capacity(words.len().div_ceil(RANK_STRIDE));
         let mut seen = 0u64;
-        for (i, word) in words.iter().enumerate() {
-            if i % RANK_STRIDE == 0 {
-                ranks.push(seen);
-            }
-            seen += u64::from(word.count_ones());
+        for block in words.chunks(RANK_STRIDE) {
+            ranks.push(seen);
+            seen += block.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
         }
         GenerationBitmap {
             pages,
             words,
             ranks,
         }
+    }
+
+    /// The bits of pages `64 * index` to `64 * index + 63`, the first page's lowest; no bit past
+    /// the last page.
+    pub fn word(&self, index: usize) -> u64 {
+        self.words.get(index).copied().unwrap_or(0)
+    }
+
+    /// The bytes of its words and its rank index.
+    pub fn held_bytes(&self) -> u64 {
+        (self.words.len() + self.ranks.len()) as u64 * 8
     }
 
     /// The bytes a bitmap of `pages` pages encodes to.
@@ -112,6 +139,16 @@ impl GenerationBitmap {
         self.words.iter().map(|w| u64::from(w.count_ones())).sum()
     }
 
+    /// Whether every page set in `other` is set here too, for bitmaps of as many pages.
+    pub fn contains(&self, other: &GenerationBitmap) -> bool {
+        self.pages == other.pages
+            && self
+                .words
+                .iter()
+                .zip(&other.words)
+                .all(|(a, b)| b & !a == 0)
+    }
+
     /// The set pages, ascending.
     pub fn iter_ones(&self) -> impl Iterator<Item = u64> + '_ {
         self.words.iter().enumerate().flat_map(|(w, &word)| {
@@ -134,7 +171,7 @@ impl GenerationBitmap {
         for word in &self.words {
             out.extend_from_slice(&word.to_le_bytes());
         }
-        let crc = crc32c::crc32c(&out);
+        let crc = crate::crc32c(&out);
         out.extend_from_slice(&crc.to_le_bytes());
         out
     }
@@ -153,7 +190,7 @@ impl GenerationBitmap {
         }
         let (data, crc) = bytes.split_at(bytes.len() - 4);
         let stored = u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]]);
-        if crc32c::crc32c(data) != stored {
+        if crate::crc32c(data) != stored {
             return CrcSnafu {
                 what: "a generation bitmap",
             }
@@ -172,17 +209,7 @@ impl GenerationBitmap {
                 return BitsPastEndSnafu { pages, bit }.fail();
             }
         }
-        let mut ranks = Vec::with_capacity(words.len().div_ceil(RANK_STRIDE));
-        let mut running = 0u64;
-        for block in words.chunks(RANK_STRIDE) {
-            ranks.push(running);
-            running += block.iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
-        }
-        Ok(GenerationBitmap {
-            pages,
-            words,
-            ranks,
-        })
+        Ok(GenerationBitmap::ranked(pages, words))
     }
 }
 

@@ -4,11 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 
 use super::cached::{Base, Cached, Grid, Part};
 use super::listing::{Coming, Listing};
 use super::look::{Looked, Walk, Way};
+use super::markers::Markers;
 use super::{Attributes, DIR_MODE, Kind, LINK_MODE, MAX_LINK, MAX_NAME, ROOT, Time};
 use crate::journal::{Entries, Entry, From as FromObject};
 use crate::nodes::{Kept, Nodes, Own, Place, id_of, usual_home};
@@ -54,16 +55,6 @@ pub(super) struct Doomed {
     pub(super) doubt: bool,
     /// Without that upload there is no object.
     pub(super) absent: bool,
-    pub(super) retry: Retry,
-}
-
-/// A directory's marker to store.
-#[derive(Clone, Debug, Default)]
-pub(super) struct Marker {
-    /// The marker that says of the directory what this server did not read yet.
-    pub(super) from: Option<String>,
-    /// Grows with each change: a marker that changed while it was stored is stored again.
-    pub(super) turn: u64,
     pub(super) retry: Retry,
 }
 
@@ -472,7 +463,7 @@ pub(super) struct State {
     /// The files the store lacks.
     pub(super) owing: BTreeSet<u64>,
     pub(super) deletes: BTreeMap<String, Doomed>,
-    pub(super) markers: BTreeMap<String, Marker>,
+    pub(super) markers: Markers,
     /// The keys whose entry the journal does not say yet.
     pub(super) unsaved: BTreeSet<String>,
     /// The nodes whose line the log of the nodes does not have yet, the places it has a line for
@@ -1043,10 +1034,12 @@ impl State {
         if let Some(node) = self.nodes.get_mut(&id) {
             if node.is_dir() && !node.is_known() {
                 // The marker of the old name says of the directory what this server did not read.
-                let from = marker.and_then(|marker| marker.from).or_else(|| {
-                    let is_there = node.stored;
-                    is_there.then(|| key.clone())
-                });
+                let from = marker
+                    .and_then(|marker| marker.from().map(str::to_owned))
+                    .or_else(|| {
+                        let is_there = node.stored;
+                        is_there.then(|| key.clone())
+                    });
                 node.base = from.map(|from| Base {
                     key: Some(from.into()),
                     etag: None,
@@ -1100,7 +1093,9 @@ impl State {
     /// After a directory lost its last entry: one the store implied by its keys alone gets a
     /// marker, so it stays.
     pub(super) fn keep_if_emptied(&mut self, dir: u64) {
-        let emptied = |node: &Node| node.is_listed() && node.children.is_empty() && !node.stored;
+        // Of a directory that is too large to be listed for one name, it is not known that this was
+        // the last entry. A marker too many does no harm: what the store's own says is read first.
+        let emptied = |node: &Node| node.children.is_empty() && !node.stored;
         if dir != ROOT && self.nodes.get(&dir).is_some_and(emptied) {
             self.mark(dir);
         }
@@ -1108,22 +1103,26 @@ impl State {
 
     /// Has the store owed the marker of directory `id`, with its mode and owner as they are now.
     pub(super) fn mark(&mut self, id: u64) {
+        // The marker of a directory that had the name before may wait to be deleted, and a pass
+        // of the write-back stores the markers first: the new one would go.
+        self.take_key(id);
         let Some(key) = self.key_of(id) else { return };
         self.generation += 1;
         let from = self.nodes.get_mut(&id).and_then(|dir| dir.base.take());
-        let marker = self.markers.entry(key.clone()).or_default();
-        marker.turn = self.generation;
-        marker.retry = Retry::default();
-        if let Some(from) = from {
-            marker.from = from.key.map(String::from);
-        }
+        let from = from.and_then(|from| from.key).map(String::from);
+        self.markers.owe(&key, self.generation, from);
         self.unsaved.insert(key);
     }
 
-    /// The keys of the markers that still say something of a directory under another name.
-    pub(super) fn markers_read(&self) -> AHashSet<&str> {
-        let markers = self.markers.values();
-        markers.filter_map(|m| m.from.as_deref()).collect()
+    /// The directory to look at before the marker `key` is stored: its own, or one that had the
+    /// name before it and of which only the object under `key` says what this server does not know.
+    pub(super) fn unread_before(&self, key: &str) -> Option<u64> {
+        let mut keys = std::iter::once(key).chain(self.markers.readers_of(key));
+        keys.find_map(|key| {
+            let id = self.find(key)?;
+            self.nodes.get(&id).filter(|dir| !dir.is_known())?;
+            Some(id)
+        })
     }
 
     /// Removes directory `id` where nothing keeps it: no entry, no marker the store has or is
@@ -1295,7 +1294,7 @@ impl State {
         if let Some(marker) = self.markers.get(key) {
             let dir = self.find(key).and_then(|id| self.nodes.get(&id));
             return Some(Entry::Marker {
-                from: marker.from.clone(),
+                from: marker.from().map(str::to_owned),
                 stated: dir.map(Node::stated).unwrap_or_default(),
             });
         }
@@ -1358,12 +1357,7 @@ impl State {
             if let Entry::Marker { from, stated } = entry
                 && let Some(id) = self.make_dirs(key, now)
             {
-                let from = from.clone();
-                let marker = Marker {
-                    from,
-                    ..Marker::default()
-                };
-                self.markers.insert(key.clone(), marker);
+                self.markers.owe(key, 0, from.clone());
                 self.restate(id, stated);
             }
         }

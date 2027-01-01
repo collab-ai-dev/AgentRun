@@ -48,6 +48,20 @@ mod tests {
         ctx.device.queues[EVQ_INDEX] = ctx.guest_evvq.create_queue();
     }
 
+    /// A device that was saved before the guest activated it again owes no reset, and still waits
+    /// for the answer to the one it sent.
+    #[test]
+    fn test_an_inactive_device_with_an_unanswered_reset_sends_none() {
+        let test_ctx = TestContext::new();
+        let mut ctx = test_ctx.create_event_handler_context();
+        ctx.device.pending_event_ack = true;
+        ctx.device.arm_reset_on_activate(false);
+        publish_evq_descriptor(&mut ctx);
+        ctx.mock_activate(test_ctx.mem.clone(), test_ctx.interrupt.clone());
+        assert_eq!(ctx.guest_evvq.used.idx.get(), 0);
+        assert!(ctx.device.pending_event_ack);
+    }
+
     #[test]
     fn test_save_sends_no_reset() {
         let test_ctx = TestContext::new();

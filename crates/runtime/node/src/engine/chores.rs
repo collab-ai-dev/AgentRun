@@ -1,6 +1,7 @@
-//! The VMM exit watch's queue: every exit of a VMM a row holds arrives here, from the backend's
-//! notifier, and the chore threads take it: first the release of the VMM's launch and of what it
-//! kept charged, then the judgment whether the exit is a death that ends a run.
+//! The VMM exit watch's queues. Every exit of a VMM a row holds arrives in the first, from the
+//! backend's notifier, and the chore threads take it: the release of the VMM's launch and of what
+//! it kept charged. An exit that may be a death that ends a run goes on into the second, whose
+//! threads wait for the sandbox's lock.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};

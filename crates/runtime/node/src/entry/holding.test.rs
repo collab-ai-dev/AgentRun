@@ -83,6 +83,7 @@ fn spec(root: &Path, images: &[PathBuf]) -> VmSpec {
             .collect(),
         direct: Vec::new(),
         transport: OverlayTransport::Block,
+        served: std::collections::BTreeMap::new(),
     });
     spec
 }

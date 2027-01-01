@@ -10,9 +10,16 @@ use super::{JobPhase, PublicationKind, PublicationOrder};
 use crate::testing::{FakeNode, mutation};
 use crate::{Clock, SnapshotRequest};
 
+#[path = "publish_through.test.rs"]
+mod through;
+
 /// A checkpoint of a running sandbox of the node.
 pub(crate) fn snapshot(node: &FakeNode) -> ArtifactId {
-    let source = node.create();
+    snapshot_of(node, node.create())
+}
+
+/// A checkpoint of the running sandbox `source` of the node.
+pub(crate) fn snapshot_of(node: &FakeNode, source: agentrun_identity::SandboxId) -> ArtifactId {
     node.engine()
         .snapshot(
             source,
@@ -37,10 +44,22 @@ pub(crate) fn order(artifact: ArtifactId, operation: OperationId) -> Publication
             artifact: None,
             memory: None,
             disk: None,
+            written_drives: Vec::new(),
             tools: None,
             class: StepClass::Background,
         },
     }
+}
+
+/// The objects that the job of `artifact` says this node holds.
+pub(crate) fn held_objects(
+    node: &FakeNode,
+    artifact: ArtifactId,
+) -> Option<Vec<agentrun_identity::ObjectDigest>> {
+    let job = super::read_job(&node.engine().core, &artifact)
+        .unwrap()
+        .unwrap();
+    super::held_of(&job.record).map(|(_, objects, _)| objects)
 }
 
 /// A publication encoded over the disk chain `document`, whose send failed: its artifact.
@@ -461,6 +480,53 @@ fn a_terminal_failure_ends_the_job_failed() {
 }
 
 #[test]
+fn a_send_that_finds_nothing_laid_out_has_the_checkpoint_encoded_once_more() {
+    let encoded = || PublicationOutcome::Encoded {
+        content: agentrun_publication::EncodedContent {
+            manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"m"),
+            manifest: "{}".to_owned(),
+            memory_chain: None,
+            rootfs_chain: None,
+            objects: 1,
+            bytes: 1,
+        },
+    };
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    node.publisher.state.lock().outcomes = vec![encoded(), PublicationOutcome::Gone];
+    // The node lost its power after the encode: its record does not read, the checkpoint does.
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Published
+    );
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 2);
+    assert_eq!(node.publisher.ran(artifact, StepKind::Send), 2);
+
+    // One that finds nothing again ends the job: something takes what each encode lays out.
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    node.publisher.state.lock().outcomes = vec![
+        encoded(),
+        PublicationOutcome::Gone,
+        encoded(),
+        PublicationOutcome::Gone,
+    ];
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Failed
+    );
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 2);
+}
+
+#[test]
 fn a_publication_names_the_closure_as_its_seal_saw_it() {
     let node = FakeNode::new();
     let engine = node.engine();
@@ -531,6 +597,40 @@ fn a_terminal_failure_aborts_the_uploads_its_sends_left_open() {
 }
 
 #[test]
+fn an_encode_waits_until_the_disk_can_hold_what_it_writes() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    let mut asked = order(artifact, OperationId::new_create());
+    asked.encode.memory = Some(agentrun_publication::MemoryPlan::Blob);
+    let delta = node.dir.path().join("sealed.cow");
+    std::fs::write(&delta, vec![7u8; 1 << 20]).unwrap();
+    asked.encode.disk = Some(agentrun_publication::DiskPlan::Cut(
+        agentrun_publication::CutDisk {
+            file: "rootfs.img".to_owned(),
+            checkpoints: vec![delta],
+            referenced: node.dir.path().join("chain.json"),
+            compression: agentrun_publication::Compression::Lz4,
+        },
+    ));
+    // The filesystem has room for a part of the delta. The mark that other work stops at is passed
+    // long before that, and is not what an encode stops at.
+    node.disk.set(1 << 30, 512 << 10);
+    engine.ensure_publication(asked).unwrap();
+    let waits = engine.turn_publication(artifact).unwrap();
+    assert_eq!(waits.phase, JobPhase::Encoding);
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 0);
+    node.disk.set(1 << 30, 4 << 20);
+    node.clock.advance(3_600_000);
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Published
+    );
+    assert_eq!(node.publisher.ran(artifact, StepKind::Encode), 1);
+    assert!(engine.core.ledger.idle());
+}
+
+#[test]
 fn a_cancel_ends_the_job_and_stops_its_step() {
     let node = FakeNode::new();
     let engine = node.engine();
@@ -568,6 +668,44 @@ fn a_restart_resumes_an_owed_job_and_the_schedule_turns_it() {
         }
         assert!(std::time::Instant::now() < deadline, "the job never ran");
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_reset_of_the_host_ends_what_was_not_stored_and_sends_no_file_of_before() {
+    let mut node = FakeNode::new();
+    let (cut, landed, export) = (snapshot(&node), snapshot(&node), snapshot(&node));
+    node.engine()
+        .ensure_publication(order(cut, OperationId::new_create()))
+        .unwrap();
+    laid_job(&node, landed, digest(3), &[digest(1)], true);
+    laid_job(&node, export, digest(7), &[digest(2)], false);
+    assert_eq!(node.engine().held_manifests().len(), 2);
+    node.crash();
+    node.identity.boot_id = "boot-2".to_owned();
+    node.boot();
+    let engine = node.engine();
+    for ended in [cut, export] {
+        let status = engine.publication_status(ended).unwrap().unwrap();
+        assert_eq!(status.phase, JobPhase::Failed);
+        assert!(status.reason.unwrap().starts_with("host_reset"));
+        assert!(status.held_root.is_none() && status.copies.is_empty());
+    }
+    // One whose root is stored waits for its readiness, with the copies the origin has.
+    let stored = engine.publication_status(landed).unwrap().unwrap();
+    assert_eq!(stored.phase, JobPhase::Published);
+    assert_eq!(stored.copies.len(), 1);
+    assert!(stored.location.is_some());
+    assert_eq!(engine.publish_due(), 0);
+    assert!(engine.owed_publications().unwrap().is_empty());
+    assert!(engine.held_manifests().is_empty());
+    for artifact in [cut, landed, export] {
+        let row = engine
+            .store()
+            .node()
+            .read(|view| view.artifact(&artifact))
+            .unwrap();
+        assert!(row.is_none(), "no row says that a checkpoint is held");
     }
 }
 
@@ -739,40 +877,162 @@ fn a_checkpoint_the_backend_says_nothing_of_keeps_its_memory_a_blob() {
     assert!(steps.iter().all(|step| memory_plan(step).is_none()));
 }
 
-#[test]
-fn a_checkpoint_of_memory_layers_is_encoded_here_as_one_generation_over_its_lineage() {
-    let node = FakeNode::layered();
+/// The chain that the job of `artifact` takes its checkpoint's memory as, which the row of its
+/// artifact names too.
+fn sealed_memory(node: &FakeNode, artifact: ArtifactId) -> agentrun_identity::ChainIdentity {
     let engine = node.engine();
-    let id = crate::testing::sandbox();
-    engine.create(node.boot_request(id)).unwrap();
-    let request = || SnapshotRequest {
-        mutation: mutation(),
-        hook_timeout_ms: None,
-    };
-    engine.snapshot(id, request()).unwrap();
-    let artifact = engine.snapshot(id, request()).unwrap().artifact_id;
     engine
         .ensure_publication(order(artifact, OperationId::new_create()))
         .unwrap();
     engine.turn_publication(artifact).unwrap();
     let steps = node.publisher.state.lock().steps.clone();
-    let plan = steps.iter().find_map(memory_plan).expect("a memory plan");
+    let encode = steps
+        .iter()
+        .find(|step| step["step"] == "encode" && step["artifact_id"] == artifact.to_string())
+        .expect("an encode step");
+    let plan = memory_plan(encode).expect("a memory plan");
     let sealed = &plan["sealed"];
     assert_eq!(sealed["file"], crate::subsystems::MEMORY_BASE, "{plan}");
-    // The chain stands in the node's publication store, the empty generation then one owning
-    // the lineage's pages, and the artifact row the order carries names it.
-    let chain = agentrun_identity::ChainIdentity::parse(sealed["chain"].as_str().unwrap()).unwrap();
+    assert_eq!(memory_chain(encode).as_ref(), Some(&sealed["chain"]));
+    agentrun_identity::ChainIdentity::parse(sealed["chain"].as_str().unwrap()).unwrap()
+}
+
+/// The generations of `chain`, which the node's publication store holds whole.
+fn generations(
+    node: &FakeNode,
+    chain: agentrun_identity::ChainIdentity,
+) -> Vec<agentrun_artifact_format::Generation> {
     let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
-    let encoded = agentrun_publication::memory::sealed_chain(&store, chain, artifact).unwrap();
-    let document = encoded.document.document();
-    assert_eq!(document.generations.len(), 2);
-    assert!(document.generations[0].is_empty_of(document.total_pages()));
-    assert!(document.generations[1].owned_pages <= document.total_pages());
-    let named = steps
+    assert!(agentrun_publication::memory::holds_whole(&store, chain).unwrap());
+    crate::entry::memory_bases::tests::document_of(node, chain).generations
+}
+
+/// The checkpoints of a guest whose memory is layers over one image: the first keeps the image,
+/// the others the layers since.
+fn over_one_image(node: &FakeNode, layered: usize) -> Vec<ArtifactId> {
+    let engine = node.engine();
+    let id = crate::testing::sandbox();
+    engine.create(node.boot_request(id)).unwrap();
+    let mut taken = Vec::new();
+    for _ in 0..=layered {
+        taken.push(snapshot_of(node, id));
+    }
+    taken.split_off(1)
+}
+
+#[test]
+fn a_checkpoint_of_memory_layers_is_encoded_here_as_one_generation_over_the_chain_of_its_base() {
+    let node = FakeNode::layered();
+    let engine = node.engine();
+    let taken = over_one_image(&node, 2);
+    let chains: Vec<_> = taken
         .iter()
-        .find_map(memory_chain)
-        .expect("the row names a chain");
-    assert_eq!(named.as_str(), Some(chain.to_string().as_str()));
+        .map(|artifact| sealed_memory(&node, *artifact))
+        .collect();
+    assert_ne!(chains[0], chains[1]);
+    let (first, second) = (generations(&node, chains[0]), generations(&node, chains[1]));
+    // The image's own generations, and one of what the guest wrote over it.
+    let record = crate::entry::create::load_checkpoint(&engine.core, &taken[0]).unwrap();
+    let base = std::path::Path::new(&record.directory).join(crate::subsystems::MEMORY_BASE);
+    let work = tempfile::tempdir().unwrap();
+    let state = work.path().join("state");
+    std::fs::write(&state, b"vm state").unwrap();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let len = std::fs::metadata(&base).unwrap().len();
+    let seed = agentrun_publication::memory::encode_seed(
+        &store,
+        &agentrun_publication::memory::SeedInput {
+            image: &base,
+            state: &state,
+            regions: &[agentrun_artifact_format::Region { guest_base: 0, len }],
+            vmm: agentrun_artifact_format::VmmIdentity {
+                backend: "fake".to_owned(),
+                snapshot_format: "fake-v1".to_owned(),
+                cpu_template: "T0".to_owned(),
+            },
+            compression: node.settings.memory_object_compression,
+            subject: taken[0],
+            producer: "agentrun-test 1",
+        },
+        &agentrun_publication::Stop::new(),
+    )
+    .unwrap();
+    let of_image = &seed.document.document().generations;
+    // Both name the objects that any chain of the image does: they are stored once, and a node
+    // that holds the image decoded maps it under each of them.
+    for chain in [&first, &second] {
+        assert_eq!(chain[..of_image.len()], of_image[..]);
+        assert_eq!(chain.len(), of_image.len() + 1);
+    }
+}
+
+/// A sandbox that was paused without its memory and booted on another node serves its disks from
+/// a published closure, and its memory is all its own. The image of its first capture alone is
+/// not what it held at the second.
+#[test]
+fn memory_layers_beside_served_disks_are_published_with_their_base() {
+    let node = FakeNode::layered();
+    let engine = node.engine();
+    let artifact = over_one_image(&node, 1)[0];
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let closure = crate::subsystems::ServedClosure {
+        source: "sha256:0123".to_owned(),
+        artifact: None,
+        grants: Vec::new(),
+        memory: None,
+        disks: Vec::new(),
+        images: Vec::new(),
+        image_reads: None,
+    };
+    let path = std::path::Path::new(&record.directory).join(crate::subsystems::SERVED_CLOSURE);
+    std::fs::write(path, serde_json::to_vec(&closure).unwrap()).unwrap();
+    let chain = sealed_memory(&node, artifact);
+    assert!(generations(&node, chain).len() > 1);
+}
+
+/// Without its base a checkpoint's memory layers are half of a memory, which a restore would take
+/// for the whole.
+#[test]
+fn memory_layers_whose_base_is_gone_are_refused_never_sent_alone() {
+    let node = FakeNode::layered();
+    let engine = node.engine();
+    let artifact = over_one_image(&node, 1)[0];
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let base = std::path::Path::new(&record.directory).join(crate::subsystems::MEMORY_BASE);
+    std::fs::remove_file(&base).unwrap();
+    std::os::unix::fs::symlink("gone", &base).unwrap();
+    let error = engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap_err();
+    assert!(
+        matches!(error, crate::EngineError::ArtifactUnavailable { .. }),
+        "{error:?}"
+    );
+    assert!(engine.publication_status(artifact).unwrap().is_none());
+}
+
+/// A reclaim of the store ends what a finished publication held. One that is being encoded over
+/// the same base names its objects only once its row is written.
+#[test]
+fn an_encode_here_waits_for_no_reclaim_and_no_reclaim_runs_beside_it() {
+    let node = FakeNode::layered();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let alone = store.reclaiming().unwrap().unwrap();
+    let artifact = over_one_image(&node, 1)[0];
+    let engine = node.engine().clone();
+    let asked = std::thread::spawn(move || {
+        engine
+            .ensure_publication(order(artifact, OperationId::new_create()))
+            .map(|status| status.phase)
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !asked.is_finished(),
+        "it encodes while the store is reclaimed"
+    );
+    drop(alone);
+    assert_eq!(asked.join().unwrap().unwrap(), JobPhase::Encoding);
+    assert!(store.reclaiming().unwrap().is_some());
 }
 
 /// The first value named `key` in a step, not null.
@@ -1179,27 +1439,56 @@ fn disk_plan(value: &serde_json::Value) -> Option<serde_json::Value> {
 }
 
 /// A local node whose template's disk stands on `base`.
-fn local_node_over(base: Option<&std::path::Path>) -> FakeNode {
+pub(crate) fn local_node_over(base: Option<&std::path::Path>) -> FakeNode {
     let node = FakeNode::local();
-    let local = node.local.as_ref().unwrap();
-    let mut record = (*local.template(crate::testing::TEMPLATE).unwrap()).clone();
-    record.disk_base = base.map(std::path::Path::to_path_buf);
-    local.install_template(record).unwrap();
+    stand_on(&node, base);
     node
 }
 
-#[test]
-fn a_checkpoint_s_held_disk_chain_is_encoded_as_layers_over_its_base() {
-    // A sparse base of the disk's size holding an ext4 superblock (4 KiB blocks).
-    let dir = tempfile::tempdir().unwrap();
-    let base = dir.path().join("base.ext4");
+/// The disk of the node's template stands on `base` from here on.
+fn stand_on(node: &FakeNode, base: Option<&std::path::Path>) {
+    let local = node.local.as_ref().unwrap();
+    let mut record = (*local.template(crate::testing::TEMPLATE).unwrap()).clone();
+    record.disk_base = base.map(std::path::Path::to_path_buf);
+    if let Some(base) = base {
+        let size = std::fs::metadata(base).unwrap().len();
+        record.disk_mib = size >> 20;
+        let agentrun_vmm_ir::Root::Block {
+            backing: agentrun_vmm_ir::RootBacking::LocalChain { size_bytes, .. },
+            ..
+        } = &mut record.spec.root
+        else {
+            panic!("{:?}", record.spec.root);
+        };
+        *size_bytes = size;
+    }
+    local.install_template(record).unwrap();
+}
+
+/// A node of local disks whose template disk stands on an ext4 base in `dir`.
+pub(crate) fn local_node_over_ext4(dir: &std::path::Path) -> FakeNode {
+    let node = FakeNode::local();
+    stand_on_ext4(&node, dir, 1_024);
+    node
+}
+
+/// The disk of the node's template is from here on one of `mib` MiB, on a sparse base in `dir` that
+/// holds an ext4 superblock (4 KiB blocks): a disk that the node may publish written.
+fn stand_on_ext4(node: &FakeNode, dir: &std::path::Path, mib: u64) {
+    let base = dir.join("base.ext4");
     let file = std::fs::File::create(&base).unwrap();
-    file.set_len(1_024 << 20).unwrap();
+    file.set_len(mib << 20).unwrap();
     let mut superblock = [0u8; 1024];
     superblock[0x18] = 2;
     superblock[0x38..0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
     std::os::unix::fs::FileExt::write_all_at(&file, &superblock, 1024).unwrap();
-    let node = local_node_over(Some(&base));
+    stand_on(node, Some(&base));
+}
+
+#[test]
+fn a_checkpoint_s_held_disk_chain_is_encoded_as_layers_over_its_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let node = local_node_over_ext4(dir.path());
     let engine = node.engine();
     let artifact = snapshot(&node);
     engine
@@ -1231,7 +1520,7 @@ fn a_checkpoint_s_held_disk_chain_is_encoded_as_layers_over_its_base() {
 }
 
 #[test]
-fn a_disk_over_holes_with_no_filesystem_stays_a_blob() {
+fn a_disk_that_no_guest_wrote_to_is_published_as_its_base() {
     let node = local_node_over(None);
     let engine = node.engine();
     let artifact = snapshot(&node);
@@ -1246,8 +1535,8 @@ fn a_disk_over_holes_with_no_filesystem_stays_a_blob() {
 
 /// A layered checkpoint of a node's sandbox standing for one restored over a served memory
 /// device: its served record names `chain` (the chain a seed of its `memory.base` encodes,
-/// unless another is given) as the chain the device served. Answers the checkpoint and the
-/// seed's document.
+/// unless another is given) as the chain the device served. The chain is another tenant's, as a
+/// published template's is. Answers the checkpoint and the seed's document.
 pub(crate) fn served_layers(
     node: &FakeNode,
     chain: Option<String>,
@@ -1283,7 +1572,7 @@ pub(crate) fn served_layers(
                 cpu_template: "T0".to_owned(),
             },
             compression: Default::default(),
-            subject: ArtifactId::new_v7(false, crate::testing::tenant()),
+            subject: ArtifactId::new_v7(false, crate::testing::other_tenant()),
             producer: "test",
         },
         &agentrun_publication::Stop::new(),
@@ -1346,6 +1635,89 @@ fn memory_layers_over_a_served_chain_are_published_as_one_generation_over_it() {
             .load(std::sync::atomic::Ordering::SeqCst),
         0
     );
+}
+
+/// A served guest's publication fetches nothing of what its memory lies over: it names it. What
+/// the origin turns out to lack is fetched then, and the same closure is sent again.
+#[test]
+fn a_publication_over_a_served_closure_names_what_the_origin_holds() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let node = FakeNode::layered_with(|settings| {
+        settings.durable_origin = Some("o1".to_owned());
+    });
+    let engine = node.engine();
+    let (artifact, served) = served_layers(&node, None);
+    let record = crate::entry::create::load_checkpoint(&engine.core, &artifact).unwrap();
+    let path = std::path::Path::new(&record.directory).join(crate::subsystems::SERVED_CLOSURE);
+    let mut closure: crate::subsystems::ServedClosure =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let data = agentrun_publication::memory::data_objects(&served);
+    let origin = tempfile::tempdir().unwrap();
+    for object in &data {
+        closure
+            .grants
+            .push(agentrun_node_channel::records::backing::Grant {
+                blob: object.name.to_string(),
+                copy: agentrun_identity::CopyId::new_v7(),
+            });
+        let at = origin.path().join(object.name.to_string());
+        std::fs::rename(store.object_path(&object.name), &at).unwrap();
+        let key = crate::entry::remote::granted_key(&closure.grants, object.name);
+        node.remote.objects.lock().insert(key, at);
+    }
+    assert!(!data.is_empty());
+    std::fs::write(&path, serde_json::to_vec(&closure).unwrap()).unwrap();
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    assert_eq!(node.remote.fetches.load(SeqCst), 0);
+
+    let names: Vec<_> = data.iter().map(|object| object.name).collect();
+    let sent = |new| PublicationOutcome::Sent {
+        location: "origin://o1/roots/x".to_owned(),
+        objects: (data.iter())
+            .map(|object| agentrun_publication::SentCopy {
+                name: object.name,
+                copy: agentrun_identity::CopyId::new_v7(),
+                size: object.size,
+                new,
+            })
+            .collect(),
+        sent_bytes: 0,
+        present_bytes: 0,
+    };
+    let encoded = PublicationOutcome::Encoded {
+        content: agentrun_publication::EncodedContent {
+            manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"m"),
+            manifest: "{}".to_owned(),
+            memory_chain: None,
+            rootfs_chain: None,
+            objects: 1,
+            bytes: 1,
+        },
+    };
+    node.publisher.state.lock().outcomes = vec![
+        encoded,
+        PublicationOutcome::Unreferenced {
+            names: names.clone(),
+        },
+        sent(true),
+    ];
+    let done = engine.turn_publication(artifact).unwrap();
+    assert_eq!(done.phase, JobPhase::Published, "{done:?}");
+    let steps = node.publisher.state.lock().steps.clone();
+    let kinds: Vec<_> = steps.iter().map(|step| step["step"].clone()).collect();
+    assert_eq!(kinds, ["encode", "send", "send"]);
+    let named = &steps[0]["memory"]["sealed"]["referenced"];
+    assert_eq!(named.as_array().unwrap().len(), data.len(), "{named}");
+    assert_eq!(node.remote.fetches.load(SeqCst), 1);
+    for object in &data {
+        assert!(store.holds(&object.name, object.size), "{}", object.name);
+    }
+    // Stored by this node, it is held here.
+    let held = held_objects(&node, artifact).unwrap();
+    assert_eq!(held.len(), data.len());
 }
 
 #[test]
@@ -1430,33 +1802,6 @@ fn memory_over_a_served_chain_no_plan_extends_is_refused_never_sent_as_its_hole(
         "{error:?}"
     );
     assert!(node.publisher.state.lock().steps.is_empty());
-}
-
-#[test]
-fn a_record_a_seal_kept_reads_as_its_byte_extents_and_a_record_of_nothing_as_none() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join(crate::subsystems::drive_reads_name(0));
-    assert_eq!(super::kept_disk_reads(&path), None);
-    let record = agentrun_node_channel::records::backing::DiskReadRecord {
-        version: Default::default(),
-        reads: 3,
-        full: false,
-        block_bytes: 4096,
-        runs: vec![[2, 1], [0, 2]],
-    };
-    std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
-    assert_eq!(
-        super::kept_disk_reads(&path),
-        Some(vec![[8192, 4096], [0, 8192]])
-    );
-    let empty = agentrun_node_channel::records::backing::DiskReadRecord {
-        runs: Vec::new(),
-        ..record
-    };
-    std::fs::write(&path, serde_json::to_vec(&empty).unwrap()).unwrap();
-    assert_eq!(super::kept_disk_reads(&path), None);
-    std::fs::write(&path, b"not a record").unwrap();
-    assert_eq!(super::kept_disk_reads(&path), None);
 }
 
 // ---- a handoff's export record
@@ -1748,34 +2093,127 @@ fn ended_publications_go_in_one_sweep_and_an_object_that_a_later_one_names_stays
 }
 
 #[test]
-fn no_ended_publication_goes_while_another_owes_work_or_an_encoder_writes() {
+fn an_ended_publication_goes_beside_one_that_owes_work_and_not_beside_an_encoder() {
     let node = FakeNode::new();
     let engine = node.engine();
     let artifact = snapshot(&node);
     landed(&node, artifact, digest(7), &[digest(1)]);
     let half = i64::try_from(engine.store().config().terminal_retention.as_millis()).unwrap() / 2;
     node.clock.advance(half + 1);
+    let owing = snapshot(&node);
+    engine
+        .ensure_publication(order(owing, OperationId::new_create()))
+        .unwrap();
 
     let published = engine.core.publication_dir();
     let store = agentrun_publication::store::PublicationStore::open(&published).unwrap();
     let encoding = store.encoding().unwrap().unwrap();
     assert_eq!(engine.sweep().ended_reclaimed, 0);
+    assert!(content_file(&node, 1).exists());
     drop(encoding);
 
-    // One that owes its encode: the store is not even held, so that encode waits for nothing.
-    let owing = snapshot(&node);
-    engine
-        .ensure_publication(order(owing, OperationId::new_create()))
-        .unwrap();
-    assert!(super::owes_work(&engine.core).unwrap());
-    let held = store.reclaiming().unwrap().unwrap();
-    let error = super::StoreAlone::take(&engine.core, &Default::default())
-        .err()
-        .unwrap();
-    assert!(error.to_string().contains("owes work"), "{error}");
-    drop(held);
-    assert_eq!(engine.sweep().ended_reclaimed, 0);
-    assert!(content_file(&node, 1).exists());
+    assert_eq!(engine.sweep().ended_reclaimed, 1);
+    assert!(!content_file(&node, 1).exists());
+}
+
+/// Lays the object `n` in the publication store and records it as one that nothing names.
+fn loose(node: &FakeNode, name: &agentrun_artifact_format::ObjectName) -> std::path::PathBuf {
+    let core = &node.engine().core;
+    let file = core
+        .publication_dir()
+        .join("objects")
+        .join(name.to_string());
+    std::fs::write(&file, b"bytes").unwrap();
+    crate::entry::maintenance::record_candidates(
+        core,
+        crate::testing::sandbox(),
+        OperationId::new_create(),
+        std::iter::once(name.to_string()),
+    )
+    .unwrap();
+    file
+}
+
+#[test]
+fn a_publication_that_owes_work_keeps_all_that_it_names_and_stops_no_reclaim() {
+    use agentrun_artifact_format::{DiskChainDocument, ObjectName};
+    use agentrun_publication::{DiskBase, DiskPlan, LocalDisk};
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let core = &engine.core;
+    let (disk, _) = node.publish_chain(8 << 20, 1, false);
+    let document = DiskChainDocument::decode(&disk.document).unwrap();
+    let artifact = encoded_over(&node, &disk.document);
+    // What the encode wrote beside the chain is in the record that it left in the store alone.
+    let blob = ObjectName::Content(digest(1));
+    let encoded = serde_json::json!({
+        "artifact_id": artifact,
+        "operation_id": OperationId::new_create(),
+        "manifest": "{}",
+        "manifest_digest": agentrun_identity::ContentDigest::of_bytes(b"m"),
+        "template": "t",
+        "agent_version": "1.0",
+        "manifest_file": "m.json",
+        "blobs": [{ "name": blob.to_string(), "size": 5, "media_type": "application/octet-stream" }],
+        "manifest_object": digest(2).to_string(),
+    });
+    let committed = core
+        .publication_dir()
+        .join(format!("{artifact}.encoded.json"));
+    std::fs::write(&committed, serde_json::to_vec(&encoded).unwrap()).unwrap();
+    // An operator is asked, and may take days.
+    node.publisher
+        .state
+        .lock()
+        .outcomes
+        .push(failed(FailureClass::Blocked));
+    node.clock.advance(3_600_000);
+    let blocked = engine.turn_publication(artifact).unwrap();
+    assert_eq!(blocked.phase, JobPhase::Blocked);
+
+    let retired_beside = |kept: &[&ObjectName]| {
+        let stray = loose(&node, &ObjectName::Content(digest(9)));
+        let kept: Vec<_> = kept.iter().map(|name| loose(&node, name)).collect();
+        node.clock.advance(1);
+        engine.sweep();
+        assert!(!stray.exists(), "an object that nothing names goes");
+        kept.iter().map(|file| file.exists()).collect::<Vec<_>>()
+    };
+    let layers = [&document.lowers[0].name, &document.lowers[1].name];
+    assert_eq!(retired_beside(&[&blob, layers[0], layers[1]]), [true; 3]);
+
+    // Before its encode has written anything, the job keeps the chain that the encode reads.
+    let base = node.dir.path().join("base.chain.json");
+    std::fs::write(&base, &disk.document).unwrap();
+    std::fs::remove_file(&committed).unwrap();
+    let mut job = super::read_job(core, &artifact).unwrap().unwrap();
+    job.phase = JobPhase::Encoding;
+    job.record.encoded = None;
+    job.record.next_at_ms = i64::MAX;
+    job.record.encode.disk = Some(DiskPlan::Local(LocalDisk {
+        file: "drive-0.img".to_owned(),
+        base: DiskBase::Chain(base),
+        deltas: Vec::new(),
+        compression: Default::default(),
+        content_names: false,
+        recorded: None,
+        derived_from: None,
+        shared: None,
+    }));
+    assert!(super::swap(core, JobPhase::Blocked, &job).unwrap());
+    assert_eq!(
+        retired_beside(&[&blob, layers[0], layers[1]]),
+        [false, true, true]
+    );
+
+    // A phase that this build does not know keeps its names too.
+    let mut row = job.row(core.now_ms()).unwrap();
+    row.phase = "of_a_later_build".to_owned();
+    let moved = super::write_job(core, &job.record.operation_id, |txn| {
+        txn.swap_publication_intent(JobPhase::Encoding.as_str(), &row)
+    });
+    assert!(moved.unwrap());
+    assert_eq!(retired_beside(&layers), [true; 2]);
 }
 
 #[test]
@@ -1811,4 +2249,42 @@ fn a_published_job_nobody_calls_ready_ends_by_itself() {
     node.clock.advance(half + 1);
     assert_eq!(engine.sweep().ended_reclaimed, 1);
     assert!(!content_file(&node, 1).exists());
+}
+
+/// The node has another VMM or host kernel since the capture. The checkpoint is restored where its
+/// own format is read, which is no longer here.
+#[test]
+fn a_checkpoint_keeps_the_format_of_its_capture_over_a_restart_under_another() {
+    use agentrun_vmm_driver::Driver as _;
+    use agentrun_vmm_ir::{IoEngine, KvmAbiClass, RestoreFormatKey};
+
+    let mut node = FakeNode::new();
+    let sandbox = node.create();
+    let request = crate::SnapshotRequest {
+        mutation: crate::testing::mutation(),
+        hook_timeout_ms: None,
+    };
+    let artifact = (node.engine().snapshot(sandbox, request))
+        .unwrap()
+        .artifact_id;
+    let format = |node: &FakeNode| {
+        let record = node.engine().checkpoint_record(&artifact).unwrap();
+        record.restore_format
+    };
+    let wrote = format(&node);
+    assert_eq!(wrote, RestoreFormatKey::simulated().unwrap());
+
+    let abi = KvmAbiClass::Linux {
+        major: 6,
+        minor: 12,
+        pvm: true,
+    };
+    let later = RestoreFormatKey::firecracker(IoEngine::Async, abi, 9, 0).unwrap();
+    node.host.write_format(later.clone());
+    node.restart();
+    assert_eq!(node.engine().driver().restore_format_key(), later);
+    assert_eq!(format(&node), wrote);
+    let stated = crate::restore_format_of(&later);
+    assert_eq!(stated.virt, Some(agentrun_internal_api::models::Virt::Pvm));
+    assert_ne!(stated.family, crate::restore_format_of(&wrote).family);
 }

@@ -1,7 +1,9 @@
 use std::os::unix::fs::MetadataExt;
 
+use agentrun_cow::DriveUpdate;
+
 use super::*;
-use crate::cut::Cut;
+use crate::cut::{Cut, DriveUpdater};
 use crate::index::ensure_index;
 use crate::testing::{BLOCK, EngineUpdater, node};
 
@@ -70,36 +72,45 @@ fn a_pin_retains_its_chain_and_its_file_base() {
         retained.starts_with(std::fs::canonicalize(node.data.retained_bases().unwrap()).unwrap())
     );
     assert_eq!(std::fs::read(&retained).unwrap(), node.base_image());
-    // A second pin of the same base shares the retained link.
+    // A second pin of the same base has a link of its own, which outlives the first.
     let other = Pin::create(&node.root, "cut-2").unwrap();
     assert_eq!(
         other
             .retain_base(&node.data, &node.base, "drive-0.base")
             .unwrap(),
-        LinkOutcome::Existing
-    );
-    // A base whose time changed (another file in the same inode) is never taken for the
-    // retained one.
-    let file = std::fs::File::options()
-        .write(true)
-        .open(&node.base)
-        .unwrap();
-    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
-        .unwrap();
-    let third = Pin::create(&node.root, "cut-3").unwrap();
-    assert_eq!(
-        third
-            .retain_base(&node.data, &node.base, "drive-0.base")
-            .unwrap(),
         LinkOutcome::Linked
     );
-    assert_ne!(
-        std::fs::canonicalize(third.dir().join("drive-0.base")).unwrap(),
-        retained
-    );
+    let links = || std::fs::metadata(&node.base).unwrap().nlink();
+    assert_eq!(links(), 3);
     pin.release().unwrap();
+    assert!(!retained.exists());
+    assert_eq!(links(), 2);
+    let kept = std::fs::read(other.dir().join("drive-0.base")).unwrap();
+    assert_eq!(kept, node.base_image());
     other.release().unwrap();
-    third.release().unwrap();
+    assert_eq!(links(), 1, "no base outlives its pin");
+    let left = std::fs::read_dir(node.data.retained_bases().unwrap()).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
+#[test]
+fn a_released_pin_leaves_what_it_does_not_own() {
+    let node = node(8);
+    let pin = Pin::create(&node.root, "cut-1").unwrap();
+    // A served device's node, and a base that another pin retains.
+    let device = node.run.join("device");
+    std::fs::write(&device, b"device").unwrap();
+    std::os::unix::fs::symlink(&device, pin.dir().join("drive-0.device")).unwrap();
+    let other = Pin::create(&node.root, "cut-2").unwrap();
+    other
+        .retain_base(&node.data, &node.base, "drive-0.base")
+        .unwrap();
+    let theirs = std::fs::read_link(other.dir().join("drive-0.base")).unwrap();
+    std::os::unix::fs::symlink(&theirs, pin.dir().join("drive-0.base")).unwrap();
+    let dir = pin.dir().to_path_buf();
+    pin.release().unwrap();
+    assert!(!dir.exists());
+    assert!(device.exists() && theirs.exists());
 }
 
 #[test]
@@ -146,6 +157,72 @@ fn a_restore_lays_out_a_writer_over_the_hold_and_merges_nothing() {
         )
         .is_err()
     );
+}
+
+/// A stop at any link of a hold leaves no head there: the head is linked last, so a head that
+/// stands says that its chain is whole.
+#[test]
+fn a_hold_links_its_head_last_whichever_way_it_takes_a_chain() {
+    let node = node(16);
+    let drive = node.drive("vm");
+    let mut updater = EngineUpdater::open(&drive);
+    updater.engine.write(0, &[1; 4096]).unwrap();
+    Cut::run(&drive, "a.d0.cow", false, &mut updater).unwrap();
+    updater.engine.write(BLOCK, &[2; 4096]).unwrap();
+    Cut::run(&drive, "b.d0.cow", false, &mut updater).unwrap();
+    let vm = drive.vm().path().to_owned();
+    // Another file at the oldest name stands for the stop: the first link fails.
+    let stopped = |name: &str| {
+        let hold = Hold::create(&node.root, name, &node.checkpoint(name)).unwrap();
+        std::fs::write(hold.dir().join("a.d0.cow"), b"other").unwrap();
+        hold
+    };
+    let hold = stopped("cut");
+    assert!(hold.link_chain(&vm, "b.d0.cow").is_err());
+    assert!(std::fs::symlink_metadata(hold.dir().join("b.d0.cow")).is_err());
+    let hold = stopped("paused");
+    updater.engine.write(2 * BLOCK, &[3; 4096]).unwrap();
+    let writer = drive.writer_name().unwrap();
+    updater.update(&DriveUpdate::Seal).unwrap();
+    assert!(hold.link_paused(&vm, &writer, "paused.d0.cow").is_err());
+    assert!(std::fs::symlink_metadata(hold.dir().join("paused.d0.cow")).is_err());
+    // Taken again once the stop is behind it, the chain is whole.
+    std::fs::remove_file(hold.dir().join("a.d0.cow")).unwrap();
+    let chain = hold.link_paused(&vm, &writer, "paused.d0.cow").unwrap();
+    assert_eq!(chain.sealed().len(), 3);
+}
+
+/// A hold whose index a stop kept from being written is laid out all the same: the index is built
+/// again in the hold, and the restored engine attaches.
+#[test]
+fn a_layout_writes_the_index_a_stop_kept_from_its_hold() {
+    let node = node(16);
+    let drive = node.drive("vm");
+    let mut updater = EngineUpdater::open(&drive);
+    updater.engine.write(0, &[1; 4096]).unwrap();
+    Cut::run(&drive, "a.d0.cow", false, &mut updater).unwrap();
+    updater.engine.write(2 * BLOCK, &[3; 4096]).unwrap();
+    Cut::run(&drive, "ck.d0.cow", false, &mut updater).unwrap();
+    let snapshot = updater.read_all();
+    let hold = Hold::create(&node.root, "ck", &node.checkpoint("ck")).unwrap();
+    let chain = hold.link_chain(drive.vm().path(), "ck.d0.cow").unwrap();
+    assert!(!crate::index::index_fits(&chain));
+    let restored = Drive::new(
+        node.root.vm("restored").unwrap(),
+        0,
+        &node.run.join("restored-0"),
+    );
+    lay_out(
+        &hold,
+        "ck.d0.cow",
+        &restored,
+        BaseSource::File(&node.base),
+        WriterOptions::default(),
+    )
+    .unwrap();
+    assert!(crate::index::index_fits(&hold.chain("ck.d0.cow").unwrap()));
+    let mut engine = EngineUpdater::open(&restored);
+    assert_eq!(engine.read_all(), snapshot);
 }
 
 #[test]
@@ -236,10 +313,10 @@ fn a_hold_deeper_than_a_restore_lays_out_is_refused() {
     let node = node(4);
     let drive = node.drive("vm");
     let mut updater = EngineUpdater::open(&drive);
-    for i in 0..=HOLD_MOST {
+    for i in 0..=LAY_OUT_MOST {
         Cut::run(&drive, &format!("c{i}.d0.cow"), false, &mut updater).unwrap();
     }
-    let head = format!("c{HOLD_MOST}.d0.cow");
+    let head = format!("c{LAY_OUT_MOST}.d0.cow");
     let hold = Hold::create(&node.root, "deep", &node.checkpoint("deep")).unwrap();
     hold.link_chain(drive.vm().path(), &head).unwrap();
     let restored = Drive::new(node.root.vm("r").unwrap(), 0, &node.run.join("r-0"));
@@ -253,6 +330,25 @@ fn a_hold_deeper_than_a_restore_lays_out_is_refused() {
         )
         .is_err()
     );
+    // One less deep, and deeper than a capture's folds leave a hold: the folds failed.
+    let head = format!("c{}.d0.cow", LAY_OUT_MOST - 1);
+    const { assert!(LAY_OUT_MOST > HOLD_MOST) };
+    let hold = Hold::create(&node.root, "unfolded", &node.checkpoint("unfolded")).unwrap();
+    hold.link_chain(drive.vm().path(), &head).unwrap();
+    ensure_index(&hold.chain(&head).unwrap()).unwrap();
+    let restored = Drive::new(node.root.vm("s").unwrap(), 0, &node.run.join("s-0"));
+    lay_out(
+        &hold,
+        &head,
+        &restored,
+        BaseSource::File(&node.base),
+        WriterOptions::default(),
+    )
+    .unwrap();
+    // The guest of that restore is captured again: there is room for a cut.
+    let mut updater = EngineUpdater::open(&restored);
+    updater.engine.write(0, &[9; BLOCK as usize]).unwrap();
+    Cut::run(&restored, "again.d0.cow", false, &mut updater).unwrap();
 }
 
 /// A hold of the chain of two cuts of `drive`, and what its disk reads.
@@ -300,7 +396,7 @@ fn a_versioned_disk_is_laid_out_at_any_place_and_a_numbered_one_at_its_own() {
     let (hold, bytes) = held_cuts(&node, &source, "v");
     // A clone has one more mount before it: the disk comes at place 4.
     let clone = Drive::new(node.root.vm("clone").unwrap(), 4, &node.run.join("clone-4"));
-    lay_out_version(
+    lay_out(
         &hold,
         "v1.cow",
         &clone,
@@ -321,7 +417,7 @@ fn a_versioned_disk_is_laid_out_at_any_place_and_a_numbered_one_at_its_own() {
     );
     let (hold, bytes) = held_cuts(&node, &numbered, "n");
     let moved = Drive::new(node.root.vm("moved").unwrap(), 2, &node.run.join("moved-2"));
-    let refused = lay_out_version(
+    let refused = lay_out(
         &hold,
         "n1.cow",
         &moved,
@@ -330,7 +426,7 @@ fn a_versioned_disk_is_laid_out_at_any_place_and_a_numbered_one_at_its_own() {
     );
     assert!(refused.is_err());
     let same = Drive::new(node.root.vm("same").unwrap(), 0, &node.run.join("same-0"));
-    lay_out_version(
+    lay_out(
         &hold,
         "n1.cow",
         &same,

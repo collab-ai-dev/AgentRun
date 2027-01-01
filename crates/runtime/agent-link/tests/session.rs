@@ -11,7 +11,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use agentrun_agent_link::{
-    DownloadEvent, Error, GuestSession, OpenedStream, ProcessEvent, SessionConfig,
+    DownloadEvent, Error, GuestSession, OpenedStream, ProcessEvent, SessionConfig, SessionError,
+    StreamEnd,
 };
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, CreateSessionRequest, DownloadTransfer, ExecRequest,
@@ -42,6 +43,7 @@ fn exec(argv: &[&str]) -> ExecRequest {
         name: None,
         supervision: None,
         oom_score_adj: None,
+        output_window: None,
     }
 }
 
@@ -49,7 +51,7 @@ async fn session_with(
     agent: &Arc<Agent>,
     hello: &Hello,
     config: SessionConfig,
-) -> Result<GuestSession, Error> {
+) -> Result<GuestSession, SessionError> {
     let (ours, theirs) = tokio::io::duplex(1 << 16);
     tokio::spawn(Arc::clone(agent).serve(theirs));
     GuestSession::handshake(ours, hello, config, Duration::from_secs(5)).await
@@ -80,8 +82,11 @@ async fn an_agent_of_another_major_is_refused() {
     let error = session_with(&agent, &Hello::fresh(), SessionConfig::default())
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::WireMismatch { .. }), "{error:?}");
-    assert!(error.disqualifies());
+    assert!(
+        matches!(error, SessionError::WireMismatch { .. }),
+        "{error:?}"
+    );
+    assert!(Error::from(error).disqualifies());
 }
 
 #[tokio::test]
@@ -103,7 +108,10 @@ async fn a_restore_s_ready_must_name_its_seed() {
     let error = session_with(&agent, &hello, SessionConfig::default())
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::SeedNotTaken { .. }), "{error:?}");
+    assert!(
+        matches!(error, SessionError::SeedNotTaken { .. }),
+        "{error:?}"
+    );
     assert_eq!(
         agent.seeds_taken.load(Ordering::SeqCst),
         1,
@@ -125,23 +133,24 @@ async fn a_handshake_without_ready_times_out_inconclusively() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(error, Error::TimedOut { .. }), "{error:?}");
-    assert!(!error.disqualifies());
+    assert!(matches!(error, SessionError::TimedOut { .. }), "{error:?}");
+    assert!(!Error::from(error).disqualifies());
 }
 
 #[tokio::test]
 async fn an_execution_streams_its_output_and_takes_input_by_offset() {
     let agent = Arc::new(Agent::default());
     let session = session(&agent).await;
-    let (accepted, mut stream) = session
+    let (accepted, stream) = session
         .execute(key("exec-1"), exec(&["cat"]), soon())
         .await
         .unwrap();
+    let mut stream = stream.unwrap();
     assert!(accepted.started);
     assert_eq!(stream.id(), accepted.execution_id);
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    for _ in 0..3 {
+    while stdout.len() + stderr.len() < 17 {
         match stream.next().await.unwrap() {
             ProcessEvent::Output {
                 stream: OutputStream::Stdout,
@@ -163,22 +172,20 @@ async fn an_execution_streams_its_output_and_takes_input_by_offset() {
     assert_eq!(stderr, b"warn\n");
 
     let id = accepted.execution_id;
-    session
-        .send_execution_input(id, 0, Bytes::from_static(b"typed"), false)
-        .await
-        .unwrap();
-    session
-        .send_execution_input(id, 5, Bytes::new(), true)
+    let mut stdin = stream.take_input().unwrap();
+    stdin
+        .send(Bytes::from_static(b"typed"), false)
         .await
         .unwrap();
     assert_eq!(
         stream.next().await.unwrap(),
         ProcessEvent::Output {
             stream: OutputStream::Stdout,
-            offset: 0,
+            offset: 12,
             data: Bytes::from_static(b"typed")
         }
     );
+    stdin.send(Bytes::new(), true).await.unwrap();
     let Some(ProcessEvent::Exit(result)) = stream.next().await else {
         panic!("an exit");
     };
@@ -187,21 +194,19 @@ async fn an_execution_streams_its_output_and_takes_input_by_offset() {
         stream.next().await.is_none(),
         "the stream ends after the exit"
     );
-    assert!(!stream.lagged());
+    assert_eq!(stream.end(), Some(StreamEnd::Exited));
 }
 
 #[tokio::test]
 async fn a_kill_ends_an_execution() {
     let agent = Arc::new(Agent::default());
     let session = session(&agent).await;
-    let (accepted, mut stream) = session
+    let (_, stream) = session
         .execute(key("exec-k"), exec(&["sleep", "9"]), soon())
         .await
         .unwrap();
-    session
-        .kill_execution(accepted.execution_id, Some(10))
-        .await
-        .unwrap();
+    let mut stream = stream.unwrap();
+    stream.kill(Some(10));
     loop {
         match stream.next().await.unwrap() {
             ProcessEvent::Exit(result) => {
@@ -224,23 +229,20 @@ async fn a_replay_answers_the_same_and_a_conflicting_one_is_refused() {
         .unwrap();
     // The same key and content on another connection: the remembered start.
     let other = self::session(&agent).await;
-    let (again, mut stream) = other
+    let (again, stream) = other
         .execute(key("exec-r"), exec(&["true"]), soon())
         .await
         .unwrap();
     assert_eq!(again.execution_id, first.execution_id);
     assert!(matches!(
-        stream.next().await,
+        stream.unwrap().next().await,
         Some(ProcessEvent::Output { offset: 0, .. })
     ));
     let error = other
         .execute(key("exec-r"), exec(&["false"]), soon())
         .await
         .unwrap_err();
-    let Error::Refused { refusal, .. } = error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(refusal.code, AgentErrorCode::Conflict);
+    assert_eq!(error.refusal().unwrap().code, AgentErrorCode::Conflict);
 }
 
 #[tokio::test]
@@ -256,7 +258,7 @@ async fn a_deadline_bounds_the_wait_and_a_retry_with_the_key_is_answered() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Deadline { .. }), "{error:?}");
+    assert!(matches!(error, SessionError::Deadline { .. }), "{error:?}");
     // The session goes on.
     session.probe(key("p"), soon()).await.unwrap();
 }
@@ -278,7 +280,10 @@ async fn a_request_that_needs_a_newer_minor_is_refused_before_it_is_sent() {
         .request(key("r"), reclaim(vec![ReclaimStep::StopReclaim]), soon())
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::WireTooOld { .. }), "{error:?}");
+    assert!(
+        matches!(error, SessionError::WireTooOld { .. }),
+        "{error:?}"
+    );
     let answer = session
         .request(key("r"), reclaim(vec![ReclaimStep::Sync]), soon())
         .await
@@ -350,7 +355,7 @@ async fn a_download_moves_under_the_node_s_credit() {
     assert_eq!(download.size(), FILE.len() as u64);
     let mut got = Vec::new();
     loop {
-        match download.next().await.unwrap().unwrap() {
+        match download.next().await.unwrap() {
             DownloadEvent::Data { offset, data } => {
                 assert_eq!(offset, got.len() as u64);
                 got.extend_from_slice(&data);
@@ -359,7 +364,6 @@ async fn a_download_moves_under_the_node_s_credit() {
                 assert_eq!(result.bytes, FILE.len() as u64);
                 break;
             }
-            DownloadEvent::Failed(error) => panic!("{error:?}"),
         }
     }
     assert_eq!(got, FILE);
@@ -402,7 +406,7 @@ async fn a_streamed_answer_arrives_whole_and_a_watch_streams_events() {
 }
 
 #[tokio::test]
-async fn a_session_takes_input_as_a_request() {
+async fn a_session_takes_its_input_from_its_stream() {
     let agent = Arc::new(Agent::default());
     let session = session(&agent).await;
     let answer = session
@@ -417,25 +421,19 @@ async fn a_session_takes_input_as_a_request() {
                 rows: None,
                 run_as: None,
                 confinement: None,
+                output_window: None,
             }),
             soon(),
         )
         .await
         .unwrap();
-    let AgentResponse::SessionCreated(created) = answer.response else {
+    let Some(OpenedStream::Process(mut stream)) = answer.stream else {
         panic!("a session");
     };
-    session
-        .session_input(
-            key("s-in-1"),
-            created.session_id,
-            0,
-            Bytes::from_static(b"ls\n"),
-            false,
-            soon(),
-        )
-        .await
-        .unwrap();
+    let mut keys = stream.take_input().unwrap();
+    keys.send(Bytes::from_static(b"ls\n"), false).await.unwrap();
+    assert_eq!(keys.offset(), 3);
+    session.probe(key("after"), soon()).await.unwrap();
 }
 
 #[tokio::test]
@@ -455,10 +453,10 @@ async fn keepalives_fill_silence_and_a_silent_agent_ends_the_session() {
         .request(key("m"), AgentRequest::GetMetrics, soon())
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Closed { .. }), "{error:?}");
+    assert!(matches!(error, SessionError::Closed { .. }), "{error:?}");
     assert!(session.closed().await.contains("silent"));
     assert!(matches!(
         session.probe(key("p"), soon()).await,
-        Err(Error::Closed { .. })
+        Err(SessionError::Closed { .. })
     ));
 }

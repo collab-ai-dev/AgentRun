@@ -162,3 +162,31 @@ async fn a_forward_through_a_vmm_s_socket_waits_for_no_answer() {
     stream.read_exact(&mut answer).await.unwrap();
     assert_eq!(&answer, b"yes");
 }
+
+#[tokio::test]
+async fn both_answers_read_the_same_wherever_they_are_cut() {
+    let refused = Dialed::Refused(ForwardRefusal::GuestPortRefused);
+    for (said, dialed, port) in [
+        (&b"OK 7\nOK\nbytes"[..], Dialed::Open, &b"bytes"[..]),
+        (&b"OK 7\nERR guest_port_refused\n"[..], refused, &b""[..]),
+    ] {
+        for first in 1..said.len() {
+            for second in first..said.len() {
+                let (mut stream, mut guest) = dial(4096);
+                let told = stream.dialed();
+                let telling = async {
+                    for piece in [&said[..first], &said[first..second], &said[second..]] {
+                        guest.write_all(piece).await.unwrap();
+                        tokio::task::yield_now().await;
+                    }
+                    drop(guest);
+                };
+                let mut rest = Vec::new();
+                let (read, ()) = tokio::join!(stream.read_to_end(&mut rest), telling);
+                assert_eq!(read.is_ok(), dialed == Dialed::Open, "{first} {second}");
+                assert_eq!(rest, port, "{first} {second}");
+                assert_eq!(told.await.unwrap(), dialed, "{first} {second}");
+            }
+        }
+    }
+}

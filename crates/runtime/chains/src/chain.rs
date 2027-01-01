@@ -155,6 +155,9 @@ impl DiskChain {
     /// Refuses a cut that would pass `MAX_LAYERS` layers, its writer counted: the cut seals the
     /// writer and adds a new one.
     pub fn check_room_for_cut(&self) -> Result<()> {
+        if self.sealed.len() + 2 > MAX_LAYERS {
+            crate::METRICS.cut_refused_full();
+        }
         ensure!(
             self.sealed.len() + 2 <= MAX_LAYERS,
             ChainFullSnafu {
@@ -162,6 +165,18 @@ impl DiskChain {
             }
         );
         Ok(())
+    }
+
+    /// Whether a sealed delta of the chain owns a block, as data or as zeros: the disk is not its
+    /// base alone. Reads the deltas' maps, newest first, up to the first that owns one.
+    pub fn is_written(&self) -> Result<bool> {
+        for sealed in &self.sealed {
+            let map = sealed_map(&self.dir.join(&sealed.name))?;
+            if map.owned().next().is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The inode of each sealed delta, newest first: what the chain's index names.
@@ -199,7 +214,7 @@ pub fn data_blocks(path: &Path, size: u64) -> Result<Vec<std::ops::Range<u64>>> 
 }
 
 /// The header of the delta at `path`.
-pub(crate) fn header_of(path: &Path) -> Result<DeltaHeader> {
+pub fn header_of(path: &Path) -> Result<DeltaHeader> {
     let file = File::open(path).context(IoSnafu {
         op: "open a delta",
         path,
@@ -288,7 +303,8 @@ pub struct ChainReader {
 }
 
 impl ChainReader {
-    /// A reader of `chain`, whose base is the raw file at `base`.
+    /// A reader of `chain`, whose base is at `base`: a raw file, or the served device its
+    /// descriptor binds, which is checked to be that one.
     pub fn open(chain: &DiskChain, base: &Path) -> Result<Self> {
         let mut layers = Vec::new();
         if let Some(writer) = chain.writer() {
@@ -302,6 +318,9 @@ impl ChainReader {
             op: "open the base",
             path: base,
         })?;
+        if let (ParentKind::DeviceDescriptor, name) = chain.base() {
+            crate::device::check_bound(chain.dir(), name, &base)?;
+        }
         Ok(ChainReader {
             layers,
             base,

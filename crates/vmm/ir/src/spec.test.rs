@@ -150,7 +150,13 @@ fn an_overlay_stack_holds_one_to_five_images_and_valid_direct_subtrees() {
     let mut spec = linux_spec(DIR).unwrap();
     spec.overlay.as_mut().unwrap().direct = vec!["/workspace".into(), "/home".into()];
     refuses(spec.clone(), "direct subtrees");
-    spec.overlay.as_mut().unwrap().direct = vec!["/home".into(), "/workspace".into()];
+    let overlay = spec.overlay.as_mut().unwrap();
+    let device = crate::HostPath::new("/run/vm/image-5.device").unwrap();
+    overlay.served.insert(overlay.images.len(), device);
+    refuses(spec.clone(), "which the stack does not have");
+    let overlay = spec.overlay.as_mut().unwrap();
+    overlay.served.clear();
+    overlay.direct = vec!["/home".into(), "/workspace".into()];
     VmDescription::new(spec).unwrap();
 }
 
@@ -240,7 +246,12 @@ fn filesystem_devices_need_a_linux_guest_unique_tags_and_sane_queues() {
     let mut android = linux_spec(DIR).unwrap();
     android.runtime.os = GuestOs::Android;
     android.filesystems = vec![fs];
-    refuses(android, "only a Linux guest");
+    refuses(android.clone(), "only a Linux guest");
+    android.filesystems = Vec::new();
+    android.runtime.architecture = GuestArch::Aarch64;
+    refuses(android.clone(), "no android guest boots on aarch64");
+    android.runtime.os = GuestOs::Linux;
+    VmDescription::new(android).unwrap();
 }
 
 #[test]

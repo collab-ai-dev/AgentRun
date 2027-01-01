@@ -151,6 +151,8 @@ fn the_remote_process_is_ready_once_its_socket_is_bound_before_it_reopens_backin
     let order = crate::remote::START_ORDER;
     let at = |does| position(order, does).unwrap();
     assert!(at("lock the remote lock") < at("build the serving and background runtimes"));
+    // The ruleset grants the stores that stand then, not the directories they stand in.
+    assert!(at("claim the stores for this boot of the host") < at(crate::start::LANDLOCK));
     assert!(
         at("bind the channel socket or take the kept one; send READY=1")
             < at("reopen every backing an earlier process left")

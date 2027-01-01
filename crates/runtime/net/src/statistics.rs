@@ -12,6 +12,7 @@ use snafu::{IntoError as _, ResultExt as _};
 
 use crate::admission::LinkCounters;
 use crate::error::{Result, SystemSnafu};
+use crate::exchange::ENOENT;
 use crate::names::IfName;
 
 /// The longest value a statistics file states: a 64-bit number and its newline.
@@ -52,8 +53,24 @@ impl LinkView {
             .map_err(|errno| SystemSnafu { what }.into_error(errno.into()))
     }
 
-    /// The names of the namespace's links; one no [`IfName`] can hold is left out.
-    pub fn names(&self) -> Result<Vec<IfName>> {
+    /// The namespace's links with their indexes. One no [`IfName`] can hold is left out, and one
+    /// that went meanwhile.
+    pub fn links(&self) -> Result<Vec<(IfName, u32)>> {
+        let index = |name: IfName| {
+            let index = self.number(
+                &format!("class/net/{name}/ifindex"),
+                "reading a link's index",
+            );
+            match index {
+                Ok(index) => u32::try_from(index).ok().map(|index| Ok((name, index))),
+                Err(error) if error.os_error() == Some(ENOENT) => None,
+                Err(error) => Some(Err(error)),
+            }
+        };
+        self.names()?.into_iter().filter_map(index).collect()
+    }
+
+    fn names(&self) -> Result<Vec<IfName>> {
         let what = "listing the namespace's links";
         let links = rustix::fs::openat(
             &self.root,
@@ -91,30 +108,21 @@ impl LinkView {
     fn statistic(&self, link: &IfName, name: &'static str) -> Result<u64> {
         // The link's name is one path component, as every interface name is.
         let path = format!("class/net/{link}/statistics/{name}");
-        let file = rustix::fs::openat(
-            &self.root,
-            path.as_str(),
-            OFlags::RDONLY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(std::io::Error::from)
-        .context(SystemSnafu {
-            what: "opening a link's counter",
-        })?;
+        self.number(&path, "reading a link's counter")
+    }
+
+    fn number(&self, path: &str, what: &'static str) -> Result<u64> {
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC;
         let mut value = [0u8; VALUE_BYTES];
-        let read = rustix::io::read(&file, &mut value)
+        let read = rustix::fs::openat(&self.root, path, flags, Mode::empty())
+            .and_then(|file| rustix::io::read(&file, &mut value))
             .map_err(std::io::Error::from)
-            .context(SystemSnafu {
-                what: "reading a link's counter",
-            })?;
+            .context(SystemSnafu { what })?;
         std::str::from_utf8(&value[..read])
             .ok()
             .and_then(|text| text.trim_end().parse().ok())
             .ok_or_else(|| {
-                SystemSnafu {
-                    what: "reading a link's counter",
-                }
-                .into_error(std::io::Error::other("its value is not a number"))
+                SystemSnafu { what }.into_error(std::io::Error::other("its value is not a number"))
             })
     }
 }

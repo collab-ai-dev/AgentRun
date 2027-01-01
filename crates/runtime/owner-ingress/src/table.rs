@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::control::ControlLink;
 use crate::metrics::{METRICS, WaitOutcome};
-use crate::route::{Meets, Route};
+use crate::route::{Lifecycle, Meets, Route};
 use crate::session::SandboxSessions;
 
 /// The shards of the table.
@@ -48,9 +48,13 @@ impl Lookup {
     }
 }
 
+/// On cache lines of its own: a reader writes the lock's word too, which would move the line of a
+/// neighbour between the cores that read it.
 #[derive(Debug, Default)]
+#[repr(align(128))]
 struct Shard {
     slots: RwLock<AHashMap<SandboxId, Slot>>,
+    /// Told by broadcasts alone: a single notice would miss a waiter that was not polled yet.
     changed: Notify,
 }
 
@@ -136,9 +140,9 @@ impl RouteTable {
         let shard = self.shard(sandbox);
         let mut waited = false;
         loop {
+            // Made before the look: a broadcast reaches it from here on, also one before its first
+            // poll. A settled route takes no lock of the notifier so.
             let changed = shard.changed.notified();
-            tokio::pin!(changed);
-            changed.as_mut().enable();
             let lookup = self.lookup(sandbox);
             if !lookup.on_its_way() {
                 if waited {
@@ -160,8 +164,8 @@ impl RouteTable {
         }
     }
 
-    /// Applies one row's route. A route of another run ends the sessions of the old run.
-    /// Answers the sandbox's sessions.
+    /// Applies one row's route. A route of another run ends the sessions of the old run, and one
+    /// of a paused sandbox those of its VM. Answers the sandbox's sessions.
     pub(crate) fn upsert(&self, route: Route) -> Arc<SandboxSessions> {
         let shard = self.shard(&route.sandbox_id);
         let sessions = {
@@ -172,6 +176,9 @@ impl RouteTable {
             let sessions = match slots.get(&route.sandbox_id) {
                 Some(slot) => {
                     slot.sessions.follow(route.run);
+                    if route.state == Lifecycle::PausedLocalReady {
+                        slot.sessions.pause();
+                    }
                     Arc::clone(&slot.sessions)
                 }
                 None => {
@@ -233,6 +240,9 @@ impl RouteTable {
                     let sessions = match slots.remove(&route.sandbox_id) {
                         Some(slot) => {
                             slot.sessions.follow(route.run);
+                            if route.state == Lifecycle::PausedLocalReady {
+                                slot.sessions.pause();
+                            }
                             slot.sessions
                         }
                         None => Arc::new(SandboxSessions::new(route.run, &self.stop)),
@@ -288,6 +298,20 @@ impl RouteTable {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             for (sandbox, slot) in slots.iter() {
                 slot.sessions.sdk.acknowledge(*sandbox, link);
+            }
+        }
+    }
+
+    /// Takes each lock that a request takes in the table, one after the other. It returns only where
+    /// every one of them can be had.
+    pub fn probe(&self) {
+        for shard in self.shards.iter() {
+            let slots = shard
+                .slots
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for slot in slots.values() {
+                slot.sessions.probe();
             }
         }
     }

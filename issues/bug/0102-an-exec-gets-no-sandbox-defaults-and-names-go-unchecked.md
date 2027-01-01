@@ -3,9 +3,11 @@ id: 102
 title: "An exec gets no sandbox defaults and its variable names go unchecked: the environment is the agent's own, the request's and HOME"
 type: bug
 labels: [type/bug, area/guest, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2026-12-31
 milestone: M8
+resolution: "fixed in ba8c3716: executions and sessions take the sandbox's defaults, and a name that no process can hold is refused"
 ---
 
 ## Summary
@@ -41,11 +43,16 @@ Inferred from code reading; marked as a hypothesis until a run confirms it. Not 
 - Build or fix what the summary names, in the crate it points to.
 - Remove the fault string that names this issue from the scenario once it holds.
 
+## Resolution
+
+An execution and a session take the sandbox's defaults under what their request names. The SDK daemon alone keeps none, since its own messages tell it the map. An empty name, one with `=` or NUL, a value with NUL and a reserved name are refused as an invalid request, and nothing starts.
+
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References
 
 - Found during the acceptance harness work (scenario runner, kill points, levels, isolation).
+- `crates/guest/agent-core/src/connection.rs`, `crates/guest/agent-core/tests/processes.rs`

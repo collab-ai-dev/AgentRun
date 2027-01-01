@@ -1,15 +1,15 @@
 //! The memory pager: a `userfaultfd` pager that serves a whole memory chain to a VMM, built and
-//! off by default; and the planning every restore of layered memory shares with it.
+//! off by default.
 //!
 //! - [`GenerationChain`]: which generation owns each page, zero or data, and where a data page
 //!   lies in its generation's packed data; a window of it is a part.
+//! - [`DecodedGeneration`]: one generation out of its objects' bytes, which every reader of it can
+//!   share.
 //! - [`PageFetch`]: a generation's data pages read from its raw object or its ZFile frames,
 //!   through a [`DataReader`] (the range broker), piece by piece.
 //! - [`plan_span`]: a fault's span; [`InFlight`]: coalescing of spans in flight; [`PageSet`]:
 //!   the removed and served pages.
 //! - [`Regions`]: the VMM's handshake regions and address translation.
-//! - [`plan_mapping`] and [`join_data_runs`]: restore mapping in pieces over a run table and
-//!   the base's data runs; [`file_advice`] and [`device_advice`].
 //! - The memory device as a source: [`memory_device_key`], [`PackedRanges`] and
 //!   [`DeviceSource`], the bytes a memory device serves.
 //! - [`ReadRecord`]: the pages a restore's guest read first, in order, normalized into the runs
@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 mod chain;
+mod decoded;
 mod error;
 mod fault;
 mod fetch;
@@ -33,11 +34,13 @@ mod geometry;
 #[cfg(target_os = "linux")]
 mod handshake;
 mod inflight;
-mod mapping;
 mod metrics;
 mod peer;
 mod playback;
 mod prefault;
+#[cfg(test)]
+#[path = "properties.test.rs"]
+mod properties;
 mod reads;
 mod sets;
 mod source;
@@ -45,6 +48,7 @@ mod span;
 mod succession;
 
 pub use chain::{GenerationChain, GenerationPages, PageSource};
+pub use decoded::{DecodedGeneration, WeakGeneration};
 pub use error::{PagerError, Result};
 pub use fault::{
     DEFER_WAIT, EVENTS_PER_READ, FaultEnd, FaultSource, HANDSHAKE_WAIT, INLINE_ZERO_FAULTS, Pager,
@@ -59,19 +63,16 @@ pub use geometry::{GuestRegion, MAX_HANDSHAKE_BYTES, MAX_REGIONS, Regions};
 #[cfg(target_os = "linux")]
 pub use handshake::{Armed, HandshakeSocket, take_over};
 pub use inflight::{Claim, InFlight, Released, SpanGuard};
-pub use mapping::{
-    ANONYMOUS_HOLE_MIN, BURST_RESTORES_AT, DATA_RUN_JOIN_GAP, DEVICE_BURST_AT, DeviceAdvice,
-    FileAdvice, MAX_ANONYMOUS_HOLES, MAX_DATA_RUNS, Piece, device_advice, file_advice,
-    join_data_runs, plan_mapping,
-};
 pub use metrics::{METRICS, PagerMetrics};
 pub use peer::{PeerIdentity, read_start_time, staging_name, start_time_of};
 pub use playback::{
-    DEFAULT_PLAYBACK_MIB, Playback, WINDOW_PAGES, plan_extents, playback_plan, windows,
+    DEFAULT_PLAYBACK_MIB, Playback, WINDOW_PAGES, plan_extents, playback_plan, playback_plan_below,
+    windows,
 };
 pub use prefault::{
-    FairPermits, NODE_PREFAULT_READS, POOL_IDLE, PREFAULT_READ, Permit, PrefaultLimit,
-    PrefaultPool, Prefaulted, prefault_device, prefault_read, prefault_reads,
+    FairPermits, NODE_PREFAULT_READS, POOL_IDLE, PREFAULT_READ, Permit, PrefaultDevice,
+    PrefaultLimit, PrefaultPool, PrefaultStop, Prefaulted, prefault_device, prefault_read,
+    prefault_reads,
 };
 pub use reads::{RECORD_SLOTS, ReadRecord, SEGMENT_SLOTS};
 pub use sets::PageSet;

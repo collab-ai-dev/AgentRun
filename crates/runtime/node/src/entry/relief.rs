@@ -24,7 +24,7 @@ use crate::entry::publish::JobPhase;
 use crate::entry::warm::is_frozen_stock;
 use crate::error::{Result, StoreSnafu};
 use crate::flat::{DiskReading, DiskWatermarks, eviction_need};
-use crate::metrics::METRICS;
+use crate::metrics::{EvictedLabel, METRICS};
 
 /// The delayed archives one pass brings forward.
 pub(crate) const ARCHIVES_FORWARD_PER_PASS: usize = 16;
@@ -502,6 +502,7 @@ impl<D: Driver + 'static> Engine<D> {
         if report.kept_evicted_bytes > 0 {
             METRICS
                 .disk_evicted_bytes_total
+                .with(EvictedLabel::KeptCopies)
                 .add(report.kept_evicted_bytes);
         }
         freed

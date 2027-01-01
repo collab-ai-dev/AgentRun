@@ -31,7 +31,8 @@ use std::time::{Duration, Instant};
 
 use agentrun_domain::BUSY_RETRY_AFTER_MS;
 use agentrun_error::{
-    Disposition, ErrorExt, InternalCode, PublicCode, StackError, StatusCode as Closed,
+    Disposition, ErrorExt, InternalCode, PUBLIC_DETAIL_MAX, PublicCode, StackError,
+    StatusCode as Closed, bounded,
 };
 use agentrun_fact_wire::node::v1 as facts;
 use agentrun_fact_wire::{FactPayload, compress};
@@ -42,7 +43,7 @@ use agentrun_launch::{
 };
 use agentrun_node::{
     AcceptedCreate, CreateRefusal, Engine, EngineError, FactPlane, FenceReason, LaneKind, METRICS,
-    PlacedCreate,
+    PHASES, PhaseLabel, PlacedCreate,
 };
 use agentrun_node_store::{NodeState, SandboxEntry};
 use agentrun_placement_actor::OfferClaim;
@@ -280,11 +281,19 @@ impl Drop for CreatePlace {
     }
 }
 
+/// A frame on its way to a channel's writer.
+#[derive(Debug)]
+struct Queued {
+    payload: wire::node_frame::Payload,
+    /// When the create it settles ended.
+    ended: Option<Instant>,
+}
+
 /// One scheduler replica's attached channel.
 #[derive(Clone, Debug)]
 struct Attached {
     epoch: u64,
-    frames: mpsc::Sender<wire::node_frame::Payload>,
+    frames: mpsc::Sender<Queued>,
     /// The scheduler asked for a full report.
     full: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
@@ -294,8 +303,8 @@ struct Attached {
 
 impl Attached {
     /// Queues a frame; a full queue ends the channel.
-    fn push(&self, payload: wire::node_frame::Payload) -> bool {
-        match self.frames.try_send(payload) {
+    fn push(&self, frame: Queued) -> bool {
+        match self.frames.try_send(frame) {
             Ok(()) => true,
             Err(_) => {
                 self.end();
@@ -346,15 +355,24 @@ impl PlacementState {
 
     /// Pushes a settled create to the replica that sent it; a reply that already carried the
     /// end is never pushed.
-    fn settle(&self, scheduler: &str, reply: wire::CreateReply) {
-        self.push(scheduler, wire::node_frame::Payload::CreateSettled(reply));
+    fn settle(&self, scheduler: &str, reply: wire::CreateReply, ended: Instant) {
+        let frame = Queued {
+            payload: wire::node_frame::Payload::CreateSettled(reply),
+            ended: Some(ended),
+        };
+        self.queue(scheduler, frame);
     }
 
     /// Queues a frame for `scheduler`, where its channel is attached.
     fn push(&self, scheduler: &str, payload: wire::node_frame::Payload) {
+        let ended = None;
+        self.queue(scheduler, Queued { payload, ended });
+    }
+
+    fn queue(&self, scheduler: &str, frame: Queued) {
         let attached = self.channels.lock().get(scheduler).cloned();
         if let Some(attached) = attached
-            && !attached.push(payload)
+            && !attached.push(frame)
         {
             self.detach(scheduler, &attached);
         }
@@ -503,6 +521,7 @@ fn failed(
             phase: wire::RejectionPhase::DirectCreate as i32,
             detail,
             lost_stock: None,
+            public_detail: String::new(),
         })),
     }
 }
@@ -524,6 +543,7 @@ fn ended_outcome(
             phase: wire::RejectionPhase::DirectCreate as i32,
             detail: detail.to_owned(),
             lost_stock: None,
+            public_detail: String::new(),
         })
     };
     match (end_reason, restart_end) {
@@ -591,7 +611,8 @@ fn failure_of(code: InternalCode) -> (wire::FailureClass, wire::NodeErrorCode) {
         I::BackingFailed => (C::HostFault, N::BackingFailed),
         I::StoreFailed => (C::HostFault, N::StoreFailed),
         I::BudgetExhausted => (C::HostFault, N::BudgetExhausted),
-        I::GuestNotReady | I::WarmNotReady => (C::GuestFault, N::GuestNotReady),
+        // No placed create meets a startup build's own end.
+        I::GuestNotReady | I::WarmNotReady | I::BuildSpoiled => (C::GuestFault, N::GuestNotReady),
         I::StartFailed => (C::GuestFault, N::StartFailed),
         I::Ambiguous | I::ArchiveInFlight | I::ArchiveSettling => (C::Ambiguous, N::Ambiguous),
         I::VmmFailed
@@ -735,7 +756,13 @@ pub(crate) fn reply_of_error(
         cause = %error.last(),
         "a placed create failed after its admission"
     );
-    failed(operation, class, code, error.to_string())
+    let mut reply = failed(operation, class, code, error.to_string());
+    if let Some(wire::create_reply::Outcome::Failed(failed)) = &mut reply.outcome
+        && let Some(told) = error.public_detail()
+    {
+        bounded(&told, PUBLIC_DETAIL_MAX).clone_into(&mut failed.public_detail);
+    }
+    reply
 }
 
 fn served(served: Option<internal::ServedFrom>) -> wire::ServedFrom {
@@ -1056,6 +1083,10 @@ impl<D: Driver + 'static> PlacementServer<D> {
                         guest_mib: judged.resources.mem_mib,
                         class: start.create.class,
                         builds_stock: start.warm.is_some(),
+                        restores: !matches!(
+                            start.create.source,
+                            agentrun_node::StartSource::Template { .. }
+                        ),
                     }),
                 };
                 let accepted = match accepted {
@@ -1115,7 +1146,9 @@ impl<D: Driver + 'static> PlacementServer<D> {
         tokio::spawn(async move {
             let (operation, phase) = (run.operation, run.phase);
             let scheduler = run.scheduler.clone();
-            let reply = match started(&shared, run).await {
+            let result = started(&shared, run).await;
+            let ended = Instant::now();
+            let reply = match result {
                 Ok(reply) => *reply,
                 Err(error) => reply_of_error(&operation.to_string(), &error, phase),
             };
@@ -1125,7 +1158,7 @@ impl<D: Driver + 'static> PlacementServer<D> {
                 .lock()
                 .end(operation, &reply, Instant::now());
             drop(place);
-            placement.settle(&scheduler, reply);
+            placement.settle(&scheduler, reply, ended);
         });
     }
 }
@@ -1171,6 +1204,7 @@ async fn started<D: Driver + 'static>(
         start.options.network = unless_cancelled(&run.cancelled, bound).await??;
     }
     let mut asked_for = fetch::Asked::default();
+    let mut waited = agentrun_node::Received::at(run.received);
     loop {
         let missing = {
             let worker = shared.placement.workers.acquire();
@@ -1179,7 +1213,7 @@ async fn started<D: Driver + 'static>(
             let accepted = Arc::clone(&run.accepted);
             let (operation, received) = (run.operation.to_string(), run.received);
             let mut asked = start.clone();
-            let ran = shared.run(LaneKind::Starts, move |engine| {
+            let ran = shared.run_since(LaneKind::Starts, waited, move |engine| {
                 asked.create.budget = budget.saturating_sub(received.elapsed());
                 start_accepted(&task, engine, &operation, asked, &accepted, asked_for)
             });
@@ -1192,8 +1226,10 @@ async fn started<D: Driver + 'static>(
         // the template is here. So a start asks again until it lacks nothing.
         asked_for.note(&missing);
         let left = budget.saturating_sub(run.received.elapsed());
+        let begun = Instant::now();
         let fetch = fetch::fetch(shared, &mut start, missing, left);
         unless_cancelled(&run.cancelled, fetch).await??;
+        waited.fetching += begun.elapsed();
     }
 }
 
@@ -1211,10 +1247,11 @@ fn start_accepted<D: Driver + 'static>(
     shared: &Shared<D>,
     engine: &Engine<D>,
     operation: &str,
-    start: WorkloadStart,
+    mut start: WorkloadStart,
     accepted: &AcceptedCreate<D>,
     asked_for: fetch::Asked,
 ) -> Result<Step, NodeApiError> {
+    start.options.place_held = accepted.holds_place();
     if start.create.budget.is_zero() {
         return Err(NodeApiError::from(EngineError::Refused {
             refusal: Refusal::classify(
@@ -1782,7 +1819,7 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
             SandboxId::create_attempt(tenant, operation, identity.instance(), identity.node_tag());
         let outcome = self
             .shared
-            .run(LaneKind::Mutations, move |engine| {
+            .run(LaneKind::Ends, move |engine| {
                 Ok(engine.cancel_create(sandbox, Some(operation))?)
             })
             .await
@@ -1881,6 +1918,14 @@ struct ChannelWriter<'a> {
 }
 
 impl ChannelWriter<'_> {
+    /// Writes a queued frame; `false` once the scheduler went away.
+    async fn write(&mut self, frame: Queued) -> bool {
+        if let Some(ended) = frame.ended {
+            PHASES.observe(PhaseLabel::PlacedCreateSettle, ended.elapsed());
+        }
+        self.send(frame.payload).await
+    }
+
     /// Writes a frame; `false` once the scheduler went away.
     async fn send(&mut self, payload: wire::node_frame::Payload) -> bool {
         self.sequence += 1;
@@ -1922,7 +1967,7 @@ impl ChannelWriter<'_> {
         hello: wire::Hello,
         mut state: Arc<State>,
         attached: &Attached,
-        mut frames: mpsc::Receiver<wire::node_frame::Payload>,
+        mut frames: mpsc::Receiver<Queued>,
     ) -> Result<(), Status> {
         let mut states = shared.publisher.subscribe();
         if let Some(newer) = states.borrow_and_update().clone() {
@@ -1950,9 +1995,9 @@ impl ChannelWriter<'_> {
             } else {
                 frames.try_recv().ok()
             };
-            if let Some(payload) = next {
+            if let Some(frame) = next {
                 ahead += u64::from(waits);
-                if !self.send(payload).await {
+                if !self.write(frame).await {
                     return Ok(());
                 }
                 continue;
@@ -1969,9 +2014,9 @@ impl ChannelWriter<'_> {
                 continue;
             }
             tokio::select! {
-                payload = frames.recv() => match payload {
-                    Some(payload) => {
-                        if !self.send(payload).await {
+                frame = frames.recv() => match frame {
+                    Some(frame) => {
+                        if !self.write(frame).await {
                             return Ok(());
                         }
                     }

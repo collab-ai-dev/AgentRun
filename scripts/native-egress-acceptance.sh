@@ -7,17 +7,16 @@
 #   answer from the host first, so a refusal is the policy's and not an absent listener's) and
 #   the metadata address. The listener in the guest's own jail may accept the connection and
 #   judge it afterwards; "refused" means no byte of the destination answers;
-# - the node's policy table binds the guest while it runs and holds one binding for each live
-#   guest;
+# - the node's hub lets the guest through while it runs, and as many guests as run;
 # - the same holds after a pause and resume (which give the guest a new interface) and after the
 #   control process restarts and recovers a guest that outlived it;
 # - it holds too after the control process is killed and records nothing of the slots it held: each
 #   guest keeps its TAP, and the TAPs of the stock that died with the process leave the hub;
-# - a second guest is bound beside the first; killing either leaves the other's binding and
-#   reach, and a killed guest leaves no binding;
-# - a guest of warm stock is isolated and bound to its create's policy, admitted to nothing and
-#   not listed, until a take; the take binds and admits it; a second take of the same stock finds
-#   none, and a repeated take under one operation answers the sandbox it took;
+# - a second guest runs beside the first; killing either leaves the other let through and with its
+#   reach, and the hub lets a killed guest nowhere;
+# - a guest of warm stock is isolated, admitted to nothing and not listed, until a take; the take
+#   admits it; a second take of the same stock finds none, and a repeated take under one operation
+#   answers the sandbox it took;
 # - every flow is audited: the lookup of the allowed name, the request there and each refused
 #   connection are records of its sandbox in the network process's audit file, which only that
 #   process's account reads;
@@ -465,11 +464,6 @@ since_connected() { # <step>: how long before the create of ${asked_file} the co
   fi
 }
 
-# Bindings in the node's policy table: one element for each guest generation's IPv4 address,
-# each naming the chain of its policy.
-bound() {
-  nft list map inet "${table}" dispatch4 2>/dev/null | grep -o ' : jump f_' | wc -l
-}
 # Marks open on the host.
 open_marks() {
   nft list set inet "${marks_table}" open 2>/dev/null | grep -o '0x[0-9a-f]\{8\}' | wc -l
@@ -488,12 +482,8 @@ expect_settled() { # <description> <count> <probe>
   done
   acc_expect "${description}" "${count}" "${actual}"
 }
-expect_bound() { # <description> <count>
-  expect_settled "$1" "$2" bound
-}
-# The IPv4 address of the one bound guest.
-bound_address() {
-  nft list map inet "${table}" dispatch4 2>/dev/null | grep -o '[0-9.]* : jump f_' | head -1 | cut -d' ' -f1
+expect_let_through() { # <description> <count of guests>
+  expect_settled "$1" "$2" open_jail_gates
 }
 
 IFS= read -r -d '' hub_elements_program <<'PY' || true
@@ -526,19 +516,12 @@ PY
 hub_elements() { # <map>: its elements as `key value` lines
   ip netns exec "${hub}" nft -j list map inet ar_hub "$1" 2>/dev/null | python3 -c "${hub_elements_program}"
 }
-mark_of() { # <address>: the generation mark the hub translates to that address
-  hub_elements snat4 | awk -v address="$1" '$2 == address { print $1; exit }'
-}
-slot_of() { # <address>: the TAP whose generation it is
+open_slot() { # the TAP of the one guest the hub lets through
   local mark
-  mark="$(mark_of "$1")"
+  mark="$(ip netns exec "${hub}" nft list set inet ar_hub guest_open 2>/dev/null \
+    | sed -n '/elements/,$p' | grep -o '0x[0-9a-f]\{8\}' | head -1)"
   [[ -n "${mark}" ]] || return 0
-  hub_elements slot_mark | awk -v mark="${mark}" '$2 == mark { print $1; exit }'
-}
-listener_port_of() { # <address>
-  local mark
-  mark="$(mark_of "$1")"
-  [[ "${mark}" =~ ^[0-9]+$ ]] && echo $(( mark & 0xffff ))
+  hub_elements slot_mark | awk -v mark="$(( mark ))" '$2 == mark { print $1; exit }'
 }
 tun_descriptors() { # <pid>
   local count=0 fd
@@ -1529,7 +1512,7 @@ acc_expect "the witness hears the host's own datagrams to its addresses" "${#udp
 
 # --- the steps -----------------------------------------------------------------------------------
 
-expect_bound "no guest is bound before one is created" 0
+expect_let_through "the hub lets no guest through before one is created" 0
 if (( collision_only )); then
   worker_resource_population
   exit 0
@@ -1539,7 +1522,7 @@ fi
 first="$(create_guest)" || acc_die "a sandbox did not boot"
 acc_pass "${first} booted"
 since_connected "${first}'s create"
-expect_bound "the guest is bound in the node's table while it runs" 1
+expect_let_through "the hub lets the guest through while it runs" 1
 
 # The gateway is a permanent neighbour before the guest sent anything.
 gateway_check "${first}: its gateway is a permanent neighbour" "${first}"
@@ -1578,15 +1561,15 @@ cat "${audit_file}".* > "${report_dir}/egress-audit.jsonl" 2>/dev/null
 
 # Pause and resume give the guest a new interface.
 succeeds "pause ${first}" tenant sandbox pause "${first}"
-expect_bound "a paused guest holds no binding" 0
+expect_let_through "the hub lets a paused guest nowhere" 0
 succeeds "resume ${first}" tenant sandbox resume "${first}"
-expect_bound "the resumed guest is bound again" 1
+expect_let_through "the hub lets the resumed guest through again" 1
 gateway_check "${first}: its gateway is still a permanent neighbour after the resume" "${first}"
 egress "after the resume" "${first}"
 transport_check "guest SSH, MySQL/TLS and QUIC probes after resume" "${first}" protocol-resume.log
 
 # The VMM holds its slot's queue.
-first_jail="$(slot_of "$(bound_address)")"
+first_jail="$(open_slot)"
 [[ -n "${first_jail}" ]] || acc_fail "the slot of ${first} was not found"
 expect_vmm_holds_its_queue "after the resume" "${first}" "${first_jail}"
 first_vmm="$(vmm_pid "${first}")"
@@ -1598,7 +1581,7 @@ start_node || acc_die "the node did not listen after its restart: $(last_lines "
 second="$(create_guest)" || acc_die "a second sandbox did not boot right after the restart"
 acc_pass "${second} booted beside ${first}"
 since_connected "${second}'s create, right after the control process restarted"
-expect_bound "the first guest is still bound after the node restarted, and the second joined it" 2
+expect_let_through "the hub still lets the first guest through after the node restarted, and the second beside it" 2
 egress "after the node restarted" "${first}"
 egress "the second guest" "${second}"
 
@@ -1607,7 +1590,7 @@ taps_before="$(slot_taps)"
 guests_before="$(vmm_pid "${first}") $(vmm_pid "${second}")"
 acc_crash node
 start_node || acc_die "the node did not listen after it was killed: $(last_lines "${report_dir}/node.log")"
-expect_bound "both guests are still bound after the node was killed" 2
+expect_let_through "the hub still lets both guests through after the node was killed" 2
 acc_expect "both guests run on in their VMMs" "${guests_before}" "$(vmm_pid "${first}") $(vmm_pid "${second}")"
 acc_expect "the first guest keeps its TAP" yes "$(tap_stands "${first_jail}" && echo yes || echo no)"
 egress "after the node was killed" "${first}"
@@ -1625,7 +1608,7 @@ acc_expect "no TAP of the killed process's stock is left in the hub ($(grep -c .
 # Killing one leaves the other.
 expect_vmm_holds_its_queue "after the node restarted" "${first}" "${first_jail}"
 succeeds "kill ${first}" tenant sandbox delete "${first}"
-expect_bound "the killed guest's binding is gone and the other's stays" 1
+expect_let_through "the hub lets the killed guest nowhere, and the other still through" 1
 [[ -n "${first_vmm}" ]] && await_exit "${first_vmm}"
 # The slot's own copy of the TAP queue keeps the queue attached, so the VMM's exit moves the
 # TAP's carrier nowhere. Only a TAP that stands can say so: a released slot goes back to a stock
@@ -1759,7 +1742,7 @@ acc_wait_net "${mount_dir}/run" node-net 60 \
   || acc_die "the network process did not serve without a control process: $(last_lines "${report_dir}/net.log")"
 sleep 5
 start_node || acc_die "the node did not listen after both its units restarted: $(last_lines "${report_dir}/node.log")"
-expect_bound "the guest is still bound after both units restarted" 1
+expect_let_through "the hub still lets the guest through after both units restarted" 1
 continuity_duration=$(( $(date +%s) - continuity_started ))
 if in_guest "${second}" python3 -c "${collect_program}" egress-continuity > "${report_dir}/egress-continuity.jsonl"; then
   verdict="$(python3 -c "${continuity_verdict_program}" "${report_dir}/egress-continuity.jsonl" "${continuity_duration}")"
@@ -1777,7 +1760,7 @@ egress "after both units restarted" "${second}"
 succeeds "kill ${second}" tenant sandbox delete "${second}"
 (( worker_probes )) && worker_retirement
 (( worker_resources )) && worker_resource_population
-expect_bound "no binding is left once every guest is gone" 0
+expect_let_through "the hub lets no guest through once every guest is gone" 0
 
 # Warm stock. Stock is not configuration and not a tenant call: an operator builds it through
 # the node-control routes and hands it over with a take.
@@ -1787,7 +1770,7 @@ acc_expect "the node answers the model guest's record" 200 \
   "$(node_call GET "/internal/v1/sandboxes/${model}?tenant_id=${tenant_name}" -)"
 cp "${report_dir}/node-call.json" "${report_dir}/model-record.json"
 succeeds "kill ${model}" tenant sandbox delete "${model}"
-expect_bound "no binding is left once the model guest is gone" 0
+expect_let_through "the hub lets no guest through once the model guest is gone" 0
 # A create's request id is its placement operation, from which the sandbox id is derived, and
 # the node refuses any other: five fresh UUIDv7s.
 python3 -c "${warm_bodies_program}" "${report_dir}" "${node_id}" "${node_instance_uid}" "${tenant_name}" \
@@ -1798,7 +1781,6 @@ warm="$(acc_json "${report_dir}/node-call.json" sandbox sandbox_id 2>/dev/null)"
 [[ "${warm}" =~ ^ar1- ]] || acc_die "building stock answered no sandbox: $(cat "${report_dir}/node-call.json")"
 acc_pass "${warm} booted as stock"
 acc_expect "it waits in the node's idle state" warm "$(acc_json "${report_dir}/node-call.json" sandbox state)"
-expect_bound "the stock is bound to its create's policy" 1
 expect_settled "the stock is admitted to nothing: no mark is open on the host" 0 open_marks
 expect_settled "and the hub lets it nowhere" 0 open_jail_gates
 acc_expect "the stock is not in the tenant's list" no "$(listed "${warm}")"
@@ -1811,7 +1793,6 @@ acc_expect "of the sandbox built for the key" "${warm}" "$(acc_json "${report_di
 acc_expect "now running" running "$(acc_json "${report_dir}/node-call.json" sandbox state)"
 takes_now="$(metric_value "${takes_series}")"
 acc_expect "the node counted the take" "$(( ${takes:-0} + 1 ))" "${takes_now%%.*}"
-expect_bound "the take bound the guest in the node's table" 1
 expect_settled "the take opened the guest's mark on the host" 1 open_marks
 expect_settled "and the hub lets it through" 1 open_jail_gates
 node_call POST /internal/v1/warm:take "${report_dir}/warm-take-1-body.json" > /dev/null
@@ -1822,7 +1803,7 @@ acc_expect "another take finds no stock" no_warm "$(acc_json "${report_dir}/node
 acc_expect "what was taken is in the tenant's list" yes "$(listed "${warm}")"
 egress "from taken stock" "${warm}"
 succeeds "kill ${warm}" tenant sandbox delete "${warm}"
-expect_bound "no binding is left once the taken guest is gone" 0
+expect_let_through "the hub lets no guest through once the taken guest is gone" 0
 
 # A live policy update, its replay and a control restart.
 policy_guest="$(create_guest)" || acc_die "the live policy guest did not boot"
@@ -1876,7 +1857,7 @@ start_node || acc_die "the node did not listen once the deny file was restored: 
 await_worker_version "$(( versions_before + 2 ))" "the restored deny file"
 egress "once the deny file was restored" "${policy_guest}"
 succeeds "kill the live policy guest" tenant sandbox delete "${policy_guest}"
-expect_bound "no live update binding remains" 0
+expect_let_through "the hub lets no guest through once the updated guest is gone" 0
 
 # What a create and a kill cost: notes, not judged.
 timings > "${report_dir}/timings-before.txt"
@@ -1898,7 +1879,7 @@ done
 timings > "${report_dir}/timings-after.txt"
 acc_note "forty creates took $(( create_ns / 1000000 )) ms and forty kills $(( kill_ns / 1000000 )) ms, as the command line saw them"
 acc_note "forty read-only requests (sandbox list), made the same way, took $(( list_ns / 1000000 )) ms: what the command line and the request cost with no work done"
-server_creates="$(timing_summary "${report_dir}/timings-before.txt" "${report_dir}/timings-after.txt" | grep -F 'operation="vmm_create"')"
+server_creates="$(timing_summary "${report_dir}/timings-before.txt" "${report_dir}/timings-after.txt" | grep -E 'operation="(template|startup)_create"')"
 if [[ "${server_creates}" =~ :\ ([0-9]+)\ samples ]] && (( BASH_REMATCH[1] >= 40 )); then
   acc_pass "the node timed the population's creates itself: ${server_creates#timing }"
 else
@@ -1935,7 +1916,6 @@ done
 acc_note "forty-eight concurrent create-and-kill rounds took $(( ($(date +%s%N) - concurrent_started) / 1000000 )) ms"
 acc_expect "every concurrent create and kill succeeded" 48 "$(grep -c '^ok ' "${report_dir}/concurrent.txt")"
 note_lines "$(grep -v '^ok ' "${report_dir}/concurrent.txt" | head -5)"
-expect_bound "no binding is left after the concurrent rounds" 0
 for _ in $(seq 40); do
   [[ "$(open_marks)" == 0 && "$(open_jail_gates)" == 0 ]] && break
   sleep 0.5

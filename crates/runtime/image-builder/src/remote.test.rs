@@ -1,16 +1,18 @@
+use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use agentrun_artifact_format::{
-    DiskChainDocument, Extent, FilesystemProfile, Manifest, ObjectName, RootRole,
+    DiskChainDocument, Extent, FilesystemProfile, Manifest, ObjectName, RootRole, crc32c,
 };
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, TenantId};
-use agentrun_layer_codec::{ChainReader, ReadScratch};
+use agentrun_layer_codec::{ChainReader, ReadScratch, TAR_BLOCK};
 use sha2::{Digest, Sha256};
 
 use super::{
     DISK_CHAIN_MEDIA_TYPE, EncodeOptions, EncodedImage, LAYER_MEDIA_TYPE, MAX_PREFETCH_BYTES,
-    MAX_PREFETCH_RANGES, ObjectCompression, RemoteImage, cap_prefetch,
+    MAX_PREFETCH_RANGES, ObjectCompression, PIECE, RemoteImage, Run, cap_prefetch, move_up,
+    subject_of, verify_payload,
 };
 use crate::erofs::{FileSource, write_image};
 use crate::recipe::{ImageRole, Recipe};
@@ -130,10 +132,8 @@ fn a_layer_encodes_and_reads_back_as_its_image() {
 
         let document = encoded.document.document();
         assert_eq!(document.virtual_size, bytes.len() as u64);
-        assert_eq!(
-            document.subject,
-            ObjectDigest::from_bytes(Sha256::digest(&bytes).into())
-        );
+        let layer = encoded.layer.name.content().unwrap();
+        assert_eq!(document.subject, subject_of(bytes.len() as u64, &layer));
         assert_eq!(document.logical_block_size, 4096);
         assert_eq!(document.root, RootRole::OverlayLower);
         assert_eq!(document.lowers.len(), 1);
@@ -299,6 +299,83 @@ fn a_sparse_upper_reads_only_its_data_and_carries_its_bootstrap_inline() {
         let start = b.extent.offset as usize;
         assert_eq!(bytes.as_slice(), &object[start..start + bytes.len()]);
     }
+}
+
+/// A writable disk is a large file with little in it: neither the encode nor its check reads
+/// what is not there. This one would take many minutes to hash.
+#[test]
+fn an_encode_costs_what_the_image_holds_and_not_its_size() {
+    let kit = Kit::new();
+    let image = ext4_image(kit.dir.path());
+    let small = encode(
+        &image,
+        RootRole::Disk,
+        &out_dir(&kit, "small"),
+        ObjectCompression::Lz4 { block_kib: 16 },
+    );
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&image)
+        .unwrap();
+    file.set_len(1 << 40).unwrap();
+    let out = out_dir(&kit, "large");
+    let large = encode(
+        &image,
+        RootRole::Disk,
+        &out,
+        ObjectCompression::Lz4 { block_kib: 16 },
+    );
+    check_objects(&large, &out);
+    let document = large.document.document();
+    assert_eq!(document.virtual_size, 1 << 40);
+    assert_eq!(document.lowers[0].index_entries, 2);
+    assert_ne!(document.subject, small.document.document().subject);
+}
+
+/// The check of a layer sees a changed block, a block it lacks and one it has too much.
+#[test]
+fn a_layer_that_is_not_the_image_is_refused() {
+    let kit = Kit::new();
+    let image = ext4_image(kit.dir.path());
+    let encoded = encode(
+        &image,
+        RootRole::Disk,
+        &out_dir(&kit, "out"),
+        ObjectCompression::None,
+    );
+    let layer = &encoded.document.document().lowers[0];
+    let size = 64 << 20;
+    let bytes = std::fs::read(&image).unwrap();
+    let run = |offset: usize, length: usize| Run {
+        offset: offset as u64,
+        length,
+        crc: crc32c(&bytes[offset..offset + length]),
+    };
+    let check = |runs: &[Run]| verify_payload(&encoded.layer.path, layer.payload, size, runs);
+    check(&[run(0, 4096), run(32 << 20, 3 * 4096)]).unwrap();
+    check(&[run(0, 4096)]).unwrap_err();
+    check(&[run(0, 4096), run(32 << 20, 3 * 4096), run(48 << 20, 4096)]).unwrap_err();
+    let mut changed = run(32 << 20, 3 * 4096);
+    changed.crc ^= 1;
+    check(&[run(0, 4096), changed]).unwrap_err();
+}
+
+/// A payload of 8 GiB and more lies behind wider headers than it was written after.
+#[test]
+fn a_payload_moves_up_whole_over_itself() {
+    let kit = Kit::new();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(kit.path("object"))
+        .unwrap();
+    let payload: Vec<u8> = (0..2 * PIECE + 4096).map(|i| (i % 251) as u8).collect();
+    file.write_all_at(&payload, TAR_BLOCK).unwrap();
+    move_up(&file, TAR_BLOCK, 3 * TAR_BLOCK, payload.len() as u64).unwrap();
+    let mut moved = vec![0u8; payload.len()];
+    file.read_exact_at(&mut moved, 3 * TAR_BLOCK).unwrap();
+    assert!(moved == payload);
 }
 
 #[test]

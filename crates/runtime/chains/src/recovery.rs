@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 use snafu::ResultExt;
 
 use crate::error::{IoSnafu, Result};
-use crate::hold::OWNER;
+use crate::hold::{OWNER, remove_pin};
 use crate::names::is_temporary;
 use crate::root::{DeltaRoot, remove_name, remove_tree};
 
@@ -121,31 +121,21 @@ pub fn sweep_orphan_holds(
     Ok(removed)
 }
 
-/// Removes every pin: at the driver's start no publication reads one.
-pub fn sweep_pins(root: &DeltaRoot) -> Result<Vec<String>> {
-    let pins = root.pins();
-    let mut removed = Vec::new();
-    for name in names(&pins)? {
-        remove_tree(&pins.join(&name))?;
-        removed.push(name);
-    }
-    Ok(removed)
-}
-
-/// Removes the temporary names in `dir` (an index write, a symlink, a device record that a crash
-/// cut short); the names they would have replaced stand.
+/// Removes the temporary names in `dir` (an index write, a symlink, a device record, a directory
+/// of fetched objects that a crash cut short); the names they would have replaced stand.
 pub fn sweep_temporaries(dir: &Path) -> Result<Vec<String>> {
     let mut removed = Vec::new();
     for name in names(dir)? {
         if is_temporary(&name) {
-            remove_name(&dir.join(&name))?;
+            remove_any(&dir.join(&name))?;
             removed.push(name);
         }
     }
     Ok(removed)
 }
 
-/// The sweep of the driver's start: everything in `merging/`, every pin, each hold whose owner
+/// The sweep of the driver's start: everything in `merging/`, every pin (no publication reads
+/// one then) with the base it retains, each hold whose owner
 /// is gone (with no age guard: nothing captures before the driver starts), the directory of each
 /// VM for which `has_run_directory` answers no, and the temporary names of the VM directories and
 /// holds that stay. It goes on past what it cannot remove or list and names it in the report:
@@ -154,7 +144,7 @@ pub fn sweep_at_start(root: &DeltaRoot, has_run_directory: impl Fn(&str) -> bool
     let mut failed = Vec::new();
     let mut report = SweepReport {
         partial_folds: sweep_dir(&root.merging(), remove_any, &mut failed),
-        pins: sweep_dir(&root.pins(), remove_tree, &mut failed),
+        pins: sweep_dir(&root.pins(), remove_pin, &mut failed),
         ..SweepReport::default()
     };
     match sweep_orphan_holds(root, Duration::ZERO, SystemTime::now()) {

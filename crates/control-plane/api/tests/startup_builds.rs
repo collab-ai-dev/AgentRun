@@ -7,6 +7,10 @@ mod support;
 
 use std::sync::Arc;
 
+use agentrun_artifact_format::{
+    Architecture, Boot, Firmware, Os, Platform, Runtime, SectorGeometry, VmShape,
+};
+use agentrun_identity::ObjectDigest;
 use agentrun_scheduling::{
     DISK, MEMORY, NATIVE_NETWORK_SLOTS, NodeSnapshot, NodeTraits, ResourceVector, SANDBOX, VCPU,
 };
@@ -147,6 +151,34 @@ async fn whoever_reads_that_a_build_is_complete_restores_what_it_made() {
     assert_eq!(restored().await, made);
 }
 
+/// A replica that holds a version without its checkpoint refuses no create for it once the store
+/// has one, whichever replica prepared it.
+#[tokio::test]
+async fn a_pinned_version_is_refused_on_the_store_s_word_alone() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let version = register_template(&cell.store, owner, "python", 1).await;
+    let create = async || {
+        let from = json!({"kind": "restore", "from": {"kind": "startup"},
+            "template": format!("{owner}/python@1")});
+        let body = Some(json!({"source": from}));
+        cell.call(Method::POST, "/v1/sandboxes", Some(TENANT_TOKEN), body)
+            .await
+    };
+    let refused = create().await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
+    assert_eq!(refused.body["code"], "snapshot_not_ready");
+    let small = Checkpoint {
+        n: 1,
+        vcpus: 1,
+        mem_mib: 512,
+        revision: 1,
+    };
+    prepare(&cell.store, owner, &version, small).await;
+    let made = create().await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.body);
+}
+
 /// A node of the version's guests is not always the one with the most room.
 #[tokio::test]
 async fn a_build_goes_only_to_a_node_that_boots_the_guest_at_its_one_shape() {
@@ -162,6 +194,34 @@ async fn a_build_goes_only_to_a_node_that_boots_the_guest_at_its_one_shape() {
     }});
     register_template_of(&cell.store, cell.tenant(), "python", 1, runtime).await;
     let guest = "guest.macos.x86_64";
+    let very = Runtime {
+        platform: Platform {
+            os: Os::Macos,
+            architecture: Architecture::X86_64,
+        },
+        boot: Boot::Uefi {
+            firmware: Firmware {
+                sha256: ObjectDigest::parse(&format!("sha256:{}", "a".repeat(64))).unwrap(),
+                size_bytes: 4_194_304,
+            },
+            disk: SectorGeometry {
+                logical_sector_bytes: 512,
+                physical_sector_bytes: 4_096,
+            },
+            vm_shape: Some(VmShape {
+                vcpus: 4,
+                memory_mib: 8_192,
+            }),
+        },
+    }
+    .capability();
+    // A node of the same system under another firmware is not one of them.
+    restate(&cell, 0, |_, traits| {
+        traits
+            .capabilities
+            .extend(["guest.macos", guest].map(str::to_owned));
+        traits.capabilities.sort();
+    });
     restate(&cell, 1, |fact, traits| {
         fact.free = ResourceVector::of(&[
             (SANDBOX, 9),
@@ -173,7 +233,7 @@ async fn a_build_goes_only_to_a_node_that_boots_the_guest_at_its_one_shape() {
         .unwrap();
         traits
             .capabilities
-            .extend(["guest.macos", guest].map(str::to_owned));
+            .extend(["guest.macos", guest, &very].map(str::to_owned));
         traits.capabilities.sort();
     });
     let accepted = build(&cell, json!({}), "g-1").await;
@@ -190,7 +250,7 @@ async fn a_build_goes_only_to_a_node_that_boots_the_guest_at_its_one_shape() {
     let refused = build(&cell, json!({}), "g-2").await;
     assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
     let message = refused.body["message"].as_str().unwrap();
-    assert!(message.contains(guest), "{message}");
+    assert!(message.contains(&very), "{message}");
 }
 
 #[tokio::test]

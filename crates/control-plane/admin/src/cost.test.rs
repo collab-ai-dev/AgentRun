@@ -629,6 +629,7 @@ impl Cell {
             family: "fc".to_owned(),
             revision: 1,
             virt: None,
+            guest_link: None,
         };
         for n in 0..size.operations {
             let at = size.silent + n % (size.nodes - size.silent);

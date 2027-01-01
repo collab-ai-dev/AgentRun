@@ -5,7 +5,7 @@
 mod common;
 
 use agentrun_error::{ErrorExt, InternalCode, StatusCode};
-use agentrun_identity::{ExecutionId, NodeId, NodeTag, Tenancy, Uuid};
+use agentrun_identity::{ArtifactId, ExecutionId, NodeId, NodeTag, Tenancy, Uuid};
 use agentrun_node_store::{
     ArchiveClass, ArchiveRow, ArtifactRow, BodyCodec, CancelEnd, CancelRecord, CondemnationRow,
     CustodyCheckpointRow, CustodyRow, EncodeOwner, FailureReportRow, JsonBody, KeptCopyRow,
@@ -455,6 +455,12 @@ fn every_node_table_round_trips() {
                 true
             })?;
             assert_eq!(each, vec![intent.clone()]);
+            each.clear();
+            view.every_publication_intent(|row| {
+                each.push(row);
+                true
+            })?;
+            assert_eq!(each, vec![intent.clone()]);
             assert_eq!(view.rootfs_cut(&operation)?, Some(cut.clone()));
             assert_eq!(view.rootfs_cuts_in("exporting")?, vec![cut.clone()]);
             assert_eq!(view.rootfs_cuts_of(&sandbox)?, vec![cut.clone()]);
@@ -636,10 +642,22 @@ fn every_node_table_round_trips() {
 }
 
 #[test]
-fn a_host_reboot_forgets_every_sandbox_record_and_keeps_what_the_node_owns() {
+fn another_instance_forgets_the_sandboxes_and_a_host_reboot_every_file_too() {
     let dir = tempfile::tempdir().unwrap();
     let sandbox = common::sandbox();
     let checkpoint = common::checkpoint(sandbox);
+    let operation = common::operation_id();
+    let published = |n: u8| ArtifactId::archive(sandbox, u64::from(n), operation);
+    let cuts = [
+        ("guest_pending", None),
+        ("planned", None),
+        ("captured", Some("lost")),
+        ("releasing", Some("lost")),
+        ("encoded", Some("lost")),
+        ("sealed", Some("sealed")),
+        ("abandoned", None),
+    ];
+    let cuts = cuts.map(|(was, is)| (common::operation_id(), was, is));
     {
         let store = common::open(dir.path(), 2, &common::identity("boot-1"));
         let mut record = common::record();
@@ -699,12 +717,42 @@ fn a_host_reboot_forgets_every_sandbox_record_and_keeps_what_the_node_owns() {
                     digest: "d".to_owned(),
                     recorded_at_ms: 1,
                     body: JsonBody::empty(),
-                })
+                })?;
+                for (operation_id, phase, _) in cuts {
+                    txn.put_rootfs_cut(&RootfsCutRow {
+                        operation_id,
+                        sandbox_id: sandbox,
+                        phase: phase.to_owned(),
+                        body: JsonBody::empty(),
+                    })?;
+                }
+                for (n, phase, held) in PUBLICATIONS {
+                    txn.insert_publication_intent(&PublicationIntentRow {
+                        artifact_id: published(n),
+                        phase: phase.to_owned(),
+                        updated_at_ms: 1,
+                        ended_at_ms: None,
+                        body: body(json!({
+                            "fence": n,
+                            "copies": ["a copy"],
+                            "held_root": held.then_some("sha256:root"),
+                        })),
+                    })?;
+                }
+                Ok(())
             })
             .unwrap();
+        // A body that is no document does not stop the reset.
+        agentrun_node_store::testkit::run_beside(
+            store.node().path(),
+            "INSERT INTO publication_intents VALUES ('broken', 'sending', 1, NULL, x'7b')",
+        )
+        .unwrap();
     }
-    // Another boot of the host: the shards are removed unread.
-    let store = common::open(dir.path(), 2, &common::identity("boot-2"));
+    // Another instance on the same boot of the host: the shards are removed unread, and the files
+    // stand.
+    let store = common::open(dir.path(), 2, &common::identity("boot-1"));
+    assert!(!store.open_report().was_reset);
     assert!(store.row(&sandbox).is_none());
     assert!(store.row_any(&sandbox).unwrap().is_none());
     store
@@ -714,6 +762,8 @@ fn a_host_reboot_forgets_every_sandbox_record_and_keeps_what_the_node_owns() {
                 view.artifact(&checkpoint)?.is_some(),
                 "the node's artifacts stay"
             );
+            let sending = view.publication_intent(&published(1))?.unwrap();
+            assert_eq!(sending.phase, "sending");
             assert!(view.template("base")?.is_some());
             assert!(view.archives()?.is_empty());
             let encodes = view.memory_encodes()?;
@@ -722,7 +772,53 @@ fn a_host_reboot_forgets_every_sandbox_record_and_keeps_what_the_node_owns() {
             assert!(view.mount_sessions()?.is_empty());
             assert!(view.replica(&sandbox)?.is_none());
             assert!(view.rootfs_object("d")?.is_none());
+            // What the origin has stays, and what was accepted is known to be lost.
+            for (operation, was, is) in cuts {
+                let phase = view.rootfs_cut(&operation)?.map(|row| row.phase);
+                assert_eq!(phase.as_deref(), is, "{was}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+
+    // Another boot: no file is trusted, so no row says that one is held.
+    let store = common::open(dir.path(), 2, &common::identity("boot-2"));
+    assert!(store.open_report().was_reset);
+    store
+        .node()
+        .read(|view| {
+            assert!(view.artifact(&checkpoint)?.is_none());
+            assert!(view.memory_encodes()?.is_empty());
+            assert!(view.template("base")?.is_some(), "a registration stays");
+            for (n, phase, held) in PUBLICATIONS {
+                let row = view.publication_intent(&published(n))?.unwrap();
+                let record: serde_json::Value = row.body.decode("publication_intents")?;
+                let was_cut = held || phase == "sending" || phase == "blocked";
+                assert_eq!(row.phase, if was_cut { "failed" } else { phase }, "{n}");
+                assert_eq!(row.ended_at_ms.is_some(), was_cut, "{n}");
+                assert_eq!(record["reclaimed"], true, "{n}");
+                assert_eq!(record["fence"], n, "{n}");
+                assert!(record["held_root"].is_null(), "{n}");
+                let copies = if was_cut {
+                    json!([])
+                } else {
+                    json!(["a copy"])
+                };
+                assert_eq!(record["copies"], copies, "{n}");
+                let reason = record["reason"].as_str().unwrap_or_default();
+                assert_eq!(reason.starts_with("host_reset"), was_cut, "{n}: {reason}");
+            }
             Ok(())
         })
         .unwrap();
 }
+
+/// Publications of a test: each its number, its phase, and whether only this node holds its root.
+const PUBLICATIONS: [(u8, &str, bool); 5] = [
+    (1, "sending", false),
+    (2, "blocked", false),
+    (3, "published", false),
+    (4, "ready", false),
+    (5, "published", true),
+];

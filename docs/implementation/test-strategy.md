@@ -64,7 +64,7 @@ rolled out, the listeners that a policy closes, a replica that stands still out 
 A stand-in registers as the cell's node, so it needs Docker and no KVM; it is not in the runner's list.
 
 `.github/workflows/night.yml` runs each night what a change has no time for: a thousand seeds of each simulated workload with
-`scripts/seed-sweep.py`, the property tests at twenty times their depth, and the store's tests on PostgreSQL 14 and 17, since
+`scripts/seed-sweep.py`, the property tests with 5,120 cases each, and the store's tests on PostgreSQL 14 and 17, since
 only 17 and later bound a transaction by themselves. The seeds move each night, since a fixed range finds nothing after its first pass. A seed that breaks an invariant turns the
 night red; the run's artifact holds a page for it with the invariant, the command that replays it and the end of its trace, and the seed
 becomes a test beside the fix. What the budget left out is reported as not run. No job runs a guest: the drills run on a Linux/KVM host by

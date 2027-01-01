@@ -229,7 +229,8 @@ after that answer: the sentry first lands the pending answer, then writes the ti
 An `epoll` holds a real guest `epoll`, the interest table keyed by real descriptor (a hash map: a wait looks up each event in it), the
 terminal room table (always taken after the interest table), a "has rooms" flag set before a room mirror joins, and the interest count,
 stored under both locks. An interest holds the file (weakly), the tenant's data and events, the tenant's number, the key it duplicates,
-and whether its events pass as they are ("plain": not a terminal, a signalfd, a device, or a change source).
+and whether its events pass as they are ("plain": not a terminal, a signalfd, a device, or a change source). A second map finds an
+interest by the tenant's number and the file, so an `epoll_ctl` costs the same however many interests there are.
 
 **`epoll_ctl`** checks in the kernel's order: read the 12-byte event unless the operation is `EPOLL_CTL_DEL` (`EFAULT`); both
 descriptors (`EBADF`); the target pollable (a regular file or directory, or a kind with nothing to poll and no change source, answers
@@ -238,7 +239,10 @@ descriptors (`EBADF`); the target pollable (a regular file or directory, or a ki
 any bit outside `EPOLLIN`, `EPOLLOUT`, `EPOLLERR`, `EPOLLHUP`, `EPOLLWAKEUP`, `EPOLLET` and `EPOLLEXCLUSIVE`. The sentry checks this
 itself for every file, because it rewrites the bits of its own files before the guest sees them. Then:
 
-1. Drop an interest whose file died (its number may be reused), and each room mirror whose interest is gone.
+1. Drop the interests that must not outlive their file, each with its room mirror: one that holds a duplicate, for the duplicate keeps
+the real file open; one whose key the call needs, for the number is another file's now; and every dead one once the table has doubled
+since it was last looked through (from 64). A dead interest that waits for that costs its table entry and says nothing: the guest took
+its key out when the real file closed.
 
 2. Find the interest of this (number, file): `EPOLL_CTL_ADD` of an existing one `EEXIST`; `MOD` or `DEL` of a missing one `ENOENT`; an
 unknown operation `EINVAL`. A second interest of a terminal under another number `EEXIST`.
@@ -261,7 +265,7 @@ Nested `epoll`s join as plain interests; loop and depth rules are the guest kern
 carried its second and later interests, so a process that makes and closes `epoll`s does not fill the sentry's descriptor table.
 
 **The waits**: `maxevents` of 0 or less, or above `INT_MAX / 12`, `EINVAL` before the descriptor; not an `epoll` `EINVAL`. The capacity is
-`min(maxevents, max(interests, 1))`: it grows with what the process registered, never with `maxevents`. The per-thread buffers (the
+`min(maxevents, max(interests + room mirrors, 1))`: it grows with what the process registered, never with `maxevents`. The per-thread buffers (the
 guest's events and the 12-byte records) grow only and are kept up to 1,024 events.
 
 1. Take the real `epoll`'s events with no timeout. None and a timeout other than 0: block on the real `epoll` and the wake eventfd,
@@ -273,6 +277,11 @@ check that its file still lives, with no reference taken; a terminal read gives 
 signalfd whose mirror is stale is skipped, else it gives `EPOLLIN` and the asked `EPOLLOUT`; a change source answers its change once.
 A terminal's read and room events merge into one record: the second adds its bits to the record of the first. Only an interest
 with a room mirror is looked up for a merge.
+
+   **A one-shot interest reports once.** The guest disarms a key at its first event, also at one that the application did not ask for:
+where the record would be empty, the wait arms the key again with its mask. A terminal's interest has two keys: the one that reports
+disarms the other, and an event of the other that a later wait takes is dropped, until `EPOLL_CTL_MOD` arms both. The files that a pass
+looked at are dropped after both tables are free: the last hold of a file runs its end, which takes locks of its own.
 
 3. An event of a missing or dead interest is stale. The wait **ends such interests**: it removes each dead entry and each room mirror
 whose interest is gone, and deletes from the real `epoll` every such key that no interest still holds. Without this a level-triggered
@@ -328,7 +337,7 @@ into a pipe runs in the guest kernel.
 
 | Input | Output: real regular file or memfd | Output: pipe or FIFO | Output: socket | Output: sentry file that takes a splice | Output that takes none |
 |---|---|---|---|---|---|
-| Real regular file or memfd | The guest's `sendfile`; the sentry's copy while `RLIMIT_FSIZE` is set | The guest's `sendfile` | The guest's `sendfile`; the sentry's copy for a netlink socket and for a Unix socket whose peer wants the sender's identity | The sentry's copy | `EINVAL` |
+| Real regular file or memfd | The guest's `sendfile`; the sentry's copy while `RLIMIT_FSIZE` is set | The guest's `sendfile` | The guest's `sendfile`; the sentry's copy for a netlink socket, for a Unix socket whose peer wants the sender's identity, and for an Internet socket that is no byte stream (UDP, ping) | The sentry's copy | `EINVAL` |
 | Pseudo file that gives a splice | The sentry's copy | The sentry's copy | The sentry's copy | The sentry's copy | `EINVAL` |
 | Pseudo file that gives none | `EINVAL` | `EINVAL` | `EINVAL` | `EINVAL` | `EINVAL` |
 | Any other kind | `EINVAL` | `EINVAL` | `EINVAL` | `EINVAL` | `EINVAL` |
@@ -352,6 +361,10 @@ way, so a byte that it read and the output did not take stays for the next read.
 would carry the sentry's identity ([network-and-ipc.md](network-and-ipc.md#sender-identity)); a file under `RLIMIT_FSIZE` because
 the copy keeps the kernel's order: an input at its end answers 0 before the limit signals.
 
+6. **A UDP or ping socket takes bytes, never pages.** The kernel would build the datagram around the file's cached pages. A tenant
+that may only read a file must have no way by which something writes into a datagram made of that file's cache, so no page of a file
+or of a pipe enters one. A `sendfile` stays one datagram: past the largest it answers `EMSGSIZE`.
+
 **The sentry's copy** moves 1 MiB a step. A real input reads at an offset (with no offset given: at its position, which the sentry
 reads first and sets after the bytes that the output took). A pseudo file with no offset reads at its own position and moves back by
 what the output left. The output takes what `RLIMIT_FSIZE` lets a write take. The copy ends at a read of 0, at a short write, at an
@@ -368,9 +381,9 @@ on either side.
 
 | Input | Output | What moves the bytes |
 |---|---|---|
-| Real | Real, not a netlink socket, its peer wants no sender's identity | **The guest's `splice`** with `SPLICE_F_NONBLOCK`, bounded by `RLIMIT_FSIZE` of a regular output. The guest refuses a pair with no pipe (`EINVAL`) and an eventfd output. `EAGAIN` on a blocking call polls both sides once and waits on the one not ready, a socket no longer than its timeout; a side is ready with the wanted event or its end, and an unread entry of a socket's error queue is neither; both ready and still no room: an interrupt answers `ERESTARTSYS`, else the thread yields and tries again. `EPIPE` raises `SIGPIPE`. The offsets are read before and written back after |
+| Real | Real, and no socket of the `tee` row below | **The guest's `splice`** with `SPLICE_F_NONBLOCK`, bounded by `RLIMIT_FSIZE` of a regular output. The guest refuses a pair with no pipe (`EINVAL`) and an eventfd output. `EAGAIN` on a blocking call polls both sides once and waits on the one not ready, a socket no longer than its timeout; a side is ready with the wanted event or its end, and an unread entry of a socket's error queue is neither; both ready and still no room: an interrupt answers `ERESTARTSYS`, else the thread yields and tries again. `EPIPE` raises `SIGPIPE`. The offsets are read before and written back after |
 | Pipe or FIFO | `/dev/null`, `zero`, `random`, `urandom` | A plain copy: read the pipe, the device takes every byte |
-| Pipe or FIFO | A terminal; a `/sys` file; a `/proc/sys` file; a netlink socket; a Unix socket whose peer wants the sender's identity | **A copy through `tee`** (below) |
+| Pipe or FIFO | A terminal; a `/sys` file; a `/proc/sys` file; a netlink socket; a Unix socket whose peer wants the sender's identity; a UDP or ping socket, as one datagram | **A copy through `tee`** (below). `SPLICE_F_MORE` goes to a socket as `MSG_MORE` |
 | Pipe or FIFO | A sentry file that takes no splice, or any of these outputs with `O_APPEND` | `EINVAL`, and the pipe keeps its bytes |
 | A terminal | Pipe or FIFO | **The terminal gives the pipe its bytes while it stays locked** and keeps what the pipe did not take ([Terminals](#terminals)). A blocking call waits for room in a full pipe; `EPIPE` raises `SIGPIPE` |
 | `/dev/zero`, `full`, `random`, `urandom`; a pseudo file that gives a splice | Pipe or FIFO | A plain copy; a pseudo file with no offset moves its position back by what the pipe left |

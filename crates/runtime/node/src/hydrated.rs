@@ -8,20 +8,28 @@
 //! ordinary objects, least recently used first, until the objects no running guest reads fit the
 //! budget: `hydration.max_bytes`, or a quarter of the store's filesystems up to 1 TiB. Under disk
 //! pressure the guard gives up redundant objects before flat memory images, and ordinary ones
-//! after them. Nothing a maintenance job pins goes.
+//! after them. Nothing a maintenance job pins goes, nor an object a reader has open: its blocks
+//! would stay taken.
+//!
+//! What an ended fill left staged counts as held and goes before any object, and after a day however
+//! much room there is: the job that would resume it is long derived again or gone.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use agentrun_artifact_format::ObjectName;
-use agentrun_identity::ObjectDigest;
+
+use agentrun_remote_reads::{StagedFile, remove_staged, staged_in};
 
 use crate::flat::{DiskMeter, DiskWatermarks};
 
 /// How often the store is swept to its budget.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// How long a staged file nobody writes to stays for a job that resumes it.
+pub const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The most an unset budget comes to: 1 TiB.
 pub const BUDGET_CAP: u64 = 1 << 40;
@@ -44,21 +52,21 @@ pub enum Standing {
 pub struct Standings {
     /// Whether a pass set them since the node started.
     passed: bool,
-    kept: ahash::AHashSet<ObjectDigest>,
+    kept: ahash::AHashSet<ObjectName>,
     /// Of the kept, those running guests read: the budget does not count them.
-    read: ahash::AHashSet<ObjectDigest>,
-    redundant: ahash::AHashSet<ObjectDigest>,
+    read: ahash::AHashSet<ObjectName>,
+    redundant: ahash::AHashSet<ObjectName>,
 }
 
 impl Standings {
     /// What a pass found: the objects jobs hold or running guests read, those running guests
     /// read, and those of chains decoded here. An object kept is never redundant.
     pub fn new(
-        kept: ahash::AHashSet<ObjectDigest>,
-        read: ahash::AHashSet<ObjectDigest>,
-        mut redundant: ahash::AHashSet<ObjectDigest>,
+        kept: ahash::AHashSet<ObjectName>,
+        read: ahash::AHashSet<ObjectName>,
+        mut redundant: ahash::AHashSet<ObjectName>,
     ) -> Self {
-        redundant.retain(|digest| !kept.contains(digest) && !read.contains(digest));
+        redundant.retain(|name| !kept.contains(name) && !read.contains(name));
         Standings {
             passed: true,
             kept,
@@ -67,20 +75,20 @@ impl Standings {
         }
     }
 
-    /// The standing of the object `digest`.
-    pub fn of(&self, digest: &ObjectDigest) -> Standing {
-        if !self.passed || self.kept.contains(digest) || self.read.contains(digest) {
+    /// The standing of the object `name`.
+    pub fn of(&self, name: &ObjectName) -> Standing {
+        if !self.passed || self.kept.contains(name) || self.read.contains(name) {
             Standing::Kept
-        } else if self.redundant.contains(digest) {
+        } else if self.redundant.contains(name) {
             Standing::Redundant
         } else {
             Standing::Ordinary
         }
     }
 
-    /// Whether a running guest reads `digest`, so the budget does not count it.
-    pub fn read(&self, digest: &ObjectDigest) -> bool {
-        self.read.contains(digest)
+    /// Whether a running guest reads `name`, so the budget does not count it.
+    pub fn read(&self, name: &ObjectName) -> bool {
+        self.read.contains(name)
     }
 }
 
@@ -89,9 +97,9 @@ impl Standings {
 pub struct StoredObject {
     /// Its file.
     pub path: PathBuf,
-    /// Its content's digest, which names it.
-    pub digest: ObjectDigest,
-    /// Its bytes.
+    /// Its content's digest, or the name its writer gave it.
+    pub name: ObjectName,
+    /// The bytes that its removal gives back: a hole of its file takes none.
     pub size: u64,
     /// When it was last read or written.
     pub used: SystemTime,
@@ -99,10 +107,11 @@ pub struct StoredObject {
     pub device: u64,
 }
 
-/// Every object the store directories `dirs` hold: each regular file named by its content.
+/// Every object the store directories `dirs` hold: each regular file whose name is an object's.
 /// A directory that cannot be read holds none.
 pub fn objects(dirs: &[PathBuf]) -> Vec<StoredObject> {
     let mut found: Vec<StoredObject> = Vec::new();
+    let mut known: ahash::AHashSet<ObjectName> = ahash::AHashSet::new();
     for dir in dirs {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
@@ -111,13 +120,13 @@ pub fn objects(dirs: &[PathBuf]) -> Vec<StoredObject> {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let Ok(ObjectName::Content(digest)) = ObjectName::parse(&name) else {
+            let Ok(name) = ObjectName::parse(&name) else {
                 continue;
             };
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if !meta.is_file() || found.iter().any(|known| known.digest == digest) {
+            if !meta.is_file() || !known.insert(name) {
                 continue;
             }
             let used = [meta.accessed().ok(), meta.modified().ok()]
@@ -127,8 +136,8 @@ pub fn objects(dirs: &[PathBuf]) -> Vec<StoredObject> {
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             found.push(StoredObject {
                 path: entry.path(),
-                digest,
-                size: meta.len(),
+                name,
+                size: meta.len().min(meta.blocks().saturating_mul(512)),
                 used,
                 device: meta.dev(),
             });
@@ -142,13 +151,19 @@ pub fn objects(dirs: &[PathBuf]) -> Vec<StoredObject> {
 pub struct Evicted {
     /// Objects removed.
     pub objects: usize,
-    /// Their bytes.
+    /// Staged files of ended fills removed.
+    pub staged: usize,
+    /// The bytes of both.
     pub bytes: u64,
+    /// Objects left because a reader has them open.
+    pub in_use: usize,
 }
 
 impl Evicted {
     fn add(&mut self, other: Evicted) {
         self.objects += other.objects;
+        self.staged += other.staged;
+        self.in_use += other.in_use;
         self.bytes = self.bytes.saturating_add(other.bytes);
     }
 }
@@ -176,6 +191,19 @@ pub fn budget(dirs: &[PathBuf], max_bytes: u64, meter: &dyn DiskMeter) -> Option
     quarter.map(|bytes| bytes.min(BUDGET_CAP))
 }
 
+/// The most that the sparse chunk cache holds where nothing else is said: 32 GiB.
+const SPARSE_CAP: u64 = 32 << 30;
+
+/// The budget of the sparse chunk cache in `dir`: `max_bytes` where set, else a tenth of its
+/// filesystem, at most 32 GiB; none where the filesystem is not measured.
+pub fn sparse_budget(dir: &Path, max_bytes: u64, meter: &dyn DiskMeter) -> Option<u64> {
+    if max_bytes > 0 {
+        return Some(max_bytes);
+    }
+    let reading = meter.measure(dir)?;
+    Some((reading.size / 10).min(SPARSE_CAP))
+}
+
 /// Gives up the objects of `objects` that stand as `standing` on `device` (on any where none),
 /// least recently used first, until `need` bytes went; never one `pinned` names.
 fn evict(
@@ -193,44 +221,91 @@ fn evict(
     let mut candidates: Vec<&StoredObject> = objects
         .iter()
         .filter(|object| device.is_none_or(|device| object.device == device))
-        .filter(|object| standings.of(&object.digest) == standing)
-        .filter(|object| !pinned(&ObjectName::Content(object.digest).to_string()))
+        .filter(|object| standings.of(&object.name) == standing)
+        .filter(|object| !pinned(&object.name.to_string()))
         .collect();
     candidates.sort_by_key(|object| object.used);
     for object in candidates {
         if evicted.bytes >= need {
             break;
         }
-        match fs::remove_file(&object.path) {
-            Ok(()) => {
-                tracing::debug!(object = %object.digest, bytes = object.size, ?standing, "a hydrated object is evicted");
+        match remove_unread(&object.path) {
+            Ok(false) => evicted.in_use += 1,
+            Ok(true) => {
+                tracing::debug!(object = %object.name, bytes = object.size, ?standing, "a hydrated object is evicted");
                 evicted.objects += 1;
                 evicted.bytes = evicted.bytes.saturating_add(object.size);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                tracing::warn!(object = %object.digest, %error, "a hydrated object is not evicted");
+                tracing::warn!(object = %object.name, %error, "a hydrated object is not evicted");
             }
         }
     }
     evicted
 }
 
-/// Sweeps the store directories `dirs` to `budget`: while the objects no running guest reads
-/// hold more, gives up redundant then ordinary objects, least recently used first.
+/// Removes the object's file at `path` unless a reader has it open: each holds it under a shared
+/// lock. Answers whether it did.
+fn remove_unread(path: &std::path::Path) -> std::io::Result<bool> {
+    use rustix::fs::{FlockOperation, flock};
+    let file = fs::File::open(path)?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => fs::remove_file(path).map(|()| true),
+        Err(rustix::io::Errno::WOULDBLOCK) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Removes the files of `staged` that no fill writes to, the longest untouched first, until `need`
+/// bytes went; whatever the need, those untouched for [`ABANDONED_AFTER`].
+fn evict_staged(mut staged: Vec<StagedFile>, need: u64) -> Evicted {
+    let mut evicted = Evicted::default();
+    staged.sort_by_key(|file| file.written);
+    for file in staged {
+        let age = file.written.elapsed().unwrap_or_default();
+        if evicted.bytes >= need && age < ABANDONED_AFTER {
+            continue;
+        }
+        match remove_staged(&file.path) {
+            Ok(true) => {
+                tracing::debug!(path = %file.path.display(), bytes = file.bytes, "what an ended fill left staged is removed");
+                evicted.staged += 1;
+                evicted.bytes = evicted.bytes.saturating_add(file.bytes);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(path = %file.path.display(), %error, "what an ended fill left staged is not removed");
+            }
+        }
+    }
+    evicted
+}
+
+/// Sweeps the store directories `dirs` to `budget`: while the objects no running guest reads and
+/// what is staged hold more, gives up what ended fills left staged, then redundant, then ordinary
+/// objects, least recently used first.
 pub fn sweep(
     dirs: &[PathBuf],
     standings: &Standings,
     budget: u64,
     pinned: &dyn Fn(&str) -> bool,
 ) -> Evicted {
+    // Until a pass found what runs, a job may come back for what is staged.
+    if !standings.passed {
+        return Evicted::default();
+    }
     let objects = objects(dirs);
+    let staged: Vec<StagedFile> = dirs.iter().flat_map(|dir| staged_in(dir)).collect();
+    let staged_bytes = staged.iter().map(|file| file.bytes);
     let held = objects
         .iter()
-        .filter(|object| !standings.read(&object.digest))
-        .fold(0u64, |sum, object| sum.saturating_add(object.size));
+        .filter(|object| !standings.read(&object.name))
+        .map(|object| object.size)
+        .chain(staged_bytes)
+        .fold(0u64, u64::saturating_add);
     let over = held.saturating_sub(budget);
-    let mut evicted = Evicted::default();
+    let mut evicted = evict_staged(staged, over);
     for standing in [Standing::Redundant, Standing::Ordinary] {
         let step = evict(
             &objects,
@@ -246,7 +321,8 @@ pub fn sweep(
 }
 
 /// The disk guard's step over the store directories `dirs`: each filesystem above
-/// `evict_above` gives up objects that stand as `standing` toward `evict_to`.
+/// `evict_above` gives up objects that stand as `standing` toward `evict_to`, the redundant ones
+/// after what ended fills left staged there.
 pub fn guard(
     dirs: &[PathBuf],
     standings: &Standings,
@@ -276,14 +352,20 @@ pub fn guard(
         let target = u128::from(reading.size) * u128::from(marks.evict_to_ppm) / u128::from(PPM);
         let need =
             u64::try_from(u128::from(reading.used()).saturating_sub(target)).unwrap_or(u64::MAX);
-        evicted.add(evict(
+        let mut step = Evicted::default();
+        if standing == Standing::Redundant && standings.passed {
+            let staged = dirs.iter().flat_map(|dir| staged_in(dir));
+            step = evict_staged(staged.filter(|file| file.device == device).collect(), need);
+        }
+        step.add(evict(
             &objects,
             standings,
             standing,
             Some(device),
-            need,
+            need.saturating_sub(step.bytes),
             pinned,
         ));
+        evicted.add(step);
     }
     evicted
 }

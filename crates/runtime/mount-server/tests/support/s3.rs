@@ -69,6 +69,9 @@ pub struct FakeS3 {
     pub revoked: Arc<AtomicBool>,
     /// How long each answer waits before its first byte, in milliseconds.
     pub first_byte_ms: Arc<AtomicU64>,
+    /// The requests that wait for their first byte now, and how many began while no other waited.
+    waiting: Arc<AtomicU64>,
+    alone: Arc<AtomicU64>,
     pub requests: Arc<AtomicUsize>,
     pub refused: Arc<AtomicUsize>,
     /// The keys of one page of a listing.
@@ -100,6 +103,8 @@ impl FakeS3 {
             down: Arc::default(),
             revoked: Arc::default(),
             first_byte_ms: Arc::default(),
+            waiting: Arc::default(),
+            alone: Arc::default(),
             requests: Arc::default(),
             refused: Arc::default(),
             page: Arc::new(AtomicUsize::new(1_000)),
@@ -188,6 +193,12 @@ impl FakeS3 {
         });
     }
 
+    /// How many requests began while no other waited for its first byte, since the last call: all
+    /// of them where a client waits for one after the other, however slow the host is.
+    pub fn take_alone(&self) -> usize {
+        self.alone.swap(0, Ordering::SeqCst) as usize
+    }
+
     /// The requests done since the last call: `<method> <key>`.
     pub fn take_log(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock())
@@ -258,7 +269,11 @@ impl FakeS3 {
             self.requests.fetch_add(1, Ordering::SeqCst);
             let wait = self.first_byte_ms.load(Ordering::SeqCst);
             if wait > 0 {
+                if self.waiting.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.alone.fetch_add(1, Ordering::SeqCst);
+                }
                 std::thread::sleep(Duration::from_millis(wait));
+                self.waiting.fetch_sub(1, Ordering::SeqCst);
             }
             let failure = self.failure_of(&method, &target);
             let (status, extra, mut payload) = match failure {

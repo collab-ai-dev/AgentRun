@@ -5,12 +5,13 @@
 //! forwarder's port it then writes `FORWARD <port>\n` and reads `OK\n` or `ERR <code>\n`.
 //! An HTTP request waits for neither: it goes out in one write with both lines.
 
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::time::Duration;
 
-use agentrun_agent_link::{EarlyForward, VsockTarget};
+use agentrun_agent_link::{EarlyForward, Error as LinkError, VsockTarget};
 pub use agentrun_guest_wire::transport::{AGENT_PORT, FORWARD_PORT};
 use agentrun_guest_wire::{ForwardPrelude, ForwardRefusal, ForwardReply};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -24,6 +25,64 @@ pub trait GuestStream: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> GuestStream for T {}
 
+/// What a dial of a guest failed at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DialCause {
+    /// No VMM listens on the guest's socket.
+    NoSocket,
+    /// The VMM gave no connection to the guest's port: nothing listens there, or the guest takes
+    /// no more.
+    Refused,
+    /// The connection broke before the VMM answered.
+    Closed,
+    /// No answer within the bound.
+    TimedOut,
+}
+
+/// Why a dial did not reach a guest's port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialFailure {
+    /// What it failed at.
+    pub cause: DialCause,
+    /// The error's text, for the log.
+    pub said: String,
+}
+
+impl DialFailure {
+    /// A failure at `cause`, of which `said` tells more.
+    pub fn new(cause: DialCause, said: impl Into<String>) -> Self {
+        DialFailure {
+            cause,
+            said: said.into(),
+        }
+    }
+}
+
+impl fmt::Display for DialFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.said)
+    }
+}
+
+impl From<LinkError> for DialFailure {
+    fn from(error: LinkError) -> Self {
+        let cause = match &error {
+            LinkError::ConnectSocket { error, .. } => match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => DialCause::NoSocket,
+                _ => DialCause::Closed,
+            },
+            LinkError::VmmRefused { .. } | LinkError::ConnectVsock { .. } => DialCause::Refused,
+            LinkError::TimedOut { .. } => DialCause::TimedOut,
+            _ => DialCause::Closed,
+        };
+        let said = match &error {
+            LinkError::ConnectSocket { error: cause, .. } => format!("{error}: {cause}"),
+            error => error.to_string(),
+        };
+        DialFailure::new(cause, said)
+    }
+}
+
 /// How owner ingress reaches a guest: a connection to a vsock port through the VMM's socket.
 pub trait GuestDial: Send + Sync + 'static {
     /// The stream a dial answers.
@@ -34,7 +93,7 @@ pub trait GuestDial: Send + Sync + 'static {
         &self,
         vsock: &Path,
         port: u32,
-    ) -> impl Future<Output = io::Result<Self::Stream>> + Send;
+    ) -> impl Future<Output = Result<Self::Stream, DialFailure>> + Send;
 
     /// A forward to TCP port `port` of the guest behind `vsock`, whose dial goes out with the
     /// first bytes written to it.
@@ -42,7 +101,7 @@ pub trait GuestDial: Send + Sync + 'static {
         &self,
         vsock: &Path,
         port: u16,
-    ) -> impl Future<Output = io::Result<EarlyForward<Self::Stream>>> + Send {
+    ) -> impl Future<Output = Result<EarlyForward<Self::Stream>, DialFailure>> + Send {
         async move {
             let agent = self.dial(vsock, FORWARD_PORT).await?;
             Ok(EarlyForward::from_agent(agent, prelude(port)))
@@ -68,24 +127,22 @@ pub struct VsockDial {
 impl GuestDial for VsockDial {
     type Stream = UnixStream;
 
-    async fn dial(&self, vsock: &Path, port: u32) -> io::Result<UnixStream> {
+    async fn dial(&self, vsock: &Path, port: u32) -> Result<UnixStream, DialFailure> {
         let target = VsockTarget::Hybrid {
             socket: vsock.to_path_buf(),
         };
-        target
-            .dial(port, self.timeout)
-            .await
-            .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string()))
+        Ok(target.dial(port, self.timeout).await?)
     }
 
-    async fn forward(&self, vsock: &Path, port: u16) -> io::Result<EarlyForward<UnixStream>> {
+    async fn forward(
+        &self,
+        vsock: &Path,
+        port: u16,
+    ) -> Result<EarlyForward<UnixStream>, DialFailure> {
         let target = VsockTarget::Hybrid {
             socket: vsock.to_path_buf(),
         };
-        target
-            .forward_early(prelude(port), self.timeout)
-            .await
-            .map_err(|error| io::Error::new(io::ErrorKind::ConnectionRefused, error.to_string()))
+        Ok(target.forward_early(prelude(port), self.timeout).await?)
     }
 }
 

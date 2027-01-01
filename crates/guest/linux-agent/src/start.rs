@@ -24,14 +24,14 @@ pub const BLOCKING_THREADS: usize = 16;
 #[cfg(target_os = "linux")]
 mod linux {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    use agentrun_agent_core::{Agent, ForwardTimings, Forwarder, GuestPlatform};
+    use agentrun_agent_core::{
+        Agent, ConnectionSlot, ForwardTimings, Forwarder, GuestPlatform, Tally,
+    };
     use agentrun_agent_state::AgentBounds;
     use parking_lot::Mutex;
-    use tokio::io::AsyncReadExt;
-    use tokio::sync::Notify;
 
     use agentrun_guest_wire::BootArguments;
     use agentrun_guest_wire::operations::validate;
@@ -40,11 +40,11 @@ mod linux {
     use crate::guard::{Guard, GuardShared, workload_limit};
     use crate::metrics::mem_info;
     use crate::mounts::{held_by_kernel, parse_mountinfo, rootfs};
-    use crate::oom::{OomRecord, parse_kill};
+    use crate::oom::OomRecord;
     use crate::platform::{LinuxGuest, Metadata, uptime_us, vm_generation_device};
     use crate::seed::{MACHINE_ID_FILE, SeedTaker, machine_id_of_uuid, write_machine_id};
     use crate::spawn::{Births, FdStream, Launcher};
-    use crate::vsock::{AGENT_PORT, FORWARD_PORT, VsockListener, accept_loop};
+    use crate::vsock::{AGENT_PORT, FORWARD_PORT, MANAGEMENT_PORT, VsockListener, accept_loop};
     use crate::{cgroup, log, reaper};
 
     /// The program the kernel runs for each device, queue and mount that it announces. The
@@ -93,7 +93,9 @@ mod linux {
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
             .map_err(system("read the mount table"))?;
         let rootfs = rootfs(&parse_mountinfo(&mountinfo), &boot, held_by_kernel);
-        raise_descriptor_limit(AgentBounds::DEFAULT.descriptor_need())?;
+        let bounds = AgentBounds::DEFAULT;
+        let threads = bounds.threads(super::BLOCKING_THREADS, crate::spawn::BIRTH_THREADS);
+        raise_descriptor_limit(bounds.descriptor_need(threads))?;
         let pidfd = rustix::process::pidfd_open(
             rustix::process::getpid(),
             rustix::process::PidfdFlags::empty(),
@@ -147,17 +149,15 @@ mod linux {
         pid1: bool,
         epoch: String,
     ) -> Result<(), Error> {
-        let children = Arc::new(Mutex::new(std::collections::HashSet::new()));
-        let reaped = Arc::new(Notify::new());
-        let oom = Arc::new(OomRecord::default());
+        let kernel_log = open_kernel_log();
+        let log_ready = kernel_log.as_ref().and_then(|log| log.try_clone().ok());
+        let oom = Arc::new(kernel_log.map_or_else(OomRecord::default, OomRecord::reading));
         let guard_shared = Arc::new(GuardShared::default());
         let births = Births::start().map_err(system("start the birth threads"))?;
         let launcher = Launcher {
-            passwd_path: "/etc/passwd".to_string(),
-            group_path: "/etc/group".to_string(),
-            children: Arc::clone(&children),
+            users: Arc::new(crate::users::UserFiles::of_guest()),
             privileged: rustix::process::geteuid().is_root(),
-            reaped: Arc::clone(&reaped),
+            oom: Arc::clone(&oom),
         };
         // In a sentry guest, the agent's own sentry: every execution and session runs in it.
         let sentry_binary = boot.sentry.as_ref().map(|_| {
@@ -172,8 +172,6 @@ mod linux {
                 let host = crate::sentry::system::KernelHost {
                     binary,
                     tree: crate::tenant::TENANT_TREE.into(),
-                    children: Arc::clone(&children),
-                    reaped: Arc::clone(&reaped),
                 };
                 let ended = Arc::clone(&oom);
                 crate::sentry::AgentSentry::new(
@@ -185,18 +183,20 @@ mod linux {
                     }),
                 )
             });
-        let application = Arc::new(crate::application::Application::new(Arc::new(
-            crate::application::LinuxAppHost {
+        let environment = Arc::new(crate::application::HeldEnvironment::new(
+            crate::application::Environment::new(epoch),
+            crate::env_file::ENVIRONMENT_FILE.into(),
+        ));
+        let held = Arc::clone(&environment);
+        let application = Arc::new(crate::application::Application::new(
+            Arc::new(crate::application::LinuxAppHost {
                 births: births.clone(),
                 launcher: launcher.clone(),
                 sentry: sentry.clone(),
-            },
-        )));
-        let reclaim_hold = Arc::new(crate::reclaim::ReclaimHold {
-            held: Arc::new(AtomicBool::new(false)),
-            floor: AtomicU64::new(0),
-            module: AtomicBool::new(false),
-        });
+            }),
+            Arc::new(move || held.get()),
+        ));
+        let reclaim_hold = Arc::new(crate::reclaim::ReclaimHold::default());
         let reclaim_age = Arc::new(Mutex::new(boot.reclaim_min_age_ms));
         // In a sentry guest every path a request names is the tenant's.
         let places = match &boot.sentry {
@@ -209,17 +209,24 @@ mod linux {
             Arc::new(crate::hold::KernelHold::of_guest(places.clone())),
             births.clone(),
         ));
+        let free_lists = Arc::new(crate::free_lists::FreeLists::new(
+            Arc::new(crate::reclaim::KernelReclaim),
+            crate::free_lists::FreeListPaths::of_guest(),
+            u64::try_from(rustix::param::page_size()).unwrap_or(4096),
+        ));
+        let idle_caches = Arc::new(crate::idle_caches::IdleCaches::new(
+            Arc::new(crate::reclaim::KernelReclaim),
+            Arc::new(crate::idle_caches::KernelClock),
+            crate::idle_caches::IdlePaths::of(std::path::Path::new(cgroup::WORKLOAD)),
+        ));
         let guest = Arc::new(LinuxGuest {
             rootfs,
             vm_generation_device: vm_generation_device("/sys/bus/platform/drivers/vmgenid"),
             agent_start_uptime_us,
             ready_uptime_us: AtomicU64::new(0),
-            births,
+            births: births.clone(),
             launcher,
-            environment: crate::application::HeldEnvironment::new(
-                crate::application::Environment::new(epoch),
-                crate::env_file::ENVIRONMENT_FILE.into(),
-            ),
+            environment,
             storage: crate::storage::Storage::new(
                 places.clone(),
                 sentry
@@ -233,6 +240,7 @@ mod linux {
                 pid1,
                 boot.sentry.is_some(),
                 boot.dev_shm_mib.is_some(),
+                Arc::clone(&reclaim_hold),
             ),
             application,
             seed: SeedTaker {
@@ -248,6 +256,8 @@ mod linux {
                 crate::reclaim::ReclaimPaths::of_guest(),
                 Arc::clone(&reclaim_hold),
             ),
+            free_lists: Arc::clone(&free_lists),
+            idle_caches: Arc::clone(&idle_caches),
             diagnostics: crate::diagnostics::Recorder::new(
                 crate::diagnostics::DiagnosticsPaths::of_guest(pid1),
                 Arc::clone(&guard_shared),
@@ -267,7 +277,10 @@ mod linux {
         }
         let agent = Agent::new(Arc::clone(&guest), AgentBounds::DEFAULT);
         guest.application.attach_checks(Arc::new(agent.clone()));
-        tokio::spawn(read_kernel_log(agent.clone(), Arc::clone(&oom)));
+        if let Some(log) = log_ready {
+            tokio::spawn(read_kernel_log(log, Arc::clone(&oom)));
+        }
+        let node = VsockListener::bind(MANAGEMENT_PORT).map_err(system("bind the node's port"))?;
         let wire = VsockListener::bind(AGENT_PORT).map_err(system("bind the agent's port"))?;
         let forwards =
             VsockListener::bind(FORWARD_PORT).map_err(system("bind the forward port"))?;
@@ -276,7 +289,9 @@ mod linux {
             .store(uptime_us(started), Ordering::Release);
         if pid1 {
             start_reclaim(reclaim_hold, reclaim_age);
+            start_free_lists(free_lists);
         }
+        let mut android_init = None;
         if pid1 {
             let meminfo = std::fs::read_to_string("/proc/meminfo")
                 .map_err(system("read the guest's memory"))?;
@@ -307,21 +322,22 @@ mod linux {
                 log::line(&format!("cannot read the SDK daemon ahead: {error}"));
             }
             cgroup::enter()?;
+            // Its figures are the workload's cgroup's, which stands now.
+            start_idle_caches(idle_caches);
             // Before the orphan collector, which would reap the mode's process first.
             if boot.android {
-                start_android();
+                android_init = start_android();
             }
-            tokio::spawn(reaper::collect_orphans(children, reaped));
         }
         // After the move into the workload's cgroup and before the listeners accept, so no
         // tenant code runs before the sentry.
         if let Some(sentry) = sentry
-            && let Err(error) = tokio::task::spawn_blocking(move || sentry.boot_start()).await
+            && let Err(reason) = births.run(move || sentry.boot_start()).await
         {
-            log::line(&format!("the sentry's boot start did not run: {error}"));
+            log::line(&format!("the sentry's boot start did not run: {reason:?}"));
         }
         log::line(&format!(
-            "ready: {} listening on vsock {AGENT_PORT} and {FORWARD_PORT}",
+            "ready: {} listening on vsock {AGENT_PORT}, {FORWARD_PORT} and {MANAGEMENT_PORT}",
             crate::platform::BUILD
         ));
         // Else the first request of each kind compiles its own, in each guest that a checkpoint
@@ -333,16 +349,32 @@ mod linux {
                 log::line("a pattern of the agent's wire does not compile");
             }
         });
-        let serving = agent.clone();
-        let wire_loop = supervise(AGENT_PORT, wire, move |stream: FdStream| {
-            let agent = serving.clone();
-            async move {
-                let accepted = agent.platform().uptime_us();
-                if let Some(slot) = agent.admit_connection() {
-                    agent.serve(stream, slot, accepted).await;
+        let serving = |port: u32, admit: fn(&Agent<LinuxGuest>) -> Option<ConnectionSlot>| {
+            let (agent, full) = (agent.clone(), Arc::new(Tally::default()));
+            move |stream: FdStream| {
+                let (agent, full) = (agent.clone(), Arc::clone(&full));
+                async move {
+                    let accepted = agent.platform().uptime_us();
+                    if let Some(slot) = admit(&agent) {
+                        agent.serve(stream, slot, accepted).await;
+                    } else if let Some(count) = full.count() {
+                        log::line(&format!(
+                            "vsock port {port}: closed a connection past the bound ({count} so far)"
+                        ));
+                    }
                 }
             }
-        });
+        };
+        let wire_loop = supervise(
+            AGENT_PORT,
+            wire,
+            serving(AGENT_PORT, Agent::admit_connection),
+        );
+        let node_loop = supervise(
+            MANAGEMENT_PORT,
+            node,
+            serving(MANAGEMENT_PORT, Agent::admit_node_connection),
+        );
         let forwarder = Forwarder::new(AgentBounds::DEFAULT.forwards, ForwardTimings::default())
             .waking(Arc::clone(agent.rest()));
         tokio::spawn({
@@ -353,7 +385,13 @@ mod linux {
             let forwarder = forwarder.clone();
             async move { forwarder.serve(stream).await }
         });
-        tokio::join!(wire_loop, forward_loop);
+        // This future runs on the original thread, whose children the orphans are.
+        let orphans = async {
+            if pid1 {
+                reaper::collect_orphans(android_init).await;
+            }
+        };
+        tokio::join!(wire_loop, node_loop, forward_loop, orphans);
         Ok(())
     }
 
@@ -388,10 +426,52 @@ mod linux {
         });
     }
 
-    /// Starts Android's init through `--android-init`, from the workload's cgroup; its PID is in
-    /// the agent's directory once the mode ends. A start that fails is logged: the readiness check
-    /// then reports a boot that never completes.
-    fn start_android() {
+    /// Starts the looks at the CPUs' free lists, on the blocking pool: each waits for every CPU of
+    /// the guest.
+    fn start_free_lists(lists: Arc<crate::free_lists::FreeLists>) {
+        let began = Instant::now();
+        tokio::spawn(async move {
+            loop {
+                lists.due().await;
+                let of_look = Arc::clone(&lists);
+                let look = tokio::task::spawn_blocking(move || of_look.look(began.elapsed()));
+                if look.await.is_err() {
+                    log::line("the looks at the free lists stopped");
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Starts the looks at the caches of the resting workload, on the blocking pool: none until
+    /// the guest is told to give them back.
+    fn start_idle_caches(caches: Arc<crate::idle_caches::IdleCaches>) {
+        tokio::spawn(async move {
+            let mut due = None;
+            loop {
+                match due {
+                    None => caches.told().await,
+                    Some(wait) => tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        () = caches.told() => {}
+                    },
+                }
+                let of_look = Arc::clone(&caches);
+                match tokio::task::spawn_blocking(move || of_look.look()).await {
+                    Ok(next) => due = next,
+                    Err(_) => {
+                        log::line("the looks at the resting workload's caches stopped");
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Starts Android's init through `--android-init`, from the workload's cgroup, and answers its
+    /// PID, which is in the agent's directory once the mode ends. A start that fails is logged: the
+    /// readiness check then reports a boot that never completes.
+    fn start_android() -> Option<u32> {
         let started = std::fs::read_link("/proc/self/exe").and_then(|exe| {
             std::process::Command::new(exe)
                 .arg("--android-init")
@@ -399,10 +479,11 @@ mod linux {
                 .status()
         });
         match started {
-            Ok(status) if status.success() => {}
+            Ok(status) if status.success() => return crate::android::recorded_pid(),
             Ok(status) => log::line(&format!("--android-init ended with {status}")),
             Err(error) => log::line(&format!("cannot run --android-init: {error}")),
         }
+        None
     }
 
     /// Runs a listener's accept loop, and starts it again (bound anew) 1 s after it panics.
@@ -424,7 +505,7 @@ mod linux {
                     }
                 },
             };
-            match tokio::spawn(accept_loop(listener, serve.clone())).await {
+            match tokio::spawn(accept_loop(port, listener, serve.clone())).await {
                 Ok(()) => return,
                 Err(_) => {
                     log::line(&format!(
@@ -436,40 +517,32 @@ mod linux {
         }
     }
 
-    /// Reads the kernel's log for OOM kills, from its end.
-    async fn read_kernel_log<P: agentrun_agent_core::GuestPlatform>(
-        agent: Agent<P>,
-        oom: Arc<OomRecord>,
-    ) {
+    /// The kernel's log from its end on, where it can be opened.
+    fn open_kernel_log() -> Option<std::fs::File> {
         use rustix::fs::{Mode, OFlags, SeekFrom, open, seek};
-        let Ok(fd) = open(
+        let Ok(log) = open(
             "/dev/kmsg",
             OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         ) else {
             log::line("cannot open the kernel log: OOM kills go unread");
+            return None;
+        };
+        let _ = seek(&log, SeekFrom::End(0));
+        Some(log.into())
+    }
+
+    /// Records the OOM kills that the kernel's log tells, whenever `log` has something to read.
+    async fn read_kernel_log(log: std::fs::File, oom: Arc<OomRecord>) {
+        let Ok(log) = crate::spawn::register(log.into(), tokio::io::Interest::READABLE) else {
+            log::line("cannot watch the kernel log: an OOM kill is read once its process ended");
             return;
         };
-        let _ = seek(&fd, SeekFrom::End(0));
-        let Ok(mut log) = FdStream::new(fd, false) else {
-            return;
-        };
-        let mut record = vec![0u8; 8192];
-        loop {
-            match log.read(&mut record).await {
-                Ok(0) => return,
-                Ok(read) => {
-                    let text = String::from_utf8_lossy(&record[..read]);
-                    if let Some(kill) = parse_kill(&text, crate::unix_ms()) {
-                        if let Ok(pid) = u32::try_from(kill.pid) {
-                            agent.mark_oom_killed(pid);
-                        }
-                        oom.record(kill);
-                    }
-                }
-                // Records overwritten before they were read.
-                Err(error) if error.raw_os_error() == Some(libc::EPIPE) => {}
-                Err(_) => return,
+        while let Ok(mut ready) = log.readable().await {
+            if oom.catch_up() {
+                ready.clear_ready();
+            } else {
+                tokio::task::yield_now().await;
             }
         }
     }

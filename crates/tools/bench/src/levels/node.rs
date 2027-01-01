@@ -2,10 +2,10 @@
 //! HTTP/1.1 exchange with its control bearer.
 //!
 //! Routes: `POST /v1/sandboxes` (creates, boots and restores), `DELETE /v1/sandboxes/{id}`,
-//! `POST /v1/sandboxes/{id}:snapshot`, the guest agent's exec, `GET /v1/warm-profiles` and
-//! `PUT|GET|DELETE /v1/warm-profiles/{name}`, all under the tenant's bearer; `GET /metrics` under
-//! the control bearer; and the remote process's `GET /metrics` on its own listener, which asks no
-//! bearer.
+//! `POST /v1/sandboxes/{id}:snapshot`, `:pause` and `:resume`, the guest agent's exec,
+//! `GET /v1/warm-profiles` and `PUT|GET|DELETE /v1/warm-profiles/{name}`, all under the tenant's
+//! bearer; `GET /metrics` under the control bearer; and the remote process's `GET /metrics` on its
+//! own listener, which asks no bearer.
 //!
 //! The client retries nothing, as the reference's: a refusal or a failed call is the run's first
 //! error, never a number that hides its retries.
@@ -16,8 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_sdk::data_plane::{ExecRequest, RunAs};
-use agentrun_sdk::models::{CreateSandboxRequest, WarmProfileRequest};
-use agentrun_sdk::{Client, PageQuery, RetryPolicy, SandboxId, SnapshotOutcome};
+use agentrun_sdk::models::{CreateSandboxRequest, PauseRequest, ResumeRequest, WarmProfileRequest};
+use agentrun_sdk::{Client, PageQuery, PauseOutcome, RetryPolicy, SandboxId, SnapshotOutcome};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -29,6 +29,8 @@ use crate::levels::report::CreateCounts;
 const MAX_ANSWER: usize = 64 << 20;
 /// The warm profiles a page of the list holds.
 const PROFILE_PAGE: u32 = 100;
+/// How long the build of a startup snapshot may take: a boot, its readiness, a settle, a capture.
+const BUILD_BOUND: Duration = Duration::from_secs(900);
 /// The pages of warm profiles the bench reads before it gives up.
 const PROFILE_PAGES: usize = 100;
 
@@ -198,6 +200,36 @@ impl Node {
         }
     }
 
+    /// Pauses `id` with its memory; answers the pause's span. A pause that archives the guest
+    /// fails the run: its resume would read a store and not this node.
+    pub async fn pause(&self, id: &SandboxId) -> Result<Duration> {
+        let start = Instant::now();
+        let paused = self
+            .client
+            .pause_sandbox(id, &PauseRequest::default())
+            .await
+            .map_err(|error| node_error("a pause", &error))?;
+        let span = start.elapsed();
+        match paused {
+            PauseOutcome::Paused(_) => Ok(span),
+            PauseOutcome::Archiving(_) => NodeSnafu {
+                what: "a pause",
+                reason: "the node archives it, and the level times a pause that stays on its node",
+            }
+            .fail(),
+        }
+    }
+
+    /// Resumes `id`; answers the resume's span.
+    pub async fn resume(&self, id: &SandboxId) -> Result<Duration> {
+        let start = Instant::now();
+        self.client
+            .resume_sandbox(id, &ResumeRequest::default())
+            .await
+            .map_err(|error| node_error("a resume", &error))?;
+        Ok(start.elapsed())
+    }
+
     /// Takes a snapshot of `id`; answers its artifact.
     pub async fn snapshot(&self, id: &SandboxId) -> Result<String> {
         let request = serde_json::from_value(serde_json::json!({})).map_err(|error| {
@@ -354,12 +386,56 @@ fn node_error(what: &str, error: &agentrun_sdk::Error) -> crate::levels::error::
 
 /// `GET path` at `address`; answers the body of a 200 as text.
 pub async fn get_text(address: SocketAddr, path: &str, token: Option<&str>) -> Result<String> {
-    let what = format!("GET {path} at {address}");
-    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n");
+    ask("GET", address, path, token, None, Duration::from_secs(30)).await
+}
+
+/// Has the node at `endpoint` build `template`'s startup snapshot at one size, or take the one it
+/// has: an admin's request.
+pub async fn build_startup(
+    endpoint: &str,
+    admin: &str,
+    template: &str,
+    vcpus: u32,
+    mem_mib: u64,
+) -> Result<()> {
+    let body = serde_json::json!({"vcpus": vcpus, "mem_mib": mem_mib}).to_string();
+    let path = format!("/v1/templates/{template}/startup");
+    let address = http_address(endpoint)?;
+    ask(
+        "POST",
+        address,
+        &path,
+        Some(admin),
+        Some(&body),
+        BUILD_BOUND,
+    )
+    .await
+    .map(drop)
+}
+
+/// One request of its own connection; answers the body of a 200 as text.
+async fn ask(
+    method: &str,
+    address: SocketAddr,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+    bound: Duration,
+) -> Result<String> {
+    let what = format!("{method} {path} at {address}");
+    let mut request =
+        format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n");
     if let Some(token) = token {
         request.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }
+    if let Some(body) = body {
+        request.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
     request.push_str("\r\n");
+    request.push_str(body.unwrap_or_default());
     let exchange = async {
         let mut stream = tokio::net::TcpStream::connect(address).await?;
         stream.write_all(request.as_bytes()).await?;
@@ -370,12 +446,12 @@ pub async fn get_text(address: SocketAddr, path: &str, token: Option<&str>) -> R
             .await?;
         Ok::<_, std::io::Error>(bytes)
     };
-    let bytes = tokio::time::timeout(Duration::from_secs(30), exchange)
+    let bytes = tokio::time::timeout(bound, exchange)
         .await
         .map_err(|_| {
             TimeoutSnafu {
                 what: what.clone(),
-                secs: 30u64,
+                secs: bound.as_secs(),
             }
             .build()
         })?

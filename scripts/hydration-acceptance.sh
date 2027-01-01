@@ -241,9 +241,12 @@ guest() { # <sandbox> <shell script>: runs the script in the guest; its output o
 # ---------------------------------------------------------------------------------------------
 # Reading the node: metrics, records, logs.
 
-node_metric() { # <family>: one unlabelled family of the control process's metrics
+node_metric() { # <family>: one family of the control process's metrics, its series added up
   curl -sS --max-time 10 -H "Authorization: Bearer $(cat "${secrets}/control-token")" \
-    "${endpoint}/metrics" 2>/dev/null | awk -v name="$1" '$1 == name { printf "%.0f\n", $2; exit }'
+    "${endpoint}/metrics" 2>/dev/null \
+    | awk -v name="$1" '{ split($1, family, "{") }
+        family[1] == name { sum += $NF; seen = 1 }
+        END { if (seen) printf "%.0f\n", sum }'
 }
 remote_metric() { # <family>: one unlabelled family of the remote process's own listener
   curl -sS --max-time 10 "$(acc_metrics_url "${node_toml}" remote)/metrics" 2>/dev/null \
@@ -691,8 +694,7 @@ stop_store() {
 # The node file: the shipped example, edited key by key.
 
 write_node_file() {
-  local f="${node_toml}" serve_held=false
-  [[ ${rootfs_source} == remote ]] && serve_held=true
+  local f="${node_toml}"
   cp deploy/agentrund.example.toml "${f}"
   acc_node_dirs "${f}" "${data}"
   acc_toml_set "${f}" node run_dir "\"${run_dir}\""
@@ -732,7 +734,6 @@ write_node_file() {
   # The origin is the store, and fills land in the hydration store.
   acc_toml_drop "${f}" artifact_storage.origin
   acc_toml_set "${f}" hydration dirs "[\"${hydrated}\"]"
-  acc_toml_set "${f}" remote_block serve_held_images "${serve_held}"
   cat >> "${f}" <<EOF
 
 [[auth.tenants]]

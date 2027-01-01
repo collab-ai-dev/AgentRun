@@ -8,7 +8,7 @@ fn a_writable_apfs_volume_is_reported_as_the_whole_disk() {
         read_only: false,
     }));
     assert_eq!(state.transport, RootfsTransport::WholeDisk);
-    assert_eq!(state.device, "/dev/disk3s5");
+    assert_eq!(state.device, DATA_VOLUME);
     assert_eq!(state.source, "/dev/disk3s5");
     assert_eq!(state.filesystem, "apfs");
     assert!(!state.read_only);

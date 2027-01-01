@@ -9,8 +9,8 @@
 //! [`StreamFrame`], so its bytes are never copied into a frame buffer.
 
 use agentrun_guest_wire::agent::v1::{
-    self as pb, FileCredit, FileInput, GuestEnvelope, HostEnvelope, SessionInput, guest_envelope,
-    host_envelope,
+    self as pb, FileCredit, FileInput, GuestEnvelope, HostEnvelope, OutputCredit, SessionInput,
+    guest_envelope, host_envelope,
 };
 use agentrun_guest_wire::operations::{OutputStream, OutputStreamName};
 use agentrun_guest_wire::{
@@ -22,6 +22,7 @@ use serde_json::Value;
 use snafu::{OptionExt, ResultExt};
 
 use crate::error::{EnvelopeSnafu, Error, FrameSnafu, NoPayloadSnafu, WireSnafu, invalid};
+use crate::writer::CreditOf;
 
 /// The operation schema's definition of a host frame.
 const HOST_FRAME: &str = "HostFrame";
@@ -57,6 +58,8 @@ pub(crate) enum HostMessage {
     FileInput(FileInput),
     /// A download's credit.
     FileCredit(FileCredit),
+    /// An attached process's output credit.
+    OutputCredit(OutputCredit),
 }
 
 /// Decodes one frame's payload from the host.
@@ -73,6 +76,7 @@ pub(crate) fn decode_host(payload: Bytes) -> Result<HostMessage, Error> {
         host_envelope::Payload::SessionInput(input) => HostMessage::SessionInput(input),
         host_envelope::Payload::FileInput(input) => HostMessage::FileInput(input),
         host_envelope::Payload::FileCredit(credit) => HostMessage::FileCredit(credit),
+        host_envelope::Payload::OutputCredit(credit) => HostMessage::OutputCredit(credit),
     })
 }
 
@@ -113,6 +117,16 @@ fn wire_stream(stream: OutputStream) -> i32 {
         OutputStream::Pty => pb::OutputStream::Pty,
     };
     wire as i32
+}
+
+/// The stream a credit names, where it names one.
+pub(crate) fn stream_of(wire: i32) -> Option<OutputStream> {
+    match pb::OutputStream::try_from(wire) {
+        Ok(pb::OutputStream::Stdout) => Some(OutputStream::Stdout),
+        Ok(pb::OutputStream::Stderr) => Some(OutputStream::Stderr),
+        Ok(pb::OutputStream::Pty) => Some(OutputStream::Pty),
+        Ok(pb::OutputStream::Unspecified) | Err(_) => None,
+    }
 }
 
 /// The name an attach gives an output stream.
@@ -173,13 +187,21 @@ pub(crate) fn file_output(
     }))
 }
 
-/// An upload's credit: the host may send up to `up_to`.
-pub(crate) fn file_credit(transfer_id: u64, up_to: u64) -> Result<Vec<u8>, Error> {
-    agentrun_guest_wire::encode_guest(&GuestEnvelope {
-        payload: Some(guest_envelope::Payload::FileCredit(FileCredit {
-            transfer_id,
+/// The credit of an upload or an input: the host may send up to `up_to`.
+pub(crate) fn credit_frame(of: CreditOf, up_to: u64) -> Result<Vec<u8>, Error> {
+    use guest_envelope::Payload;
+    let payload = match of {
+        CreditOf::Upload(transfer_id) => Payload::FileCredit(FileCredit { transfer_id, up_to }),
+        CreditOf::Execution(execution_id) => Payload::ExecutionCredit(pb::ExecutionCredit {
+            execution_id,
             up_to,
-        })),
+        }),
+        CreditOf::Session(session_id) => {
+            Payload::SessionCredit(pb::SessionCredit { session_id, up_to })
+        }
+    };
+    agentrun_guest_wire::encode_guest(&GuestEnvelope {
+        payload: Some(payload),
     })
     .context(WireSnafu)
 }

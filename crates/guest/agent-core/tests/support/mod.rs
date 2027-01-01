@@ -3,24 +3,26 @@
 
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use agentrun_agent_core::{
-    Agent, BoxFuture, DownloadSource, ExitInfo, GuestPlatform, LaunchKind, LaunchSpec,
-    PlatformOperation, ProcessControl, ReadyEvidence, Signal, SpawnError, SpawnedProcess,
-    UploadOpen, UploadSink,
+    Agent, BoxFuture, ConnectionSlot, DownloadSource, ExitInfo, GuestPlatform, LaunchKind,
+    LaunchSpec, PlatformOperation, ProcessControl, ReadyEvidence, Signal, SpawnError,
+    SpawnedProcess, UploadOpen, UploadSink,
 };
 use agentrun_agent_state::{AgentBounds, SeedPlan};
+use agentrun_guest_wire::agent::v1::output_credit::Process as Credited;
 use agentrun_guest_wire::agent::v1::{
-    ExecutionInput, FileCredit, FileInput, GuestEnvelope, HostEnvelope, SessionInput,
-    guest_envelope, host_envelope,
+    self as pb, ExecutionInput, FileCredit, FileInput, GuestEnvelope, HostEnvelope, OutputCredit,
+    SessionInput, guest_envelope, host_envelope,
 };
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, ApplicationPhase, ApplicationStatus, BootMarks, FileStatRequest,
-    FileStatResponse, GuestFrame, HostFrame, MemoryMetricScope, MetricsResponse, OutputStream,
-    QuiesceGuestResponse, Ready, RootfsState, RootfsTransport, ThawGuestResponse,
+    FileStatResponse, GuestFrame, HostFrame, IdleReclaim, MemoryMetricScope, MetricsResponse,
+    OutputStream, QuiesceGuestResponse, Ready, RootfsState, RootfsTransport, ThawGuestResponse,
 };
 use agentrun_guest_wire::{
     AgentError, AgentErrorCode, GuestWireVersion, Hello, HelloAck, RestoreSeed, encode_control,
@@ -62,28 +64,116 @@ pub struct Record {
     pub signals: Mutex<Vec<(u32, Signal)>>,
     pub resizes: Mutex<Vec<(u32, u16, u16)>>,
     pub reaped: Mutex<Vec<u32>>,
+    /// The processes that left something running after their end.
+    pub left: Mutex<std::collections::HashSet<u32>>,
+    /// Signals sent to a process that was reaped.
+    pub after_reap: AtomicU32,
     pub blocking: Mutex<Vec<(String, String)>>,
+    /// What hellos said of a resting guest, in their order.
+    pub resting: Mutex<Vec<String>>,
+}
+
+/// The guest's disk, which stands still while a test holds it: every call to it waits.
+#[derive(Default)]
+pub struct Disk {
+    still: Mutex<bool>,
+    moves: parking_lot::Condvar,
+    waiting: AtomicU32,
+}
+
+impl Disk {
+    /// Holds the disk until the answer is dropped, with a test that fails too: a runtime waits
+    /// for its blocked threads.
+    pub fn hold(self: &Arc<Disk>) -> StillDisk {
+        *self.still.lock() = true;
+        StillDisk(Arc::clone(self))
+    }
+
+    fn call(&self) {
+        let mut still = self.still.lock();
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        while *still {
+            self.moves.wait(&mut still);
+        }
+        self.waiting.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Waits until `calls` calls stand in the disk.
+    pub async fn stands(&self, calls: u32) {
+        let reached = async {
+            while self.waiting.load(Ordering::Acquire) < calls {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        tokio::time::timeout(WAIT, reached)
+            .await
+            .expect("calls that wait for the disk");
+    }
+}
+
+/// A disk that stands still.
+pub struct StillDisk(Arc<Disk>);
+
+impl Drop for StillDisk {
+    fn drop(&mut self) {
+        *self.0.still.lock() = false;
+        self.0.moves.notify_all();
+    }
+}
+
+/// An upload's file on the disk.
+struct OnDisk {
+    file: Box<dyn UploadSink>,
+    disk: Arc<Disk>,
+}
+
+impl UploadSink for OnDisk {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.disk.call();
+        self.file.write_at(offset, data)
+    }
+
+    fn commit(self: Box<Self>) -> std::io::Result<()> {
+        self.disk.call();
+        self.file.commit()
+    }
+
+    fn abort(self: Box<Self>) {
+        self.file.abort();
+    }
 }
 
 /// The scripted guest.
 pub struct FakePlatform {
+    /// The disk under its files.
+    pub disk: Arc<Disk>,
     pub record: Arc<Record>,
     pub fail_seed: AtomicBool,
     pub gate: Arc<Notify>,
     /// While set, a write-back of a disk does not end.
     pub write_backs_hang: Mutex<bool>,
     pub write_backs_go: parking_lot::Condvar,
+    /// The sandbox's environment.
+    pub environment: Mutex<Vec<(String, String)>>,
+    /// Whether the guest takes what a hello says of its rest.
+    pub rests: AtomicBool,
+    /// The restore that a binding on another port gave the guest.
+    pub bound_restore: Mutex<Option<String>>,
     next_pid: AtomicU32,
 }
 
 impl FakePlatform {
     pub fn new() -> FakePlatform {
         FakePlatform {
+            disk: Arc::default(),
             record: Arc::new(Record::default()),
             fail_seed: AtomicBool::new(false),
             gate: Arc::new(Notify::new()),
             write_backs_hang: Mutex::new(false),
             write_backs_go: parking_lot::Condvar::new(),
+            environment: Mutex::default(),
+            rests: AtomicBool::new(true),
+            bound_restore: Mutex::default(),
             next_pid: AtomicU32::new(100),
         }
     }
@@ -99,6 +189,9 @@ struct FakeControl {
 impl ProcessControl for FakeControl {
     fn signal(&self, signal: Signal) -> std::io::Result<()> {
         self.record.signals.lock().push((self.pid, signal));
+        if self.record.reaped.lock().contains(&self.pid) {
+            self.record.after_reap.fetch_add(1, Ordering::AcqRel);
+        }
         let _ = self.signals.send(signal);
         Ok(())
     }
@@ -112,7 +205,7 @@ impl ProcessControl for FakeControl {
         let exit = self.exit.lock().take();
         Box::pin(async move {
             match exit {
-                Some(exit) => exit.await.unwrap_or_default(),
+                Some(exit) => (exit.await).unwrap_or_else(|_| ExitInfo::unknown("no exit")),
                 None => std::future::pending().await,
             }
         })
@@ -120,6 +213,10 @@ impl ProcessControl for FakeControl {
 
     fn reap(&self) {
         self.record.reaped.lock().push(self.pid);
+    }
+
+    fn end_left(&self) -> bool {
+        self.record.left.lock().remove(&self.pid)
     }
 }
 
@@ -131,7 +228,10 @@ fn signal_code(signal: Signal) -> i64 {
 }
 
 /// One scripted process: `echo WORDS`, `cat`, `sleep`, `exit CODE`, `spew BYTES`, `stderr
-/// WORDS`, `ignore-term`.
+/// WORDS`, `ignore-term`, `leave MS`: a leader that says `now` and ends, and leaves a program
+/// that says `late` on the same stream after `MS`; `broken MS WORDS`: a leader that fails with
+/// `WORDS` on its standard error, which a program it left holds open for `MS`; `last MS`: one that
+/// ends well after `MS`.
 async fn run_program(
     argv: Vec<String>,
     mut stdin: DuplexStream,
@@ -154,6 +254,30 @@ async fn run_program(
             3
         }
         "exit" => argv[1].parse().unwrap(),
+        "broken" => {
+            let held = Duration::from_millis(argv[1].parse().unwrap());
+            if let Some(stderr) = &mut stderr {
+                let _ = stderr.write_all(argv[2..].join(" ").as_bytes()).await;
+            }
+            let _ = exit.send(ExitInfo::ended(3));
+            tokio::time::sleep(held).await;
+            return;
+        }
+        "last" => {
+            let wait = Duration::from_millis(argv[1].parse().unwrap());
+            tokio::select! {
+                () = tokio::time::sleep(wait) => 0,
+                signal = signals.recv() => signal.map_or(0, signal_code),
+            }
+        }
+        "leave" => {
+            let wait = std::time::Duration::from_millis(argv[1].parse().unwrap());
+            let _ = stdout.write_all(b"now\n").await;
+            let _ = exit.send(ExitInfo::ended(0));
+            tokio::time::sleep(wait).await;
+            let _ = stdout.write_all(b"late\n").await;
+            return;
+        }
         "spew" => {
             let bytes: usize = argv[1].parse().unwrap();
             let chunk = vec![b'x'; 4096];
@@ -189,10 +313,7 @@ async fn run_program(
     };
     drop(stdout);
     drop(stderr);
-    let _ = exit.send(ExitInfo {
-        code,
-        setup_error: None,
-    });
+    let _ = exit.send(ExitInfo::ended(code));
 }
 
 impl GuestPlatform for FakePlatform {
@@ -230,6 +351,27 @@ impl GuestPlatform for FakePlatform {
         }
         self.record.seeds.lock().push(plan.clone());
         Ok(())
+    }
+
+    fn bound_restore_id(&self) -> Option<String> {
+        self.bound_restore.lock().clone()
+    }
+
+    fn trim_free_lists_every(&self, secs: u32) {
+        self.record.resting.lock().push(format!("lists {secs}"));
+    }
+
+    fn reclaim_idle_caches(&self, when: IdleReclaim) -> Result<(), AgentError> {
+        if when.after_secs != 0 && !self.rests.load(Ordering::Acquire) {
+            return Err(agentrun_agent_core::unsupported("no caches"));
+        }
+        let mut resting = self.record.resting.lock();
+        resting.push(format!("caches {}", when.after_secs));
+        Ok(())
+    }
+
+    fn sandbox_environment(&self) -> Vec<(String, String)> {
+        self.environment.lock().clone()
     }
 
     fn spawn(&self, spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {
@@ -310,7 +452,10 @@ impl GuestPlatform for FakePlatform {
     }
 
     fn open_upload(&self, open: &UploadOpen) -> Result<Box<dyn UploadSink>, AgentError> {
-        agentrun_agent_core::files::open_upload(open)
+        Ok(Box::new(OnDisk {
+            file: agentrun_agent_core::files::open_upload(open)?,
+            disk: Arc::clone(&self.disk),
+        }))
     }
 
     fn open_download(&self, path: &str) -> Result<(Box<dyn DownloadSource>, u64), AgentError> {
@@ -318,6 +463,7 @@ impl GuestPlatform for FakePlatform {
     }
 
     fn stat(&self, request: &FileStatRequest) -> Result<FileStatResponse, AgentError> {
+        self.disk.call();
         agentrun_agent_core::files::stat(request)
     }
 
@@ -349,6 +495,8 @@ impl GuestPlatform for FakePlatform {
                         environment_revision: 0,
                         execution_id: None,
                         failure: None,
+                        exit_code: None,
+                        last_output: None,
                         operation_id: None,
                     }))
                 }
@@ -433,12 +581,19 @@ pub struct Client {
     reader: ReadHalf<DuplexStream>,
     writer: WriteHalf<DuplexStream>,
     next_request: u64,
+    /// How far the agent takes the input of each execution, as it last said after the start.
+    pub input_credit: HashMap<u64, u64>,
 }
 
 impl Client {
     /// Connects to `agent` over an in-memory pipe.
     pub fn connect<P: GuestPlatform>(agent: &Agent<P>) -> Client {
         let slot = agent.admit_connection().expect("a connection slot");
+        Client::served(agent, slot)
+    }
+
+    /// Connects to `agent` with the slot that its port gave.
+    pub fn served<P: GuestPlatform>(agent: &Agent<P>, slot: ConnectionSlot) -> Client {
         let (host, guest) = tokio::io::duplex(4 << 20);
         let agent = agent.clone();
         tokio::spawn(async move { agent.serve(guest, slot, 42).await });
@@ -447,6 +602,7 @@ impl Client {
             reader,
             writer,
             next_request: 1,
+            input_credit: HashMap::new(),
         }
     }
 
@@ -492,6 +648,8 @@ impl Client {
                 wire: GuestWireVersion::CURRENT,
                 restore: None,
                 reclaim_min_age_ms: None,
+                trim_free_lists_secs: None,
+                idle_reclaim: None,
             })
             .await;
         match ready {
@@ -512,6 +670,8 @@ impl Client {
                 wall_clock_unix_nanos: clock,
             }),
             reclaim_min_age_ms: None,
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
         })
         .await
     }
@@ -584,7 +744,22 @@ impl Client {
         .await;
     }
 
-    /// The next frame, or `None` once the agent closed the connection.
+    /// Takes stream `stream` of execution `id` up to `up_to`.
+    pub async fn output_credit(&mut self, id: u64, stream: OutputStream, up_to: u64) {
+        self.send_envelope(host_envelope::Payload::OutputCredit(OutputCredit {
+            process: Some(Credited::ExecutionId(id)),
+            stream: match stream {
+                OutputStream::Stdout => pb::OutputStream::Stdout,
+                OutputStream::Stderr => pb::OutputStream::Stderr,
+                OutputStream::Pty => pb::OutputStream::Pty,
+            } as i32,
+            up_to,
+        }))
+        .await;
+    }
+
+    /// The next frame, or `None` once the agent closed the connection. The credit for input is
+    /// kept and is no event.
     pub async fn next(&mut self) -> Option<Event> {
         tokio::time::timeout(WAIT, self.read_event())
             .await
@@ -597,6 +772,19 @@ impl Client {
     }
 
     async fn read_event(&mut self) -> Option<Event> {
+        loop {
+            match self.read_envelope().await?.payload.unwrap() {
+                guest_envelope::Payload::ExecutionCredit(credit) => {
+                    let before = self.input_credit.insert(credit.execution_id, credit.up_to);
+                    assert!(before.unwrap_or(0) < credit.up_to, "a credit fell");
+                }
+                guest_envelope::Payload::SessionCredit(_) => {}
+                payload => return Some(event_of(payload)),
+            }
+        }
+    }
+
+    async fn read_envelope(&mut self) -> Option<GuestEnvelope> {
         let mut header = [0u8; 4];
         if self.reader.read_exact(&mut header).await.is_err() {
             return None;
@@ -604,36 +792,7 @@ impl Client {
         let length = u32::from_be_bytes(header) as usize;
         let mut payload = vec![0u8; length];
         self.reader.read_exact(&mut payload).await.ok()?;
-        let envelope = GuestEnvelope::decode(&payload[..]).unwrap();
-        Some(match envelope.payload.unwrap() {
-            guest_envelope::Payload::ControlJson(json) => {
-                Event::Control(serde_json::from_slice(&json).unwrap())
-            }
-            guest_envelope::Payload::ExecutionOutput(output) => Event::ExecutionOutput {
-                id: output.execution_id,
-                stream: output.stream,
-                offset: output.offset,
-                data: output.data,
-            },
-            guest_envelope::Payload::SessionOutput(output) => Event::SessionOutput {
-                id: output.session_id,
-                stream: output.stream,
-                offset: output.offset,
-                data: output.data,
-            },
-            guest_envelope::Payload::FileOutput(output) => Event::FileOutput {
-                id: output.transfer_id,
-                offset: output.offset,
-                data: output.data,
-            },
-            guest_envelope::Payload::FileCredit(credit) => Event::FileCredit {
-                id: credit.transfer_id,
-                up_to: credit.up_to,
-            },
-            guest_envelope::Payload::ResponseData(data) => {
-                panic!("unexpected response data {data:?}")
-            }
-        })
+        Some(GuestEnvelope::decode(&payload[..]).unwrap())
     }
 
     /// The answer or refusal of request `request_id`; other frames before it are kept.
@@ -705,6 +864,36 @@ impl Client {
                 None => panic!("the connection ended before the exit"),
             }
         }
+    }
+}
+
+fn event_of(payload: guest_envelope::Payload) -> Event {
+    match payload {
+        guest_envelope::Payload::ControlJson(json) => {
+            Event::Control(serde_json::from_slice(&json).unwrap())
+        }
+        guest_envelope::Payload::ExecutionOutput(output) => Event::ExecutionOutput {
+            id: output.execution_id,
+            stream: output.stream,
+            offset: output.offset,
+            data: output.data,
+        },
+        guest_envelope::Payload::SessionOutput(output) => Event::SessionOutput {
+            id: output.session_id,
+            stream: output.stream,
+            offset: output.offset,
+            data: output.data,
+        },
+        guest_envelope::Payload::FileOutput(output) => Event::FileOutput {
+            id: output.transfer_id,
+            offset: output.offset,
+            data: output.data,
+        },
+        guest_envelope::Payload::FileCredit(credit) => Event::FileCredit {
+            id: credit.transfer_id,
+            up_to: credit.up_to,
+        },
+        other => panic!("unexpected frame {other:?}"),
     }
 }
 

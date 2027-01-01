@@ -28,21 +28,25 @@ fixed GUID. It keeps its own server implementing the same wire ([contracts/guest
 - Listeners and connections keep blocking mode (the provider sets nonblocking mode even for a zero `FIONBIO`, so the agent never uses that ioctl); reads and writes use
 socket deadlines, and a pending read observes peer shutdown without a select notification.
 
-- A send with zero peer credit queues no bytes: the writer clears stale notifications, retries, then waits for write readiness within `IO_TIMEOUT` (the retry first
-prevents losing a concurrent credit update). Other send errors end the stream.
+- A send with zero peer credit fails with `0xC0000023` (`STATUS_BUFFER_TOO_SMALL`, a kernel status and no Winsock code) and queues no bytes: the writer clears stale notifications
+(`WSAEnumNetworkEvents` with no event), retries, then waits in `select` for write readiness within `IO_TIMEOUT` (the retry first
+prevents losing a concurrent credit update). The provider keeps an old write notification after its credit is used up, so a wait without the clear ends at once and spins. Other send errors end the stream.
 
-- Startup retries temporary provider and device-binding errors within `LISTEN_TIMEOUT`, closing partial listeners between attempts; the service control manager gets
-rising startup checkpoints; access denial, occupied ports and invalid arguments fail at once. No automatic crash restart.
+- Startup retries temporary provider and device-binding errors within `LISTEN_TIMEOUT` (among them `STATUS_OBJECT_NAME_NOT_FOUND`, which the provider passes on while its device does not exist
+yet), closing partial listeners between attempts; the service control manager gets
+rising startup checkpoints, and its stop ends the wait; access denial, occupied ports and invalid arguments fail at once. No automatic crash restart.
+
+- An accept that fails for one connection, or for a moment's want of a resource, is made again. Any other error says that the listener is gone, and ends the service: nobody would reach it.
 
 - Reinstallation updates a stopped service and refuses a running one.
 
 ## Bootstrap and readiness
 
 A private management listener (port 1026) accepts `ServiceBootstrap` from the host CID; the public listener accepts work only after it succeeds. Bootstrap refuses a request
-without the node's clock; on the first binding it sets the guest clock with `SetSystemTime` before the network. It applies static addresses, MTU, gateway neighbours, default
-routes and DNS through IP Helper, excluding filter interfaces and stale entries of removed NICs with the same MAC; a NIC not enumerated yet is a retryable error the node
-retries on the same connection within the boot deadline; an ambiguous NIC or invalid settings fail. The prepared image must have DHCP disabled and stopped, which the agent
-verifies; it removes earlier addresses and default routes before installing the profile. Readiness checks a writable NTFS system volume and its volume identity, and the
+without the node's clock, and reads the VM generation counter first: without its value no later resume could tell a restore from the run before it. On the first binding it sets the guest clock with `SetSystemTime` before the network. It applies static addresses, MTU, gateway neighbours, default
+routes and DNS through IP Helper. The NIC is the present Ethernet adapter with the MAC of every guest ([node/network/topology.md](../node/network/topology.md)): a tenant's own adapters are left alone, as are filter interfaces and stale entries of removed NICs with the same MAC; a NIC not enumerated yet is a retryable error the node
+retries on the same connection within the boot deadline; an ambiguous NIC or invalid settings fail. The prepared image must have the DHCP client's service disabled and stopped, which the agent
+verifies there (the adapter's own DHCP flag is on for every NIC that Windows meets for the first time); it removes earlier addresses and default routes before installing the profile, and a network without a resolver clears the one the guest had. Readiness checks a writable NTFS system volume and its volume identity, and the
 exact wire handshake. A retry of the bootstrap must carry the same instance identity and network; adoption by a restarted control process requires the identity the live
 service holds; an agent restart loses it and fails adoption explicitly.
 
@@ -51,28 +55,30 @@ service holds; an agent restart loses it and fails adoption explicitly.
 | Exec | Absolute executable path and explicit argv; UTF-16 quoting (only arguments that need it, so shell switches keep their meaning); service identity |
 | Process ownership | Atomic job assignment at creation; kill-on-close; descendants end when the root exits |
 | Disconnect | The execution stays the service's; attach replays bounded output by offset |
-| Files | Absolute drive paths; credited transfers; atomic replacement; native attributes and a nullable POSIX mode |
-| Forwarding | Bounded prelude and a loopback connection; an open forward reads with no deadline, so an idle forward wakes no thread |
+| Files | Absolute drive paths; credited transfers; atomic replacement from a staging file beside the target, under a name nothing else has; native attributes and a nullable POSIX mode |
+| Forwarding | Bounded prelude and a loopback connection; an open forward reads with no deadline, so an idle forward wakes no thread; a side that breaks breaks the other. Before the node bound the service, a forward is refused `guest_port_unavailable` |
 | Health | `Probe` and `Alive`; no invented Linux metrics |
 | Exit codes | Unsigned 32-bit values in the wire's wider integer, up to 4294967295 |
 
-The service's bounds: 32 connections; 32 running executions; 64 exited executions kept (`MAX_EXITED`); 1,024 upload records
-(`MAX_RECORDS`); 32 output chunks queued per connection; an upload window of 1 MiB (4 chunks of 256 KiB); `IO_TIMEOUT` 40 s;
-`LISTEN_TIMEOUT` 120 s, retried every 1 s. It bounds them as the wire's bounded retention allows: a start forgets the oldest exited executions
-past `MAX_EXITED` with their keys; a new upload forgets the oldest ended upload past `MAX_RECORDS`. An output worker whose connection queue is full waits without holding a lock,
+The service's bounds: 32 connections, and 4 on the management port; 32 running executions; 64 exited executions kept (`MAX_EXITED`); 1,024 upload records
+(`MAX_RECORDS`); 32 output chunks and 4 MiB of them queued per connection; an upload window of 1 MiB (4 chunks of 256 KiB); 1 MiB of input that one execution was granted and has not
+read; 8 connections that wait for the exit of one execution; 10 s for a hello; `IO_TIMEOUT` 40 s;
+`LISTEN_TIMEOUT` 120 s, retried every 1 s. Input, output and files come under the credit of the wire, as on Linux
+([contracts/guest-wire.md](../contracts/guest-wire.md#credit-of-a-processs-bytes)). It bounds them as the wire's bounded retention allows: a start forgets the oldest exited executions
+past `MAX_EXITED` and keeps their keys, so a late retry is refused `not_found` and runs nothing again; a new upload forgets the oldest ended upload past `MAX_RECORDS`. An output worker whose connection queue is full waits without holding a lock,
 applying backpressure to its process's pipe.
 
 ## Memory pause, restore and fork
 
 The profile admits memory pause, local resume, archived restore, fork and automatic pause; it refuses disk-only capture and rollback. A capture uses the VMM's memory barrier
 and sends no Linux reclaim or trim. On restore the node sends `ServiceResume`: the service reads its VM generation counter (a new run requires a changed counter and an explicit
-sandbox, tenancy, execution and generation; a changed sandbox identifies a clone), sets UTC, applies the destination network and retires captured output ownership before it
+sandbox, tenancy, generation and restore; a changed sandbox identifies a clone), sets UTC, applies the destination network and retires captured output ownership before it
 acknowledges. The counter is read from `\\.\VmGenerationCounter` with the IOCTL `(0x32 << 16) | (3 << 14) | (1 << 2)`, 16 bytes, refused when zero;
 Cloud Hypervisor attaches the device on every VM (`_SB_.VGEN`, `_HID "VMGENCTR"`, upstream since release 54) and regenerates it at each restore. The
 same counter and the same binding is a repeat that only moves the clock forward; a new binding under an unchanged counter is refused as not yet
 observed; a binding that is not newer by sandbox, tenancy or generation is refused as stale. The Windows agent reseeds from the counter and ignores
 the request's `entropy`. A same-sandbox restore keeps jobs, request records, stream offsets and transfers; a fork keeps jobs and offsets but starts new request and upload namespaces, and a
-clone with a desktop revokes the inherited desktop access ([guest/desktop-services.md](desktop-services.md#windows)). An in-flight TCP connection is not preserved.
+clone with a desktop revokes the inherited desktop access ([guest/desktop-services.md](desktop-services.md#windows)) in a job of its own, which ends with the helper or at its deadline. An in-flight TCP connection is not preserved.
 
 ## Capability limits
 

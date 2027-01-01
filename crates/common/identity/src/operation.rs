@@ -300,6 +300,8 @@ pub enum OwnPauseCause {
     AutoPause,
     /// The disk-only pause after a hook aborted the expiry pause.
     ExpiryDiskPause,
+    /// The network slot of the run was lost: the next run has another.
+    NetworkLost,
 }
 
 impl OwnPauseCause {
@@ -309,6 +311,7 @@ impl OwnPauseCause {
             OwnPauseCause::ExpiryPause => "expiry-pause",
             OwnPauseCause::AutoPause => "auto-pause",
             OwnPauseCause::ExpiryDiskPause => "expiry-disk-pause",
+            OwnPauseCause::NetworkLost => "network-lost",
         }
     }
 }

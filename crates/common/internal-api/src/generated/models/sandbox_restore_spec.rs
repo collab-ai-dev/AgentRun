@@ -60,6 +60,10 @@ pub struct SandboxRestoreSpec {
     pub exports: Option<Vec<models::NodeExport>>,
     #[serde(rename = "diagnostics", skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<models::SandboxDiagnosticsRequest>,
+    #[serde(rename = "memory_guard", skip_serializing_if = "Option::is_none")]
+    pub memory_guard: Option<models::SandboxMemoryGuardRequest>,
+    #[serde(rename = "idle_reclaim", skip_serializing_if = "Option::is_none")]
+    pub idle_reclaim: Option<models::SandboxIdleReclaimRequest>,
 }
 
 impl std::fmt::Debug for SandboxRestoreSpec {
@@ -89,6 +93,8 @@ impl std::fmt::Debug for SandboxRestoreSpec {
             .field("export_path", &self.export_path)
             .field("exports", &self.exports)
             .field("diagnostics", &self.diagnostics)
+            .field("memory_guard", &self.memory_guard)
+            .field("idle_reclaim", &self.idle_reclaim)
             .finish()
     }
 }
@@ -131,6 +137,8 @@ impl SandboxRestoreSpec {
             export_path: None,
             exports: None,
             diagnostics: None,
+            memory_guard: None,
+            idle_reclaim: None,
         }
     }
 }

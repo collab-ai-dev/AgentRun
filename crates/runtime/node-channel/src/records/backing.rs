@@ -38,8 +38,8 @@ pub const ROOT_PROGRESS: &str = "worker.progress.json";
 pub const ROOT_ERROR: &str = "worker.error";
 /// A root backing's read record.
 pub const ROOT_READS: &str = "worker.reads";
-/// The records of a root backing's lower image devices, one per lower in attach order.
-pub const ROOT_LOWERS: &str = "worker.lowers.json";
+/// The devices that a backing uses ([`BackingDevices`]).
+pub const DEVICES: &str = "devices.json";
 
 /// The read record of a root backing's recording lower image `index` (attach order): a
 /// [`DiskReadRecord`] of at most 16,384 runs.
@@ -91,9 +91,6 @@ pub struct MemoryDeviceSpec {
     pub queues: u16,
     pub queue_depth: u16,
     pub max_io_bytes: u32,
-    /// The device a replacement takes back.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<DevicePart>,
     /// The base a part is mapped over (a part only).
@@ -231,15 +228,6 @@ impl DiskReadRecord {
     }
 }
 
-/// A held flat base a root's lowest layers are realized by.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HeldBase {
-    pub image: PathBuf,
-    pub digest: String,
-    pub size: u64,
-    pub layers: Vec<String>,
-}
-
 /// One lower image of an overlay root, in attach order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LowerSpec {
@@ -290,13 +278,6 @@ pub struct RootfsBackingSpec {
     pub grants: Vec<Grant>,
     /// Inside the state directory.
     pub owner_path: PathBuf,
-    #[serde(default)]
-    pub playback_budget_bytes: u64,
-    /// Replaces the manifest's prefetch where not empty.
-    #[serde(default)]
-    pub boot_hint: Vec<LogicalExtent>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub held_base: Option<HeldBase>,
     /// Attach order; empty for a whole disk. With an empty `manifest`, a backing of the images
     /// alone: no root device and no `worker.reads`.
     #[serde(default)]
@@ -349,13 +330,22 @@ pub struct RootfsBackingOwner {
     pub lower_devices: Vec<u32>,
 }
 
-/// `worker.lowers.json`: the record of each lower image's device of a root backing, in attach
-/// order, which a replacement joins or takes back.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LowerDeviceRecords {
+/// `devices.json`: the devices a backing uses, each by the name of its directory of records under
+/// `<run_dir>/shared`. A replacement gives a backing these devices and no other of the same bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackingDevices {
     #[serde(default)]
     pub version: RecordVersion,
-    pub devices: Vec<DeviceRecord>,
+    /// A memory backing's device, or the device of a root backing's disk; none for a root of
+    /// images alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// The device of the generations below a part, where the part's device presents its base.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// The device of each lower image, in attach order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 /// The liveness record: one count that grows only while a serving unit answers its guest.
@@ -374,7 +364,8 @@ pub struct DeviceShapeRecord {
     pub max_io_bytes: u32,
 }
 
-/// A device's record: what a replacement needs to take it back.
+/// A started device's record, `device.json` in the device's own directory under
+/// `<run_dir>/shared`: what a replacement needs to know it again and to take it back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRecord {
     #[serde(default)]
@@ -383,6 +374,10 @@ pub struct DeviceRecord {
     pub shape: DeviceShapeRecord,
     /// The disk's bytes.
     pub size: u64,
-    /// The mark the device was added under.
+    /// The mark the device was added under: its own, which is a gone process's where this one
+    /// took the device over.
     pub mark: u64,
+    /// Its disk's sequence number, which the kernel gives no other disk: a device with the same
+    /// ID and another number is somebody else's.
+    pub disk_sequence: u64,
 }

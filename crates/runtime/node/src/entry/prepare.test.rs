@@ -6,7 +6,7 @@ use agentrun_guest_wire::operations::{ReclaimResult, ReclaimStep};
 use agentrun_identity::{ArtifactId, ArtifactPurpose, OperationId, Uuid};
 use agentrun_node_store::NodeState;
 
-use super::{BUILD_GRACE, build_lifecycle};
+use super::{BUILD_GRACE, build_lifecycle, build_work};
 use agentrun_vmm_driver::Disposition;
 
 use agentrun_error::ErrorExt as _;
@@ -14,7 +14,7 @@ use agentrun_error::ErrorExt as _;
 use crate::EngineError;
 use crate::entry::StartupBuildSettings;
 use crate::envd::CommandAnswer;
-use crate::subsystems::CommandEnd;
+use crate::subsystems::{CommandEnd, HookPoint, TemplateHooks};
 use crate::testing::{FakeFault, FakeNode, sandbox};
 
 fn running(node: &FakeNode) -> agentrun_identity::SandboxId {
@@ -44,7 +44,7 @@ fn a_build_settles_trims_sheds_stops_and_captures_as_its_artifact() {
     );
     let captured = node
         .engine()
-        .capture_startup(id, operation, Some(artifact), false)
+        .capture_startup(id, operation, Some(artifact), None)
         .unwrap();
     assert_eq!(captured, artifact);
     assert!(node.engine().holds_artifact(&artifact));
@@ -65,8 +65,59 @@ fn a_build_settles_trims_sheds_stops_and_captures_as_its_artifact() {
         [vec![ReclaimStep::Fstrim], vec![ReclaimStep::StopReclaim]],
         "the trim, then the shed with the stop last"
     );
-    // No hook ran: a registered build's capture runs none.
+    // The template's guest holds no hook, so none was asked.
     assert!(script.hooks.iter().all(|(sandbox, ..)| *sandbox != id));
+}
+
+fn hooked() -> FakeNode {
+    let hooks = TemplateHooks {
+        before_checkpoint: true,
+        after_restore: false,
+    };
+    FakeNode::with(hooks, |settings| {
+        settings.startup_build.reclaim_steps = vec![ReclaimStep::Sync];
+    })
+}
+
+#[test]
+fn a_build_runs_the_template_s_hook_before_it_sheds_and_captures() {
+    let node = hooked();
+    let id = running(&node);
+    let operation = OperationId::from_uuid(Uuid::now_v7());
+    node.host.journal.take();
+    node.engine()
+        .capture_startup(id, operation, None, None)
+        .unwrap();
+    let asked: Vec<_> = (node.guest.script.lock().hooks.iter())
+        .filter(|(sandbox, ..)| *sandbox == id)
+        .map(|(_, point, key)| (*point, key.clone()))
+        .collect();
+    assert_eq!(
+        asked,
+        [(
+            HookPoint::BeforeCheckpoint,
+            format!("{operation}:before_checkpoint")
+        )],
+        "once, and nobody is told of a resume"
+    );
+    let steps = node.host.journal.take();
+    let at = |name: &str| steps.iter().position(|step| *step == name);
+    let (hook, shed) = (at("guest: before_checkpoint"), at("shed"));
+    assert!(hook.is_some() && hook < shed, "{steps:?}");
+}
+
+#[test]
+fn a_hook_that_aborts_fails_the_build_and_ends_its_sandbox() {
+    let node = hooked();
+    let id = running(&node);
+    node.guest.script.lock().abort_before_checkpoint.push(id);
+    let error = node
+        .engine()
+        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, None)
+        .unwrap_err();
+    assert!(matches!(error, EngineError::HookAborted { .. }), "{error}");
+    assert_eq!(sheds(&node), 0, "nothing of the capture began");
+    assert!(gone(&node, id));
 }
 
 #[test]
@@ -78,7 +129,7 @@ fn the_shed_carries_the_configured_steps_before_the_stop() {
     let id = running(&node);
     let operation = OperationId::from_uuid(Uuid::now_v7());
     node.engine()
-        .capture_startup(id, operation, None, false)
+        .capture_startup(id, operation, None, None)
         .unwrap();
     let script = node.guest.script.lock();
     assert!(script.commands.is_empty());
@@ -113,7 +164,7 @@ fn a_build_with_the_sdk_daemon_runs_one_command_through_it_before_it_settles() {
     let id = running_sdk(&node);
     let operation = OperationId::from_uuid(Uuid::now_v7());
     node.engine()
-        .capture_startup(id, operation, None, false)
+        .capture_startup(id, operation, None, None)
         .unwrap();
     let script = node.guest.script.lock();
     let [(sandbox, port, credential, argv), compared @ ..] = script.sdk_commands.as_slice() else {
@@ -137,7 +188,12 @@ fn a_build_with_the_sdk_daemon_runs_one_command_through_it_before_it_settles() {
 
 #[test]
 fn a_build_whose_image_runs_no_sdk_command_fails_and_names_what_is_missing() {
-    let missing = |code: i64| Some(CommandEnd::Exited { exit_code: code });
+    let missing = |code: i64| {
+        Some(CommandEnd::Exited {
+            exit_code: code,
+            stderr: String::new(),
+        })
+    };
     let refused = CommandAnswer::Refused("invalid default user: 'app'".to_owned());
     for (end, look, said) in [
         (CommandAnswer::Exited(127), missing(2), "no /bin/bash"),
@@ -156,7 +212,7 @@ fn a_build_whose_image_runs_no_sdk_command_fails_and_names_what_is_missing() {
         }
         let error = node
             .engine()
-            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, None)
             .unwrap_err();
         assert!(matches!(error, EngineError::SdkCommand { .. }), "{error}");
         assert!(error.to_string().contains(said), "{said}: {error}");
@@ -188,14 +244,14 @@ fn the_backend_sheds_after_the_agent_s_steps_only_where_the_plan_names_steps() {
     let node = FakeNode::new();
     let id = running(&node);
     node.engine()
-        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, None)
         .unwrap();
     assert_eq!(sheds(&node), 0, "a stop alone sheds nothing");
 
     let node = with_steps();
     let id = running(&node);
     node.engine()
-        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, None)
         .unwrap();
     let calls = node.host.calls();
     let shed = calls.iter().position(|call| *call == "shed").unwrap();
@@ -214,7 +270,7 @@ fn a_shed_that_ends_short_goes_on_and_one_in_doubt_fails_the_build() {
     let id = running(&node);
     assert!(
         node.engine()
-            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, None)
             .is_ok(),
         "a shed stopped at its bound costs the checkpoint only its size"
     );
@@ -224,7 +280,7 @@ fn a_shed_that_ends_short_goes_on_and_one_in_doubt_fails_the_build() {
     let id = running(&node);
     let error = node
         .engine()
-        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, None)
         .unwrap_err();
     assert!(matches!(error, EngineError::Driver { .. }), "{error}");
     assert!(gone(&node, id), "a failed build ends its sandbox");
@@ -242,7 +298,7 @@ fn a_stop_answered_unsupported_passes_and_a_failed_step_fails_the_build() {
     let operation = OperationId::from_uuid(Uuid::now_v7());
     assert!(
         node.engine()
-            .capture_startup(id, operation, None, false)
+            .capture_startup(id, operation, None, None)
             .is_ok()
     );
 
@@ -255,7 +311,7 @@ fn a_stop_answered_unsupported_passes_and_a_failed_step_fails_the_build() {
         let id = running(&node);
         let error = node
             .engine()
-            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, None)
             .unwrap_err();
         assert!(
             matches!(error, EngineError::StartFailed { .. }),
@@ -277,7 +333,7 @@ fn a_failed_trim_is_logged_and_the_build_goes_on() {
     let id = running(&node);
     assert!(
         node.engine()
-            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+            .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, None)
             .is_ok()
     );
 }
@@ -286,7 +342,10 @@ fn a_failed_trim_is_logged_and_the_build_goes_on() {
 fn a_settle_command_whose_end_is_unseen_fails_the_build_and_others_pass() {
     let node = FakeNode::new();
     for end in [
-        CommandEnd::Exited { exit_code: 2 },
+        CommandEnd::Exited {
+            exit_code: 2,
+            stderr: String::new(),
+        },
         CommandEnd::Refused {
             reason: "no root in this tenant".to_owned(),
         },
@@ -296,7 +355,7 @@ fn a_settle_command_whose_end_is_unseen_fails_the_build_and_others_pass() {
         let id = running(&node);
         assert!(
             node.engine()
-                .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+                .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, None)
                 .is_ok(),
             "{end:?} goes on"
         );
@@ -307,7 +366,7 @@ fn a_settle_command_whose_end_is_unseen_fails_the_build_and_others_pass() {
     let id = running(&node);
     let error = node
         .engine()
-        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, false)
+        .capture_startup(id, OperationId::from_uuid(Uuid::now_v7()), None, None)
         .unwrap_err();
     assert!(matches!(error, EngineError::StartFailed { .. }), "{error}");
     assert!(gone(&node, id));
@@ -320,6 +379,20 @@ fn a_build_sandbox_lives_its_budget_plus_the_grace() {
     assert_eq!(policy.on_expiry, agentrun_node_store::ExpiryAction::Kill);
     assert!(!policy.auto_resume);
     assert_eq!(policy.idle_timeout_secs, Some(0));
+}
+
+#[test]
+fn a_build_s_work_is_its_commands_and_its_hook_for_their_whole_time() {
+    assert_eq!(build_work(None, None), Duration::ZERO);
+    let start = serde_json::json!({
+        "prime": [{"argv": ["/bin/a"], "timeout_ms": 20_000}],
+        "hooks": {"before_checkpoint": {"timeout_ms": 40_000}},
+    });
+    let prime = crate::StartupPrime::of(&start).unwrap();
+    assert_eq!(
+        build_work(Some(&start), prime.as_ref()),
+        Duration::from_secs(60)
+    );
 }
 
 #[test]

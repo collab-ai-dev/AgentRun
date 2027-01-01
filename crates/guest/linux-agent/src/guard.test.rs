@@ -72,13 +72,72 @@ fn the_limit_is_lowered_once_the_workload_lets_go() {
 }
 
 #[test]
-fn with_early_kills_off_a_wall_takes_a_rescue_and_churn_does_nothing() {
+fn with_early_kills_off_a_wall_spares_the_process_and_the_reserve() {
     let mut guard = Guard::new(448 * MIB, 512 * MIB, false);
     guard.look(&reading(MIB, 0), at(0), false);
     assert_eq!(
         guard.look(&reading(445 * MIB, 1), at(1000), false),
-        Decision::Rescue(464 * MIB)
+        Decision::Spare
     );
+    // The reserve is taken only once the walk found no process worth ending.
+    assert!(!guard.rescued());
+    assert_eq!(guard.rescue(), Some(464 * MIB));
+}
+
+#[test]
+fn a_resize_keeps_a_rescue_that_the_workload_still_needs() {
+    let raised = |mem: u64| {
+        let mut guard = Guard::new(workload_limit(512 * MIB), 512 * MIB, false);
+        assert_eq!(guard.rescue(), Some(464 * MIB));
+        guard.rebase(workload_limit(mem), mem, 460 * MIB);
+        guard
+    };
+    // The same memory again: what was raised stays, and is lowered once the workload lets go.
+    let mut same = raised(512 * MIB);
+    assert_eq!((same.limit(), same.rescued()), (464 * MIB, true));
+    assert_eq!(
+        same.look(&reading(100 * MIB, 0), at(0), true),
+        Decision::Lower(448 * MIB)
+    );
+    // A guest that grew holds it within its base; one that shrank keeps to its own cap.
+    let grown = raised(1024 * MIB);
+    assert_eq!((grown.limit(), grown.rescued()), (896 * MIB, false));
+    let shrunk = raised(496 * MIB);
+    assert_eq!(shrunk.limit(), 448 * MIB);
+    // A workload that let go meanwhile is held to the new base.
+    let mut guard = Guard::new(448 * MIB, 512 * MIB, false);
+    guard.rescue();
+    guard.rebase(448 * MIB, 512 * MIB, 100 * MIB);
+    assert_eq!((guard.limit(), guard.rescued()), (448 * MIB, false));
+}
+
+/// Only Linux has the call.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_gives_its_memory_back_only_once_a_signal_ends_it() {
+    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+    let process = pidfd_open(pid, PidfdFlags::empty()).unwrap();
+    // One that runs is refused: nothing is taken from under it.
+    assert!(process_mrelease(&process).is_err());
+    assert!(child.try_wait().unwrap().is_none());
+    pidfd_send_signal(&process, Signal::KILL).unwrap();
+    match process_mrelease(&process) {
+        Ok(()) => {}
+        // It was over sooner, or its map was taken.
+        Err(error) => assert!(
+            matches!(
+                error.raw_os_error(),
+                Some(libc::ESRCH | libc::EAGAIN | libc::EINVAL)
+            ),
+            "{error}"
+        ),
+    }
+    child.wait().unwrap();
 }
 
 #[test]

@@ -14,9 +14,11 @@ pub mod diagnostics;
 pub mod env_exec;
 pub mod env_file;
 pub mod error;
+pub mod free_lists;
 pub mod freeze;
 pub mod guard;
 pub mod hold;
+pub mod idle_caches;
 pub mod log;
 pub mod memory;
 pub mod metadata;
@@ -31,6 +33,7 @@ pub mod reclaim;
 pub mod sdk_group;
 pub mod seed;
 pub mod sentry;
+pub mod session;
 pub mod spawn;
 pub mod start;
 pub mod storage;
@@ -41,7 +44,7 @@ pub mod within;
 
 /// The wire version line the binary's bytes carry; a tools build reads it from the bytes, so it
 /// works for an agent of another architecture.
-pub const WIRE_VERSION_LINE: &str = "agentrun-agent-wire-version=1.6;";
+pub const WIRE_VERSION_LINE: &str = "agentrun-agent-wire-version=1.8;";
 
 /// Milliseconds since the Unix epoch, by the guest's clock.
 pub fn unix_ms() -> u64 {
@@ -65,7 +68,7 @@ pub fn boot_arguments() -> Result<agentrun_guest_wire::BootArguments, error::Err
 pub fn net_init() -> Result<(), error::Error> {
     let boot = boot_arguments()?;
     let resolver = net::ResolverFile::of(&boot);
-    net::run(&net::plan(boot.network.as_ref()), resolver)
+    net::run(&net::plan_of(&boot), resolver)
 }
 
 /// Runs the agent until the guest ends.

@@ -29,6 +29,8 @@ FUNCTIONS = "\n".join(
         "reg_alone",
         "reg_by_weight",
         "reg_argv",
+        "reg_missing",
+        "reg_verdict",
     )
 )
 DRILLS = re.search(r"^REG_DRILLS=\((.*?)^\)$", TEXT, re.M | re.S).group(0)
@@ -50,6 +52,7 @@ NAMES = bash('printf "%s\\n" "${REG_DRILLS[@]}"')
 INPUTS = r"""
 tree=. tools=T rootfs=R firecracker=F kernel=K cloud_hv=CH cloud_hv_kernel=CK probe_v4=4 probe_v6=6 dns_resolver=D
 tools_envd=E oci_cache=O aio_release=X handoff_stops="" store_postgres=PG postgres_stop=STOP postgres_start=START
+android_kernel=AK android_oci=AO macos_inputs=MI
 """
 
 
@@ -97,6 +100,30 @@ class List(unittest.TestCase):
         named = set(re.findall(r"--[a-z0-9-]+", block))
         self.assertEqual(sorted(offered - used - named), [], "neither used by a drill nor named with a reason")
         self.assertEqual(sorted(named & used), [], "named as unused, and used")
+
+
+class Missing(unittest.TestCase):
+    """What a run lacks is said, by the drill's name: a drill that did not run is a row of the report."""
+
+    def reason(self, name, **given):
+        inputs = {
+            "ch_missing": "", "e2b_missing": "", "e2b_skip": "", "store_postgres": "PG", "postgres_stop": "S",
+            "aio_release": "X", "android_kernel": "", "android_oci": "", "macos_inputs": "", **given,
+        }
+        lines = "\n".join(f"{key}={value}" for key, value in inputs.items())
+        # An associative array of layouts that could not be saved: none.
+        return bash(f'{lines}\noci_missing=()\nreg_missing "$1" || echo RUNS', name)[0]
+
+    def test_the_android_drills_say_that_their_images_are_missing(self):
+        for name in ("android", "cell-android"):
+            for given in ({}, {"android_kernel": "K"}, {"android_oci": "O"}):
+                self.assertTrue(self.reason(name, **given).startswith("SKIP not run: images missing"), (name, given))
+            self.assertEqual(self.reason(name, android_kernel="K", android_oci="O"), "RUNS")
+
+    def test_the_macos_drill_says_what_it_lacks(self):
+        self.assertTrue(self.reason("macos").startswith("SKIP not run: images missing"))
+        self.assertEqual(self.reason("macos", macos_inputs="M"), "RUNS")
+        self.assertEqual(self.reason("macos", macos_inputs="M", ch_missing="B"), "FAIL missing: B")
 
 
 # A file of the design pages that is no page.
@@ -166,6 +193,31 @@ class Scratch(unittest.TestCase):
     def test_a_run_reads_no_verdict_of_an_earlier_one_in_its_directory(self):
         made = TEXT.index('mkdir -p "${run}/pids" "${run}/rows"')
         self.assertIn('\nrm -rf "${run}"\n', TEXT[TEXT.index('\nrun="${scratch_dir}/run"\n'):made])
+
+
+class Verdict(unittest.TestCase):
+    """What the runner says of a drill that passed, read from the drill's log."""
+
+    OTHER = "NOTE WARN not alone on this host at end: a node of someone else"
+    PAST = "NOTE WARN the create level is past its baseline (advisory: the host was not attested exclusive)"
+
+    def result(self, item, *lines):
+        with tempfile.TemporaryDirectory() as run:
+            log = os.path.join(run, "log")
+            with open(log, "w") as handle:
+                handle.write("".join(f"{line}\n" for line in lines))
+            return bash(
+                '. "$4"; run="$2"; reg_verdict "$1" 0 "$3"; echo "${REG_RESULT}"',
+                item, run, log, os.path.join(SCRIPTS, "acceptance-lib.sh"),
+            )[-1]
+
+    def test_a_baseline_is_called_missed_only_where_one_was(self):
+        missed = "baseline missed beside another node at end (warning): a node of someone else"
+        self.assertEqual(self.result("linux-kvm", self.PAST, self.OTHER), missed)
+        self.assertEqual(self.result("linux-kvm-cloudhv", self.PAST, self.OTHER), missed)
+        for lines in ((self.OTHER,), (self.PAST,), ()):
+            self.assertNotIn("baseline", self.result("linux-kvm", *lines), lines)
+        self.assertNotIn("baseline", self.result("network", self.PAST, self.OTHER))
 
 
 class Profile(unittest.TestCase):

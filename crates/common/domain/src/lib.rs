@@ -15,6 +15,7 @@ mod convert;
 mod disk_version;
 mod error;
 mod idempotency;
+mod idle_reclaim;
 mod limits;
 mod mount;
 mod network;
@@ -43,6 +44,7 @@ pub use disk_version::{
 };
 pub use error::{DomainError, Result};
 pub use idempotency::{IDEMPOTENCY_KEY_MAX_BYTES, IDEMPOTENCY_KEY_MIN_BYTES, IdempotencyKey};
+pub use idle_reclaim::IdleReclaimAsk;
 pub use limits::{
     DEADLINE_BUCKET_SECS, ENV_BYTES_MAX, ENV_ENCODED_BYTES_MAX, ENV_NAME_BYTES_MAX, ENV_NAMES_MAX,
     ENV_VALUE_BYTES_MAX, LABEL_BYTES_MAX, LABEL_FILTERS_MAX, LABELS_MAX, PAGE_LIMIT_DEFAULT,

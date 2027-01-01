@@ -63,6 +63,12 @@ pub enum Reply {
         content_type: &'static str,
         body: String,
     },
+    /// Bytes with headers of their own.
+    Bytes {
+        status: u16,
+        headers: Vec<(&'static str, String)>,
+        body: Vec<u8>,
+    },
     /// Switches protocols and serves the scripted agent.
     Agent(agent::Hello),
     /// Switches protocols and echoes every byte back.
@@ -240,6 +246,17 @@ async fn answer(
             .header("content-type", content_type)
             .body(Full::new(Bytes::from(body)))
             .unwrap(),
+        Reply::Bytes {
+            status,
+            headers,
+            body,
+        } => {
+            let mut response = Response::builder().status(status);
+            for (name, value) in headers {
+                response = response.header(name, value);
+            }
+            response.body(Full::new(Bytes::from(body))).unwrap()
+        }
         Reply::Agent(hello) => switch(
             upgrade,
             Box::new(move |io| {

@@ -91,6 +91,7 @@ fn round(deadline_at: u64) -> internal::HandoffRoundRequest {
         deadline_at,
         rootfs_chain: None,
         rootfs_base: None,
+        rootfs_drive: None,
     }
 }
 

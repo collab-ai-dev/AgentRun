@@ -3,10 +3,14 @@
 use std::num::NonZeroU16;
 
 use serde::{Deserialize, Serialize};
+use snafu::ensure;
 
-use crate::bounds::MAX_HELPER_ANSWER_BYTES;
+use crate::bounds::{
+    MAX_HELPER_ANSWER_BYTES, MAX_SECTION_ERROR_CHARS, MAX_SECTION_OUTPUT_CHARS,
+    WINDOWS_DIAGNOSTIC_SECTIONS,
+};
 use crate::codec::{self, Bounded, required};
-use crate::error::Result;
+use crate::error::{OutOfBoundsSnafu, Result};
 use crate::grant::{CertificatePin, DesktopGrant, GrantId};
 
 /// A request to the one-shot Windows desktop helper.
@@ -109,8 +113,9 @@ pub struct WindowsDiagnosticSection {
     pub truncated: bool,
 }
 
-/// The diagnostics of a Windows desktop: terminal service, login, profile, application and system
-/// events, collected through authenticated exec.
+/// The diagnostics of a Windows desktop: its system, services, sessions, network and devices, and the
+/// last events of its login, profile, terminal service, application and system channels, collected
+/// through authenticated exec.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowsDiagnostics {
@@ -118,17 +123,69 @@ pub struct WindowsDiagnostics {
     pub version: u32,
     /// When they were collected, as UTC text.
     pub collected_utc: String,
-    /// The sections, in collection order.
+    /// The twelve sections, in their order.
     pub sections: Vec<WindowsDiagnosticSection>,
 }
 
 impl Bounded for WindowsDiagnostics {
     fn check(&self) -> Result<()> {
+        let what = "the Windows diagnostics";
+        ensure!(
+            self.version == WindowsDiagnostics::VERSION,
+            OutOfBoundsSnafu {
+                what,
+                reason: format!("their version is {}", self.version),
+            }
+        );
+        let names = self.sections.iter().map(|section| section.name.as_str());
+        ensure!(
+            names.eq(WINDOWS_DIAGNOSTIC_SECTIONS),
+            OutOfBoundsSnafu {
+                what,
+                reason: "their sections are not the twelve of the contract, in order",
+            }
+        );
+        for section in &self.sections {
+            let error = section.error.as_deref().unwrap_or_default();
+            for (text, most) in [
+                (section.output.as_str(), MAX_SECTION_OUTPUT_CHARS),
+                (error, MAX_SECTION_ERROR_CHARS),
+            ] {
+                ensure!(
+                    text.chars().count() <= most,
+                    OutOfBoundsSnafu {
+                        what,
+                        reason: format!("a text of `{}` is over {most} characters", section.name),
+                    }
+                );
+            }
+        }
         Ok(())
     }
 }
 
+/// The probes, which print a [`WindowsDiagnostics`].
+const DIAGNOSTICS_SCRIPT: &str = include_str!("windows-diagnostics.ps1");
+
 impl WindowsDiagnostics {
+    /// The format's version.
+    pub const VERSION: u32 = 1;
+
+    /// The command that collects them in the guest; it reads [`input`](Self::input).
+    pub const COMMAND: [&str; 5] = [
+        r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "-",
+    ];
+
+    /// The probes as PowerShell takes them on standard input: it runs what it reads line by line, so
+    /// they are one block, and an empty line ends it.
+    pub fn input() -> Vec<u8> {
+        format!("& {{\n{DIAGNOSTICS_SCRIPT}\n}}\n\n").into_bytes()
+    }
+
     /// Decodes diagnostics of at most the bound of a helper's answer.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         codec::decode("the Windows diagnostics", bytes, MAX_HELPER_ANSWER_BYTES)

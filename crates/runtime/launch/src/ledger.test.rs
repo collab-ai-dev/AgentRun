@@ -65,8 +65,7 @@ fn a_start_fits_exactly_at_the_ceiling_and_one_more_is_refused_with_its_shortfal
         ledger.commit(id).unwrap();
     }
     assert_eq!(ledger.view().free(), Charge::ZERO);
-    assert!(ledger.view().any_ceiling_reached());
-    assert!(!ledger.view().any_ceiling_reached_beside(&guest()));
+    assert!(ledger.view().is_full());
     let refusal = ledger
         .admit_start(sandbox(1, 3), guest(), AdmitConditions::OPEN)
         .unwrap_err();
@@ -629,7 +628,7 @@ fn a_rebuild_refuses_a_row_twice_and_may_exceed_a_shrunk_ceiling() {
     let view = ledger.view();
     assert!(!view.held_and_offered_fit());
     assert_eq!(view.free(), Charge::ZERO);
-    assert!(view.any_ceiling_reached());
+    assert!(view.is_full());
 }
 
 #[test]
@@ -650,13 +649,13 @@ fn a_commit_of_a_start_for_a_charged_row_is_refused() {
 fn a_plane_that_is_off_is_not_a_reached_ceiling() {
     let ceiling = Charge::new(2, 4_000, 6_000, 9_000, 0);
     let mut ledger = CapacityLedger::new(ceiling);
-    assert!(!ledger.view().any_ceiling_reached());
+    assert!(!ledger.view().is_full());
     let no_slot = guest().with(Resource::NetworkSlots, 0);
     let id = ledger
         .admit_start(sandbox(1, 1), no_slot, AdmitConditions::OPEN)
         .unwrap();
     ledger.commit(id).unwrap();
-    assert!(!ledger.view().any_ceiling_reached());
+    assert!(!ledger.view().is_full());
     // A start that holds a slot is refused for it.
     let refusal = ledger
         .admit_start(sandbox(1, 2), guest(), AdmitConditions::OPEN)

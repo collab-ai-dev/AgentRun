@@ -25,6 +25,8 @@ use crate::seccomp::{BpfProgram, apply_filter};
 use crate::snapshot::Persist;
 
 pub(crate) mod ahead;
+#[cfg(feature = "local-cow")]
+mod local_cow;
 
 /// Runtime state and processing logic for an active block device.
 #[derive(Debug)]
@@ -62,6 +64,8 @@ enum ControlMsg {
     UpdateDiskImage { path: String, read_only: bool },
     Reset,
     Pause(FlushMode),
+    #[cfg(feature = "local-cow")]
+    Settle(std::time::Duration),
     GetQueueState,
     CommitDirty,
     Kick { resume: bool },
@@ -74,6 +78,8 @@ enum ControlResponse {
     DiskUpdated(Result<u64, VirtioBlockError>), // returns nsectors on success
     Reset(BlockResources),
     Paused,
+    #[cfg(feature = "local-cow")]
+    Settled(bool),
     QueueState(QueueState),
     DirtyCommitted,
 }
@@ -142,6 +148,14 @@ impl BlockWorker {
         let mut used_any = false;
 
         while let Some(head) = queue.pop_or_enable_notification()? {
+            #[cfg(feature = "local-cow")]
+            if let FileEngine::LocalCow(ref mut engine) = self.resources.disk.file_engine
+                && !engine.has_room()
+            {
+                queue.undo_pop();
+                self.resources.is_io_engine_throttled = true;
+                break;
+            }
             self.metrics.remaining_reqs_count.add(queue.len().into());
             let processing_result =
                 match Request::parse(&head, &self.active_state.mem, self.resources.disk.nsectors) {
@@ -197,6 +211,13 @@ impl BlockWorker {
                         });
                 }
             }
+        }
+        #[cfg(feature = "local-cow")]
+        if let FileEngine::LocalCow(ref mut engine) = self.resources.disk.file_engine {
+            engine.dispatch();
+            // What ended at once (a read of zeros or of cached blocks, a flush) goes with this
+            // drain.
+            used_any |= local_cow::take_ended(engine, queue, &self.active_state.mem, &self.metrics);
         }
         queue.advance_used_ring_idx();
 
@@ -275,6 +296,10 @@ impl BlockWorker {
     }
 
     pub(crate) fn process_async_completion_event(&mut self) {
+        #[cfg(feature = "local-cow")]
+        if matches!(self.resources.disk.file_engine, FileEngine::LocalCow(_)) {
+            return self.process_local_cow_event();
+        }
         let engine = unwrap_async_file_engine_or_return!(&mut self.resources.disk.file_engine);
 
         if let Err(err) = engine.completion_evt().read() {
@@ -319,11 +344,18 @@ impl BlockWorker {
             Err(BlockIoError::Vmdk(super::io::VmdkIoError::Flush(err))) => {
                 error!("Failed to flush block data for snapshot: {:?}", err);
             }
+            // The engine refuses the seal of its writer from here on, and the capture with it.
+            #[cfg(feature = "local-cow")]
+            Err(BlockIoError::LocalCow(err)) => {
+                error!("Failed to flush block data for snapshot: {:?}", err);
+            }
             Err(err) => panic!("Failed to drain block IO engine for snapshot: {err:?}"),
         }
         if matches!(&self.resources.disk.file_engine, FileEngine::Async(_)) {
             self.process_async_completion_queue();
         }
+        #[cfg(feature = "local-cow")]
+        self.complete_local_cow();
     }
 
     /// Update the backing file and return the new sector count.
@@ -505,9 +537,9 @@ impl ThreadedWorker {
             EventSet::IN,
         ))
         .expect("Failed to register queue event");
-        if let FileEngine::Async(ref engine) = resources.disk.file_engine {
+        if let Some(completion_evt) = resources.disk.file_engine.completion_evt() {
             ops.add(Events::with_data(
-                engine.completion_evt(),
+                completion_evt,
                 Self::PROCESS_ASYNC_COMPLETION,
                 EventSet::IN,
             ))
@@ -522,9 +554,9 @@ impl ThreadedWorker {
             EventSet::IN,
         ))
         .expect("Failed to unregister queue event");
-        if let FileEngine::Async(ref engine) = resources.disk.file_engine {
+        if let Some(completion_evt) = resources.disk.file_engine.completion_evt() {
             ops.remove(Events::with_data(
-                engine.completion_evt(),
+                completion_evt,
                 Self::PROCESS_ASYNC_COMPLETION,
                 EventSet::IN,
             ))
@@ -547,6 +579,8 @@ impl ThreadedWorker {
                     self.update_disk_image(path, read_only)
                 }
                 ControlMsg::Pause(flush_mode) => self.pause_worker(flush_mode, ops),
+                #[cfg(feature = "local-cow")]
+                ControlMsg::Settle(wait) => self.settle_worker(wait, ops),
                 ControlMsg::GetQueueState => self.send_queue_state(),
                 ControlMsg::CommitDirty => self.commit_dirty(),
                 ControlMsg::Kick { resume } => self.kick_worker(resume, ops),

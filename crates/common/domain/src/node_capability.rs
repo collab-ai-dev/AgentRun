@@ -18,8 +18,20 @@ pub enum NodeCapability<'a> {
     /// `disk.versions`: its backend cuts a disk of a running guest under a name that stays, so
     /// a data disk there keeps versions.
     DiskVersions,
+    /// `guest-link.<name>`: it gives its guests this network link. The memory of a guest holds the
+    /// link it booted with.
+    GuestLink(&'a str),
     /// `build.toolkit`: it builds toolkit images and stores them in the cell's durable origin.
     ToolkitBuild,
+}
+
+const GUEST_LINK: &str = "guest-link.";
+
+impl NodeCapability<'_> {
+    /// Whether `name` is that of a guest link.
+    pub fn is_guest_link(name: &str) -> bool {
+        name.starts_with(GUEST_LINK)
+    }
 }
 
 /// The turn of the node `node` for the piece of work `work`: of the nodes that can do it, the one
@@ -46,6 +58,7 @@ impl fmt::Display for NodeCapability<'_> {
             }
             NodeCapability::DiskCapture => f.write_str("capture.disk"),
             NodeCapability::DiskVersions => f.write_str("disk.versions"),
+            NodeCapability::GuestLink(name) => write!(f, "{GUEST_LINK}{name}"),
             NodeCapability::ToolkitBuild => f.write_str("build.toolkit"),
         }
     }

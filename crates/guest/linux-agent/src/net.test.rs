@@ -47,14 +47,15 @@ fn the_steps_follow_their_fixed_order() {
             NetStep::HostName("sandbox"),
             NetStep::Link("lo", LinkChange::Up),
             NetStep::Link("eth0", LinkChange::Mtu(1500)),
-            // The link-local address follows the MAC: set before the link comes up.
+            // What the kernel reads as the link comes up is set before: the link-local address
+            // follows the MAC and is not looked for, and no router is asked for.
             NetStep::Link("eth0", LinkChange::Eui64),
+            NetStep::Sysctl("net/ipv6/conf/eth0/accept_dad".to_string(), "0"),
+            NetStep::Sysctl("net/ipv6/conf/eth0/accept_ra".to_string(), "0"),
             NetStep::Link("eth0", LinkChange::Up),
             NetStep::Address(v4, 30, false),
             NetStep::Neighbour(v4_gateway, [2, 0, 0, 0, 0, 1]),
             NetStep::DefaultRoute(v4_gateway),
-            NetStep::Sysctl("net/ipv6/conf/eth0/accept_dad".to_string(), "0"),
-            NetStep::Sysctl("net/ipv6/conf/eth0/accept_ra".to_string(), "0"),
             NetStep::Address(v6, 64, true),
             NetStep::Neighbour(v6_gateway, [2, 0, 0, 0, 0, 1]),
             NetStep::DefaultRoute(v6_gateway),
@@ -78,6 +79,23 @@ fn an_ipv4_network_takes_no_ipv6_step() {
     assert!(steps.contains(&NetStep::Link("eth0", LinkChange::Mtu(9000))));
 }
 
+/// The capabilities of a sentry in the tenant's user namespace do not count in the guest's network
+/// namespace, with a network or without one.
+#[test]
+fn a_tenant_in_a_user_namespace_may_bind_low_ports_and_ping() {
+    let steps = |cmdline: &str| plan_of(&booted_with(cmdline));
+    let granted = [
+        NetStep::Sysctl("net/ipv4/ip_unprivileged_port_start".into(), "0"),
+        NetStep::Sysctl("net/ipv4/ping_group_range".into(), "0 2147483647"),
+    ];
+    let with = steps("aspace=on agentrun_sentry_userns=on");
+    assert_eq!(with[..2], plan(None));
+    assert_eq!(with[2..], granted);
+    for without in ["aspace=on", ""] {
+        assert_eq!(steps(without), plan(None), "{without}");
+    }
+}
+
 #[test]
 fn link_changes_become_their_requests() {
     assert_eq!(link_request(2, LinkChange::Up).up, Some(true));
@@ -99,29 +117,28 @@ fn the_network_init_is_refused_off_linux() {
 }
 
 #[test]
-fn the_write_back_is_the_ipv4_half_of_the_profile() {
-    let boot = agentrun_guest_wire::BootArguments::parse(
-        "agentrun_root=block:/dev/vdb agentrun_lower=/dev/vdc agentrun_net_v1_ipv4=10.0.0.2/30,10.0.0.1 \
-         agentrun_net_v1_gateway_mac=02:00:00:00:00:01 agentrun_net_v1_mtu=1500",
-    )
-    .unwrap();
-    let network = boot.network.unwrap();
-    let steps = write_back(&network);
-    assert_eq!(
-        steps,
-        vec![
-            NetStep::Link(LINK, LinkChange::Up),
-            NetStep::Address("10.0.0.2".parse().unwrap(), 30, false),
-            NetStep::Neighbour("10.0.0.1".parse().unwrap(), [2, 0, 0, 0, 0, 1]),
-            NetStep::DefaultRoute("10.0.0.1".parse().unwrap()),
-        ]
-    );
-    let v6_only = agentrun_guest_wire::BootArguments::parse(
-        "agentrun_root=block:/dev/vdb agentrun_lower=/dev/vdc agentrun_net_v1_ipv6=fd00::2/64,fd00::1 \
-         agentrun_net_v1_gateway_mac=02:00:00:00:00:01 agentrun_net_v1_mtu=1500",
-    )
-    .unwrap();
-    assert!(write_back(&v6_only.network.unwrap()).is_empty());
+fn an_android_guest_is_given_back_its_neighbours_and_its_ipv6() {
+    let both = dual();
+    let mac = [2, 0, 0, 0, 0, 1];
+    let neighbour = NetStep::Neighbour("10.0.0.1".parse().unwrap(), mac);
+    // The address, final at once; the gateway; and a route that says it is a router's.
+    let v6 = [
+        NetStep::Address("fd00::2".parse().unwrap(), 64, true),
+        NetStep::Neighbour("fd00::1".parse().unwrap(), mac),
+        NetStep::AdvertisedDefaultRoute("fd00::1".parse().unwrap()),
+    ];
+    let mut all = vec![neighbour.clone()];
+    all.extend(v6.clone());
+    assert_eq!(restoration(&both), all);
+    let v4_only = NetworkArguments { ipv6: None, ..both };
+    assert_eq!(restoration(&v4_only), [neighbour]);
+    let v6_only = NetworkArguments { ipv4: None, ..both };
+    assert_eq!(restoration(&v6_only), v6);
+    // Android tells whose a route is by its protocol: a router's is 9.
+    let mut socket = kernel(|_| 0);
+    run_over(&mut socket, &mut FakeSystem::default(), &v6).unwrap();
+    let route = socket.transport().sent.last().unwrap();
+    assert_eq!((route[4], route[16 + 5]), (24, 9));
 }
 
 /// The kernel's rtnetlink socket stood in for: link queries answer the index of a known link
@@ -257,8 +274,8 @@ fn a_dual_stack_boot_runs_every_step_in_order_with_one_lookup_of_the_native_link
 fn the_address_steps_look_the_native_link_up_once_where_no_link_step_did() {
     let mut socket = kernel(|_| 0);
     let mut system = FakeSystem::default();
-    run_over(&mut socket, &mut system, &write_back(&dual())[1..]).unwrap();
-    assert_eq!(kinds(&mut socket), [18, 20, 28, 24]);
+    run_over(&mut socket, &mut system, &restoration(&dual())).unwrap();
+    assert_eq!(kinds(&mut socket), [18, 28, 20, 28, 24]);
 }
 
 #[test]
@@ -274,9 +291,14 @@ fn the_first_failed_step_stops_the_rest_and_names_itself() {
         "{error}"
     );
     assert_eq!(kinds(&mut socket).last(), Some(&28));
-    assert!(
-        system.wrote.len() == 1,
-        "no sysctl or resolver after the failure"
+    assert_eq!(
+        system.wrote,
+        [
+            "hostname sandbox",
+            "net/ipv6/conf/eth0/accept_dad=0",
+            "net/ipv6/conf/eth0/accept_ra=0",
+        ],
+        "no resolver after the failure"
     );
 
     // A missing link.
@@ -322,11 +344,15 @@ fn the_resolver_file_replaces_a_link() {
 }
 
 /// The resolver file of the guest that `cmdline` boots.
-fn resolver_of(cmdline: &str) -> ResolverFile {
+fn booted_with(cmdline: &str) -> BootArguments {
     let boot = format!(
         "init=/agentrun/init agentrun_root=block:/dev/vdb agentrun_lower=/dev/vdc {cmdline}"
     );
-    ResolverFile::of(&BootArguments::parse(&boot).unwrap())
+    BootArguments::parse(&boot).unwrap()
+}
+
+fn resolver_of(cmdline: &str) -> ResolverFile {
+    ResolverFile::of(&booted_with(cmdline))
 }
 
 /// A sentry guest's own root is read-only and has no `/etc`: a file written there would fail its

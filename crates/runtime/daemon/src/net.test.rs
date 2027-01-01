@@ -75,7 +75,7 @@ fn the_network_process_keeps_its_listeners_is_ready_serves_and_drains() {
     let stop = CancellationToken::new();
     let running = std::thread::spawn({
         let stop = stop.clone();
-        move || run(&configuration, None, manager, stop, RunMode::EMBEDDED)
+        move || run(&configuration, None, manager, stop, RunMode::EMBEDDED, None)
     });
     let seen = wait_for(&socket, "READY=1");
     for name in ["data", "net", "metrics"] {
@@ -115,7 +115,8 @@ fn a_missing_ticket_key_refuses_the_start() {
             None,
             manager,
             CancellationToken::new(),
-            RunMode::EMBEDDED
+            RunMode::EMBEDDED,
+            None
         )
         .is_err()
     );
@@ -150,4 +151,24 @@ fn a_hangup_reads_the_ticket_keys_of_the_node_file_again() {
             .reload(&ingress)
             .is_err()
     );
+}
+
+/// Each of the two ends a process that does not catch it. What comes while the process still reads
+/// its settings, on no runtime, is answered by the one that serves.
+#[test]
+fn what_is_asked_before_the_process_serves_is_answered_once_it_does() {
+    use rustix::process::{Signal, getpid, kill_process};
+    let mut asked = super::Asked::catch().unwrap();
+    kill_process(getpid(), Signal::HUP).unwrap();
+    kill_process(getpid(), Signal::USR2).unwrap();
+    let serving = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let heard = serving.block_on(async {
+        let both = async { (asked.hangup.recv().await, asked.upgrade.recv().await) };
+        tokio::time::timeout(std::time::Duration::from_secs(10), both).await
+    });
+    assert_eq!(heard, Ok((Some(()), Some(()))));
 }

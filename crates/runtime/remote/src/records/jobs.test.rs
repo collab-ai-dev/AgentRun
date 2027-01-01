@@ -26,18 +26,16 @@ fn a_job_reads_with_an_unknown_kind() {
 
 #[test]
 fn an_outcome_tags_each_fate() {
-    let agentrun_artifact_format::ObjectName::Content(digest) = content(b"x") else {
-        unreachable!()
-    };
+    let name = content(b"x");
     let outcome = HydratorOutcome {
         version: RecordVersion::CURRENT,
         objects: vec![
             ObjectFate {
-                digest,
+                name,
                 fate: Fate::Warmed { fetched_bytes: 9 },
             },
             ObjectFate {
-                digest,
+                name,
                 fate: Fate::Failed {
                     reason: "no".into(),
                 },
@@ -47,6 +45,7 @@ fn an_outcome_tags_each_fate() {
     };
     let json = serde_json::to_value(&outcome).unwrap();
     assert_eq!(json["objects"][0]["fate"], "warmed");
+    assert_eq!(json["objects"][0]["name"], name.to_string());
     assert_eq!(json["objects"][0]["fetched_bytes"], 9);
     assert_eq!(json["objects"][1]["fate"], "failed");
     let back: HydratorOutcome = serde_json::from_value(json).unwrap();

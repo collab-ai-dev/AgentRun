@@ -8,12 +8,18 @@ mod system;
 pub mod vsock;
 
 use std::io;
-use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::net::TcpStream;
+use std::os::windows::io::{AsRawSocket, FromRawHandle, OwnedHandle};
 use std::path::Path;
+use std::ptr::null;
 
 use agentrun_guest_wire::AgentError;
 use agentrun_guest_wire::operations::{FileStatRequest, FileStatResponse};
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Networking::WinSock::{
+    LINGER, SD_RECEIVE, SO_LINGER, SOCKET, SOL_SOCKET, setsockopt, shutdown,
+};
+use windows_sys::Win32::System::IO::CancelIoEx;
 
 use crate::binding::Generation;
 use crate::network::NetworkPlan;
@@ -39,6 +45,35 @@ pub(crate) fn note(line: &str) {
     let text = crate::command_line::wide(&format!("agentrun-agent-windows: {line}\n"));
     // SAFETY: `text` is a NUL-ended UTF-16 string that outlives the call.
     unsafe { windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringW(text.as_ptr()) };
+}
+
+/// Ends a TCP connection so that its peer reads a reset and not the end of complete data. The
+/// socket goes without a lingering end once its last owner drops it; until then nothing reads or
+/// writes it.
+#[allow(unsafe_code)]
+pub(crate) fn reset(stream: &TcpStream) {
+    let socket = stream.as_raw_socket() as SOCKET;
+    let linger = LINGER {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: the socket is open for as long as `stream` is borrowed; the value is a LINGER passed
+    // with its size.
+    unsafe {
+        setsockopt(
+            socket,
+            SOL_SOCKET,
+            SO_LINGER,
+            (&raw const linger).cast(),
+            size_of::<LINGER>() as i32,
+        )
+    };
+    // A read from now on fails, and no end of data goes to the peer.
+    // SAFETY: as above.
+    unsafe { shutdown(socket, SD_RECEIVE) };
+    // A read or a write that waits on another thread returns.
+    // SAFETY: as above; a socket is a handle of its I/O, and no operation is named: all end.
+    unsafe { CancelIoEx(socket as HANDLE, null()) };
 }
 
 /// The Windows platform.
@@ -104,7 +139,13 @@ impl Platform for WindowsPlatform {
 
     fn revoke_desktop(&self, sandbox_id: &str) -> Result<(), AgentError> {
         let helper = agentrun_desktop_protocol::Helper::Windows.path();
-        desktop::revoke(Path::new(helper), sandbox_id, desktop::HELPER_DEADLINE)
+        let spec = LaunchSpec {
+            argv: vec![helper.to_string()],
+            env: None,
+            cwd: None,
+        };
+        let helper = process::spawn(&spec).map_err(|error| error.error)?;
+        desktop::revoke(helper, sandbox_id, desktop::HELPER_DEADLINE)
     }
 
     fn note(&self, line: &str) {

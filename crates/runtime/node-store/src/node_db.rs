@@ -149,6 +149,17 @@ impl NodeView<'_> {
         })
     }
 
+    /// Calls `each` with every publication intent, whatever its phase says, one in memory at a
+    /// time, until it answers that it wants no more.
+    pub fn every_publication_intent(
+        &self,
+        each: impl FnMut(PublicationIntentRow) -> bool,
+    ) -> Result<()> {
+        self.run("every_publication_intent", |c| {
+            node_sql::every_intent(c, each)
+        })
+    }
+
     /// The operator drain, while one is held.
     pub fn operator_drain(&self) -> Result<Option<String>> {
         self.metadata(OPERATOR_DRAIN)
@@ -369,9 +380,14 @@ impl NodeTxn<'_> {
         self.writer
     }
 
-    /// Forgets every sandbox record, as the first open after a host reboot does.
+    /// Forgets every sandbox record, as the first open of another incarnation does.
     pub(crate) fn forget_sandboxes(&mut self) -> Result<()> {
         self.write("forget every sandbox", node_sql::forget_sandboxes)
+    }
+
+    /// Forgets every file the node held, as the first open after a host reboot does.
+    pub(crate) fn forget_files(&mut self, now_ms: i64) -> Result<()> {
+        self.write("forget every file", |c| node_sql::forget_files(c, now_ms))
     }
 
     writes! {

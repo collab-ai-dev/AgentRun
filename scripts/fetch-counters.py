@@ -39,27 +39,29 @@ COUNTS = (
     ("skips_admission", None), ("primary_wins", None), ("secondary_wins", None),
     ("primary_failures", None), ("secondary_failures", None), ("secondary_cut", None),
     ("recoveries", None), ("exhausted", None), ("hedges", "hedges_total"),
-    ("hedge_wins", None), ("body_hedges", None), ("readaheads", "readaheads_total"),
+    ("hedge_wins", "hedges_won_total"), ("body_hedges", None), ("readaheads", "readaheads_total"),
     ("stream_continuations", None), ("stream_doublings", None),
     ("body_stall_give_ups", None), ("body_stall_waits", None),
     ("peer_probe_held", "peer_probe_held"), ("peer_probe_refused", "peer_probe_refused"),
     ("peer_probe_timeouts", "peer_probe_timeouts"),
     ("peer_serve_requests", "peer_serve_requests"), ("peer_serve_busy", "peer_serve_busy"),
     ("peer_serve_busy_background", "peer_serve_busy_background"),
+    ("peer_serve_stalled", "peer_serve_stalled"),
     ("peer_serve_unauthorized", "peer_serve_unauthorized"),
     ("peer_serve_not_held", "peer_serve_not_held"),
     ("peer_serve_read_failures", "peer_serve_read_failures"),
 )
 # The fixed byte counts, shown in MiB under the column's name with _mib for _bytes.
 BYTES = (
-    ("object_storage_received_bytes", None), ("peer_received_bytes", None),
+    ("object_storage_received_bytes", None), ("peer_received_bytes", "peer_fetched_bytes_total"),
     ("sparse_received_bytes", None), ("primary_received_bytes", None),
     ("secondary_received_bytes", None), ("primary_selected_bytes", None),
-    ("secondary_selected_bytes", None), ("discarded_bytes", None), ("readahead_bytes", None),
+    ("secondary_selected_bytes", None), ("discarded_bytes", "discarded_bytes_total"), ("readahead_bytes", None),
     ("peer_serve_bytes", "peer_serve_bytes"),
 )
-# No series of the remote process times a source's first byte per attempt.
-FIRST_BYTE = ("object_first_byte_ms", "peer_first_byte_ms")
+# The mean time to a request's first byte, by the `source` of the histogram that times it.
+FIRST_BYTE_FAMILY = "source_first_byte_seconds"
+FIRST_BYTE = (("object_first_byte_ms", "origin"), ("peer_first_byte_ms", "peer"))
 # The remote process's own counts: (column, family, label or None).
 OWN = tuple(
     (name, name + "_total", None)
@@ -67,6 +69,7 @@ OWN = tuple(
         "local_reads", "cache_hit_chunks", "cache_miss_chunks", "cache_corrupt_chunks",
         "cache_read_errors", "cache_write_failures", "cache_writes_skipped",
         "single_flight_waits", "source_retries", "source_failures", "withdrawals",
+        "peer_outrun",
     )
 ) + tuple(
     (f"scheduler_started_{name}", "scheduler_started_total", ("class", name)) for name in CLASSES
@@ -140,6 +143,18 @@ def delta(before, after, family, divisor, label=None):
     return f"{grown:.1f}" if divisor != 1 else f"{grown:.0f}"
 
 
+def mean_ms(before, after, family, label):
+    """The mean of what a histogram observed between the scrapes, in ms; "-" where nothing."""
+    grown = []
+    for part in ("_sum", "_count"):
+        first = total(before, PREFIX + family + part, label)
+        last = total(after, PREFIX + family + part, label)
+        if last is None:
+            return "-"
+        grown.append(last - (first or 0))
+    return f"{grown[0] / grown[1] * 1000:.1f}" if grown[1] else "-"
+
+
 def main(argv):
     if len(argv) != 2 or not os.path.isdir(argv[1]):
         sys.stderr.write("usage: fetch-counters.py <metrics dir>\n")
@@ -153,7 +168,7 @@ def main(argv):
     )
     header = ["node", "cell"] + [column for column, _ in COUNTS]
     header += [column.replace("_bytes", "_mib") for column, _ in BYTES]
-    header += list(FIRST_BYTE)
+    header += [column for column, _ in FIRST_BYTE]
     header += [column for column, _, _ in OWN] + [column for column, _, _ in OWN_MIB]
     print("\t".join(header))
     for pair in pairs:
@@ -163,7 +178,9 @@ def main(argv):
         row = [node if cell else "-", cell or pair]
         row += [delta(before, after, family, 1) for _, family in COUNTS]
         row += [delta(before, after, family, MIB) for _, family in BYTES]
-        row += ["-" for _ in FIRST_BYTE]
+        row += [
+            mean_ms(before, after, FIRST_BYTE_FAMILY, ("source", source)) for _, source in FIRST_BYTE
+        ]
         row += [delta(before, after, family, 1, label) for _, family, label in OWN]
         row += [delta(before, after, family, MIB, label) for _, family, label in OWN_MIB]
         print("\t".join(row))

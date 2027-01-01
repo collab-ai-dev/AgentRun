@@ -34,8 +34,26 @@ fn a_leaf_s_files_are_read_for_what_its_vm_uses() {
                 read_bytes: 1_052_672,
                 write_bytes: 8_192,
             }),
+            shadow_pages: None,
         }
     );
+}
+
+#[test]
+fn a_guest_s_shadow_pages_are_read_with_the_limit_they_count_against() {
+    let stat = "anon 4096\npagetables 8192\nsec_pagetables 21311488\nkernel 50331648\n";
+    let of = |limit| leaf(&[("memory.stat", stat), ("memory.max", limit)]);
+    let read = |limit| read_shadow_pages(of(limit).path()).unwrap();
+    assert_eq!(
+        read("1318060032\n"),
+        ShadowPages {
+            bytes: 20_812 << 10,
+            limit_bytes: Some(1_318_060_032),
+        }
+    );
+    assert_eq!(read("max\n").limit_bytes, None);
+    let old = leaf(&[("memory.stat", "anon 4096\n"), ("memory.max", "max\n")]);
+    assert!(read_shadow_pages(old.path()).is_err());
 }
 
 #[test]

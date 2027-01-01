@@ -12,9 +12,15 @@
 //! | No process worth ending | Raises the limit by half the reserve, up to a rescue cap |
 //! | The workload let go during a rescue | Lowers the limit again |
 //!
-//! Early kills may be turned off; the guard then ends nothing but still rescues. In a sentry
-//! guest it ends no process: memory it cannot reclaim takes a rescue, and churn alone does
-//! nothing.
+//! Early kills may be turned off; the guard then ends nothing, and rescues only where no process is
+//! worth ending: else the kernel ends one, with the reserve still whole. In a sentry guest it ends
+//! no process: memory it cannot reclaim takes a rescue, and churn alone does nothing.
+//!
+//! The guard is needed when memory is short, so it asks for none then: it does all that a look does
+//! once before the agent enters the workload's cgroup ([`spawn`]), whose limit its stack, its
+//! buffers and the kernel's pages behind the walk would count against otherwise. A process is ended
+//! through a descriptor, which no other process can take the number of, and a second thread has the
+//! kernel give its memory back at once: a victim that is stuck in the kernel would keep it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::Duration;
@@ -78,6 +84,9 @@ pub enum Decision {
     Wait,
     /// End a process for this cause; where none is worth ending, rescue.
     End(Cause),
+    /// Early kills are off: leave a process that is worth ending to the kernel; where there is
+    /// none, rescue.
+    Spare,
     /// Write this limit: a rescue's raise.
     Rescue(u64),
     /// Write this limit: the base again, the workload let go.
@@ -135,11 +144,12 @@ impl Guard {
         }
         match self.judge.look(reading, now, self.limit) {
             Verdict::Wait => Decision::Wait,
-            Verdict::End(cause) if self.sentry || !early_kill => match cause {
-                Cause::Wall => self.rescue().map_or(Decision::Wait, Decision::Rescue),
-                Cause::Churn => Decision::Wait,
-            },
-            Verdict::End(cause) => Decision::End(cause),
+            Verdict::End(cause) if !self.sentry && early_kill => Decision::End(cause),
+            Verdict::End(Cause::Churn) => Decision::Wait,
+            Verdict::End(Cause::Wall) if self.sentry => {
+                self.rescue().map_or(Decision::Wait, Decision::Rescue)
+            }
+            Verdict::End(Cause::Wall) => Decision::Spare,
         }
     }
 
@@ -153,10 +163,17 @@ impl Guard {
         Some(raised)
     }
 
-    /// Takes the base a resize wrote for a guest of `mem_total` bytes: the limit is the base
-    /// again, the rescue's step and cap those of the new memory.
-    pub fn rebase(&mut self, base: u64, mem_total: u64) {
+    /// Takes the base a resize wrote for a guest of `mem_total` bytes, whose workload holds `held`:
+    /// the rescue's step and cap are those of the new memory, and the limit is the base again,
+    /// unless a rescue stands and the workload still holds what it was raised for.
+    pub fn rebase(&mut self, base: u64, mem_total: u64, held: u64) {
+        let raised = self.rescued().then_some(self.limit);
         *self = Guard::new(base, mem_total, self.sentry);
+        if let Some(raised) = raised
+            && held.saturating_add(margin(base)) >= base
+        {
+            self.limit = raised.clamp(self.base, self.cap);
+        }
     }
 
     /// Whether `limit` is a rescue's raise.
@@ -356,20 +373,28 @@ mod files {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+use linux::process_mrelease;
 #[cfg(target_os = "linux")]
 pub use linux::spawn;
 
 #[cfg(target_os = "linux")]
 mod linux {
     use std::mem::MaybeUninit;
+    use std::os::fd::AsRawFd as _;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
+    use std::sync::mpsc::{SyncSender, sync_channel};
     use std::time::{Duration, Instant};
 
-    use agentrun_sentry_memory::{Choice, ChoiceRule, MemoryLook, Wall, margin};
+    use agentrun_sentry_memory::{
+        Candidate, Choice, ChoiceRule, MemoryLook, PAGE_BYTES, Wall, margin,
+    };
     use rustix::event::{PollFd, PollFlags, poll};
     use rustix::fd::{AsFd, OwnedFd};
     use rustix::fs::{CWD, Mode, OFlags, RawDir, openat};
+    use rustix::io::Errno;
+    use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
     use rustix::time::Timespec;
 
     use super::files::{
@@ -378,8 +403,16 @@ mod linux {
     use super::{Decision, EXIT_WAIT, Guard, GuardShared, LOOK_INTERVAL, WALK_MAX, WALK_TIME};
     use crate::oom::{OomKill, OomRecord, OomScope};
 
-    /// Starts the guard's thread over the cgroup at `dir`. `mark` marks a leader the guard
-    /// ended.
+    /// How long the agent waits for the guard's first look.
+    const FIRST_LOOK: Duration = Duration::from_secs(1);
+    /// How often, and how many times, the kernel is asked for the memory of a process that ends:
+    /// it gives none back while it cannot take the process's map.
+    const RELEASE_EVERY: Duration = Duration::from_millis(50);
+    const RELEASE_ASKS: u32 = 20;
+
+    /// Starts the guard's thread over the cgroup at `dir`, and answers once it did all that a look
+    /// does: what that takes is then charged where the agent is now. `mark` marks a leader the
+    /// guard is about to end.
     pub fn spawn(
         dir: &str,
         guard: Guard,
@@ -394,147 +427,263 @@ mod linux {
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
         )?;
+        let (release, ended) = sync_channel::<OwnedFd>(1);
         std::thread::Builder::new()
-            .name("agentrun-agent-guard".to_string())
+            .name("agentrun-free".to_string())
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                while let Ok(process) = ended.recv() {
+                    release_memory(&process);
+                }
+            })?;
+        let (looked, first) = sync_channel(1);
+        let thread = std::thread::Builder::new()
+            .name("agentrun-guard".to_string())
             .stack_size(256 * 1024)
             .spawn(move || {
                 let tid = rustix::thread::gettid();
                 let _ = rustix::process::setpriority_process(Some(tid), -20);
-                run(files, proc_dir, guard, &shared, &record, &mark);
-            })
+                let mut watch = Watch {
+                    files,
+                    proc_dir,
+                    guard,
+                    shared: &shared,
+                    record: &record,
+                    mark: &mark,
+                    release,
+                    origin: Instant::now(),
+                    events: vec![0u8; 1024],
+                    stat: vec![0u8; 8 * 1024],
+                    entries: vec![MaybeUninit::<u8>::uninit(); 8 * 1024],
+                };
+                watch.rehearse();
+                let _ = looked.send(());
+                watch.run();
+            })?;
+        if first.recv_timeout(FIRST_LOOK).is_err() {
+            crate::log::line("the memory guard's first look takes long: the agent goes on");
+        }
+        Ok(thread)
     }
 
-    fn run(
+    /// What the guard's thread holds, and its buffers: it asks for no memory once it runs.
+    struct Watch<'a> {
         files: GuardFiles,
         proc_dir: OwnedFd,
-        mut guard: Guard,
-        shared: &GuardShared,
-        record: &OomRecord,
-        mark: &dyn Fn(u32),
-    ) {
-        let origin = Instant::now();
-        let mut events = vec![0u8; 1024];
-        let mut stat = vec![0u8; 8 * 1024];
-        let mut dir_buffer = vec![MaybeUninit::<u8>::uninit(); 8 * 1024];
-        let mut last_look: Option<Instant> = None;
-        loop {
-            let timeout = guard
-                .looks_again()
-                .then(|| Timespec::try_from(LOOK_INTERVAL).ok())
-                .flatten();
-            let mut fds = [PollFd::new(&files.events, PollFlags::PRI)];
-            let _ = poll(&mut fds, timeout.as_ref());
-            if let Some(last) = last_look {
-                let since = last.elapsed();
-                if since < LOOK_INTERVAL {
-                    std::thread::sleep(LOOK_INTERVAL - since);
+        guard: Guard,
+        shared: &'a GuardShared,
+        record: &'a OomRecord,
+        mark: &'a dyn Fn(u32),
+        /// Takes a process whose memory is to come back at once.
+        release: SyncSender<OwnedFd>,
+        origin: Instant,
+        events: Vec<u8>,
+        stat: Vec<u8>,
+        entries: Vec<MaybeUninit<u8>>,
+    }
+
+    impl Watch<'_> {
+        /// All that a look does, with nothing to decide: the first reading only sets where the
+        /// counts start.
+        fn rehearse(&mut self) {
+            if let Some(reading) = self.read() {
+                let _ = self.guard.look(&reading, self.origin.elapsed(), true);
+            }
+            let _ = self.choose();
+            write_limit(&self.files, self.guard.limit());
+        }
+
+        fn run(&mut self) {
+            let mut last_look: Option<Instant> = None;
+            loop {
+                let timeout = self
+                    .guard
+                    .looks_again()
+                    .then(|| Timespec::try_from(LOOK_INTERVAL).ok())
+                    .flatten();
+                let mut fds = [PollFd::new(&self.files.events, PollFlags::PRI)];
+                let _ = poll(&mut fds, timeout.as_ref());
+                if let Some(last) = last_look {
+                    let since = last.elapsed();
+                    if since < LOOK_INTERVAL {
+                        std::thread::sleep(LOOK_INTERVAL - since);
+                    }
+                }
+                last_look = Some(Instant::now());
+                // The read of memory.events comes first: it clears the wakeup.
+                if let Some(reading) = self.read() {
+                    self.look(&reading);
                 }
             }
-            last_look = Some(Instant::now());
-            // The read of memory.events comes first: it clears the wakeup.
-            let Some(reading) = read_look(&files, &mut events, &mut stat) else {
-                continue;
-            };
-            if let Some((base, mem_total)) = shared.resized.lock().take() {
-                guard.rebase(base, mem_total);
+        }
+
+        fn read(&mut self) -> Option<MemoryLook> {
+            read_look(&self.files, &mut self.events, &mut self.stat)
+        }
+
+        fn look(&mut self, reading: &MemoryLook) {
+            if let Some((base, mem_total)) = self.shared.resized.lock().take() {
+                self.guard.rebase(base, mem_total, reading.held().0);
+                write_limit(&self.files, self.guard.limit());
+                let rescued = self.guard.rescued();
+                self.shared.rescued.store(rescued, Ordering::Release);
             }
-            let early_kill = shared.early_kill.load(Ordering::Acquire);
-            match guard.look(&reading, origin.elapsed(), early_kill) {
+            let early_kill = self.shared.early_kill.load(Ordering::Acquire);
+            match self.guard.look(reading, self.origin.elapsed(), early_kill) {
                 Decision::Wait => {}
                 Decision::Lower(limit) => {
-                    write_limit(&files, limit);
-                    shared.rescued.store(false, Ordering::Release);
+                    write_limit(&self.files, limit);
+                    self.shared.rescued.store(false, Ordering::Release);
                 }
-                Decision::Rescue(limit) => {
-                    write_limit(&files, limit);
-                    shared.rescues.fetch_add(1, Ordering::AcqRel);
-                    shared.rescued.store(true, Ordering::Release);
+                Decision::Rescue(limit) => self.raised(limit),
+                Decision::Spare => {
+                    if self.choose().is_none() {
+                        self.rescue();
+                    }
                 }
                 // The memory of the last kill, the kernel's or the guard's own, is on its way back: to
                 // end another process, or the same one again, frees nothing sooner.
                 Decision::End(_)
-                    if record
+                    if self
+                        .record
                         .killed_within(EXIT_WAIT)
-                        .is_some_and(|pid| holds_memory(&proc_dir, pid)) =>
+                        .is_some_and(|pid| holds_memory(&self.proc_dir, pid)) =>
                 {
-                    wait_for_memory(&files, &mut guard, &reading, &mut events, &mut stat);
+                    self.wait_for_memory(reading);
                 }
-                Decision::End(_) => {
-                    let limit_pages = guard.limit() / agentrun_sentry_memory::PAGE_BYTES;
-                    let margin_pages = margin(guard.limit()) / agentrun_sentry_memory::PAGE_BYTES;
-                    let mut choice = Choice::new(ChoiceRule::Guard { margin_pages }, limit_pages);
-                    walk(&proc_dir, &mut dir_buffer, &mut choice);
-                    match choice.victim() {
-                        Some(victim) => {
-                            // The kernel may have ended a process during the walk, most likely
-                            // this one; it counts the kill before it sends the signal.
-                            if let Some(now) = read_look(&files, &mut events, &mut stat)
-                                && now.oom_kills > reading.oom_kills
-                            {
-                                wait_for_memory(&files, &mut guard, &now, &mut events, &mut stat);
-                                continue;
+                Decision::End(_) => match self.choose() {
+                    Some(victim) => {
+                        // The kernel may have ended a process during the walk, most likely
+                        // this one; it counts the kill before it sends the signal.
+                        match self.read() {
+                            Some(now) if now.oom_kills > reading.oom_kills => {
+                                self.wait_for_memory(&now);
                             }
-                            let pid = rustix::process::Pid::from_raw(victim.pid as i32);
-                            if let Some(pid) = pid
-                                && rustix::process::kill_process(pid, rustix::process::Signal::KILL)
-                                    .is_ok()
-                            {
-                                mark(victim.pid);
-                                let first = record.record(OomKill {
-                                    pid: u64::from(victim.pid),
-                                    process: command(&proc_dir, victim.pid),
-                                    at_unix_ms: crate::unix_ms(),
-                                    scope: OomScope::Early,
-                                    rss_bytes: Some(
-                                        victim.resident_pages * agentrun_sentry_memory::PAGE_BYTES,
-                                    ),
-                                });
-                                if first {
-                                    shared.early_kills.fetch_add(1, Ordering::AcqRel);
-                                }
-                                wait_for_memory(
-                                    &files,
-                                    &mut guard,
-                                    &reading,
-                                    &mut events,
-                                    &mut stat,
-                                );
-                            }
-                        }
-                        None => {
-                            if let Some(limit) = guard.rescue() {
-                                write_limit(&files, limit);
-                                shared.rescues.fetch_add(1, Ordering::AcqRel);
-                                shared.rescued.store(true, Ordering::Release);
-                            }
+                            _ => self.end(victim, reading),
                         }
                     }
+                    None => self.rescue(),
+                },
+            }
+        }
+
+        /// A choice of the guard's rule at the limit now, with no candidate yet.
+        fn choice(&self) -> Choice {
+            let limit = self.guard.limit();
+            let margin_pages = margin(limit) / PAGE_BYTES;
+            Choice::new(ChoiceRule::Guard { margin_pages }, limit / PAGE_BYTES)
+        }
+
+        /// The process to end, where one is worth ending.
+        fn choose(&mut self) -> Option<Candidate> {
+            let mut choice = self.choice();
+            walk(&self.proc_dir, &mut self.entries, &mut choice);
+            choice.victim()
+        }
+
+        /// Raises the limit into the reserve, where a rescue has one left.
+        fn rescue(&mut self) {
+            if let Some(limit) = self.guard.rescue() {
+                self.raised(limit);
+            }
+        }
+
+        fn raised(&self, limit: u64) {
+            write_limit(&self.files, limit);
+            self.shared.rescues.fetch_add(1, Ordering::AcqRel);
+            self.shared.rescued.store(true, Ordering::Release);
+        }
+
+        /// Ends `victim`, and waits for its memory. One that ended since the walk is left alone,
+        /// and so is the process that has its number now, unless that one is worth ending too.
+        fn end(&mut self, victim: Candidate, reading: &MemoryLook) {
+            let Some(pid) = i32::try_from(victim.pid).ok().and_then(Pid::from_raw) else {
+                return;
+            };
+            let process = match pidfd_open(pid, PidfdFlags::empty()) {
+                Ok(process) => Some(process),
+                Err(Errno::SRCH) => return,
+                // No memory or descriptor is left for one: the signal goes by the number.
+                Err(_) => None,
+            };
+            // Read under the descriptor, which the number cannot leave any more.
+            let mut choice = self.choice();
+            if let Some(now) = candidate(&self.proc_dir, victim.pid) {
+                choice.consider(now);
+            }
+            let Some(victim) = choice.victim() else {
+                return;
+            };
+            let name = command(&self.proc_dir, victim.pid);
+            // The mark comes before the signal: the end of a leader may be told
+            // before this thread runs again.
+            (self.mark)(victim.pid);
+            let sent = match &process {
+                Some(process) => pidfd_send_signal(process, Signal::KILL),
+                None => kill_process(pid, Signal::KILL),
+            };
+            if sent.is_err() {
+                return;
+            }
+            // One whose memory still comes back holds the thread: this one's comes by its end.
+            if let Some(process) = process {
+                let _ = self.release.try_send(process);
+            }
+            let first = self.record.record(OomKill {
+                pid: u64::from(victim.pid),
+                process: name,
+                at_unix_ms: crate::unix_ms(),
+                scope: OomScope::Early,
+                rss_bytes: Some(victim.resident_pages * PAGE_BYTES),
+            });
+            if first {
+                self.shared.early_kills.fetch_add(1, Ordering::AcqRel);
+            }
+            self.wait_for_memory(reading);
+        }
+
+        /// After an end, waits at most 2 s, reading every 20 ms, for the memory to come back.
+        fn wait_for_memory(&mut self, before: &MemoryLook) {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                let Some(reading) = self.read() else {
+                    continue;
+                };
+                if !Wall::of(self.guard.limit()).reached_by(reading.held())
+                    || reading.max_events > before.max_events
+                {
+                    self.guard.lift_gap();
+                    return;
                 }
             }
         }
     }
 
-    /// After an end, waits at most 2 s, reading every 20 ms, for the memory to come back.
-    fn wait_for_memory(
-        files: &GuardFiles,
-        guard: &mut Guard,
-        before: &MemoryLook,
-        events: &mut [u8],
-        stat: &mut [u8],
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-            let Some(reading) = read_look(files, events, stat) else {
-                continue;
-            };
-            if !Wall::of(guard.limit()).reached_by(reading.held())
-                || reading.max_events > before.max_events
-            {
-                guard.lift_gap();
-                return;
+    /// Has the kernel give back the memory of `process`, which a signal ends, before its threads
+    /// have ended. A kernel without the call gives it back at the end as ever.
+    fn release_memory(process: &OwnedFd) {
+        for _ in 0..RELEASE_ASKS {
+            match process_mrelease(process) {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(RELEASE_EVERY);
+                }
+                _ => return,
             }
         }
+    }
+
+    #[allow(unsafe_code)]
+    pub(super) fn process_mrelease(process: &OwnedFd) -> std::io::Result<()> {
+        let descriptor = libc::c_long::from(process.as_raw_fd());
+        let flags: libc::c_long = 0;
+        // SAFETY: the call takes a descriptor, which `process` keeps open, and a word of flags; it
+        // reads and writes no memory of this process.
+        let done = unsafe { libc::syscall(libc::SYS_process_mrelease, descriptor, flags) };
+        if done == 0 {
+            return Ok(());
+        }
+        Err(std::io::Error::last_os_error())
     }
 
     /// Walks at most 4,096 processes within 500 ms into `choice`.

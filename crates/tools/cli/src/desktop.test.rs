@@ -85,3 +85,19 @@ async fn the_tunnel_listens_on_loopback_only() {
         .unwrap_err();
     assert!(refused.to_string().contains("loopback"), "{refused}");
 }
+
+#[test]
+fn what_a_guest_answered_goes_to_a_new_file_of_its_owner_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("screen.png");
+    is_new(&path).unwrap();
+    save(&path, b"picture").unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(matches!(is_new(&path), Err(CliError::Usage { .. })));
+    assert!(matches!(
+        save(&path, b"another"),
+        Err(CliError::WriteFile { .. })
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), b"picture");
+}

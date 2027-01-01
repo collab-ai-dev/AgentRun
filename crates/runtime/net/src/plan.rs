@@ -117,6 +117,28 @@ impl Default for FragmentLimits {
 /// How long the hub tracks a TCP connection that is not open yet, or closed, in seconds.
 const UNOPENED_SECONDS: u32 = 30;
 
+/// What a slot's TAP is made with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TapSettings {
+    /// Its MTU.
+    pub mtu: u32,
+    /// Whether the TAP loses the route of every IPv6 multicast address that the kernel gives it as
+    /// it comes up. The kernel inserts each beside those of all other TAPs, so every build costs
+    /// more with each TAP that keeps its own, and nothing but a router's solicitation and the
+    /// answer to it goes by one.
+    pub without_multicast_route: bool,
+}
+
+impl TapSettings {
+    /// A TAP of no hub, which keeps what the kernel gives it.
+    pub const fn alone(mtu: u32) -> TapSettings {
+        TapSettings {
+            mtu,
+            without_multicast_route: false,
+        }
+    }
+}
+
 /// What the hub is built from.
 #[derive(Clone, Debug)]
 pub struct HubPlan {
@@ -134,9 +156,19 @@ pub struct HubPlan {
     pub pools: Vec<Cidr>,
     /// The fragment limits.
     pub fragments: FragmentLimits,
+    /// Whether the guests solicit a router: Android's on IPv6 alone.
+    pub solicited: bool,
 }
 
 impl HubPlan {
+    /// What each slot's TAP is made with.
+    pub fn tap(&self) -> TapSettings {
+        TapSettings {
+            mtu: self.mtu,
+            without_multicast_route: self.has_v6() && !self.solicited,
+        }
+    }
+
     fn has_v6(&self) -> bool {
         self.ipv6.is_some()
     }

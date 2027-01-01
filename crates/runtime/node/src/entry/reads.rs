@@ -267,8 +267,8 @@ impl<D: Driver + 'static> Engine<D> {
         Some(reading.and_then(agentrun_vmm_driver::UsageRead::read))
     }
 
-    /// States what each VMM uses now, for the scrape that follows. It reads the host once for
-    /// each, so it belongs on a thread that may block, and to a scrape alone.
+    /// States what each VMM uses now and what all use together, for the scrape that follows. It
+    /// reads the host once for each and once for all, so it belongs on a thread that may block, and to a scrape alone.
     pub fn note_usage(&self) {
         let core = &self.core;
         let read = core.live.sandboxes().into_iter().filter_map(|(id, ..)| {
@@ -280,6 +280,10 @@ impl<D: Driver + 'static> Engine<D> {
         });
         let readings: Vec<_> = read.collect();
         crate::METRICS.show_usage(&readings);
+        let all = core.driver.usage_of_all();
+        if let Some(all) = all.and_then(agentrun_vmm_driver::UsageRead::read) {
+            crate::METRICS.show_usage_of_all(&all);
+        }
     }
 
     /// A dump of each sentry of a running sandbox's guest: only those of `containers` where

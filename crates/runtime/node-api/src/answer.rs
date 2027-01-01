@@ -107,7 +107,11 @@ fn internal_row(
                 (W::Internal, 500, retryable)
             }
         }
+        // Its VM ended with the create: another try boots the same guest.
+        I::GuestNotReady if create => (W::SandboxNotReady, 422, false),
         I::GuestNotReady => (W::OperationOutcomeAmbiguous, 503, true),
+        // Nothing was captured, and the next build boots another guest.
+        I::BuildSpoiled => (W::CapacityUnavailable, 503, true),
         I::Ambiguous => {
             if create {
                 (W::CreateOutcomeAmbiguous, 500, false)
@@ -190,6 +194,7 @@ pub fn public_answer(error: &dyn ErrorExt, kind: OperationKind) -> (http::Status
         sandbox_ids: None,
         retry_after_ms: retry_after.map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
         replicated_at_ms: None,
+        reason: None,
     };
     (status(answer.status.0), body)
 }

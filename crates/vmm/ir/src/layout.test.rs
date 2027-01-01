@@ -102,6 +102,37 @@ fn a_pmem_root_follows_the_pmem_lowers_and_leaves_no_template_disk() {
 }
 
 #[test]
+fn a_run_opens_a_served_image_through_its_device_and_the_next_run_does_not() {
+    for transport in [OverlayTransport::Block, OverlayTransport::Pmem] {
+        let mut spec = linux_spec(DIR).unwrap();
+        let overlay = spec.overlay.as_mut().unwrap();
+        overlay.transport = transport;
+        let file = overlay.images[1].path.clone();
+        let device = HostPath::new("/run/vm/image-1.device").unwrap();
+        overlay.served.insert(1, device.clone());
+        let vm = VmDescription::new(spec).unwrap();
+        // Its owner's manifest keeps it, by which a node that starts again finds the device.
+        let kept = serde_json::to_string(&vm).unwrap();
+        assert_eq!(serde_json::from_str::<VmDescription>(&kept).unwrap(), vm);
+        let opened = |vm: &VmDescription| {
+            let layout = vm.layout();
+            match transport {
+                OverlayTransport::Block => layout
+                    .drive(DriveRole::OverlayImage { position: 1 })
+                    .map(|drive| drive.path.clone()),
+                OverlayTransport::Pmem => layout
+                    .pmem()
+                    .iter()
+                    .find(|slot| slot.role == PmemRole::OverlayImage { position: 1 })
+                    .map(|slot| slot.path.clone()),
+            }
+        };
+        assert_eq!(opened(&vm), Some(device));
+        assert_eq!(opened(&vm.for_next_run()), Some(file));
+    }
+}
+
+#[test]
 fn a_firmware_guest_boots_its_whole_disk_then_takes_the_agent_disk() {
     let mut spec = linux_spec(DIR).unwrap();
     spec.runtime = GuestRuntime {
@@ -119,7 +150,7 @@ fn a_firmware_guest_boots_its_whole_disk_then_takes_the_agent_disk() {
     };
     spec.overlay = None;
     spec.data_disks = vec![data_disk("a", false)];
-    let layout = VmDescription::new(spec).unwrap().layout();
+    let layout = VmDescription::new(spec.clone()).unwrap().layout();
     let roles: Vec<_> = layout.drives().iter().map(|d| d.role).collect();
     assert_eq!(
         roles,
@@ -130,7 +161,17 @@ fn a_firmware_guest_boots_its_whole_disk_then_takes_the_agent_disk() {
         ]
     );
     assert_eq!(layout.drives()[0].block_size, BlockSize::B512);
+    assert_eq!(layout.drives()[1].block_size, BlockSize::B512);
     assert!(layout.lower_args().is_empty());
+
+    // The agent disk keeps its own sectors beside a root of larger ones.
+    let Root::Block { block_size, .. } = &mut spec.root else {
+        unreachable!()
+    };
+    *block_size = BlockSize::B4096;
+    let layout = VmDescription::new(spec).unwrap().layout();
+    assert_eq!(layout.drives()[0].block_size, BlockSize::B4096);
+    assert_eq!(layout.drives()[1].block_size, BlockSize::B512);
 }
 
 #[test]

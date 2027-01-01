@@ -25,10 +25,22 @@ pub enum Error {
         location: Location,
     },
 
-    #[snafu(display("the kernel refused {request} with errno {errno}"))]
+    #[snafu(display(
+        "the kernel refused {request} with errno {errno}{}",
+        reason.as_ref().map(|reason| format!(" ({reason})")).unwrap_or_default()
+    ))]
     Kernel {
         request: &'static str,
         errno: i32,
+        /// What the kernel says of it, where it does.
+        reason: Option<String>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the kernel did not answer {request} in time"))]
+    Unanswered {
+        request: &'static str,
         #[snafu(implicit)]
         location: Location,
     },

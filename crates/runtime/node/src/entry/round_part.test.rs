@@ -21,8 +21,8 @@ fn imaged() -> FakeNode {
 /// Places the round whose chain is `chain` as the prefetch does, on this thread.
 fn round(node: &FakeNode, artifact: ArtifactId, chain: ChainIdentity) {
     let core = &node.engine().core;
-    let (manifest, document) = core.chain_document(chain).unwrap();
-    place_round(core, artifact, chain, &manifest, &document);
+    let held = core.chain_document(chain).unwrap();
+    place_round(core, artifact, chain, &held.manifest, &held.document);
 }
 
 fn last_job(node: &FakeNode) -> FlattenJob {
@@ -30,12 +30,7 @@ fn last_job(node: &FakeNode) -> FlattenJob {
 }
 
 fn staging_files(node: &FakeNode) -> usize {
-    let staging = node
-        .engine()
-        .core
-        .parts
-        .root()
-        .join(crate::flat::STAGING_DIR);
+    let staging = node.engine().core.parts.roots()[0].join(crate::flat::STAGING_DIR);
     std::fs::read_dir(staging).map_or(0, |entries| entries.count())
 }
 
@@ -114,7 +109,7 @@ fn a_chain_over_no_image_stages_nothing_and_its_restore_finds_no_part() {
         node.remote.flattens.lock().is_empty(),
         "no whole placement holds the restore"
     );
-    assert!(core.parts.find(stopped, 1, 2).is_none());
+    assert!(core.parts.find(stopped, 1, 2, None).is_none());
 }
 
 #[test]
@@ -124,7 +119,7 @@ fn a_failed_placement_removes_the_layer_and_a_later_round_starts_again() {
     let artifact = ArtifactId::new_v7(false, tenant());
     let first = memory_chain(&node, true, &[7, 9]);
     // A bitmap the decode reads is gone: the flatten fails.
-    let (_, document) = core.chain_document(first).unwrap();
+    let document = core.chain_document(first).unwrap().document.clone();
     let state = node
         .settings
         .data_dir
@@ -156,7 +151,7 @@ fn a_restore_waits_a_second_for_a_placement_still_running_then_takes_its_own_mem
     finish(core, artifact, stopped);
     assert!(started.elapsed() >= FINISH_WAIT);
     drop(placing);
-    assert!(core.parts.find(stopped, 1, 2).is_none());
+    assert!(core.parts.find(stopped, 1, 2, None).is_none());
     assert_eq!(
         core.round_parts.staged(),
         1,

@@ -38,8 +38,9 @@ impl RawSend for Scripted {
         }
     }
 
-    fn clear_notifications(&self) {
+    fn clear_notifications(&self) -> io::Result<()> {
         self.log.borrow_mut().push("clear".to_string());
+        Ok(())
     }
 
     fn wait_writable(&self, _timeout: Duration) -> io::Result<bool> {
@@ -68,6 +69,20 @@ fn a_stall_clears_then_retries_before_it_waits() {
         *socket.log.borrow(),
         ["no credit", "clear", "no credit", "wait", "send 4"]
     );
+}
+
+#[test]
+fn a_send_without_credit_is_told_from_a_broken_socket() {
+    for code in [-1_073_741_789, 10_035] {
+        assert!(matches!(SendOutcome::of_error(code), SendOutcome::NoCredit));
+    }
+    // No buffer space, a reset and an abort end the stream.
+    for code in [10_055, 10_054, 10_053] {
+        let SendOutcome::Failed(error) = SendOutcome::of_error(code) else {
+            panic!("{code} is taken for back-pressure");
+        };
+        assert_eq!(error.raw_os_error(), Some(code));
+    }
 }
 
 #[test]

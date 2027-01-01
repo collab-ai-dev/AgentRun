@@ -175,8 +175,8 @@ impl TmpfsRequest {
 pub const SOCKET_REQUEST: u32 = 1;
 /// Helpers a broker keeps alive at most.
 pub const MAX_HELPERS: usize = 64;
-/// How long the sentry waits for a send or an answer of its maker or a helper.
-pub const EXCHANGE_TIMEOUT_NS: u64 = 10_000_000_000;
+/// How long an answer of its maker or of a helper takes before the sentry says so in its log.
+pub const LATE_ANSWER_NS: u64 = 10_000_000_000;
 
 /// A socket request: 16 bytes, the operation then family, type and protocol.
 pub fn socket_request(family: i32, ty: i32, protocol: i32) -> [u8; 16] {

@@ -32,6 +32,12 @@ managed = false
 # fact_transport = "tls"
 # placement_domain = "eu-west"
 # heartbeat_interval_secs = 5
+# How long a step of the start, a settling check after a restart or the backing keeper may stand
+# before the process counts as hung: /livez answers 503, and systemd restarts it.
+# progress_stall_secs = 300
+# A start of a sandbox that takes this long, or fails on its way, is told in the log with how long
+# each of its stages took: at most 20 lines a second.
+# slow_start_ms = 1000
 # consumer_replicas = 3
 # The node's own state: its store, run directories and template catalog.
 system_dir = "/var/lib/agentrun"
@@ -130,7 +136,8 @@ token_file = "/etc/agentrun/tenants/accept01.token"
 # The guests' machines, diagnostics and capacity.
 
 # A sandbox's size when its request names none, and the bounds of every size a request names.
-# `max_mem_mib` is also the paged-memory ceiling of one sandbox.
+# `max_mem_mib` is also the paged-memory ceiling of one sandbox. A standalone node refuses a size
+# outside the bounds; a managed node runs what its cell admitted.
 [machine]
 default_vcpus = 2
 default_mem_mib = 2048
@@ -139,6 +146,16 @@ max_vcpus = 16
 min_mem_mib = 128
 max_mem_mib = 32768
 balloon_free_page_reporting = true
+# The free blocks that every guest reports, as a power of two of 4 KiB pages (1 to 10). Unset, each
+# guest reports the finest that its size and the host's `vm.max_map_count` allow, 16 to 256 KiB.
+# page_reporting_order = 6
+# Leaves the host's huge pages whole in memory that guests give back: quicker to fill again, but the
+# host holds it until it runs short. It matters only where the host's transparent huge pages are
+# `always`.
+# given_back_huge_pages = false
+# How often, in seconds, a guest at rest gives back what its kernel keeps on each CPU's list of free
+# pages, which reach over 100 MiB in a busy guest of two CPUs; 0 is never.
+# trim_free_lists_secs = 10
 
 # The diagnostics store: how long a record is kept, its most MiB (held to a quarter of
 # `capacity.disk.node_reserve_mib`), and the samples and events kept for each sandbox.
@@ -154,7 +171,10 @@ top_n = 10
 watermark_percent = 75
 
 # What the node sells of the host: CPUs and memory beyond what the host keeps, each times its
-# overcommit factor.
+# overcommit factor. A host that is to hold 1,000 sandboxes of 2 vCPUs and 4 GiB or more raises
+# `capacity.memory.overcommit` to 16.0 and `capacity.disk.overcommit` to 4.0, and with them
+# `network.native.workers.spare_groups` to 30, `node.max_concurrent_restores` to 1280 and
+# `node.lanes.starts` to 256.
 [capacity.cpu]
 overcommit = 20
 reserved = 1
@@ -201,6 +221,8 @@ memory_per_guest_gib_mib = 16
 memory_per_vcpu_mib = 4
 memory_remote_mib = 15
 cpu_millicores = 0
+pvm_shadow_limit_per_guest_gib_mib = 41
+pvm_shadow_charge_per_guest_gib_mib = 21
 
 [capacity.components.control]
 memory_mib = 256
@@ -220,6 +242,7 @@ cpu_millicores = 1000
 [lifecycle]
 terminal_retention_secs = 86400
 max_create_budget_secs = 3600
+guest_answer_timeout_secs = 30
 create_operation_lifetime_secs = 3600
 publication_deadline_secs = 1800
 kept_copy_max_age_secs = 300
@@ -375,7 +398,8 @@ kind = "linux"
 
 [remote]
 startup_floor = 0
-fill_floor = 0
+memory_fill_floor = 0
+disk_fill_floor = 0
 publish_floor = 0
 startup_floor_follows = true
 floor_window_ms = 5000
@@ -387,7 +411,6 @@ demand_ceiling = 1024
 background_budget = 128
 window_budget_mib = 512
 decoded_cache_mib = 128
-response_piece_mib = 2
 device_ring_threads = 64
 device_io_threads = 64
 device_read_threads = 64
@@ -398,12 +421,15 @@ metrics_listen = "127.0.0.1:2677"
 # metrics_token_file = "/etc/agentrun/remote-metrics.token"
 # metrics_open = false
 memory_read_ahead_kib = 128
+image_read_ahead_kib = 4096
 
 [remote_block]
 sparse_cache_dir = "/var/lib/agentrun/sparse-chunks"
+sparse_cache_max_bytes = 0
 playback_budget_mib = 0
 playback = "on"
 realizations = ["served", "assembled"]
+# A node serves no boot over a device yet: `true` is refused for both.
 serve_overlay_startup_builds = false
 serve_held_images = false
 lower_dax = "auto"
@@ -419,6 +445,9 @@ queues = 4
 queue_depth = 64
 max_io_bytes = 262144
 worker_stall_secs = 120
+# Whether a device outlives the remote process that serves it, so a new one takes it back: `auto`
+# where the driver recovers, `on` refuses a start without it.
+worker_recovery = "auto"
 
 [remote_block.range_provider]
 enabled = true
@@ -472,9 +501,12 @@ mark_directory = "/run/agentrun-ublk-marks"
 # UPDATE_SIZE: `auto` where the driver advertises it, `on` refuses a start without it, `off`
 # starts none ahead.
 update_size = "auto"
+# Whether disk devices are started ahead too: it takes the `cachestat` system call.
+cachestat = "auto"
 
 [pool.ublk.disk]
 low_watermark = 128
+# No device is kept after its disk yet: nothing reads these two.
 started_high_watermark = 1024
 started_idle_secs = 600
 
@@ -571,7 +603,8 @@ listen = "0.0.0.0:8443"
 advertise = "node-a-01.example.net:8443"
 transport = "tls"
 max_node_connections = 65536
-max_sandbox_connections = 1024
+# A VM's vsock device has 1023 connections, and the node keeps 64 of them: at most 959.
+max_sandbox_connections = 959
 # The public ingress must wait longer than this node: its `response_header_timeout_ms` is above
 # four times `handshake_timeout_ms` plus 60 s for a wake plus `response_header_timeout_ms`, and its
 # `request_idle_timeout_ms` is above `stream_idle_timeout_secs`.

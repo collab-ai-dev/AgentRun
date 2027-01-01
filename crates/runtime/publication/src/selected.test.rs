@@ -1,13 +1,12 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use agentrun_artifact_format::Region;
 use agentrun_artifact_format::VmmIdentity;
+use agentrun_artifact_format::{Compression, Region};
 use parking_lot::Mutex;
 
 use super::*;
 use crate::error::StoppedSnafu;
 use crate::memory::{SeedInput, encode_seed};
-use crate::record::Compression;
 use crate::stop::Stop;
 use crate::store::PublicationStore;
 use crate::testkit::{Checkpoint, PAGE, PAGES};

@@ -4,51 +4,49 @@
 //! runs on a restore's path.
 //!
 //! - One thread a kind kept (memory; disk where disks are kept) starts one device at a time,
-//!   and only while no start runs: a start ahead takes the lock a restore's `START_DEV` waits
-//!   on. Each device is recorded under `<system_dir>/started-disks/<id>`, holding the mark it
-//!   carries, before anything that can wait.
+//!   and while no start runs: a start ahead takes the lock a restore's `START_DEV` waits on. On
+//!   a node whose starts never pause it goes beside them after [`AheadSettings::yields`], one a
+//!   wait: a node that never rested would otherwise keep none. Each device is in this process's hands and recorded as one that waits
+//!   ([`super::hand`]), before anything that can wait and until its server's record names it.
 //! - A taken device whose resize fails is stopped, and its start adds its own.
 //! - A release stops every kept device, 16 at once; a close leaves them with their records, and
-//!   the next process's sweep stops each recorded device whose mark's holder is gone.
+//!   the sweep of the next process stops each.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io;
-use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use agentrun_node_config::UblkPoolSettings;
-use agentrun_ublk::{
-    BlockBacking, DeviceCapabilities, DeviceMark, DeviceShape, MarkState, TURN_WAIT, probe_mark,
-};
+use agentrun_ublk::{BlockBacking, DeviceCapabilities, DeviceMark, DeviceShape};
 use agentrun_ublk_sys::UblkDeviceInfo;
 use parking_lot::{Condvar, Mutex};
 
-use super::PlaneDevice;
-use super::stock::{AddedPlane, PlaneStock, STOP_WAIT, StockSettings, mark_of};
+use super::hand::{InHand, StartedState};
+use super::plane::{PlaneDevice, Unserved};
+use super::stock::{Added, PlaneStock, STOP_WAIT, StockParts, StockSettings};
+use super::stocked::{AddedPlane, Held, hold_started, started_disk, stop_here};
 use crate::error::Result;
 use crate::metrics::METRICS;
 
-/// The records of the devices started ahead, under the node's system directory.
-pub const STARTED_DIR: &str = "started-disks";
 /// The size a device is started at until a start of its shape names one.
 pub const NOMINAL_BYTES: u64 = 1 << 30;
 /// The block size a device is started with: a start's size must be a multiple of it.
 pub const STARTED_BLOCK: u32 = 4096;
 /// How often a thread with no shape short looks again.
 const AHEAD_EVERY: Duration = Duration::from_secs(1);
-/// How long a thread waits after a failed start ahead.
+/// How long a thread waits after a failed start ahead, twice as long after each next one, and at
+/// most: a failure of a burst is over soon, and one that stays is asked about seldom.
+const AHEAD_AGAIN: Duration = Duration::from_millis(100);
 const AHEAD_RETRY: Duration = Duration::from_secs(10);
-/// How long after the last start a thread waits before starting one ahead.
+/// How long after the last guest's start a thread waits before starting one ahead, and how long
+/// a start ahead may take before the next one rests.
 const HOT_LOOK: Duration = Duration::from_millis(100);
+/// How long a thread waits for the starts to pause before it starts one device beside them.
+pub const AHEAD_YIELD: Duration = Duration::from_secs(5);
 /// Devices a release stops at once.
 const RELEASE_AT_ONCE: usize = 16;
-/// The gap between two sweeps of a gone process's devices.
-const SWEEP_GAP: Duration = Duration::from_secs(5);
-/// The most sweeps.
-const SWEEP_PASSES: u32 = 6;
 /// How often a close looks at its threads ending.
 const STOP_LOOK: Duration = Duration::from_millis(5);
 
@@ -60,6 +58,8 @@ pub trait FencedDevice: Send + fmt::Debug {
     fn size(&self) -> u64;
     /// Resizes the device to `size` bytes (`UPDATE_SIZE`). Blocking.
     fn resize(&mut self, size: u64) -> Result<()>;
+    /// Whether a queue of the device failed while it waited: it serves nobody.
+    fn failed(&self) -> bool;
     /// Binds `backing`: the device serves it from now on.
     fn bind(self: Box<Self>, backing: Box<dyn BlockBacking>) -> Box<dyn PlaneDevice>;
     /// Stops and deletes the device. Blocking.
@@ -69,35 +69,96 @@ pub trait FencedDevice: Send + fmt::Debug {
 /// A plane that also starts added devices fenced.
 pub trait AheadPlane: AddedPlane {
     /// Starts the added device `info` of `shape`, fenced, presenting `size` bytes in
-    /// [`STARTED_BLOCK`] blocks. Blocking.
+    /// [`STARTED_BLOCK`] blocks. A failure answers the device where its queues may be armed.
+    /// Blocking.
     fn start_fenced(
         &self,
         info: UblkDeviceInfo,
         shape: DeviceShape,
         size: u64,
-    ) -> Result<Box<dyn FencedDevice>>;
+    ) -> std::result::Result<Box<dyn FencedDevice>, Box<Unserved>>;
 }
 
-/// The kinds kept started and where they are recorded.
+/// A device that waits for a start, in this process's hands.
+#[derive(Debug)]
+pub(super) struct Waiting {
+    parts: Arc<StockParts>,
+    device: Box<dyn FencedDevice>,
+    mark: DeviceMark,
+    sequence: u64,
+    hand: InHand,
+}
+
+impl Waiting {
+    /// `device`, which was just started, with its disk's number in its record. One that cannot be
+    /// recorded so is stopped.
+    fn new(stock: &PlaneStock, added: Added, device: Box<dyn FencedDevice>) -> Result<Self> {
+        let parts = Arc::clone(stock.parts());
+        let mark = stock.mark_of(&added.info);
+        let recorded = started_disk(&parts, added.info.dev_id).and_then(|disk| {
+            let sequence = Some(disk.sequence);
+            added.hand.note(mark, sequence, StartedState::Waiting)?;
+            Ok(disk.sequence)
+        });
+        let waiting = Waiting {
+            parts,
+            device,
+            mark,
+            sequence: *recorded.as_ref().unwrap_or(&0),
+            hand: added.hand,
+        };
+        match recorded {
+            Ok(_) => Ok(waiting),
+            Err(error) => {
+                waiting.retire();
+                Err(error)
+            }
+        }
+    }
+
+    /// Binds `backing`: the device serves it from now on.
+    pub(super) fn bind(self, backing: Box<dyn BlockBacking>) -> Held {
+        let device = self.device.bind(backing);
+        Held::new(
+            &self.parts,
+            device,
+            self.mark,
+            Some(self.sequence),
+            self.hand,
+        )
+    }
+
+    /// Stops and deletes the device; answers whether it is gone. Its record names it until then.
+    fn retire(self) -> bool {
+        let dev_id = self.hand.dev_id();
+        match self.device.retire() {
+            Ok(()) => {
+                self.hand.gone();
+                true
+            }
+            Err(error) => {
+                tracing::warn!(dev_id, %error, "a device started ahead cannot be stopped");
+                false
+            }
+        }
+    }
+}
+
+/// The kinds kept started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AheadSettings {
     /// Each kind kept: its shape and its count. Two kinds of one shape share it, their counts
     /// summed.
     pub kinds: Vec<(DeviceShape, u32)>,
-    /// The records' directory.
-    pub records: PathBuf,
+    /// How long a thread waits for the starts to pause before it starts one device beside them.
+    pub yields: Duration,
 }
 
 impl AheadSettings {
     /// The kinds `pool.ublk` keeps started where the driver resizes (`caps`): the memory
     /// devices, and the disks where disk devices are kept; none otherwise, and no kind of a
     /// count of 0 (a start of its shape then counts no miss).
-    pub fn new(
-        pool: &UblkPoolSettings,
-        stock: &StockSettings,
-        caps: &DeviceCapabilities,
-        system_dir: &std::path::Path,
-    ) -> Self {
+    pub fn new(pool: &UblkPoolSettings, stock: &StockSettings, caps: &DeviceCapabilities) -> Self {
         let mut kinds = Vec::new();
         if caps.starts_ahead() {
             kinds.push((stock.memory, pool.memory.low_watermark));
@@ -108,7 +169,7 @@ impl AheadSettings {
         kinds.retain(|&(_, count)| count > 0);
         AheadSettings {
             kinds,
-            records: system_dir.join(STARTED_DIR),
+            yields: AHEAD_YIELD,
         }
     }
 
@@ -132,18 +193,18 @@ impl AheadSettings {
 
 #[derive(Debug, Default)]
 struct AheadState {
-    kept: BTreeMap<DeviceShape, Vec<Box<dyn FencedDevice>>>,
+    kept: BTreeMap<DeviceShape, Vec<Waiting>>,
     /// Starts ahead in progress, by shape.
     starting: BTreeMap<DeviceShape, u32>,
     /// The size each shape's next start ahead starts its device at: the size the most recent
     /// take of the shape named.
     sizes: BTreeMap<DeviceShape, u64>,
+    /// Since when each shape's thread waits for the starts to pause.
+    yielding: BTreeMap<DeviceShape, Instant>,
+    /// Each shape's starts ahead that failed since one of it succeeded.
+    failed: BTreeMap<DeviceShape, u32>,
     stopped: bool,
     released: bool,
-    /// The sweep of what gone processes left started is under way.
-    sweeping: bool,
-    /// The devices of gone processes that the sweep could not delete.
-    unswept: Vec<u32>,
 }
 
 /// The devices this process keeps started ahead of demand.
@@ -168,45 +229,15 @@ impl fmt::Debug for StartedAhead {
 }
 
 impl StartedAhead {
-    /// [`StartedAhead::open`] where it has work: a kind kept, or devices a gone process started
-    /// ahead and recorded, which only its sweep stops. None where neither: a node that keeps no
-    /// kind still stops what a predecessor that kept one left started.
-    pub fn open_where_needed(
-        plane: Arc<dyn AheadPlane>,
-        stock: Arc<PlaneStock>,
-        settings: AheadSettings,
-    ) -> Option<Arc<Self>> {
-        let left = read_records(&settings.records);
-        if settings.kinds.is_empty() && left.is_empty() {
-            return None;
-        }
-        Some(Self::open_with(plane, stock, settings, left))
-    }
-
     /// Starts keeping `settings`' kinds started over `plane`, their devices supplied by
-    /// `stock`, and sweeps the devices a gone process started ahead.
+    /// `stock`; none where no kind is kept.
     pub fn open(
         plane: Arc<dyn AheadPlane>,
         stock: Arc<PlaneStock>,
         settings: AheadSettings,
-    ) -> Arc<Self> {
-        let left = read_records(&settings.records);
-        Self::open_with(plane, stock, settings, left)
-    }
-
-    /// [`StartedAhead::open`] with `left`, the records a gone process left.
-    fn open_with(
-        plane: Arc<dyn AheadPlane>,
-        stock: Arc<PlaneStock>,
-        settings: AheadSettings,
-        left: Vec<(u32, DeviceMark)>,
-    ) -> Arc<Self> {
-        if let Err(error) = std::fs::create_dir_all(&settings.records) {
-            tracing::warn!(
-                dir = %settings.records.display(),
-                %error,
-                "the started devices' records directory cannot be made; none is started ahead"
-            );
+    ) -> Option<Arc<Self>> {
+        if settings.kinds.is_empty() {
+            return None;
         }
         let targets = settings.targets();
         let this = Arc::new(StartedAhead {
@@ -232,20 +263,7 @@ impl StartedAhead {
                 move || keep(&ahead, shape),
             );
         }
-        if !left.is_empty() {
-            let ahead = Arc::downgrade(&this);
-            this.state.lock().sweeping = true;
-            this.spawn("device-ahead-sweep".to_owned(), move || {
-                let unswept = sweep(&ahead, left);
-                if let Some(ahead) = ahead.upgrade() {
-                    let mut state = ahead.state.lock();
-                    state.sweeping = false;
-                    state.unswept = unswept;
-                    ahead.wake.notify_all();
-                }
-            });
-        }
-        this
+        Some(this)
     }
 
     fn spawn(&self, name: String, run: impl FnOnce() + Send + 'static) {
@@ -273,18 +291,19 @@ impl StartedAhead {
             .kept
             .values()
             .flatten()
-            .map(|device| device.size())
+            .map(|waiting| waiting.device.size())
             .collect()
     }
 
     /// A start's device of `shape`, resized to `size`: a kept device already of that size where
     /// there is one, else the newest kept; none where none is kept, `size` is not a whole number
-    /// of started blocks, or the resize fails (the device is then stopped). Blocking.
-    pub fn take(&self, shape: DeviceShape, size: u64) -> Option<Box<dyn FencedDevice>> {
+    /// of started blocks, a queue of the device failed while it waited, or the resize fails (the
+    /// device is then stopped). Blocking.
+    pub(super) fn take(&self, shape: DeviceShape, size: u64) -> Option<Waiting> {
         if size == 0 || !size.is_multiple_of(u64::from(STARTED_BLOCK)) {
             return None;
         }
-        let mut device = {
+        let mut waiting = {
             let mut state = self.state.lock();
             // Only a shape some kind keeps with a count is missed.
             if state.released || !self.targets.get(&shape).is_some_and(|&count| count > 0) {
@@ -295,45 +314,50 @@ impl StartedAhead {
             let taken = state.kept.get_mut(&shape).and_then(|kept| {
                 let at = kept
                     .iter()
-                    .rposition(|device| device.size() == size)
+                    .rposition(|waiting| waiting.device.size() == size)
                     .or_else(|| kept.len().checked_sub(1))?;
                 Some(kept.remove(at))
             });
-            let Some(device) = taken else {
+            let Some(waiting) = taken else {
                 METRICS.device_ahead_misses_total.inc();
                 return None;
             };
             METRICS.device_ahead_devices.dec();
-            device
+            waiting
         };
         self.wake.notify_all();
-        let dev_id = device.dev_id();
-        if let Err(error) = remove_record(&self.settings.records, dev_id) {
-            tracing::warn!(dev_id, %error, "a started device's record cannot be removed; it is stopped");
-            self.retire(device);
+        if waiting.device.failed() {
+            METRICS.device_ahead_failed_total.inc();
+            let dev_id = waiting.device.dev_id();
+            tracing::warn!(
+                dev_id,
+                "a device started ahead failed while it waited; it is stopped"
+            );
+            waiting.retire();
             return None;
         }
-        if device.size() != size {
+        if waiting.device.size() != size {
+            let dev_id = waiting.device.dev_id();
             let resizing = Instant::now();
-            let resized = device.resize(size);
+            let resized = waiting.device.resize(size);
             METRICS
                 .device_ahead_resize_micros_total
                 .add(u64::try_from(resizing.elapsed().as_micros()).unwrap_or(u64::MAX));
             if let Err(error) = resized {
                 METRICS.device_ahead_resize_failures_total.inc();
                 tracing::warn!(dev_id, size, %error, "a device started ahead cannot be resized; it is stopped");
-                self.retire(device);
+                waiting.retire();
                 return None;
             }
         }
         METRICS.device_ahead_takes_total.inc();
-        Some(device)
+        Some(waiting)
     }
 
     /// Stops every kept device, [`RELEASE_AT_ONCE`] at once, and starts none again; answers the
     /// devices stopped. Blocking.
     pub fn release(&self) -> u64 {
-        let devices: Vec<Box<dyn FencedDevice>> = {
+        let devices: Vec<Waiting> = {
             let mut state = self.state.lock();
             state.released = true;
             std::mem::take(&mut state.kept)
@@ -348,15 +372,14 @@ impl StartedAhead {
         let mut stopped = 0u64;
         let mut devices = devices.into_iter();
         loop {
-            let batch: Vec<Box<dyn FencedDevice>> =
-                devices.by_ref().take(RELEASE_AT_ONCE).collect();
+            let batch: Vec<Waiting> = devices.by_ref().take(RELEASE_AT_ONCE).collect();
             if batch.is_empty() {
                 break;
             }
             stopped += std::thread::scope(|scope| {
                 let stops: Vec<_> = batch
                     .into_iter()
-                    .map(|device| scope.spawn(move || self.retire_recorded(device)))
+                    .map(|device| scope.spawn(move || device.retire()))
                     .collect();
                 stops
                     .into_iter()
@@ -365,33 +388,7 @@ impl StartedAhead {
             });
         }
         tracing::info!(stopped, "the devices started ahead were released");
-        // A release ends a node for good, and the records that prove whose a device was go with
-        // it: the sweep of what earlier processes left runs to its end first.
-        let unswept = self.wait_swept();
-        if !unswept.is_empty() {
-            tracing::warn!(
-                devices = ?unswept,
-                "devices that earlier processes started are still there after the release: something has them open"
-            );
-        }
         stopped
-    }
-
-    /// Waits for the sweep of what gone processes left to end, for as long as all its passes can
-    /// take, and answers the devices that it could not delete.
-    fn wait_swept(&self) -> Vec<u32> {
-        let deadline = Instant::now() + SWEEP_GAP * SWEEP_PASSES;
-        let mut state = self.state.lock();
-        while state.sweeping && !state.stopped && Instant::now() < deadline {
-            let _ = self.wake.wait_until(&mut state, deadline);
-        }
-        state.unswept.clone()
-    }
-
-    /// The devices of gone processes that the sweep could not delete: something still has each
-    /// open. Empty while the sweep runs.
-    pub fn unswept(&self) -> Vec<u32> {
-        self.state.lock().unswept.clone()
     }
 
     /// Tells the threads to end; a take still hands out a kept device.
@@ -416,26 +413,6 @@ impl StartedAhead {
         }
     }
 
-    fn retire(&self, device: Box<dyn FencedDevice>) -> bool {
-        let dev_id = device.dev_id();
-        match device.retire() {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(dev_id, %error, "a device started ahead cannot be stopped");
-                false
-            }
-        }
-    }
-
-    fn retire_recorded(&self, device: Box<dyn FencedDevice>) -> bool {
-        let dev_id = device.dev_id();
-        let stopped = self.retire(device);
-        if stopped {
-            let _ = remove_record(&self.settings.records, dev_id);
-        }
-        stopped
-    }
-
     /// One step of `shape`'s thread; false once it should end.
     fn keep_once(&self, shape: DeviceShape) -> bool {
         let target = self.targets.get(&shape).copied().unwrap_or(0);
@@ -450,24 +427,45 @@ impl StartedAhead {
             return true;
         }
         drop(state);
-        // Only while no start runs: a start ahead takes the lock a start waits on.
+        let one = self.one_at_a_time.lock();
+        // Only while no guest's start runs, looked at once the turn is had: a start ahead takes
+        // the lock such a start waits on. One ahead is no guest's, so the next follows at once.
         let turns = self.plane.turns();
         let hot = turns.starting() || turns.last_start().is_some_and(|at| at.elapsed() < HOT_LOOK);
         if hot {
             let mut state = self.state.lock();
-            self.wake.wait_for(&mut state, HOT_LOOK);
+            let since = *state.yielding.entry(shape).or_insert_with(Instant::now);
+            if since.elapsed() < self.settings.yields {
+                drop(one);
+                self.wake.wait_for(&mut state, HOT_LOOK);
+                return true;
+            }
+            // The starts never paused: one goes beside them, and the wait begins anew.
+            state.yielding.insert(shape, Instant::now());
+        } else {
+            self.state.lock().yielding.remove(&shape);
+        }
+        if !self.stock.may_add_ahead() {
+            drop(one);
+            let mut state = self.state.lock();
+            self.wake.wait_for(&mut state, AHEAD_EVERY);
             return true;
         }
-        let _one = self.one_at_a_time.lock();
         let size = {
             let mut state = self.state.lock();
             *state.starting.entry(shape).or_default() += 1;
             state.sizes.get(&shape).copied().unwrap_or(NOMINAL_BYTES)
         };
+        let began = Instant::now();
         let started = self.start_one(shape, size);
+        let took = began.elapsed();
+        drop(one);
         let mut state = self.state.lock();
         if let Some(starting) = state.starting.get_mut(&shape) {
             *starting = starting.saturating_sub(1);
+        }
+        if hot {
+            METRICS.device_ahead_beside_starts_total.inc();
         }
         match &started {
             Ok(_) => METRICS.device_ahead_starts_total.inc(),
@@ -476,17 +474,27 @@ impl StartedAhead {
         match started {
             Ok(device) if state.released => {
                 drop(state);
-                self.retire_recorded(device);
+                device.retire();
             }
             Ok(device) => {
+                state.failed.remove(&shape);
                 state.kept.entry(shape).or_default().push(device);
                 METRICS.device_ahead_devices.inc();
+                // A slow start says that the kernel's locks are taken: it gets as long a rest.
+                if took >= HOT_LOOK && !state.stopped && !state.released {
+                    self.wake.wait_for(&mut state, took.min(AHEAD_RETRY));
+                }
             }
             Err(error) => {
+                let failed = state.failed.entry(shape).or_insert(0);
+                let pause = AHEAD_AGAIN
+                    .saturating_mul(1 << (*failed).min(16))
+                    .min(AHEAD_RETRY);
+                *failed = failed.saturating_add(1);
                 drop(state);
-                tracing::warn!(queues = shape.queues, %error, "a start ahead failed; the next waits 10 s");
+                tracing::warn!(queues = shape.queues, %error, pause_ms = pause.as_millis(), "a start ahead failed; the next one waits");
                 let mut state = self.state.lock();
-                let deadline = Instant::now() + AHEAD_RETRY;
+                let deadline = Instant::now() + pause;
                 while !state.stopped && !state.released && Instant::now() < deadline {
                     let _ = self.wake.wait_until(&mut state, deadline);
                 }
@@ -496,97 +504,25 @@ impl StartedAhead {
     }
 
     /// Starts one device of `shape` fenced at `size`: an added one from the stock (or one added
-    /// now), recorded under its own mark before anything that can wait.
-    fn start_one(&self, shape: DeviceShape, size: u64) -> Result<Box<dyn FencedDevice>> {
-        let info = self.stock.supply_ahead(shape)?;
-        let dev_id = info.dev_id;
-        let mark = mark_of(&info, self.stock.parts().mark);
-        if let Err(error) = write_record(&self.settings.records, dev_id, mark) {
-            self.stock.discard_unstarted(dev_id, mark);
-            return Err(crate::error::RemoteError::refused(
-                format!("device {dev_id} cannot be recorded: {error}"),
-                true,
-            ));
-        }
-        // The device is deleted, and its record removed, only where it is still the unstarted
-        // device of its mark: a record of a device left standing is the next sweep's.
-        self.plane.start_fenced(info, shape, size).inspect_err(|_| {
-            if self.stock.discard_unstarted(dev_id, mark) {
-                let _ = remove_record(&self.settings.records, dev_id);
-            }
-        })
-    }
-
-    /// One sweep of the devices a gone process started ahead (`left`, its records at this
-    /// process's start); answers those still to sweep (their mark's holder may live).
-    fn sweep_once(&self, left: Vec<(u32, DeviceMark)>) -> Vec<(u32, DeviceMark)> {
-        let parts = self.stock.parts();
-        let mut by_mark: BTreeMap<DeviceMark, Vec<u32>> = BTreeMap::new();
-        for (dev_id, mark) in left {
-            by_mark.entry(mark).or_default().push(dev_id);
-        }
-        let mut again = Vec::new();
-        for (mark, devices) in by_mark {
-            // A predecessor's mark the stock took over is held here already.
-            let file = if self.stock.keeps_mark(mark) {
-                None
-            } else {
-                match probe_mark(&parts.mark_dir, mark) {
-                    Ok(MarkState::Free(file)) => Some(file),
-                    Ok(MarkState::Held) => {
-                        again.extend(devices.into_iter().map(|dev_id| (dev_id, mark)));
-                        continue;
-                    }
-                    Ok(MarkState::NoFile) | Err(_) => {
-                        // No holder can be proven gone: the devices are never touched.
-                        continue;
-                    }
-                }
-            };
-            for dev_id in devices {
-                match parts.control.info(dev_id) {
-                    Ok(info) if info.ublksrv_flags == mark.value() => {
-                        let _turn = parts.turns.stop_turn(TURN_WAIT);
-                        let _ = parts.control.stop(dev_id);
-                        match parts.control.delete(dev_id) {
-                            Ok(()) => {
-                                let _ = remove_record(&self.settings.records, dev_id);
-                                tracing::debug!(
-                                    dev_id,
-                                    "the sweep stopped a gone process's started device"
-                                );
-                            }
-                            Err(errno) => {
-                                tracing::debug!(
-                                    dev_id,
-                                    errno,
-                                    "a gone process's started device cannot be deleted"
-                                );
-                                again.push((dev_id, mark));
-                            }
+    /// now), recorded as one that waits before anything that can wait.
+    fn start_one(&self, shape: DeviceShape, size: u64) -> Result<Waiting> {
+        let added = self.stock.supply_ahead(shape)?;
+        match self.plane.start_fenced(added.info, shape, size) {
+            Ok(device) => Waiting::new(&self.stock, added, device),
+            Err(unserved) => {
+                let device = (added.info.dev_id, self.stock.mark_of(&added.info));
+                let held = hold_started(self.stock.parts(), device, added.hand, Err(unserved));
+                Err(match held {
+                    Err(unserved) => {
+                        if let Some(device) = &unserved.device {
+                            stop_here(device.as_ref());
                         }
+                        unserved.error
                     }
-                    // Gone, or another device now: the record is stale.
-                    _ => {
-                        let _ = remove_record(&self.settings.records, dev_id);
-                    }
-                }
-            }
-            if let Some(file) = file
-                && !again.iter().any(|(_, m)| *m == mark)
-                && parts.host.devices().is_ok_and(|devices| {
-                    !devices.into_iter().any(|dev_id| {
-                        parts
-                            .control
-                            .info(dev_id)
-                            .is_ok_and(|info| info.ublksrv_flags == mark.value())
-                    })
+                    Ok(_) => crate::error::RemoteError::refused("a start ahead failed", true),
                 })
-            {
-                let _ = file.remove();
             }
         }
-        again
     }
 }
 
@@ -597,78 +533,6 @@ fn keep(ahead: &Weak<StartedAhead>, shape: DeviceShape) {
             return;
         }
     }
-}
-
-/// The sweep thread: [`SWEEP_PASSES`] sweeps at most, [`SWEEP_GAP`] apart, while a device is
-/// left. Answers the devices that are still there.
-fn sweep(ahead: &Weak<StartedAhead>, mut left: Vec<(u32, DeviceMark)>) -> Vec<u32> {
-    let ids = |left: &[(u32, DeviceMark)]| left.iter().map(|(dev_id, _)| *dev_id).collect();
-    for pass in 0..SWEEP_PASSES {
-        let Some(ahead) = ahead.upgrade() else {
-            return ids(&left);
-        };
-        if ahead.state.lock().stopped {
-            return ids(&left);
-        }
-        left = ahead.sweep_once(left);
-        if left.is_empty() || pass + 1 == SWEEP_PASSES {
-            return ids(&left);
-        }
-        let deadline = Instant::now() + SWEEP_GAP;
-        let mut state = ahead.state.lock();
-        while !state.stopped && Instant::now() < deadline {
-            let _ = ahead.wake.wait_until(&mut state, deadline);
-        }
-    }
-    ids(&left)
-}
-
-fn record_path(records: &std::path::Path, dev_id: u32) -> PathBuf {
-    records.join(dev_id.to_string())
-}
-
-/// Writes a record whole: under another name, then renamed into place.
-fn write_record(records: &std::path::Path, dev_id: u32, mark: DeviceMark) -> io::Result<()> {
-    let staging = records.join(format!(".{dev_id}.tmp"));
-    std::fs::write(&staging, mark.file_name())?;
-    std::fs::rename(&staging, record_path(records, dev_id)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&staging);
-    })
-}
-
-fn remove_record(records: &std::path::Path, dev_id: u32) -> io::Result<()> {
-    match std::fs::remove_file(record_path(records, dev_id)) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        _ => Ok(()),
-    }
-}
-
-/// The records: each device and the mark it carries; a record holding no mark is removed.
-fn read_records(records: &std::path::Path) -> Vec<(u32, DeviceMark)> {
-    let Ok(entries) = std::fs::read_dir(records) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in entries.filter_map(|entry| entry.ok()) {
-        let Some(dev_id) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        match std::fs::read_to_string(entry.path())
-            .ok()
-            .and_then(|text| DeviceMark::parse(text.trim()))
-        {
-            Some(mark) => out.push((dev_id, mark)),
-            None => {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-    out.sort_unstable();
-    out
 }
 
 #[cfg(test)]

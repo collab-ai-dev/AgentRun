@@ -121,3 +121,36 @@ async fn the_management_port_binds_the_service_and_does_nothing_else() {
     assert_eq!(stat.code, AgentErrorCode::PermissionDenied);
     assert!(management.open_download("/etc/hosts").is_err());
 }
+
+/// The node binds a restored guest on the management port. A seed would name a run with neither
+/// its sandbox nor its network, so no port takes one.
+#[tokio::test]
+async fn a_seed_is_refused_and_the_bound_restore_is_named() {
+    let core = core();
+    let guest = MacosGuest::new(Arc::clone(&core), crate::spawn::SpawnGate::default()).unwrap();
+    let management = ManagementPort::new(Arc::clone(&core));
+    let seed = SeedPlan {
+        restore: "restore-1".to_string(),
+        write_machine_id: Some("restore-1".to_string()),
+        set_clock_unix_nanos: Some(1),
+        reclaim_min_age_ms: None,
+    };
+    for refused in [guest.take_seed(&seed), management.take_seed(&seed)] {
+        assert_eq!(refused.unwrap_err().code, AgentErrorCode::Unsupported);
+    }
+    assert_eq!(guest.bound_restore_id(), None);
+    let resume = AgentRequest::ServiceResume(agentrun_guest_wire::operations::ServiceResume {
+        instance_id: "vm".to_string(),
+        sandbox_id: "sbx".to_string(),
+        tenancy: 1,
+        generation: 2,
+        restore_id: "restore-1".to_string(),
+        wall_clock_unix_nanos: 1,
+        network: None,
+        entropy: "0f".repeat(32),
+    });
+    management.operate(operation(bootstrap())).await.unwrap();
+    assert_eq!(guest.bound_restore_id(), None);
+    management.operate(operation(resume)).await.unwrap();
+    assert_eq!(guest.bound_restore_id().as_deref(), Some("restore-1"));
+}

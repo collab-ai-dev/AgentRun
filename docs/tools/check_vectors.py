@@ -1073,19 +1073,36 @@ def guest_wire_vectors():
             "request": {"operation": "reclaim_guest", "payload": {"generation": 1, "steps": ["stop_reclaim"], "step_budget_ms": 5000}}}
     back = {"op": "request", "request_id": 3, "idempotency_key": "op-2:write-back",
             "request": {"operation": "write_back_block", "payload": {"name": "data"}}}
+    off = {"after_secs": 0, "min_growth_mib": 32, "max_cpu_millicores": 50}
+    asked = {"after_secs": 120, "min_growth_mib": 32, "max_cpu_millicores": 50}
+    rests = dict(seed, wire="1.7", reclaim_min_age_ms=5000, trim_free_lists_secs=10, idle_reclaim=off)
+    told = {"op": "hello", "wire": "1.7", "idle_reclaim": asked}
     root = {"op": "request", "request_id": 4, "idempotency_key": "op-3:write-back", "request": {"operation": "write_back_block", "payload": {}}}
     valid = []
     for name, d, f in (("hello", "host", hello), ("hello with a restore seed", "host", seed), ("hello_ack", "guest", ack),
                        ("probe request", "host", ping), ("alive response", "guest", alive), ("a refusal at admission", "guest", err),
                        ("keepalive", "host", keep), ("a startup build's reclaim stop (wire 1.3)", "host", shed),
                        ("the write-back of the data disk (wire 1.5)", "host", back),
-                       ("the write-back of the root (wire 1.6)", "host", root)):
+                       ("the write-back of the root (wire 1.6)", "host", root),
+                       ("the hello of a restore that says both settings of a resting guest (wire 1.7)", "host", rests),
+                       ("the hello of a take of stock that asks for its caches back (wire 1.7)", "host", told)):
         valid.append({"name": name, "direction": d, "bytes_hex": guest_frame_bytes(f).hex(), "expect": {"frame": f}})
+    # Only a greeting may say more than its reader knows: `later` names that field, which the frame is read without.
+    for name, d, f in (("a hello with a field of a later minor", "host", seed), ("a hello_ack with a field of a later minor", "guest", ack)):
+        valid.append({"name": name, "direction": d, "bytes_hex": guest_frame_bytes(dict(f, x_later=[1])).hex(),
+                      "expect": {"frame": f}, "later": "x_later"})
     bad_key = dict(ping, idempotency_key="k" * 129)
     invalid = [
         {"name": "an unknown op", "direction": "host", "bytes_hex": guest_frame_bytes({"op": "reboot"}).hex(), "expect": {"refused": "schema", "at": "$"}},
         {"name": "an idempotency key of 129 bytes", "direction": "host", "bytes_hex": guest_frame_bytes(bad_key).hex(), "expect": {"refused": "schema", "at": "$"}},
         {"name": "hello with no wire", "direction": "host", "bytes_hex": guest_frame_bytes({"op": "hello"}).hex(), "expect": {"refused": "schema", "at": "$"}},
+        {"name": "an idle reclaim with no growth", "direction": "host", "bytes_hex": guest_frame_bytes(dict(told, idle_reclaim=dict(asked, min_growth_mib=0))).hex(), "expect": {"refused": "schema", "at": "$"}},
+        {"name": "a look at the free lists past an hour", "direction": "host", "bytes_hex": guest_frame_bytes(dict(told, trim_free_lists_secs=3601)).hex(), "expect": {"refused": "schema", "at": "$"}},
+        {"name": "an unknown field in a keepalive", "direction": "host", "bytes_hex": guest_frame_bytes(dict(keep, extra=1)).hex(), "expect": {"refused": "schema", "at": "$"}},
+        {"name": "an execution's input as a control frame", "direction": "host",
+         "bytes_hex": guest_frame_bytes({"op": "execution_input", "execution_id": 1, "data": "YQ=="}).hex(), "expect": {"refused": "schema", "at": "$"}},
+        {"name": "an execution's output as a control frame", "direction": "guest",
+         "bytes_hex": guest_frame_bytes({"op": "stdout", "execution_id": 1, "offset": 0, "data": "YQ=="}).hex(), "expect": {"refused": "schema", "at": "$"}},
         {"name": "an unknown field", "direction": "guest", "bytes_hex": guest_frame_bytes(dict(alive, extra=1)).hex(), "expect": {"refused": "schema", "at": "$"}},
         {"name": "a zero length", "direction": "host", "bytes_hex": "00000000", "expect": {"refused": "frame_length"}},
         {"name": "a length over 1 MiB", "direction": "host", "bytes_hex": "00100001" + "0a", "expect": {"refused": "frame_length"}},
@@ -1096,6 +1113,8 @@ def guest_wire_vectors():
 def check_guest_wire(files):
     for item in files["guest-wire/frames.valid.json"] + files["guest-wire/frames.invalid.json"]:
         got = decode_guest_frame(bytes.fromhex(item["bytes_hex"]), item["direction"])
+        if "later" in item:
+            del got["frame"][item["later"]]
         assert got == item["expect"], (item["name"], got)
 
 
@@ -1559,8 +1578,10 @@ def proto_vectors():
             ("agentrun.placement.v1.CreateReply", "a rejection", {"operation_id": OP, "rejected": {"operation_id": OP, "code": "REJECTION_CODE_NODE_BUSY", "phase": "REJECTION_PHASE_DIRECT_CREATE", "retry_after_ms": 250}}),
         ],
         "peer-transport": [
-            ("agentrun.peer.v1.RangeRead", "a range read", {"version": v1, "request_id": OP, "artifact_id": "art1-" + T + "-" + OP, "manifest_digest": "ab" * 32, "blob": "memory", "object_digest": "cd" * 32, "object_size": 1 << 20, "first_chunk": 2, "chunk_count": 4, "offset": 32768, "length": 65536, "tenant_id": T, "max_returned_bytes": 65536, "deadline_ms": 2000, "priority": "RANGE_PRIORITY_FOREGROUND"}),
+            ("agentrun.peer.v1.RangeRead", "a range read", {"version": v1, "request_id": OP, "artifact_id": "art1-" + T + "-" + OP, "manifest_digest": "ab" * 32, "blob": "memory", "object": "sha256:" + "cd" * 32, "object_size": 1 << 20, "first_chunk": 2, "chunk_count": 4, "offset": 32768, "length": 65536, "tenant_id": T, "max_returned_bytes": 65536, "deadline_ms": 2000, "priority": "RANGE_PRIORITY_FOREGROUND"}),
+            ("agentrun.peer.v1.RangeRead", "a range read of an object that its writer named", {"version": v1, "request_id": OP, "manifest_digest": "ab" * 32, "blob": "rootfs", "object": "uuid7:" + T + "-" + OP, "object_size": 1 << 20, "first_chunk": 0, "chunk_count": 1, "offset": 0, "length": 16384, "tenant_id": T, "max_returned_bytes": 16384, "deadline_ms": 2000, "priority": "RANGE_PRIORITY_FOREGROUND"}),
             ("agentrun.peer.v1.RangeAnswer", "a busy answer", {"version": v1, "request_id": OP, "status": "READ_STATUS_BUSY", "retryable": True}),
+            ("agentrun.peer.v1.RangeAnswer", "an answer that the provider does not hold the object", {"version": v1, "request_id": OP, "status": "READ_STATUS_NOT_HELD"}),
         ],
         "node-channels": [
             ("agentrun.remote.v1.Request", "the remote channel's hello", {"version": v1, "hello": {}}),
@@ -1932,6 +1953,10 @@ def validate_manifest(m):
             raise ValueError("blob: digest or size")
 
 
+def printable(text):
+    return 1 <= len(text) <= 256 and all(0x20 <= ord(c) <= 0x7e for c in text)
+
+
 def validate_block_document(d):
     keys = ["major", "minimum_reader_major", "subject", "logical_block_size", "virtual_size", "filesystem", "root", "lowers",
             "writable_upper", "writable_upper_alignment", "max_layer_depth", "producer", "bootstrap", "prefetch"]
@@ -1950,6 +1975,18 @@ def validate_block_document(d):
         check_keys(l, lk, lk, "layer")
         if not HEX64.match(l["digest"]) or not 1 <= l["index_entries"] <= 67108864 or l["index"]["length"] != 16 * l["index_entries"]:
             raise ValueError("layer: digest or index")
+        payload, index = l["payload"], l["index"]
+        if payload["length"] < 1 or payload["offset"] + payload["length"] > l["encoded_size"]:
+            raise ValueError("layer: payload")
+        if l["layer_size"] < 8192 or index["offset"] + index["length"] > l["layer_size"]:
+            raise ValueError("layer: size")
+        if not printable(l["media_type"]):
+            raise ValueError("layer: media type")
+    sizes = {l["digest"]: l["encoded_size"] for l in d["lowers"]}
+    for b in d["bootstrap"]:
+        end = b["extent"]["offset"] + b["extent"]["length"]
+        if b["object"] not in sizes or b["extent"]["length"] < 1 or end > sizes[b["object"]]:
+            raise ValueError("disk chain document: bootstrap extent")
     if not d["bootstrap"] or not 1 <= len(d["producer"]) <= 256 or len(d.get("prefetch", [])) > 4096:
         raise ValueError("disk chain document: bootstrap, producer or prefetch")
     if "prefetch" in d and not d["prefetch"]:
@@ -1981,6 +2018,11 @@ def validate_memory_document(d):
     if not 1 <= total <= 2 << 40:
         raise ValueError("geometry: total")
     check_keys(d["vmm"], ["backend", "snapshot_format", "cpu_template"], ["backend", "snapshot_format", "cpu_template"], "vmm")
+    if not all(printable(text) for text in d["vmm"].values()):
+        raise ValueError("vmm: a name")
+    # A handoff's round alone names no VMM, and so no state.
+    if (d["state"]["size"] == 0) != (d["vmm"]["backend"] == "rounds"):
+        raise ValueError("state: size")
     if not 1 <= len(d["generations"]) <= min(d["max_generation_depth"], 64) or d["max_generation_depth"] <= 0:
         raise ValueError("memory chain document: generations")
     for gen in d["generations"]:
@@ -1993,6 +2035,15 @@ def validate_memory_document(d):
         check_keys(gen["data"], want, want, "data")
         if enc.startswith("zfile") and gen["data"]["frame_bytes"] != 65536:
             raise ValueError("generation: frame size")
+        size = (gen["owned_pages"] - gen["zero_pages"]) * 4096
+        if not 1 <= gen["owned_pages"] <= total // 4096 or size < 0:
+            raise ValueError("generation: pages")
+        if enc == "raw" and (size == 0 or gen["data"]["object"]["size"] != size):
+            raise ValueError("generation: raw size")
+        frames = -(-size // 65536)
+        if enc.startswith("zfile") and (frames == 0 or gen["data"]["object"]["size"] < 1024 + 9 * frames
+                                        or gen["data"]["index"]["size"] != 1024 + 4 * frames):
+            raise ValueError("generation: compressed size")
     if len(d["prefetch"]) > 16384:
         raise ValueError("memory chain document: prefetch")
 
@@ -2029,12 +2080,23 @@ def manifest_vectors():
         "artifacts/block-manifest.invalid.json": [{"name": "a block size of 1000", "document": dict(block, logical_block_size=1000)},
                                                   {"name": "no lower", "document": dict(block, lowers=[])},
                                                   {"name": "an index length that is not 16 per entry", "document": dict(block, lowers=[dict(layer, index_entries=255)])},
-                                                  {"name": "an empty prefetch written", "document": dict(block, prefetch=[])}],
+                                                  {"name": "an empty prefetch written", "document": dict(block, prefetch=[])},
+                                                  {"name": "a layer file shorter than its two records", "document": dict(block, lowers=[dict(layer, layer_size=8191)])},
+                                                  {"name": "an empty payload", "document": dict(block, lowers=[dict(layer, payload={"offset": 512, "length": 0})])},
+                                                  {"name": "a media type with a line break", "document": dict(block, lowers=[dict(layer, media_type="application/x\n")])},
+                                                  {"name": "a bootstrap extent of no layer", "document": dict(block, bootstrap=[{"object": block["subject"], "extent": {"offset": 0, "length": 65536}}])},
+                                                  {"name": "an empty bootstrap extent", "document": dict(block, bootstrap=[{"object": layer["digest"], "extent": {"offset": 0, "length": 0}}])},
+                                                  {"name": "a bootstrap extent past its object", "document": dict(block, bootstrap=[{"object": layer["digest"], "extent": {"offset": 1 << 22, "length": 1}}])}],
         "artifacts/memory-manifest.valid.json": valid(mem),
         "artifacts/memory-manifest.invalid.json": [{"name": "a page size of 8192", "document": dict(mem, geometry={"page_size": 8192, "regions": mem["geometry"]["regions"]})},
                                                    {"name": "no prefetch key", "document": {k: v for k, v in mem.items() if k != "prefetch"}},
                                                    {"name": "overlapping regions", "document": dict(mem, geometry={"page_size": 4096, "regions": [{"guest_base": 0, "len": 8192}, {"guest_base": 4096, "len": 4096}]})},
-                                                   {"name": "frames of 16 KiB", "document": dict(mem, generations=[dict(gen, data={"encoding": "zfile_lz4", "object": gen["data"]["object"], "index": gen["owned"], "frame_bytes": 16384})])}],
+                                                   {"name": "frames of 16 KiB", "document": dict(mem, generations=[dict(gen, data={"encoding": "zfile_lz4", "object": gen["data"]["object"], "index": gen["owned"], "frame_bytes": 16384})])},
+                                                   {"name": "a generation that owns no page", "document": dict(mem, generations=[gen, dict(gen, data={"encoding": "empty"}, owned_pages=0, zero_pages=0)])},
+                                                   {"name": "raw data of no page", "document": dict(mem, generations=[dict(gen, data={"encoding": "raw", "object": obj("application/octet-stream", b"", 0)}, zero_pages=262144)])},
+                                                   {"name": "an empty state of a VMM", "document": dict(mem, state=obj("application/octet-stream", b"", 0))},
+                                                   {"name": "a state of a handoff's round", "document": dict(mem, vmm={"backend": "rounds", "snapshot_format": "rounds", "cpu_template": "rounds"})},
+                                                   {"name": "a VMM's name with a control character", "document": dict(mem, vmm=dict(mem["vmm"], cpu_template="T2S\n"))}],
     }
 
 
@@ -2332,16 +2394,29 @@ UUID7_TEXT = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3
 
 
 def root_names(body):
-    """Every object name a root references: what its copies must cover."""
+    """Every object name a root references: what its copies must cover. Its base image is no object."""
     names = set()
     for chain in (body["memory_chain"], body["rootfs_chain"]):
         if chain:
             names.add("sha256:" + chain["document"])
             names.update("sha256:" + o["digest"] for o in chain["objects"])
-    for one in (body["rootfs_base"] and body["rootfs_base"]["image"], body["tools"], body.get("image_reads")):
+    for one in (body["tools"], body.get("image_reads")):
         if one:
             names.add("sha256:" + one["digest"])
     return names
+
+
+def root_sizes(body):
+    """The size a root or its manifest states for each object a bundle may hold; None for a chain document."""
+    sizes = {}
+    for chain in (body["memory_chain"], body["rootfs_chain"]):
+        if chain:
+            sizes[chain["document"]] = None
+            sizes.update((o["digest"], o["size"]) for o in chain["objects"])
+    if body["tools"]:
+        sizes[body["tools"]["digest"]] = body["tools"]["size"]
+    sizes.update((blob["digest"], blob["size"]) for blob in body["manifest"]["blobs"])
+    return sizes
 
 
 def decode_root(b):
@@ -2368,6 +2443,9 @@ def decode_root(b):
         return {"refused": "copies"}
     if hashlib.sha256(compact(body["manifest"])).hexdigest() != body["manifest_digest"]:
         return {"refused": "manifest_digest"}
+    sizes = root_sizes(body)
+    if any(sizes.pop(o["digest"], -1) not in (None, o["size"]) for o in body["bundle"]):
+        return {"refused": "invalid"}
     rest, carried = b[nl + 1:], []
     if sum(o["size"] for o in body["bundle"]) != len(rest):
         return {"refused": "bundle_length"}
@@ -2396,6 +2474,8 @@ def root_vectors():
     body["copies"] = [{"name": n, "copy": c} for n, c in zip(sorted(root_names(body)), copy)]
     root = compact(body) + b"\n" + doc_a
     unnamed = compact(dict(body, copies=body["copies"][1:])) + b"\n" + doc_a
+    foreign = {"digest": hashlib.sha256(b"foreign").hexdigest(), "size": 7}
+    foreign = compact(dict(body, bundle=body["bundle"] + [foreign])) + b"\n" + doc_a + b"foreign"
     lying = compact(dict(body, bundle=[{"digest": hashlib.sha256(doc_a).hexdigest(), "size": len(doc_b)}])) + b"\n" + doc_a
     reads = image_reads_vectors()["artifacts/image-reads.valid.json"]["encoding"].encode()
     reads = {"digest": hashlib.sha256(reads).hexdigest(), "size": len(reads)}
@@ -2405,23 +2485,34 @@ def root_vectors():
     of_reads = {"name": "sha256:" + reads["digest"], "copy": "01890a5d-ac96-774b-bcce-b302099a805a"}
     recorded["copies"] = sorted(body["copies"] + [of_reads], key=lambda c: c["name"])
     recorded = compact(recorded) + b"\n" + doc_a
+    # The lowest layer of the disk chain is a template's, whose image no copy names.
+    based = dict(body, rootfs_chain={"document": hashlib.sha256(doc_b).hexdigest(), "objects": []},
+                 rootfs_base={"layers": 1, "image": {"digest": hashlib.sha256(b"assembly").hexdigest(), "size": 1 << 30}},
+                 closure=dict(body["closure"], rootfs={"name": "drive-0.img", "size": 1 << 30}))
+    of_disk = {"name": "sha256:" + hashlib.sha256(doc_b).hexdigest(), "copy": "01890a5d-ac96-774b-bcce-b302099a805b"}
+    based["copies"] = sorted(body["copies"] + [of_disk], key=lambda c: c["name"])
+    based = compact(based) + b"\n" + doc_a
     v3 = compact(dict({"version": 3}, **{k: v for k, v in body.items() if k != "version"})) + b"\n" + doc_a
     return {
         "artifacts/root.valid.bin": root,
         "artifacts/root.valid.expected.json": {"name": hashlib.sha256(root).hexdigest(), "artifact_id": m["artifact_id"], "bundle_matches": [True]},
         "artifacts/root.invalid-bundle.bin": lying, "artifacts/root.invalid-bundle.expected.json": {"refused": "bundle_length"},
+        "artifacts/root.invalid-bundled.bin": foreign, "artifacts/root.invalid-bundled.expected.json": {"refused": "invalid"},
         "artifacts/root.invalid-version.bin": v3, "artifacts/root.invalid-version.expected.json": {"refused": "version"},
         "artifacts/root.invalid-copies.bin": unnamed, "artifacts/root.invalid-copies.expected.json": {"refused": "copies"},
         "artifacts/root.valid-image-reads.bin": recorded,
         "artifacts/root.valid-image-reads.expected.json": {
             "name": hashlib.sha256(recorded).hexdigest(), "artifact_id": m["artifact_id"], "bundle_matches": [True], "image_reads": reads},
+        "artifacts/root.valid-base.bin": based,
+        "artifacts/root.valid-base.expected.json": {
+            "name": hashlib.sha256(based).hexdigest(), "artifact_id": m["artifact_id"], "bundle_matches": [True]},
         "artifacts/root.invalid-image-reads-copy.bin": uncopied, "artifacts/root.invalid-image-reads-copy.expected.json": {"refused": "copies"},
     }
 
 
 def check_roots(files):
-    for stem in ("artifacts/root.valid", "artifacts/root.invalid-bundle", "artifacts/root.invalid-version", "artifacts/root.invalid-copies",
-                 "artifacts/root.valid-image-reads", "artifacts/root.invalid-image-reads-copy"):
+    for stem in ("artifacts/root.valid", "artifacts/root.invalid-bundle", "artifacts/root.invalid-bundled", "artifacts/root.invalid-version", "artifacts/root.invalid-copies",
+                 "artifacts/root.valid-image-reads", "artifacts/root.valid-base", "artifacts/root.invalid-image-reads-copy"):
         assert decode_root(files[stem + ".bin"]) == files[stem + ".expected.json"], (stem, decode_root(files[stem + ".bin"]))
 
 def produce():

@@ -13,6 +13,9 @@ NotifyAccess=main
 ExecStart=/usr/bin/agentrund remote --config /etc/agentrun/config.toml
 Restart=always
 RestartSec=100ms
+# Longer than the default: a start takes back every served device while its guests wait, and one
+# that is ended halfway begins again.
+TimeoutStartSec=600s
 # A stop's three bounded steps take at most 5 s.
 TimeoutStopSec=6s
 WatchdogSec=20s
@@ -23,6 +26,8 @@ FileDescriptorStorePreserve=yes
 # stalls every guest, and a high mark would throttle the threads that serve reads.
 MemoryMin=4G
 OOMScoreAdjust=-500
+# It checks its own need at start: the queues, rings and objects of every device.
+LimitNOFILE=1048576
 # A core would hold ublk rings open.
 LimitCORE=0
 # It checks its own thread bound at start.

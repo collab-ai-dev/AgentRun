@@ -548,6 +548,66 @@ unsafe fn clone3(
     ret
 }
 
+/// The child of [`prove_leaf`]: it ends at once.
+extern "C" fn end_at_once(_: *mut c_void) -> ! {
+    loop {
+        sys!(libc::SYS_exit, 0);
+    }
+}
+
+/// Proves that this kernel makes a process in the cgroup leaf `leaf`, as every VMM is made: a child
+/// that ends at once, whose group the kernel still tells before it is reaped.
+pub fn prove_leaf(leaf: &Path) -> io::Result<()> {
+    let group = open(leaf, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let mut stack = vec![0u8; CHILD_STACK_BYTES];
+    let low = stack.as_mut_ptr() as usize;
+    let top = (low + stack.len()) & !15;
+    let mut pidfd: c_int = -1;
+    let mut clone_args = CloneArgs {
+        flags: CLONE_VM | CLONE_VFORK | CLONE_CLEAR_SIGHAND | CLONE_PIDFD | CLONE_INTO_CGROUP,
+        pidfd: &mut pidfd as *mut c_int as u64,
+        child_tid: 0,
+        parent_tid: 0,
+        exit_signal: libc::SIGCHLD as u64,
+        stack: low as u64,
+        stack_size: (top - low) as u64,
+        tls: 0,
+        set_tid: 0,
+        set_tid_size: 0,
+        cgroup: group.as_raw_fd() as u64,
+    };
+    let blocked = block_signals()?;
+    #[allow(unsafe_code)]
+    // SAFETY: the stack is `stack`, owned here and untouched until this call returns, which with
+    // `CLONE_VFORK` is after the child ended; `end_at_once` never returns and reads no argument.
+    let pid = unsafe { clone3(&mut clone_args, end_at_once, std::ptr::null_mut()) };
+    restore_signals(&blocked);
+    drop(stack);
+    if pid < 0 {
+        return Err(io::Error::from_raw_os_error(
+            i32::try_from(-pid).unwrap_or(libc::EINVAL),
+        ));
+    }
+    #[allow(unsafe_code)]
+    // SAFETY: with `CLONE_PIDFD` the kernel stored a new pidfd this process owns.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    let told = std::fs::read_to_string(format!("/proc/{pid}/cgroup"));
+    rustix::process::waitid(
+        rustix::process::WaitId::PidFd(std::os::fd::AsFd::as_fd(&pidfd)),
+        rustix::process::WaitIdOptions::EXITED,
+    )?;
+    let told = told?;
+    let born_in = told.lines().find_map(|line| line.strip_prefix("0::/"));
+    match born_in {
+        Some(group) if !group.is_empty() && leaf.ends_with(group) => Ok(()),
+        _ => Err(io::Error::other(format!(
+            "a process made for {} was born in {:?}",
+            leaf.display(),
+            born_in.unwrap_or_default()
+        ))),
+    }
+}
+
 /// Runs a spawn plan: answers the child's pid and pidfd once it executed the VMM.
 pub fn execute(plan: &SpawnPlan) -> io::Result<Spawned> {
     let binary = cstring(plan.binary.as_os_str().as_bytes())?;

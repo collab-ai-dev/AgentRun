@@ -20,7 +20,7 @@ use super::{
 use crate::error::EngineError;
 use crate::subsystems::{
     CancelFlag, EnvdInit, EnvdLaunch, EnvdSession, EnvdWatchEnd, GuestAgent, GuestEnvironment,
-    GuestError, GuestTarget, HookOutcome, HookPoint, HttpAnswer, RestoreHello, TemplateHooks,
+    GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint, HttpAnswer, TemplateHooks,
 };
 use crate::testing::{FakeNode, mutation, sandbox};
 
@@ -53,6 +53,7 @@ fn target(id: SandboxId) -> GuestTarget {
         generation: ExecutionGeneration(4),
         backend_id: BackendId::new(BackendKind::Firecracker, 1, 1).unwrap(),
         vsock: std::path::PathBuf::from("/nonexistent/vsock"),
+        agent_port: agentrun_guest_wire::transport::MANAGEMENT_PORT,
         gateway: None,
     }
 }
@@ -192,7 +193,7 @@ impl GuestAgent for ScriptedAgent {
     fn wait_ready(
         &self,
         _target: &GuestTarget,
-        _restore: Option<RestoreHello<'_>>,
+        _hello: GuestHello<'_>,
         _expected: &ReadyExpectation,
         _deadline: Instant,
         _cancel: &CancelFlag,
@@ -217,7 +218,7 @@ impl GuestAgent for ScriptedAgent {
     fn prepare_capture(
         &self,
         _target: &GuestTarget,
-        _drop_page_cache: bool,
+        _steps: &[agentrun_guest_wire::operations::ReclaimStep],
         _step_budget: Duration,
     ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
         Err(silent())
@@ -640,7 +641,9 @@ fn serve(node: &FakeNode, id: SandboxId) {
 
 fn sdk_of(node: &FakeNode, id: SandboxId) -> Option<agentrun_node_channel::net::v1::SdkRoute> {
     let entry = node.engine().core.row(&id).unwrap();
-    crate::subsystems::route_of(node.dir.path(), &entry, false).and_then(|route| route.sdk)
+    let guests =
+        crate::subsystems::Guests::new(node.dir.path(), &agentrun_artifact_format::profile::LINUX);
+    crate::subsystems::route_of(&guests, &entry, false).and_then(|route| route.sdk)
 }
 
 #[test]
@@ -978,7 +981,13 @@ fn a_restored_run_whose_daemon_fails_is_kept_closed_with_the_launches_it_took() 
     let (backend, generation) = core.live.filed(&id).unwrap();
     let target = core.target(&entry, backend, generation).unwrap();
     node.guest.script.lock().envd_refuses.push(id);
-    let brought = super::bring_up_restored(core, &target, &entry.record, None, soon()).unwrap();
+    let cancel = crate::subsystems::CancelFlag::new();
+    let patience = || crate::engine::Patience {
+        until: soon(),
+        cancel: &cancel,
+    };
+    let brought = super::bring_up_restored(core, &target, &entry.record, None, patience());
+    let brought = brought.unwrap();
     assert!(brought.session.is_none());
     let kept = brought.run;
     assert_eq!(kept.phase, EnvdPhase::Closed);
@@ -1004,7 +1013,8 @@ fn a_restored_run_whose_daemon_fails_is_kept_closed_with_the_launches_it_took() 
     let (backend, generation) = core.live.filed(&plain).unwrap();
     let target = core.target(&entry, backend, generation).unwrap();
     let launches = node.guest.script.lock().envd_launches.len();
-    assert!(super::bring_up_restored(core, &target, &entry.record, None, soon()).is_none());
+    let brought = super::bring_up_restored(core, &target, &entry.record, None, patience());
+    assert!(brought.is_none());
     assert_eq!(node.guest.script.lock().envd_launches.len(), launches);
 }
 
@@ -1139,4 +1149,47 @@ fn a_failed_application_does_not_wait_for_the_daemon_s_own_bound() {
     );
     assert_eq!(failed.unwrap_err(), "the application");
     assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn an_application_that_ends_fails_its_create_at_once_and_says_why() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    {
+        let mut script = node.guest.script.lock();
+        let end = (
+            "the application exited 3".to_owned(),
+            "no such table: users".to_owned(),
+        );
+        script.ends_at_once.insert("server".to_owned(), end);
+    }
+    let start = crate::StartOptions {
+        start: Some(serde_json::json!({
+            "argv": ["server"],
+            "readiness": {
+                "probe": {"kind": "tcp", "port": 80},
+                "period_ms": 5_000,
+                "timeout_secs": 60,
+            },
+        })),
+        ..crate::StartOptions::default()
+    };
+    let asked = std::time::Instant::now();
+    let error = node
+        .engine()
+        .create_with_options(node.boot_request(id), start)
+        .unwrap_err();
+    assert!(
+        asked.elapsed() < Duration::from_secs(5),
+        "it waited for a probe that nothing answers"
+    );
+    assert!(error.to_string().contains("exited 3"), "{error}");
+    // What the application wrote is its tenant's: who asked is told, and no log reads it.
+    assert!(!format!("{error} {error:?}").contains("no such table"));
+    let told = agentrun_error::ErrorExt::public_detail(&error).unwrap();
+    assert!(
+        told.contains("exited 3") && told.contains("no such table"),
+        "{told}"
+    );
+    assert!(node.host.live().is_empty());
 }

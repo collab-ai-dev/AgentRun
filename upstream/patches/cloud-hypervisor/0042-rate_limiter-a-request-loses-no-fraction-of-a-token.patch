@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Thu, 31 Dec 2026 03:20:00 +0800
+Subject: [PATCH] rate_limiter: a request loses no fraction of a token
+
+A bucket moved its time to now at each request and gave the whole tokens
+of the time since the last one. The fraction that was left was lost: at
+an operation limit of 1,000 a second, a request 0.6 ms after the last
+one gained nothing and cost those 0.6 ms. While a guest asked for more
+than its limit, its bucket gained little or nothing until it was empty,
+and the guest got clearly less than the limit.
+
+The time now moves only by that of the tokens given, except where the
+bucket is full.
+---
+ rate_limiter/src/exact_rate.rs | 51 ++++++++++++++++++++++++++++++++++
+ rate_limiter/src/lib.rs        | 20 +++++++++++--
+ 2 files changed, 68 insertions(+), 3 deletions(-)
+ create mode 100644 rate_limiter/src/exact_rate.rs
+
+diff --git a/rate_limiter/src/exact_rate.rs b/rate_limiter/src/exact_rate.rs
+new file mode 100644
+index 0000000..3d4d632
+--- /dev/null
++++ b/rate_limiter/src/exact_rate.rs
+@@ -0,0 +1,51 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A plain bucket gives its rate, whatever the pace of its requests: no
++//! fraction of a token is lost between two calls, and an idle time fills it
++//! once.
++
++use std::time::Duration;
++
++use crate::{BucketReduction, TokenBucket};
++
++fn takes(bucket: &mut TokenBucket, tokens: u64) -> bool {
++    bucket.reduce(tokens) == BucketReduction::Success
++}
++
++/// Lets `time` pass for `bucket`.
++fn pass(bucket: &mut TokenBucket, time: Duration) {
++    bucket.last_update -= time;
++}
++
++#[test]
++fn an_operation_limit_loses_no_fraction() {
++    // 1,000 operations a second, asked for faster than that by 1.1, 1.5, 2
++    // and 10 times.
++    for pace in [909u64, 667, 500, 100] {
++        let mut bucket = TokenBucket::new(1000, 0, 1000).unwrap();
++        let mut taken = 0u64;
++        for _ in 0..10_000_000 / pace {
++            taken += u64::from(takes(&mut bucket, 1));
++            pass(&mut bucket, Duration::from_micros(pace));
++        }
++        // Ten seconds of the rate and the full bucket it began with, or all
++        // that was asked for. The calls themselves take some time too.
++        let given = (10_000 + 1000).min(10_000_000 / pace);
++        assert!(
++            taken + given / 100 >= given && taken <= given + given / 20,
++            "{taken} of {given} operations, one each {pace} us"
++        );
++    }
++}
++
++#[test]
++fn an_idle_time_fills_a_bucket_once() {
++    let mut bucket = TokenBucket::new(1 << 40, 0, 1 << 40).unwrap();
++    pass(&mut bucket, Duration::from_secs(30));
++    assert!(takes(&mut bucket, 1 << 39));
++    assert!(takes(&mut bucket, 1 << 39));
++    assert!(!takes(&mut bucket, 1 << 30));
++}
+diff --git a/rate_limiter/src/lib.rs b/rate_limiter/src/lib.rs
+index c50b416..339c2be 100644
+--- a/rate_limiter/src/lib.rs
++++ b/rate_limiter/src/lib.rs
+@@ -57,6 +57,8 @@
+ use thiserror::Error;
+ use vmm_sys_util::timerfd::TimerFd;
+ 
++#[cfg(test)]
++mod exact_rate;
+ /// Module for group rate limiting.
+ pub mod group;
+ mod retune;
+@@ -465,8 +467,8 @@ pub fn reduce(&mut self, mut tokens: u64) -> BucketReduction {
+         }
+ 
+         // Compute time passed since last refill/update.
+-        let time_delta = self.last_update.elapsed().as_nanos() as u64;
+-        self.last_update = Instant::now();
++        let now = Instant::now();
++        let time_delta = now.duration_since(self.last_update).as_nanos() as u64;
+ 
+         // At each 'time_delta' nanoseconds the bucket should refill with:
+         // refill_amount = (time_delta * size) / (complete_refill_time_ms * 1_000_000)
+@@ -474,7 +476,19 @@ pub fn reduce(&mut self, mut tokens: u64) -> BucketReduction {
+         // fraction formula with their greatest-common-factor.
+         let refill = u128::from(time_delta) * u128::from(self.processed_capacity)
+             / self.processed_refill_time;
+-        self.budget = (u128::from(self.budget) + refill).min(u128::from(self.size)) as u64;
++        let filled = u128::from(self.budget) + refill;
++        if filled >= u128::from(self.size) {
++            // Time that passes over a full bucket is no credit for later.
++            self.budget = self.size;
++            self.last_update = now;
++        } else {
++            self.budget = filled as u64;
++            // The time of the whole tokens only: calls closer together than a
++            // token would otherwise each lose the fraction they came with.
++            let used =
++                (refill * self.processed_refill_time).div_ceil(u128::from(self.processed_capacity));
++            self.last_update += Duration::from_nanos(used as u64);
++        }
+ 
+         if tokens > self.budget {
+             // This operation requests a bandwidth higher than the bucket size

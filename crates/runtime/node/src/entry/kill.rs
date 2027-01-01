@@ -8,15 +8,15 @@
 use std::sync::Arc;
 
 use agentrun_error::Disposition;
-use agentrun_identity::{OperationId, SandboxId};
+use agentrun_identity::{ExecutionId, OperationId, SandboxId};
 use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, WriterUse};
 use agentrun_vmm_driver::Driver;
 use agentrun_vmm_driver::discovery::AdoptionExpectation;
 use snafu::ResultExt;
 
 use crate::engine::{
-    Access, Core, Engine, ErrorRecord, LiveVm, OperationRequest, UnrecordedKill, applied, begin,
-    failed, replay,
+    Access, Cancels, Core, Engine, ErrorRecord, LiveVm, OperationRequest, UnrecordedKill, applied,
+    begin, failed, replay, timing,
 };
 use crate::entry::ended::state_end;
 use crate::entry::{Mutation, SandboxView, check_run, ended_draft};
@@ -43,6 +43,46 @@ pub(crate) enum KillCause {
     Superseded,
 }
 
+/// While it lives, what holds the sandbox's lock leaves out what a sandbox that is killed has no
+/// use for: a kill waits for no fold of a capture, whose time grows with what the guest wrote, for
+/// no hook of the guest and for no round of a move.
+struct Hurry<'a> {
+    assembly: &'a dyn crate::subsystems::StartAssembly,
+    haste: &'a crate::engine::haste::Haste,
+    sandbox: SandboxId,
+}
+
+impl<'a> Hurry<'a> {
+    fn of<D: Driver>(core: &'a Core<D>, sandbox: SandboxId) -> Self {
+        let assembly = core.assembly.as_ref();
+        assembly.hurry(sandbox);
+        core.haste.kill_begins(sandbox);
+        Hurry {
+            assembly,
+            haste: &core.haste,
+            sandbox,
+        }
+    }
+}
+
+impl Drop for Hurry<'_> {
+    fn drop(&mut self) {
+        self.assembly.hurried(self.sandbox);
+        self.haste.kill_ends(&self.sandbox);
+    }
+}
+
+/// Whether a kill that names `run` means the run the node holds of `sandbox`, or none that it
+/// knows is another.
+fn names_this_run<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    run: Option<ExecutionId>,
+) -> bool {
+    let held = || core.row(&sandbox).and_then(|row| row.record.execution_id);
+    run.is_none_or(|run| held().is_none_or(|held| held == run))
+}
+
 /// The end reason of a run whose sandbox runs elsewhere.
 pub(crate) const SUPERSEDED: &str = "superseded";
 
@@ -61,8 +101,26 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<KillOutcome> {
         let core = &self.core;
         core.check_alive()?;
-        let mut timeline = crate::metrics::timeline(OperationLabel::VmmKill);
-        let cancelled = core.attempts.cancel(&sandbox);
+        let mut timeline = timing::timeline(OperationLabel::Kill);
+        let killed = self.kill_timed(sandbox, mutation, cause, &mut timeline);
+        timing::recorded(timeline, PhaseLabel::KillJournal, &killed);
+        killed
+    }
+
+    fn kill_timed(
+        &self,
+        sandbox: SandboxId,
+        mutation: Mutation,
+        cause: KillCause,
+        timeline: &mut Timeline<'_>,
+    ) -> Result<KillOutcome> {
+        let core = &self.core;
+        // A run the caller does not mean is neither hurried nor cancelled: the kill is refused
+        // once it holds the lock. The hurry comes first: a start that enters after the cancel
+        // sees it.
+        let _hurry = names_this_run(core, sandbox, mutation.run).then(|| Hurry::of(core, sandbox));
+        let which = mutation.run.map_or(Cancels::All, Cancels::Run);
+        let cancelled = core.attempts.cancel(&sandbox, which);
         let _lock = core.lock(sandbox, Access::Kill)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
             if entry.record.digest != Some(mutation.digest) {
@@ -140,7 +198,7 @@ impl<D: Driver + 'static> Engine<D> {
             Some(&operation),
             (cause == KillCause::Superseded).then_some(SUPERSEDED),
             unfiled,
-            Some(&mut timeline),
+            Some(timeline),
         ) {
             Ok(ended) => {
                 // A pause's encode ends with the paused state: a later encode writes nothing.
@@ -201,15 +259,29 @@ impl<D: Driver + 'static> Engine<D> {
         }
         core.gate.kill_unrecorded(sandbox);
         let _ = core.network.close_egress(sandbox);
-        let Some(live) = core.live.take(&sandbox) else {
-            return Ok(KillOutcome::Unrecorded(sandbox));
+        // A handle the node does not hold is no proof that no VM runs: one may be adopted still.
+        let handle = match core.live.take(&sandbox) {
+            Some(live) => Ok(Some(live)),
+            None if entry.record.backend_id.is_some() || core.is_unheld(&sandbox) => {
+                adopt_for_kill(core, entry)
+            }
+            None => Ok(None),
         };
-        match core.end_vm(mutation.operation_id, live) {
+        let ended = handle.and_then(|handle| {
+            let Some(live) = handle else {
+                return Ok(());
+            };
+            core.end_vm(mutation.operation_id, live)
+                .map_err(|(handle, error)| {
+                    if let Some(live) = handle {
+                        core.file(sandbox, live);
+                    }
+                    error
+                })
+        });
+        match ended {
             Ok(()) => Ok(KillOutcome::Unrecorded(sandbox)),
-            Err((handle, error)) => {
-                if let Some(live) = handle {
-                    core.live.file(sandbox, live);
-                }
+            Err(error) => {
                 if let Err(forget) = core.unrecorded.forget(&sandbox) {
                     tracing::warn!(%sandbox, %forget, "an unrecorded kill could not be forgotten");
                 }
@@ -282,7 +354,9 @@ pub(crate) fn end_run_as<D: Driver + 'static>(
     }
     let handle = match core.live.take(&sandbox) {
         Some(live) => Some(live),
-        None if unfiled || entry.record.backend_id.is_some() => adopt_for_kill(core, entry)?,
+        None if unfiled || entry.record.backend_id.is_some() || core.is_unheld(&sandbox) => {
+            adopt_for_kill(core, entry)?
+        }
         None => None,
     };
     // A VMM that has its SIGKILL and outlives it ends the run logically: the commit keeps the
@@ -293,14 +367,14 @@ pub(crate) fn end_run_as<D: Driver + 'static>(
             Ok(outliving) => exiting = outliving,
             Err((handle, error)) => {
                 if let Some(live) = handle {
-                    core.live.file(sandbox, live);
+                    core.file(sandbox, live);
                 }
                 return Err(error);
             }
         }
     }
     lap(PhaseLabel::KillVmm);
-    if let Err(error) = crate::entry::admit::close_admission(core, operation_id, sandbox) {
+    if let Err(error) = crate::entry::admit::cut_admission(core, operation_id, sandbox) {
         tracing::warn!(%sandbox, %error, "the admission of an ended run was not closed");
     }
     if let Err(error) = core.network.release(sandbox) {
@@ -372,6 +446,7 @@ fn adopt_for_kill<D: Driver + 'static>(
             io_engine: None,
             track_dirty_pages: None,
             vmm_uid: None,
+            to_end: true,
         };
         let vm = core
             .driver
@@ -385,6 +460,7 @@ fn adopt_for_kill<D: Driver + 'static>(
             vm,
             backend_id: owned.backend_id,
             generation: agentrun_identity::ExecutionGeneration(claim.generation),
+            hooks: None,
         }));
     }
     if let Some(backend) = entry.record.backend_id

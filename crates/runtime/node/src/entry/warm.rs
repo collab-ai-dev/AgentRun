@@ -17,7 +17,7 @@ use agentrun_error::{BoxError, Disposition};
 use agentrun_identity::{
     BackendId, ExecutionId, InstanceId, OperationId, SandboxId, TenantId, Uuid,
 };
-use agentrun_launch::{GateEntry, PressureLevel, Refusal, StartKind as PlanStart};
+use agentrun_launch::{GateEntry, Refusal, StartKind as PlanStart};
 use agentrun_node_store::{
     LifecycleRecord, NodeState, OperationDraft, OperationKind, OperationPhase, SandboxEntry,
     ServedFrom, WriterUse,
@@ -29,7 +29,7 @@ use snafu::{IntoError, ResultExt};
 
 use crate::engine::{
     Access, Core, Engine, ErrorRecord, OperationRequest, Pick, RestorePlace, StartGuard,
-    StockClaim, advance, applied, begin, decode, failed, next_generation, replay, section,
+    StockClaim, advance, applied, begin, decode, failed, next_generation, replay, section, timing,
 };
 use crate::entry::admit::{
     admission_of, await_served, close_admission, network_section, open_admission,
@@ -40,6 +40,7 @@ use crate::entry::{
     running_deadline,
 };
 use crate::error::{EngineError, Result, StaleInstanceSnafu, StoreSnafu, TakeFailedSnafu};
+use crate::guest_settings::GuestSettings;
 use crate::kp;
 use crate::metrics::{METRICS, NoWarmReason, OperationLabel, PhaseLabel, Timeline};
 use crate::restore::{RestoreFailure, RestoreInput, describe, guest_failure, restore_vm};
@@ -248,6 +249,69 @@ pub struct WarmProfile {
     pub last_failure: Option<WarmFailure>,
 }
 
+/// The first wait after a build of a profile's stock whose guest failed; it doubles with each
+/// further one up to [`REFILL_WAIT_MAX`].
+const REFILL_WAIT_FIRST: Duration = Duration::from_secs(10);
+
+/// The longest such wait.
+const REFILL_WAIT_MAX: Duration = Duration::from_secs(600);
+
+/// The tiers of the node's own profiles whose builds wait, by tenant and warm key: a guest whose
+/// application or hook fails does so again, and each try starts a VM.
+#[derive(Debug, Default)]
+pub(crate) struct RefillWaits(ahash::AHashMap<(TenantId, String), RefillWait>);
+
+/// The failures of a tier in a row, and until when it waits, Unix milliseconds.
+#[derive(Debug, Default)]
+struct RefillWait {
+    failures: u32,
+    until_ms: i64,
+}
+
+impl RefillWaits {
+    /// Whether a build of `key` for `tenant` still waits at `now_ms`.
+    fn waits(&self, tenant: TenantId, key: &str, now_ms: i64) -> bool {
+        (self.0.get(&(tenant, key.to_owned()))).is_some_and(|wait| now_ms < wait.until_ms)
+    }
+
+    /// Notes how a build of `key` for `tenant` ended at `now_ms`. One that the node refused, or
+    /// whose template it does not hold, started no guest and waits for nothing.
+    fn note(&mut self, tenant: TenantId, key: &str, ended: Option<&EngineError>, now_ms: i64) {
+        let of = (tenant, key.to_owned());
+        match ended {
+            None => {
+                self.0.remove(&of);
+            }
+            Some(
+                EngineError::HookAborted { .. }
+                | EngineError::StartFailed { .. }
+                | EngineError::GuestNotReady { .. }
+                | EngineError::BudgetExhausted { .. },
+            ) => {
+                let wait = self.0.entry(of).or_default();
+                let doubled = REFILL_WAIT_FIRST.saturating_mul(1 << wait.failures.min(6));
+                wait.failures = wait.failures.saturating_add(1);
+                wait.until_ms = now_ms.saturating_add(millis(doubled.min(REFILL_WAIT_MAX)));
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Forgets the tiers that no profile keeps any more.
+    fn keep(&mut self, profiles: &[WarmProfile]) {
+        self.0.retain(|(tenant, key), _| {
+            profiles.iter().any(|profile| {
+                profile.create.sandbox_id.tenant() == *tenant
+                    && (profile.key == *key || profile.frozen_key == *key)
+            })
+        });
+    }
+}
+
+fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
 /// A build of a profile's stock that failed: the refusal's code, what it said, and when.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WarmFailure {
@@ -274,6 +338,8 @@ pub struct StockBuild {
 /// What a round of the stock probe did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WarmProbeReport {
+    /// Guests that were asked.
+    pub asked: usize,
     /// Guests that answered.
     pub answered: usize,
     /// Stock destroyed: a failed probe, or idle stock ended at high pressure.
@@ -390,7 +456,21 @@ impl<D: Driver + 'static> Engine<D> {
             attempts = tracing::field::Empty
         );
         let _span = span.enter();
-        let mut timeline = crate::metrics::timeline(OperationLabel::WarmTake);
+        let mut timeline = timing::timeline(OperationLabel::WarmTake);
+        let taken = self.take_timed(&request, options, &mut timeline);
+        let sandbox = (taken.as_ref().ok()).map(|taken| taken.sandbox.sandbox_id());
+        let (from, begun) = (request.key.as_str(), PhaseLabel::TakePick);
+        timing::ended(core, timeline, sandbox, from, begun, &taken);
+        taken
+    }
+
+    fn take_timed(
+        &self,
+        request: &TakeRequest,
+        options: StartOptions,
+        timeline: &mut Timeline<'_>,
+    ) -> Result<CreateOutcome> {
+        let core = &self.core;
         // Stock has no disk that keeps versions.
         crate::entry::versioned::check_restore(&options)?;
         // Step 1: the incarnation.
@@ -441,7 +521,7 @@ impl<D: Driver + 'static> Engine<D> {
         )?;
         // An application restart takes a place of the restore gate, past which it is refused
         // as capacity.
-        let _restart_place = if request.restart_application {
+        let _restart_place = if request.restart_application && !options.place_held {
             Some(
                 RestorePlace::enter(&core.restore_gate, GateEntry::Take).map_err(|refusal| {
                     no_warm(NoWarmReason::Capacity);
@@ -516,8 +596,8 @@ impl<D: Driver + 'static> Engine<D> {
         let sandbox = entry.sandbox_id;
         let admitted = self.admit_take_mounts(sandbox, &request.lifecycle, &options);
         let handed = admitted.and_then(|()| match is_frozen_stock(&entry) {
-            true => self.thaw_stock(&entry, &request, &options, deadline, &mut timeline),
-            false => self.hand_over_stock(&entry, &request, &options, deadline, &mut timeline),
+            true => self.thaw_stock(&entry, request, &options, deadline, timeline),
+            false => self.hand_over_stock(&entry, request, &options, deadline, timeline),
         });
         match handed {
             Ok(outcome) => {
@@ -593,7 +673,7 @@ impl<D: Driver + 'static> Engine<D> {
         operation: OperationId,
         options: &StartOptions,
         generation: agentrun_identity::ExecutionGeneration,
-    ) -> std::result::Result<MountedLive, TakeFailure> {
+    ) -> Result<MountedLive> {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
         if options.mounts.is_empty() {
@@ -602,64 +682,69 @@ impl<D: Driver + 'static> Engine<D> {
         core.mounts
             .set_up_live(sandbox, operation, entry.record.tenancy, generation)
             .map_err(|error| {
-                TakeFailure::Destroy(Core::<D>::subsystem(
-                    "mount plane",
-                    "set up a take's live mounts",
-                    error,
-                ))
+                Core::<D>::subsystem("mount plane", "set up a take's live mounts", error)
             })
     }
 
-    /// Steps 5 and 6 under the sandbox's lock, the VM running: the admission kept or opened
-    /// anew, egress opened, the guest's live mounts, the owed `after_restore` hook, and the
-    /// caller's environment, with a restart of the application where the take asks for one: its
-    /// intent is recorded first.
-    #[allow(clippy::too_many_arguments)]
+    /// Step 5 for the network: the admission of the stock kept, where it is open under the
+    /// take's own digest with no live mount and no toolkit; otherwise it is closed, and the
+    /// take's network opens another.
+    fn admit_take(
+        &self,
+        sandbox: SandboxId,
+        operation: &OperationId,
+        options: &StartOptions,
+        mounted: &MountedLive,
+        generation: agentrun_identity::ExecutionGeneration,
+    ) -> Result<()> {
+        let core = &self.core;
+        let kept = admission_of(core, &sandbox)?
+            .filter(|(phase, _, _, run)| {
+                *phase == agentrun_net::AdmissionPhase::Open && *run == generation.0
+            })
+            .map(|(_, _, digest, _)| digest);
+        let wanted = options.network.as_ref();
+        let keep = mounted.forwards.is_empty()
+            && options.toolkits.is_empty()
+            && kept.is_some()
+            && kept.as_deref() == wanted.map(|binding| binding.policy_digest.as_str());
+        if keep {
+            return Ok(());
+        }
+        // A cut refused leaves it closing: the open below refuses over it.
+        close_admission(core, operation, sandbox)?;
+        let Some(binding) = wanted else {
+            return Ok(());
+        };
+        open_admission(
+            core,
+            operation,
+            sandbox,
+            generation.0,
+            binding,
+            &mounted.forwards,
+            options.toolkits.table().as_deref(),
+        )
+        .map(drop)
+    }
+
+    /// Steps 5 and 6 under the sandbox's lock, the VM running and its network admitted: egress
+    /// opened, the guest's live mounts, its memory guard, and then what this take alone may
+    /// see, whose intent is recorded first: the caller's environment, the owed `after_restore`
+    /// hook, and a restart of the application where the take asks for one.
     fn bind_take(
         &self,
         entry: &Arc<SandboxEntry>,
         request: &TakeRequest,
         options: &StartOptions,
         mounted: &MountedLive,
-        generation: agentrun_identity::ExecutionGeneration,
         deadline: Instant,
+        how: TakenStock,
     ) -> std::result::Result<Arc<SandboxEntry>, TakeFailure> {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
         let operation = request.operation_id;
         let destroy = TakeFailure::Destroy;
-        // The stock's open admission is kept only under its own digest with no live mount;
-        // otherwise it is closed, and the take's network opens another.
-        let kept = admission_of(core, &sandbox)
-            .map_err(destroy)?
-            .filter(|(phase, _, _, run)| {
-                *phase == agentrun_net::AdmissionPhase::Open && *run == generation.0
-            })
-            .map(|(_, _, digest, _)| digest);
-        let keep = mounted.forwards.is_empty()
-            && options.toolkits.is_empty()
-            && kept.is_some()
-            && kept.as_deref()
-                == options
-                    .network
-                    .as_ref()
-                    .map(|binding| binding.policy_digest.as_str());
-        if !keep {
-            // A cut refused leaves it closing: the open below refuses over it.
-            close_admission(core, &operation, sandbox).map_err(destroy)?;
-            if let Some(binding) = &options.network {
-                open_admission(
-                    core,
-                    &operation,
-                    sandbox,
-                    generation.0,
-                    binding,
-                    &mounted.forwards,
-                    options.toolkits.table().as_deref(),
-                )
-                .map_err(destroy)?;
-            }
-        }
         core.network.open_egress(sandbox).map_err(|error| {
             TakeFailure::Destroy(Core::<D>::subsystem(
                 "network",
@@ -709,22 +794,6 @@ impl<D: Driver + 'static> Engine<D> {
         let key = operation.to_string();
         crate::entry::exports::place(core, &target, &options.toolkits, &key, true, deadline)
             .map_err(destroy)?;
-        // Step 6: the owed `after_restore` hook.
-        if entry.record.after_restore_owed {
-            let bound = core
-                .settings
-                .take_hook_bound
-                .min(deadline.saturating_duration_since(Instant::now()));
-            crate::restore::run_after_restore(core, &target, &operation, bound).map_err(
-                |reason| {
-                    destroy(EngineError::WarmNotReady {
-                        sandbox,
-                        reason,
-                        location: snafu::location!(),
-                    })
-                },
-            )?;
-        }
         // A take that names the memory guard tells the guest, which stock built with the
         // guest's default.
         if let Some(early_kill) = options.early_kill {
@@ -733,11 +802,27 @@ impl<D: Driver + 'static> Engine<D> {
                 .set_memory_guard(&target, early_kill, bound)
                 .map_err(|error| destroy(guest_failure(sandbox, error)))?;
         }
-        if !request.restart_application && options.environment.is_empty() {
+        // Stock was told never, or nothing, at its own start: a take that asks nothing says
+        // nothing. Stock that the take restored was told by the restore.
+        if let Some(ask) = options.idle_reclaim
+            && how == TakenStock::Ran
+        {
+            let bound = deadline.saturating_duration_since(Instant::now());
+            core.guest
+                .tell_settings(&target, GuestSettings::of_take(ask), bound)
+                .map_err(|error| destroy(guest_failure(sandbox, error)))?;
+        }
+        // Step 6: the owed `after_restore` hook, under the caller's environment.
+        let said = core.live.with(&sandbox, |live| live.hooks).flatten();
+        let owes =
+            entry.record.after_restore_owed && crate::engine::holds_after_restore(said, true);
+        let delivers = !options.environment.is_empty();
+        if !owes && !delivers && !request.restart_application {
             return Ok(Arc::clone(entry));
         }
         // The configuration intent first: a restart finds stock with an unfinished intent and
-        // discards it, for its guest may hold what another take must not see.
+        // discards it, for its guest may hold what another take must not see, or have run the
+        // hook that it runs once.
         let mut intent = entry.to_draft();
         intent.updated_at_ms = core.now_ms();
         intent.record.application = section(&TakeIntent { take: operation }).map_err(destroy)?;
@@ -752,15 +837,13 @@ impl<D: Driver + 'static> Engine<D> {
             )
             .map_err(destroy)?
             .ok_or_else(|| destroy(EngineError::invalid("a take's intent wrote no row")))?;
-        // The guest's whole map, where the delivery answered it.
-        let held = if request.restart_application {
-            self.restart_with(&intended, request, options, &target, deadline)
-                .map_err(destroy)?;
-            None
-        } else {
-            // The application goes on as it is, as after a restore of a checkpoint: what starts
-            // from now on sees the caller's variables over those the stock runs under.
-            crate::entry::environment::deliver_start(
+        // An application that is not replaced goes on as it is, as after a restore of a
+        // checkpoint: what starts from now on, the hook first, sees the caller's variables over
+        // those the stock runs under. One that is replaced takes them with its restart, so they
+        // are delivered before only where a hook is to see them.
+        let mut held = None;
+        if owes || !request.restart_application {
+            held = crate::entry::environment::deliver_start(
                 core,
                 &target,
                 operation,
@@ -769,8 +852,29 @@ impl<D: Driver + 'static> Engine<D> {
                 deadline,
             )
             .map_err(destroy)?
-            .map(|delivered| delivered.entries)
-        };
+            .map(|delivered| delivered.entries);
+        }
+        if owes {
+            let bound = crate::restore::hook_wait(core.settings.take_hook_bound, deadline)
+                .ok_or_else(|| destroy(super::create::out_of_time(sandbox)))?;
+            let cut = || core.haste.cuts(&sandbox);
+            crate::restore::run_after_restore(core, &target, &operation, bound, &cut).map_err(
+                |reason| {
+                    destroy(EngineError::WarmNotReady {
+                        sandbox,
+                        reason,
+                        location: snafu::location!(),
+                    })
+                },
+            )?;
+        }
+        if request.restart_application {
+            self.restart_with(&intended, request, options, &target, deadline)
+                .map_err(destroy)?;
+            held = None;
+        } else if !delivers {
+            return Ok(intended);
+        }
         // The stock's ready SDK daemon takes the caller's environment as the guest now holds it.
         // Stock with no ready daemon asks its guest nothing more: one not ready is replaced
         // with the map the guest then holds.
@@ -889,6 +993,9 @@ impl<D: Driver + 'static> Engine<D> {
         };
         draft.record.deadline_ms = running_deadline(core, ttl_secs, now);
         draft.record.after_restore_owed = false;
+        // Stock that this take restored said which hooks it holds.
+        core.live
+            .with(&sandbox, |live| live.note_hooks(&mut draft.record));
         draft.record.application = None;
         // The take's environment is the guest's own: a pause of the disks alone reads it.
         if let Some(mut boot) =
@@ -916,6 +1023,7 @@ impl<D: Driver + 'static> Engine<D> {
         if let Some((journal, execution, backend)) = restored {
             draft.record.execution_id = Some(execution);
             draft.record.backend_id = Some(backend);
+            draft.record.display = core.shows_display(backend);
             draft.record.end_reason = None;
             records.push(applied(
                 journal,
@@ -964,9 +1072,15 @@ impl<D: Driver + 'static> Engine<D> {
         timeline: &mut Timeline<'_>,
     ) -> std::result::Result<CreateOutcome, TakeFailure> {
         let generation = entry.record.execution_generation;
-        let mounted = self.take_mounts(entry, request.operation_id, options, generation)?;
+        let (sandbox, operation) = (entry.sandbox_id, request.operation_id);
+        let mounted = self
+            .take_mounts(entry, operation, options, generation)
+            .map_err(TakeFailure::Destroy)?;
+        self.admit_take(sandbox, &operation, options, &mounted, generation)
+            .map_err(TakeFailure::Destroy)?;
         timeline.lap(PhaseLabel::Mount);
-        let bound = self.bind_take(entry, request, options, &mounted, generation, deadline)?;
+        let ran = TakenStock::Ran;
+        let bound = self.bind_take(entry, request, options, &mounted, deadline, ran)?;
         timeline.lap(PhaseLabel::CreateGuestSetup);
         let committed = self.commit_take(&bound, request, options, None, deadline);
         timeline.lap(PhaseLabel::RunningCommit);
@@ -997,7 +1111,9 @@ impl<D: Driver + 'static> Engine<D> {
             }));
         };
         let directory = std::path::PathBuf::from(&snapshot.directory);
-        let _place = RestorePlace::enter(&core.restore_gate, GateEntry::Take)
+        let _place = (!options.place_held)
+            .then(|| RestorePlace::enter(&core.restore_gate, GateEntry::Take))
+            .transpose()
             .map_err(|refusal| give_back(EngineError::refused(refusal)))?;
         // The refills make way for a take that starts a VM.
         let _hot = crate::entry::HotWork::begin(core);
@@ -1008,6 +1124,7 @@ impl<D: Driver + 'static> Engine<D> {
             &OperationRequest::Resume {
                 artifact_id: snapshot.artifact_id,
                 generation: generation.0,
+                restart_application: false,
             },
             None,
         )
@@ -1050,12 +1167,14 @@ impl<D: Driver + 'static> Engine<D> {
             .template_version
             .clone()
             .unwrap_or_default();
+        let taken = std::cell::OnceCell::new();
         let input = RestoreInput {
             sandbox,
             tenant: sandbox.tenant(),
             tenancy: resuming.record.tenancy,
             operation,
             checkpoint: &directory,
+            disk_chain: crate::entry::resume::held_chains(&resuming.record),
             template: &template,
             generation,
             execution,
@@ -1066,6 +1185,14 @@ impl<D: Driver + 'static> Engine<D> {
             // The stock's build limits.
             limits: Some(resuming.record.limits()),
             part: None,
+            // The take's own: what the restore says needs no second connection.
+            idle_reclaim: options.idle_reclaim,
+            admit: &|| {
+                let mounted = self.take_mounts(&resuming, operation, options, generation)?;
+                self.admit_take(sandbox, &operation, options, &mounted, generation)?;
+                let _ = taken.set(mounted);
+                Ok(())
+            },
         };
         let live = match restore_vm(core, &input, guard, timeline) {
             Ok(live) => live,
@@ -1082,10 +1209,10 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         let backend = live.backend_id;
-        core.live.file(sandbox, live);
-        let mounted = self.take_mounts(&resuming, operation, options, generation)?;
-        timeline.lap(PhaseLabel::Mount);
-        let bound = self.bind_take(&resuming, request, options, &mounted, generation, deadline)?;
+        core.file(sandbox, live);
+        let mounted = taken.into_inner().unwrap_or_default();
+        let restored = TakenStock::Restored;
+        let bound = self.bind_take(&resuming, request, options, &mounted, deadline, restored)?;
         timeline.lap(PhaseLabel::CreateGuestSetup);
         let committed = self.commit_take(
             &bound,
@@ -1260,69 +1387,107 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(WarmKillOutcome::Ended)
     }
 
-    /// One round of the stock probe: each idle running guest not probed for the period is
-    /// asked once, claimed first, at most `most`; a failed probe destroys the stock. At high
-    /// pressure idle stock is ended instead of probed.
-    pub fn probe_warm(&self, most: usize) -> WarmProbeReport {
+    /// Whether the take of `request` waits for a guest that comes up: stock that is frozen, or
+    /// an application that starts again. It is then a start, and takes a place among them.
+    pub fn take_starts_a_guest(&self, request: &TakeRequest) -> bool {
+        request.restart_application || self.core.stock.is_frozen(request.tenant, &request.key)
+    }
+
+    /// One round of the stock probe, up to `until`: asks at most `most` idle guests that are due,
+    /// the longest unasked first, and destroys what does not answer. At high host pressure it
+    /// ends idle stock instead, for as long as the round lasts: stock costs no tenant anything.
+    /// A round asks one guest even where its time is over, so that silent stock ends.
+    pub fn probe_warm(&self, most: usize, until: Instant) -> WarmProbeReport {
         let core = &self.core;
         let mut report = WarmProbeReport::default();
         if core.check_alive().is_err() || core.gate.in_inventory() {
             return report;
         }
         let now = core.now_ms();
-        let period = i64::try_from(core.settings.warm_probe_period.as_millis()).unwrap_or(i64::MAX);
-        let high = core.pressure.lock().level() >= PressureLevel::High;
-        let due = if high {
-            core.stock.due_for_probe(now, 0, most)
-        } else {
-            core.stock.due_for_probe(now, period, most)
-        };
-        for sandbox in due {
-            let claim = if high {
-                StockClaim::Kill
-            } else {
-                StockClaim::Probe
-            };
-            if core.stock.claim(&sandbox, claim).is_err() {
-                continue;
-            }
-            let Ok(_lock) = core.lock(sandbox, Access::Mutate) else {
-                core.stock.unclaim(&sandbox);
-                continue;
-            };
-            let Some(entry) = core.row(&sandbox).filter(|e| e.state == NodeState::Warm) else {
-                core.stock.remove(&sandbox);
-                continue;
-            };
-            let operation = OperationId::new_create();
-            let mut destroy = |reason: &str| {
-                if self.destroy_stock(&entry, &operation, reason, None) {
+        if core.pressure.lock().ends_idle_stock() {
+            for sandbox in core.stock.due_for_probe(now, 0, usize::MAX) {
+                if self.end_idle(sandbox) {
                     report.destroyed += 1;
-                    METRICS.warm_probe_destroyed_total.inc();
                 }
-            };
-            if high {
-                destroy("warm_pressure");
-                continue;
+                if Instant::now() >= until || !core.pressure.lock().ends_idle_stock() {
+                    break;
+                }
             }
-            let answered = core.live.filed(&sandbox).and_then(|(backend, generation)| {
-                let target = core.target(&entry, backend, generation)?;
-                METRICS.warm_probes_total.inc();
-                Some(core.guest.probe(&target, core.settings.warm_probe_bound))
-            });
-            match answered {
-                Some(Ok(())) => {
-                    core.stock.probed(&sandbox, now);
-                    report.answered += 1;
-                }
-                Some(Err(error)) => {
-                    tracing::warn!(%sandbox, %error, "a guest of stock failed its probe");
-                    destroy("warm_probe_failed");
-                }
-                None => destroy("warm_probe_failed"),
+            return report;
+        }
+        let period = i64::try_from(core.settings.warm_probe_period.as_millis()).unwrap_or(i64::MAX);
+        for sandbox in core.stock.due_for_probe(now, period, most) {
+            match self.probe_idle(sandbox, now) {
+                Some(true) => report.answered += 1,
+                Some(false) => report.destroyed += 1,
+                None => {}
+            }
+            report.asked += 1;
+            if Instant::now() >= until {
+                break;
             }
         }
         report
+    }
+
+    /// Claims idle running stock for `claim` and answers its row; none where a take, an offer or
+    /// an end was first.
+    fn claim_idle(
+        &self,
+        sandbox: SandboxId,
+        claim: StockClaim,
+    ) -> Option<(Arc<SandboxEntry>, crate::engine::SandboxGuard)> {
+        let core = &self.core;
+        if !core.stock.claim_idle(&sandbox, claim) {
+            return None;
+        }
+        let Ok(lock) = core.lock(sandbox, Access::Mutate) else {
+            core.stock.unclaim(&sandbox);
+            return None;
+        };
+        let row = core.row(&sandbox).filter(|e| e.state == NodeState::Warm);
+        if row.is_none() {
+            core.stock.remove(&sandbox);
+        }
+        row.map(|entry| (entry, lock))
+    }
+
+    /// Ends idle stock for its room; answers whether it ended.
+    fn end_idle(&self, sandbox: SandboxId) -> bool {
+        self.claim_idle(sandbox, StockClaim::Kill)
+            .is_some_and(|(entry, _lock)| self.destroy_probed(&entry, "warm_pressure"))
+    }
+
+    /// Asks one guest of idle stock: whether it answered, or its stock was destroyed; none where
+    /// it is no longer idle, or does not end.
+    fn probe_idle(&self, sandbox: SandboxId, now: i64) -> Option<bool> {
+        let core = &self.core;
+        let (entry, _lock) = self.claim_idle(sandbox, StockClaim::Probe)?;
+        let answered = core.live.filed(&sandbox).and_then(|(backend, generation)| {
+            let target = core.target(&entry, backend, generation)?;
+            METRICS.warm_probes_total.inc();
+            Some(core.guest.probe(&target, core.settings.warm_probe_bound))
+        });
+        match answered {
+            Some(Ok(())) => {
+                core.stock.probed(&sandbox, now);
+                return Some(true);
+            }
+            Some(Err(error)) => {
+                tracing::warn!(%sandbox, %error, "a guest of stock failed its probe");
+            }
+            None => {}
+        }
+        self.destroy_probed(&entry, "warm_probe_failed")
+            .then_some(false)
+    }
+
+    fn destroy_probed(&self, entry: &Arc<SandboxEntry>, reason: &str) -> bool {
+        let ended = self.destroy_stock(entry, &OperationId::new_create(), reason, None);
+        if ended {
+            METRICS.warm_probe_destroyed_total.inc();
+        }
+        ended
     }
 
     /// States the node's warm stock in its gauges: idle stock no offer holds, stock being
@@ -1380,7 +1545,8 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Builds the stock each profile lacks, one sandbox at a time, its running stock first;
     /// answers what each build did. A refusal (the ceiling, pressure, capacity) stops that tier
-    /// of the profile for this round and is kept as the profile's last failure.
+    /// of the profile for this round and is kept as the profile's last failure. A tier whose guest
+    /// failed waits longer each time.
     pub fn refill_warm(&self) -> Vec<Result<SandboxId>> {
         let core = &self.core;
         let mut built = Vec::new();
@@ -1389,6 +1555,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let profiles = core.warm_profiles.lock().clone();
         let counts = core.stock.counts();
+        core.refill_waits.lock().keep(&profiles);
         for profile in profiles {
             let tenant = profile.create.sandbox_id.tenant();
             let have = |key: &str| {
@@ -1402,7 +1569,10 @@ impl<D: Driver + 'static> Engine<D> {
                 (profile.frozen_key.as_str(), profile.frozen_count, true),
             ];
             for (key, wanted, frozen) in tiers {
-                if wanted == 0 || key.is_empty() {
+                if wanted == 0
+                    || key.is_empty()
+                    || (core.refill_waits.lock()).waits(tenant, key, core.now_ms())
+                {
                     continue;
                 }
                 for _ in have(key)..wanted {
@@ -1427,7 +1597,9 @@ impl<D: Driver + 'static> Engine<D> {
                             profile.options.clone(),
                         )
                         .map(|_| sandbox);
-                    if let Err(error) = &result {
+                    let ended = result.as_ref().err();
+                    (core.refill_waits.lock()).note(tenant, key, ended, core.now_ms());
+                    if let Some(error) = ended {
                         self.keep_failure(&profile.key, error);
                     }
                     let stop = result.is_err() || !self.stock_wanted(tenant, key);
@@ -1486,74 +1658,99 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let mounted: AHashSet<SandboxId> = core.mounts.holders().into_iter().collect();
         for entry in core.store.live_rows() {
-            let Some(warm) = warm_section(&entry) else {
-                continue;
-            };
-            if is_frozen_stock(&entry) {
-                // Completed frozen stock is kept: it is idle, and its checkpoint takeable.
-                let charge = core.with_book(|book| book.charge_of(&entry));
-                core.stock.insert_frozen(
-                    entry.sandbox_id,
-                    entry.record.tenant_id,
-                    &warm.key,
-                    warm.ready_at_ms,
-                    charge,
-                );
-                continue;
+            // What it is is not known yet.
+            if !core.is_unheld(&entry.sandbox_id) {
+                self.restock_row(&entry, mounted.contains(&entry.sandbox_id));
             }
-            let mounted = mounted.contains(&entry.sandbox_id);
-            if entry.state == NodeState::Warm && (entry.record.application.is_some() || mounted) {
-                // A take that restarted the application, or acquired its caller's mounts, died
-                // before its commit: the guest may hold what is that caller's.
-                let operation = OperationId::new_create();
-                if let Err(error) = end_run(
-                    core,
-                    &entry,
-                    &operation,
-                    None,
-                    Some("take_interrupted"),
-                    false,
-                ) {
-                    tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock with an unfinished intent was not discarded");
-                }
-                continue;
-            }
-            if entry.state != NodeState::Warm || core.live.filed(&entry.sandbox_id).is_none() {
-                continue;
-            }
-            if !warm.network_open
-                && let Err(error) = core.network.close_egress(entry.sandbox_id)
-            {
-                tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock's egress did not close");
-            }
-            // Stock whose egress is withheld holds no admission to restate: its binding is
-            // made again here. One the kernel refuses leaves the slot denied until a take
-            // binds it.
-            if !warm.network_open
-                && let Some(binding) = crate::entry::admit::binding_of(&entry)
-                && let Err(error) = core.bind_withheld(
-                    entry.sandbox_id,
-                    entry.record.execution_generation.0,
-                    &binding,
-                )
-            {
-                tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock was not bound to its policy again");
-            }
-            let charge = core.with_book(|book| book.charge_of(&entry));
-            core.stock.insert(
+        }
+    }
+
+    /// Takes `sandbox` for stock again where its row is stock, once it was recovered late.
+    pub(crate) fn restock(&self, sandbox: SandboxId) {
+        if let Some(entry) = self.core.row(&sandbox) {
+            self.restock_row(&entry, self.core.mounts.holders().contains(&sandbox));
+        }
+    }
+
+    fn restock_row(&self, entry: &Arc<SandboxEntry>, mounted: bool) {
+        let core = &self.core;
+        let Some(warm) = warm_section(entry) else {
+            return;
+        };
+        if is_frozen_stock(entry) {
+            // Completed frozen stock is kept: it is idle, and its checkpoint takeable.
+            let charge = core.with_book(|book| book.charge_of(entry));
+            core.stock.insert_frozen(
                 entry.sandbox_id,
                 entry.record.tenant_id,
                 &warm.key,
                 warm.ready_at_ms,
                 charge,
             );
+            return;
         }
+        if entry.state == NodeState::Warm && (entry.record.application.is_some() || mounted) {
+            // A take that ran the hook, delivered its caller's variables, restarted the
+            // application or acquired the caller's mounts died before its commit: the guest may
+            // hold what is that caller's.
+            let operation = OperationId::new_create();
+            if let Err(error) = end_run(
+                core,
+                entry,
+                &operation,
+                None,
+                Some("take_interrupted"),
+                false,
+            ) {
+                tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock with an unfinished intent was not discarded");
+            }
+            return;
+        }
+        if entry.state != NodeState::Warm || core.live.filed(&entry.sandbox_id).is_none() {
+            return;
+        }
+        if !warm.network_open
+            && let Err(error) = core.network.close_egress(entry.sandbox_id)
+        {
+            tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock's egress did not close");
+        }
+        // Stock whose egress is withheld holds no admission to restate: its binding is
+        // made again here. One the kernel refuses leaves the slot denied until a take
+        // binds it.
+        if !warm.network_open
+            && let Some(binding) = crate::entry::admit::binding_of(entry)
+            && let Err(error) = core.bind_withheld(
+                entry.sandbox_id,
+                entry.record.execution_generation.0,
+                &binding,
+            )
+        {
+            tracing::warn!(sandbox = %entry.sandbox_id, %error, "stock was not bound to its policy again");
+        }
+        let charge = core.with_book(|book| book.charge_of(entry));
+        core.stock.insert(
+            entry.sandbox_id,
+            entry.record.tenant_id,
+            &warm.key,
+            warm.ready_at_ms,
+            charge,
+        );
     }
 }
 
-/// Binds what a take names of the run's protection and recording: its replica period, the
-/// recording of the guest's diagnostics, and its source policy. Stock carries none of them, so
-/// a take that names none leaves the stock's as built.
+/// How the stock of a take came to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TakenStock {
+    /// It ran idle since it was built.
+    Ran,
+    /// The take restored it.
+    Restored,
+}
+
+/// Binds what a take names of the run's protection, its recording and its guest: its replica
+/// period, the recording of the guest's diagnostics, the memory guard's choice and the reclaim
+/// of idle caches. Stock carries none of them, so a take that names none leaves the stock's as
+/// built.
 fn bind_protection<D: Driver + 'static>(
     core: &Core<D>,
     record: &mut agentrun_node_store::SandboxRecord,
@@ -1562,6 +1759,8 @@ fn bind_protection<D: Driver + 'static>(
     if let Some(period) = options.replica_period_secs {
         record.replica_period_secs = Some(period);
     }
+    record.early_kill = options.early_kill.or(record.early_kill);
+    record.idle_reclaim = options.idle_reclaim.or(record.idle_reclaim);
     if let Some(ask) = &options.diagnostics {
         let template = record.start.template_version.clone().unwrap_or_default();
         let sentry = core

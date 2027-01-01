@@ -24,9 +24,8 @@ pub enum Fault {
     /// A capture (snapshot, checkpoint, held checkpoint) fails with this disposition, and the
     /// VM is left as that disposition says.
     CaptureFails(Disposition),
-    /// A checkpoint cannot send `SIGKILL`: the checkpoint fails `indeterminate` and the VM stays
-    /// registered, paused.
-    CheckpointSigkillFails,
+    /// The end of a VM cannot send `SIGKILL`: `indeterminate`, and the VM stays as it is.
+    SignalFails,
     /// A held VM cannot take its pages back: `not_applied`, and it does not run.
     ResumeHeldFails,
     /// A resize fails before the cap moved (`not_applied`) or after (`indeterminate`).
@@ -53,6 +52,11 @@ pub enum Fault {
     CutResumeFails,
     /// A shed of the guest's free pages fails with this disposition.
     ShedFails(Disposition),
+    /// The look at the run directories fails: `not_applied`.
+    DiscoverFails,
+    /// A discovered VMM does not answer its API: its adoption fails with an error that proves
+    /// nothing. One that is adopted to be ended is not asked.
+    AdoptUnanswered,
 }
 
 impl Fault {
@@ -65,7 +69,7 @@ impl Fault {
             | Fault::AgentNeverHello => call == Call::Start,
             Fault::PauseFails { .. } => call == Call::Suspend,
             Fault::CaptureFails(_) => call == Call::Capture,
-            Fault::CheckpointSigkillFails => call == Call::Checkpoint,
+            Fault::SignalFails => call == Call::Signal,
             Fault::ResumeHeldFails => call == Call::ResumeHeld,
             Fault::ResizeFails { .. } => call == Call::Resize,
             Fault::KillSurvives => call == Call::Kill,
@@ -76,6 +80,8 @@ impl Fault {
             Fault::CutStopFails => call == Call::CutStop,
             Fault::CutResumeFails => call == Call::CutResume,
             Fault::ShedFails(_) => call == Call::Shed,
+            Fault::DiscoverFails => call == Call::Discover,
+            Fault::AdoptUnanswered => call == Call::Adopt,
         }
     }
 }
@@ -86,7 +92,7 @@ pub(crate) enum Call {
     Start,
     Suspend,
     Capture,
-    Checkpoint,
+    Signal,
     ResumeHeld,
     Resize,
     Kill,
@@ -97,6 +103,8 @@ pub(crate) enum Call {
     CutStop,
     CutResume,
     Shed,
+    Discover,
+    Adopt,
 }
 
 /// A fault and the VM it waits for (none: the next VM to make the call).

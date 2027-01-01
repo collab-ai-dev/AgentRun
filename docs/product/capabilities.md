@@ -44,7 +44,7 @@ maps each sandbox-lab package, unit, manifest, image, contract and issue to thes
 | Cloud Hypervisor backend with its carried changes | R3 | [vmm/cloud-hypervisor.md](../vmm/cloud-hypervisor.md) |
 | Hosts without hardware virtualization (PVM) | R3 | [vmm/host-qualification.md](../vmm/host-qualification.md#hosts-without-hardware-virtualization) |
 | Windows guests and their desktop service | R4 | [guest/windows.md](../guest/windows.md) |
-| **macOS guests** with their desktop (screen, pointer, keys, accessibility) | R4 | [guest/macos.md](../guest/macos.md) |
+| **macOS guests** with their desktop (screen, pointer, wheel, keys, accessibility) | R4 | [guest/macos.md](../guest/macos.md) |
 | **Desktop gateway** (browser RDP bridge) | R4 | [control-plane/desktop-gateway.md](../control-plane/desktop-gateway.md) |
 | Android guests (a mode of the Linux agent) | R4 | [guest/linux-agent.md](../guest/linux-agent.md#android-mode) |
 | **Sentry** (user-space guest kernel) with the address space switcher | R4 | [sentry/README.md](../sentry/README.md) |
@@ -69,7 +69,7 @@ Each row below is excluded from the final target, as sandbox-lab builds none of 
 | A subscription to a sandbox's lifecycle events | Not built; operations and their event streams cover asynchronous work | A per-tenant event feed from node rosters |
 | Domain rules that intercept only the domain's TCP; an egress gateway | Not built | A per-destination redirect in the kernel rules |
 | Windows images from AgentRun's own base | Deferred; Windows starts from an external preinstalled base | An image pipeline |
-| A Windows diagnostics product entry and console | Deferred | A console service |
+| A Windows diagnostics route of the public API, and a console | Deferred: the SDK and the CLI collect them through exec ([guest/desktop-services.md](../guest/desktop-services.md#windows)) | A console service |
 | An extension of the macOS desktop: PTY sessions, and commands in the user's session | Not built; the macOS agent runs commands as root | A per-user launch agent |
 | An extension of the desktop services: a live, interactive screen beyond still images | Not built; the still screen, pointer, keys and accessibility stay in the final target | A video stream from the framebuffer |
 

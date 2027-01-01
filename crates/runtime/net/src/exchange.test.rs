@@ -10,7 +10,7 @@ use super::*;
 use crate::error::NetError;
 use crate::ipam::{Ipam, IpamSettings, SlotGeneration};
 use crate::nft::model::{Command, TableRef};
-use crate::nft::netlink::{Attrs, raw_message};
+use crate::nft::netlink::{Attrs, NLM_F_ACK, raw_message};
 
 type Script = Box<dyn FnMut(&[u8]) -> Vec<io::Result<Vec<u8>>> + Send>;
 type BatchCheck = fn(&BatchError) -> bool;
@@ -114,23 +114,22 @@ fn done(sequence: u32) -> Vec<u8> {
     raw_message(NLMSG_DONE, NLM_F_MULTI, sequence, &0i32.to_ne_bytes())
 }
 
-/// Acknowledges every message of a batch but its delimiters, in one datagram; refuses the
-/// message at `refuse` (counted from the first after the batch's begin) with `errno`.
+/// Answers a batch as the kernel does, a datagram each: the messages that ask for an
+/// acknowledgement, and the one at `refuse` (counted from the first after the batch's begin)
+/// with `errno`, asked or not.
 fn acknowledge_batch(refuse: Option<(usize, i32)>) -> Script {
     Box::new(move |batch| {
-        let parsed = messages(batch);
-        let mut datagram = Vec::new();
-        for (index, (_, sequence, _)) in parsed[1..parsed.len() - 1].iter().enumerate() {
-            let errno = match refuse {
-                Some((at, errno)) if at == index => errno,
-                _ => 0,
-            };
-            datagram.extend(answer(*sequence, errno));
-            if errno != 0 {
-                break;
+        let parsed = split(batch).unwrap();
+        let mut answers = Vec::new();
+        for (index, message) in parsed[1..parsed.len() - 1].iter().enumerate() {
+            let errno = refuse
+                .filter(|(at, _)| *at == index)
+                .map(|(_, errno)| errno);
+            if errno.is_some() || message.flags & NLM_F_ACK != 0 {
+                answers.push(Ok(answer(message.sequence, errno.unwrap_or(0))));
             }
         }
-        vec![Ok(datagram)]
+        answers
     })
 }
 
@@ -146,7 +145,7 @@ fn transaction(messages: &[&[u8]]) -> Arc<Vec<Vec<u8>>> {
 }
 
 #[test]
-fn a_batch_is_framed_numbered_and_acknowledged_message_by_message() {
+fn a_batch_is_framed_numbered_and_acknowledged_once() {
     let kernel = Kernel::new(|_| Vec::new());
     kernel.0.lock().script = acknowledge_batch(None);
     let mut socket = NfSocket::with_opener(kernel.opener());
@@ -170,6 +169,11 @@ fn a_batch_is_framed_numbered_and_acknowledged_message_by_message() {
     // Each message is renumbered in order, between the delimiters' numbers.
     let sequences: Vec<u32> = parsed.iter().map(|m| m.1).collect();
     assert_eq!(sequences, [1, 2, 3, 4, 5]);
+    // The last asks for all of them: one answer to read, and none is left for the next batch.
+    let asks = split(&sent[0]).unwrap();
+    let asks: Vec<bool> = asks.iter().map(|m| m.flags & NLM_F_ACK != 0).collect();
+    assert_eq!(asks, [false, false, false, true, false]);
+    assert!(kernel.0.lock().waiting.is_empty());
     assert_eq!(parsed[1].2, b"one!");
     assert_eq!(parsed[3].2, b"thre");
     // The next batch reuses the socket and goes on counting.
@@ -193,6 +197,59 @@ fn a_refusal_names_its_transaction_and_the_socket_is_made_again() {
     }
     kernel.0.lock().script = acknowledge_batch(None);
     socket.send(&[transaction(&[b"dddd"])]).unwrap();
+    assert_eq!(kernel.opened(), 2);
+}
+
+/// Without the right to change the tables, or without the tables, the kernel answers the batch's
+/// begin and says nothing more: a wait for the rest would end as "unanswered" and hide why.
+#[test]
+fn a_batch_refused_before_its_first_message_is_refused_at_once() {
+    let kernel = Kernel::new(|batch| vec![Ok(answer(messages(batch)[0].1, EPERM))]);
+    let mut socket = NfSocket::with_opener(kernel.opener());
+    let outcome = socket.send(&[transaction(&[b"aaaa"]), transaction(&[b"bbbb"])]);
+    assert_eq!(
+        outcome,
+        Err(BatchError::Refused {
+            transaction: None,
+            errno: EPERM
+        })
+    );
+    // An error for a message that was never sent is no answer to this batch.
+    let kernel = Kernel::new(|_| vec![Ok(answer(999, EPERM))]);
+    let mut socket = NfSocket::with_opener(kernel.opener());
+    let outcome = socket.send(&[transaction(&[b"aaaa"])]);
+    assert!(
+        matches!(&outcome, Err(BatchError::Socket(reason)) if reason.contains("nobody sent")),
+        "{outcome:?}"
+    );
+}
+
+/// A commit that fails after every message was taken is told of the batch's begin, before the
+/// acknowledgement of the last message.
+#[test]
+fn a_batch_whose_commit_fails_is_refused_though_its_last_message_is_acknowledged() {
+    let kernel = Kernel::new(|batch| {
+        let parsed = messages(batch);
+        vec![Ok(answer(parsed[0].1, 28)), Ok(answer(parsed[2].1, 0))]
+    });
+    let mut socket = NfSocket::with_opener(kernel.opener());
+    let outcome = socket.send(&[transaction(&[b"aaaa", b"bbbb"])]);
+    let expected = BatchError::Refused {
+        transaction: None,
+        errno: 28,
+    };
+    assert_eq!(outcome, Err(expected));
+}
+
+/// What a send left half read answers no later one.
+#[test]
+fn a_socket_reset_is_made_again() {
+    let kernel = Kernel::new(|_| Vec::new());
+    kernel.0.lock().script = acknowledge_batch(None);
+    let mut socket = NfSocket::with_opener(kernel.opener());
+    socket.send(&[transaction(&[b"aaaa"])]).unwrap();
+    socket.reset();
+    socket.send(&[transaction(&[b"bbbb"])]).unwrap();
     assert_eq!(kernel.opened(), 2);
 }
 
@@ -393,6 +450,43 @@ fn a_dump_ends_at_a_single_message_an_acknowledgement_or_a_refusal() {
         .dump(|s| raw_message(1, 0, s, b""), |p| Some(p.to_vec()))
         .unwrap_err();
     assert!(matches!(error, NetError::System { .. }), "{error:?}");
+}
+
+#[test]
+fn a_dump_that_ends_with_an_error_or_is_never_whole_is_no_answer() {
+    let ask = |kernel: &Kernel| {
+        NetlinkQuery::over(kernel.socket())
+            .dump(|s| raw_message(1, 0, s, b""), |p| Some(p.to_vec()))
+    };
+    // As sock_diag ends one of a protocol whose module is not there.
+    let ended = Kernel::new(|request| {
+        let sequence = messages(request)[0].1;
+        let end = raw_message(NLMSG_DONE, NLM_F_MULTI, sequence, &(-2i32).to_ne_bytes());
+        vec![Ok([dumped(sequence, &[b"aaaa"]), end].concat())]
+    });
+    let error = ask(&ended).unwrap_err();
+    assert!(
+        matches!(error, NetError::Kernel { errno: ENOENT, .. }),
+        "{error:?}"
+    );
+
+    // One whose table changed is read again, and nothing of the first is kept.
+    let changing = |times: usize| {
+        let mut asked = 0;
+        Kernel::new(move |request| {
+            let sequence = messages(request)[0].1;
+            asked += 1;
+            let changed = if asked <= times { NLM_F_DUMP_INTR } else { 0 };
+            let row = raw_message(0x0100, NLM_F_MULTI | changed, sequence, b"aaaa");
+            vec![Ok([row, done(sequence)].concat())]
+        })
+    };
+    let once = changing(1);
+    assert_eq!(ask(&once).unwrap(), [b"aaaa".to_vec()]);
+    assert_eq!(once.sent().len(), 2);
+    let always = changing(usize::MAX);
+    assert!(matches!(ask(&always), Err(NetError::Reply { .. })));
+    assert_eq!(always.sent().len(), 1 + DUMPS_AGAIN);
 }
 
 #[test]
@@ -685,6 +779,31 @@ fn the_purge_deletes_the_entries_of_stale_zones_alone() {
     assert_eq!(kinds, [CT_GET, CT_DELETE]);
 }
 
+#[test]
+fn the_purge_destroys_the_listeners_of_stale_ports_alone() {
+    let gens = generations(2);
+    let purge = Purge::new([gens[0].zone.get()]);
+    let listener4 = IpAddr::V4(crate::hub::LISTENER4);
+    let listener6 = IpAddr::V6(crate::hub::LISTENER6);
+    let (held, stale) = (gens[0].listener_port(), gens[1].listener_port());
+    let mut tables = BTreeMap::new();
+    let rows = vec![
+        sock_payload(false, listener4, held),
+        sock_payload(false, listener4, stale),
+        sock_payload(false, "10.0.0.1".parse().unwrap(), stale),
+    ];
+    tables.insert((SOCK_DUMP, 2), rows);
+    let rows = vec![sock_payload(true, listener6, stale)];
+    tables.insert((SOCK_DUMP, 10), rows);
+    let diag = table_kernel(tables);
+    let purged = purge_hub_sockets(&mut NetlinkQuery::over(diag.socket()), &purge).unwrap();
+    assert_eq!((purged.sockets, purged.refused.len()), (2, 0));
+    let asked = diag.sent();
+    let destroyed = asked.iter().map(|sent| messages(sent).remove(0));
+    let destroyed = destroyed.filter(|sent| sent.0 == crate::conntrack::SOCK_DESTROY);
+    assert_eq!(destroyed.count(), 2);
+}
+
 /// An rtnetlink kernel with the links of `links`: a link query answers the index or `ENODEV`;
 /// every other request is acknowledged, or refused with the errno `refuse` gives its kind.
 fn rtnl_kernel(
@@ -725,6 +844,7 @@ fn a_link_is_found_or_missing_and_other_refusals_pass_through() {
         ignore_exists(Err(agentrun_rtnl::Error::Kernel {
             request: "x",
             errno: 17,
+            reason: None,
             location: snafu::location!(),
         }))
         .is_ok()
@@ -733,6 +853,7 @@ fn a_link_is_found_or_missing_and_other_refusals_pass_through() {
         ignore_exists(Err(agentrun_rtnl::Error::Kernel {
             request: "x",
             errno: 1,
+            reason: None,
             location: snafu::location!(),
         })),
         Err(NetError::Rtnl { .. })
@@ -806,7 +927,7 @@ fn each_route_target_sends_its_request() {
         },
     ];
     let (mut rtnl, kernel) = rtnl_kernel(&[("uplink0", 4), ("steer0", 5), ("lo", 1)], |_| 17);
-    add_routes(&mut rtnl, &routes).unwrap();
+    add_routes(&mut rtnl, &routes, false).unwrap();
     let sent = kernel.sent();
     assert_eq!(
         sent[1],
@@ -815,6 +936,8 @@ fn each_route_target_sends_its_request() {
                 index: 4,
                 gateway: "10.240.0.1".parse().unwrap(),
                 destination: None,
+                origin: agentrun_rtnl::RouteOrigin::Boot,
+                replaces: false,
             },
             2
         )
@@ -849,5 +972,5 @@ fn each_route_target_sends_its_request() {
     // Three routes sent, each after its link's query; the last two only queried their links.
     assert_eq!(sent.len(), 8);
     let (mut rtnl, _) = rtnl_kernel(&[], |_| 0);
-    assert!(add_routes(&mut rtnl, &routes[..1]).is_err());
+    assert!(add_routes(&mut rtnl, &routes[..1], true).is_err());
 }

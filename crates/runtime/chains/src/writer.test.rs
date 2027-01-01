@@ -18,6 +18,39 @@ fn the_allocate_ahead_chunk_is_a_shift_of_blocks() {
 }
 
 #[test]
+fn a_writer_is_made_anew_only_while_it_is_open_and_empty() {
+    let root = agentrun_block_sys::test_support::extent_scratch_root()
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = tempfile::tempdir_in(root).unwrap();
+    let writer = Writer::create(
+        dir.path(),
+        "memory.cow",
+        ParentKind::RawFile,
+        "memory.base",
+        1 << 20,
+        WriterOptions::default(),
+    )
+    .unwrap();
+    let inode = || std::fs::metadata(&writer.path).unwrap().ino();
+    let first = inode();
+    // One that a crash left half made is no obstacle.
+    std::fs::write(dir.path().join("memory.cow.anew"), b"half").unwrap();
+    let made = make_uncached(dir.path(), "memory.cow").unwrap();
+    // A file system that keeps no holes shows its writer full, and it stays.
+    #[cfg(target_os = "linux")]
+    assert!(made);
+    assert_eq!(inode() != first, made);
+    assert_eq!(header_of(&writer.path).unwrap(), writer.header);
+    // A page that a round of the guest's memory left in it is never dropped.
+    let second = inode();
+    let file = File::options().write(true).open(&writer.path).unwrap();
+    let page = writer.header.layout().payload_offset;
+    std::os::unix::fs::FileExt::write_all_at(&file, &[7; 4096], page).unwrap();
+    assert!(!make_uncached(dir.path(), "memory.cow").unwrap());
+    assert_eq!(inode(), second);
+}
+
+#[test]
 fn a_writer_is_created_empty_over_its_parent() {
     let dir = tempfile::tempdir().unwrap();
     let writer = Writer::create(

@@ -44,6 +44,8 @@ pub struct NodeSandboxRecord {
     pub diagnostics: Option<models::SandboxDiagnosticsRequest>,
     #[serde(rename = "memory_guard", skip_serializing_if = "Option::is_none")]
     pub memory_guard: Option<models::SandboxMemoryGuardRequest>,
+    #[serde(rename = "idle_reclaim", skip_serializing_if = "Option::is_none")]
+    pub idle_reclaim: Option<models::SandboxIdleReclaimRequest>,
     #[serde(rename = "labels")]
     pub labels: std::collections::HashMap<String, String>,
     #[serde(rename = "effective_lifecycle")]
@@ -145,6 +147,7 @@ impl NodeSandboxRecord {
             limits,
             diagnostics: None,
             memory_guard: None,
+            idle_reclaim: None,
             labels,
             effective_lifecycle,
             effective_network,

@@ -36,13 +36,17 @@ fn a_veth_pair_names_its_peer_inside_its_link_info() {
     let attrs = attributes(&message, 16);
     assert_eq!(attrs[0], (3, b"av1ab0000000000\0".to_vec()));
     assert_eq!(attrs[1].1, vec![2, 0x53, 0x42, 0, 0, 3]);
-    let info = crate::nft::netlink::attrs(&attrs[3].1).unwrap();
+    let one = 1u32.to_ne_bytes().to_vec();
+    assert_eq!(attrs[3..5], [(31, one.clone()), (32, one)]);
+    let info = crate::nft::netlink::attrs(&attrs[5].1).unwrap();
     assert_eq!(info[0].str(), Some("veth"));
     let data = crate::nft::netlink::attrs(info[1].value).unwrap();
     let peer = data[0].value;
     let peer_attrs = crate::nft::netlink::attrs(&peer[16..]).unwrap();
     assert_eq!(peer_attrs[0].str(), Some("hup"));
-    assert_eq!(peer_attrs[3].ne32(), Some(7));
+    assert_eq!(peer_attrs[3].ne32(), Some(1));
+    assert_eq!(peer_attrs[4].ne32(), Some(1));
+    assert_eq!(peer_attrs[5].ne32(), Some(7));
 }
 
 #[test]
@@ -66,6 +70,12 @@ fn a_dummy_has_no_arp_and_a_setup_brings_a_link_up() {
     assert_eq!(&setup[20..24], &9u32.to_ne_bytes());
     assert_eq!(&setup[24..28], &1u32.to_ne_bytes());
     assert_eq!(attributes(&setup, 16).len(), 2);
+    let bare = NoQueue { index: 9 }.encode(4).unwrap();
+    assert_eq!(&bare[4..6], &36u16.to_ne_bytes());
+    assert_eq!(&bare[20..24], &9u32.to_ne_bytes());
+    assert_eq!(&bare[24..28], &[0; 4], "the kernel names the handle");
+    assert_eq!(&bare[28..32], &u32::MAX.to_ne_bytes(), "at the root");
+    assert_eq!(attributes(&bare, 20).len(), 1);
     let delete = DeleteLink { index: 9 }.encode(3).unwrap();
     assert_eq!(&delete[4..6], &17u16.to_ne_bytes());
 }
@@ -97,6 +107,14 @@ fn routes_and_rules_encode_their_tables() {
     let attrs = attributes(&local, 12);
     assert_eq!(attrs.len(), 2);
     assert_eq!(attrs[1], (15, 100u32.to_ne_bytes().to_vec()));
+    let gone = DeleteMulticastRoute { index: 9 }.encode(4).unwrap();
+    assert_eq!(&gone[4..6], &25u16.to_ne_bytes());
+    assert_eq!(&gone[6..8], &5u16.to_ne_bytes(), "asked, and answered");
+    assert_eq!(&gone[16..21], &[10, 8, 0, 0, 255]);
+    let attrs = attributes(&gone, 12);
+    assert_eq!(attrs[0].0, 1);
+    assert_eq!(attrs[0].1[..2], [0xff, 0]);
+    assert_eq!(attrs[1], (4, 9u32.to_ne_bytes().to_vec()));
     let rule = FwmarkRule {
         v6: false,
         priority: 100,

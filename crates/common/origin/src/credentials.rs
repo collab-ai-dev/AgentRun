@@ -2,15 +2,17 @@
 //!
 //! A provider refreshes on a thread of its own; no request waits for it. A request that finds
 //! no usable credential is refused at once as retryable (`credentials pending`). A `401` or `403`
-//! tells the provider its credential was refused: it withholds that credential and refreshes.
+//! tells the provider what was refused ([`Refusal`]): it withholds a refused credential and
+//! refreshes, and goes on serving one whose object was refused.
 
 use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, SystemTime};
 
 use agentrun_secret_file::{Error as SecretFileError, read_secret_file};
@@ -18,6 +20,8 @@ use parking_lot::{Condvar, Mutex};
 use serde::Deserialize;
 
 use crate::error::{CredentialSourceSnafu, CredentialsPendingSnafu, OriginError, Result};
+use crate::metrics::{CredentialFetch, METRICS};
+use crate::refusal::Refusal;
 
 /// The least time between two fetches of one source.
 pub const MIN_FETCH_SPACING: Duration = Duration::from_secs(1);
@@ -29,6 +33,11 @@ pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(60);
 /// How often a process that waits for its first credential looks for it.
 const WARM_POLL: Duration = Duration::from_millis(5);
+/// How long until a source that gave the refused credential again is asked once more: its own cache
+/// may lag behind a rotation.
+const SAME_AGAIN: Duration = Duration::from_secs(10);
+/// How long until a refusal that does not say what it refuses asks for a fetch again.
+const UNKNOWN_AGAIN: Duration = Duration::from_secs(60);
 /// The longest output a credential command or file may have.
 const MAX_DOCUMENT_BYTES: u64 = 64 << 10;
 
@@ -75,6 +84,13 @@ impl Credentials {
     /// When the credential stops being valid, if it does.
     pub fn expiration(&self) -> Option<SystemTime> {
         self.expiration
+    }
+
+    /// Whether `other` signs as this one does, whenever either ends.
+    fn is_key_of(&self, other: &Credentials) -> bool {
+        self.access_key_id == other.access_key_id
+            && self.secret_access_key == other.secret_access_key
+            && self.session_token == other.session_token
     }
 
     /// Whether the credential is still valid at `now`.
@@ -232,8 +248,14 @@ pub(crate) fn jitter() -> f64 {
 #[derive(Default)]
 struct State {
     current: Option<Arc<Credentials>>,
-    /// The current credential was refused; it is withheld until a fetch replaces it.
+    /// The current credential was refused; it is withheld until a fetch replaces it, or the source
+    /// fails: it may still serve what the refusal was not about.
     withheld: bool,
+    /// The source gave the refused credential again: it is handed out, and the source is asked
+    /// at most every [`SAME_AGAIN`] for it.
+    is_refused: bool,
+    /// When a refusal that does not say what it refuses last asked for a fetch.
+    unknown_asked: Option<SystemTime>,
     refresh_requested: bool,
     fetched_at: Option<SystemTime>,
     last_attempt: Option<SystemTime>,
@@ -286,6 +308,19 @@ impl CredentialsProvider {
     /// secret file is refused here, and later is not read.
     pub fn new(source: CredentialSource) -> Result<Self> {
         source.check()?;
+        Self::over(source)
+    }
+
+    /// The same for a process that serves without its origin too: a file that is no secret file
+    /// is named in the log and looked at again, as one that is missing is.
+    pub fn late(source: CredentialSource) -> Result<Self> {
+        if let Err(error) = source.check() {
+            tracing::error!(%error, "the origin's credential is not read yet; it is looked at again");
+        }
+        Self::over(source)
+    }
+
+    fn over(source: CredentialSource) -> Result<Self> {
         let shared = Arc::new(Shared {
             source,
             state: Mutex::new(State::default()),
@@ -349,7 +384,10 @@ impl CredentialsProvider {
     pub fn current(&self) -> Result<Arc<Credentials>> {
         let state = self.handle.shared.state.lock();
         match &state.current {
-            Some(credentials) if !state.withheld && credentials.is_valid_at(SystemTime::now()) => {
+            Some(credentials)
+                if (!state.withheld || state.failures > 0)
+                    && credentials.is_valid_at(SystemTime::now()) =>
+            {
                 Ok(Arc::clone(credentials))
             }
             _ => CredentialsPendingSnafu.fail(),
@@ -377,24 +415,58 @@ impl CredentialsProvider {
         }
     }
 
-    /// The origin refused `credentials` (`401` or `403`): withhold it and refresh. A source
-    /// that cannot be refreshed (static, environment) keeps serving it.
-    pub fn refused(&self, credentials: &Arc<Credentials>) {
+    /// The origin refused a request signed with `credentials` for `refusal`. Whether a fresh
+    /// credential may answer it: one is held by now, or asked of the source. A refused object, a
+    /// wrong clock and a source that is read once (static, environment) are helped by none, and
+    /// the credential serves every other request as before.
+    pub fn refused(&self, credentials: &Arc<Credentials>, refusal: Refusal) -> bool {
+        METRICS.refusals_total.with(refusal).inc();
         let shared = &self.handle.shared;
         let refreshable = matches!(
             shared.source,
             CredentialSource::File { .. } | CredentialSource::Process { .. }
         );
+        if !refreshable || matches!(refusal, Refusal::Object | Refusal::Clock) {
+            return false;
+        }
         let mut state = shared.state.lock();
-        if refreshable
-            && state
-                .current
-                .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(c, credentials))
-        {
+        let is_current = (state.current.as_ref()).is_some_and(|held| held.is_key_of(credentials));
+        if !is_current {
+            return true;
+        }
+        let now = SystemTime::now();
+        let is_past = |at: Option<SystemTime>, wait: Duration| {
+            at.is_none_or(|at| now.duration_since(at).unwrap_or(Duration::ZERO) >= wait)
+        };
+        if refusal == Refusal::Unknown {
+            // The credential goes on serving: it may be the object. One fetch is worth the
+            // question; what a fetch did not repair is taken for the object's.
+            if state.refresh_requested {
+                return true;
+            }
+            if !is_past(state.unknown_asked, UNKNOWN_AGAIN) {
+                return false;
+            }
+            state.unknown_asked = Some(now);
+        } else if state.is_refused {
+            if !is_past(state.last_attempt, SAME_AGAIN) {
+                return true;
+            }
+        } else {
             state.withheld = true;
-            state.refresh_requested = true;
-            shared.wake.notify_all();
+        }
+        state.refresh_requested = true;
+        shared.wake.notify_all();
+        true
+    }
+
+    /// Waits until `refused` is no longer the credential handed out, or until `until`.
+    pub(crate) async fn renewed(&self, refused: &Arc<Credentials>, until: tokio::time::Instant) {
+        while !(self.current()).is_ok_and(|held| !held.is_key_of(refused))
+            && self.handle.shared.state.lock().refresh_requested
+            && tokio::time::Instant::now() < until
+        {
+            tokio::time::sleep(WARM_POLL).await;
         }
     }
 
@@ -472,13 +544,72 @@ fn run_process(command: &[String]) -> std::result::Result<Credentials, String> {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("cannot run {program}: {e}"))?;
+    // Both are read while the command runs: one that says more than a pipe holds would wait.
+    let output = said(child.stdout.take(), "output")?;
+    let errors = said(child.stderr.take(), "errors")?;
     let started = std::time::Instant::now();
+    let status = ended(&mut child, program, started)?;
+    // A program that the command left running may hold a pipe open.
+    let rest = || PROCESS_TIMEOUT.saturating_sub(started.elapsed());
+    if !status.success() {
+        let errors = errors.recv_timeout(rest()).unwrap_or_default();
+        return Err(format!(
+            "{program} exited with {status}{}",
+            first_line(&errors)
+        ));
+    }
+    let output = (output.recv_timeout(rest()))
+        .map_err(|_| format!("{program} ended, and its output stays open"))?;
+    if output.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(format!("{program}'s output is too long"));
+    }
+    parse_credential_document(&output).map_err(|e| e.to_string())
+}
+
+/// What a command prints to `pipe`, once it closed: one byte past the longest document at most, the
+/// rest is read and dropped.
+fn said(
+    pipe: Option<impl Read + Send + 'static>,
+    what: &str,
+) -> std::result::Result<mpsc::Receiver<Vec<u8>>, String> {
+    let (tell, told) = mpsc::channel();
+    std::thread::Builder::new()
+        .name(format!("credential-{what}"))
+        .spawn(move || {
+            let mut text = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = (pipe.by_ref())
+                    .take(MAX_DOCUMENT_BYTES + 1)
+                    .read_to_end(&mut text);
+                let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+            }
+            let _ = tell.send(text);
+        })
+        .map_err(|error| format!("cannot read the command's {what}: {error}"))?;
+    Ok(told)
+}
+
+/// The start of the first line of `text` after a colon, or nothing.
+fn first_line(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
+    match text.lines().map(str::trim).find(|line| !line.is_empty()) {
+        Some(line) => format!(": {}", line.chars().take(200).collect::<String>()),
+        None => String::new(),
+    }
+}
+
+/// Waits for the end of `child`, and ends it once it ran past [`PROCESS_TIMEOUT`].
+fn ended(
+    child: &mut Child,
+    program: &str,
+    started: std::time::Instant,
+) -> std::result::Result<ExitStatus, String> {
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => return Ok(status),
             Ok(None) if started.elapsed() > PROCESS_TIMEOUT => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -488,16 +619,21 @@ fn run_process(command: &[String]) -> std::result::Result<Credentials, String> {
             Err(e) => return Err(format!("cannot wait for {program}: {e}")),
         }
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("cannot read {program}'s output: {e}"))?;
-    if !output.status.success() {
-        return Err(format!("{program} exited with {}", output.status));
+}
+
+/// `credentials`, unless their time is over: they would serve no request, and be due for another
+/// fetch at once.
+fn unexpired(credentials: Credentials) -> std::result::Result<Credentials, String> {
+    match credentials.expiration {
+        Some(over) if !credentials.is_valid_at(SystemTime::now()) => {
+            let at = jiff::Timestamp::try_from(over).map(|at| at.to_string());
+            Err(format!(
+                "a credential that expired at {}",
+                at.unwrap_or_default()
+            ))
+        }
+        _ => Ok(credentials),
     }
-    if output.stdout.len() as u64 > MAX_DOCUMENT_BYTES {
-        return Err(format!("{program}'s output is too long"));
-    }
-    parse_credential_document(&output.stdout).map_err(|e| e.to_string())
 }
 
 fn refresh_loop(shared: &Shared) {
@@ -547,13 +683,23 @@ fn refresh_loop(shared: &Shared) {
             if let Some(path) = &watch_file {
                 last_stamp = stamp_of(path);
             }
-            let outcome = fetch(&shared.source);
+            let outcome = fetch(&shared.source).and_then(unexpired);
             let at = SystemTime::now();
             let mut state = shared.state.lock();
             state.last_attempt = Some(at);
             state.fetches += 1;
             match outcome {
                 Ok(credentials) => {
+                    let was_refused = state.withheld || state.is_refused;
+                    let is_same =
+                        (state.current.as_ref()).is_some_and(|held| held.is_key_of(&credentials));
+                    let fetch = if is_same {
+                        CredentialFetch::Same
+                    } else {
+                        CredentialFetch::Fresh
+                    };
+                    METRICS.credential_fetches_total.with(fetch).inc();
+                    state.is_refused = is_same && was_refused;
                     state.current = Some(Arc::new(credentials));
                     state.withheld = false;
                     state.refresh_requested = false;
@@ -563,7 +709,19 @@ fn refresh_loop(shared: &Shared) {
                     state.last_error = None;
                 }
                 Err(reason) => {
+                    METRICS
+                        .credential_fetches_total
+                        .with(CredentialFetch::Failed)
+                        .inc();
                     state.failures = state.failures.saturating_add(1);
+                    if state.failures.is_power_of_two() {
+                        tracing::warn!(
+                            source = ?shared.source,
+                            failures = state.failures,
+                            %reason,
+                            "the origin's credential could not be fetched"
+                        );
+                    }
                     state.retry_at = Some(at + failure_backoff(state.failures, jitter()));
                     state.last_error = Some(reason);
                 }

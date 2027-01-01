@@ -24,7 +24,7 @@ impl<D: Driver + 'static> Engine<D> {
         let entry = core
             .row_any(&sandbox)?
             .ok_or_else(|| NotFoundSnafu { sandbox }.build())?;
-        check_accepts(&entry, Command::DeleteRow)?;
+        check_accepts(core, &entry, Command::DeleteRow)?;
         if let Some(generation) = generation
             && entry.record.execution_generation != generation
         {

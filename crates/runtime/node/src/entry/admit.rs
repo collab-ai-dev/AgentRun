@@ -18,8 +18,8 @@ use agentrun_identity::{OperationId, SandboxId};
 use agentrun_internal_api::models as internal;
 use agentrun_net::{AdmissionPhase, LedgerState, MarkLedger, MarkRange, NetworkEpoch, Take};
 use agentrun_node_store::{BodyCodec, NativeAdmission, NativeMarks, NodeState, WriterUse};
-use agentrun_vmm_driver::Driver;
-use parking_lot::Mutex;
+use agentrun_vmm_driver::{Driver, GivenBack};
+use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
@@ -31,7 +31,7 @@ use crate::error::{EngineError, PolicyRevokedSnafu, Result, StoreSnafu};
 use crate::kp;
 use crate::metrics::{PHASES, PhaseLabel};
 use crate::policies::{NamedPolicies, PolicyCatalog};
-use crate::subsystems::{EgressAdmission, ExportTableEntry, HeldSlot};
+use crate::subsystems::{EgressAdmission, ExportTableEntry, HeldSlot, NetworkPlane};
 
 /// The shard table an admission's record is encoded for.
 const TABLE: &str = "native_admissions";
@@ -197,6 +197,9 @@ pub(crate) struct AdmissionRecord {
 pub(crate) struct Marks {
     pub(crate) range: MarkRange,
     pub(crate) ledger: Mutex<Option<MarkLedger>>,
+    /// Held over every record of the ledger, before `ledger` and past it: a reservation is
+    /// written without the ledger's lock, which every start takes, and never over a retirement.
+    pub(crate) recording: Mutex<()>,
     /// Whether the epoch is retiring: no mark is handed out, and the node's traffic is degraded.
     retiring: AtomicBool,
     /// Whether the next epoch's readmission of the running guests is still under way: marks are
@@ -212,6 +215,7 @@ impl Marks {
         Ok(Marks {
             range,
             ledger: Mutex::new(None),
+            recording: Mutex::new(()),
             retiring: AtomicBool::new(false),
             readmitting: AtomicBool::new(false),
         })
@@ -265,17 +269,37 @@ pub(crate) fn resumed<'a, D: Driver + 'static>(
         .ok_or_else(|| EngineError::invalid("the mark ledger did not resume"))
 }
 
+/// The ledger as recorded; none on a node that never admitted. A record that does not read, or
+/// one that is gone while admissions are recorded, is an error: an epoch begun anew would hand
+/// out marks that guests of the lost one still hold open.
 fn stored_marks<D: Driver + 'static>(core: &Core<D>) -> Result<Option<LedgerState>> {
-    let stored = core.store.shards()[0]
-        .read(|view| view.marks())
-        .context(StoreSnafu)?;
-    Ok(stored.and_then(|marks| {
-        Some(LedgerState {
-            epoch: NetworkEpoch::new(marks.epoch).ok()?,
-            boot_id: marks.boot_id,
-            high_water: marks.high_water,
-            retiring: !marks.retiring.is_empty(),
-        })
+    let shards = core.store.shards();
+    let stored = shards[0].read(|view| view.marks()).context(StoreSnafu)?;
+    let Some(marks) = stored else {
+        for shard in shards {
+            let admissions = shard
+                .read(|view| view.admissions())
+                .context(StoreSnafu)?
+                .len();
+            if admissions > 0 {
+                return Err(EngineError::invalid(format!(
+                    "the mark ledger's record is gone, and {admissions} admissions are recorded: \
+                     no mark is handed out"
+                )));
+            }
+        }
+        return Ok(None);
+    };
+    let epoch = NetworkEpoch::new(marks.epoch).map_err(|error| {
+        EngineError::invalid(format!(
+            "the mark ledger's record does not read, and no mark is handed out: {error}"
+        ))
+    })?;
+    Ok(Some(LedgerState {
+        epoch,
+        boot_id: marks.boot_id,
+        high_water: marks.high_water,
+        retiring: !marks.retiring.is_empty(),
     }))
 }
 
@@ -313,35 +337,62 @@ pub(crate) enum MarkUse {
 }
 
 /// Takes a mark of the epoch: a reservation the ledger asks for is recorded first. The last
-/// marks of an epoch are not an update's.
+/// marks of an epoch are not an update's. One taker in a block records the next block's
+/// reservation while half of its own is left; the others go on.
 pub(crate) fn take_mark<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,
     used: MarkUse,
 ) -> Result<(NetworkEpoch, u32)> {
-    let mut ledger = core.marks.ledger.lock();
-    let ledger = resumed(core, &mut ledger)?;
-    if used == MarkUse::Update && ledger.kept_for_starts() {
-        return Err(no_mark(
-            operation,
-            &"the last marks of the epoch are kept for sandboxes that start",
-        ));
-    }
     loop {
-        match ledger.take() {
-            Ok(Take::Mark(mark)) => {
-                publish_remaining(ledger);
-                return Ok((ledger.epoch(), mark.get()));
+        let taken = {
+            let mut ledger = core.marks.ledger.lock();
+            let ledger = resumed(core, &mut ledger).map_err(|error| no_mark(operation, &error))?;
+            if used == MarkUse::Update && ledger.kept_for_starts() {
+                return Err(no_mark(
+                    operation,
+                    &"the last marks of the epoch are kept for sandboxes that start",
+                ));
             }
-            Ok(Take::Reserve(state)) => {
-                put_marks(core, operation, &state)?;
-                ledger.reserved(&state);
+            match ledger.take() {
+                Ok(Take::Mark(mark)) => {
+                    publish_remaining(ledger);
+                    let is_half_spent = ledger.next_reservation().is_some();
+                    Some((ledger.epoch(), mark.get(), is_half_spent))
+                }
+                Ok(Take::Reserve(_)) => None,
+                // A spent or retiring epoch: the next start (or the retirement's retry) begins
+                // another, so the refusal is the network's for now, not the node's fault.
+                Err(error) => return Err(no_mark(operation, &error)),
             }
-            // A spent or retiring epoch: the next start (or the retirement's retry) begins
-            // another, so the refusal is the network's for now, not the node's fault.
-            Err(error) => return Err(no_mark(operation, &error)),
+        };
+        let Some((epoch, mark, is_half_spent)) = taken else {
+            reserve(core, operation, &core.marks.recording.lock())?;
+            continue;
+        };
+        if is_half_spent
+            && let Some(recording) = core.marks.recording.try_lock()
+            && let Err(error) = reserve(core, operation, &recording)
+        {
+            tracing::warn!(%error, "the next marks were not reserved ahead: the next start tries again");
         }
+        return Ok((epoch, mark));
     }
+}
+
+/// Records the reservation of the next block, where it is still due.
+fn reserve<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    _recording: &MutexGuard<'_, ()>,
+) -> Result<()> {
+    let due = resumed(core, &mut core.marks.ledger.lock())?.next_reservation();
+    let Some(state) = due else {
+        return Ok(());
+    };
+    put_marks(core, operation, &state)?;
+    resumed(core, &mut core.marks.ledger.lock())?.reserved(&state);
+    Ok(())
 }
 
 fn no_mark(operation: &OperationId, reason: &dyn std::fmt::Display) -> EngineError {
@@ -387,7 +438,24 @@ fn write_admission<D: Driver + 'static>(
         .write(WriterUse::Network, |txn| txn.put_admission(&row))
         .context(StoreSnafu)?;
     kp::after_commit(operation);
+    // The record says it now.
+    core.cut_admissions.lock().remove(&sandbox);
     Ok(())
+}
+
+/// An admission that the network plane retired and whose record still says `open`, by its
+/// generation and mark: the commit that ends the run or seals its pause records it.
+pub(crate) type CutAdmission = (u64, u64);
+
+/// Where an admission stands: as its record says, or retired where only the next commit of its
+/// row records that.
+fn phase_of<D: Driver + 'static>(core: &Core<D>, row: &NativeAdmission) -> AdmissionPhase {
+    let cut = core.cut_admissions.lock().get(&row.sandbox_id).copied();
+    if cut == Some((row.generation, row.mark)) {
+        AdmissionPhase::Retired
+    } else {
+        AdmissionPhase::read(&row.phase)
+    }
 }
 
 /// The admission `record` keeps, serving the export table `exports` and holding the guest to
@@ -433,7 +501,7 @@ pub(crate) fn admission_of<D: Driver + 'static>(
     Ok(stored.and_then(|row| {
         let record = record_of(&row)?;
         Some((
-            AdmissionPhase::read(&row.phase),
+            phase_of(core, &row),
             u32::try_from(row.mark).ok()?,
             record.policy_digest,
             row.generation,
@@ -464,7 +532,7 @@ pub(crate) fn standing<D: Driver + 'static>(
         let record = record_of(&row)?;
         let mark = u32::try_from(row.mark).ok()?;
         Some((
-            AdmissionPhase::read(&row.phase),
+            phase_of(core, &row),
             grant(
                 *sandbox,
                 row.generation,
@@ -539,7 +607,7 @@ pub(crate) fn open_admission<D: Driver + 'static>(
     if let Some(previous) = &previous {
         // A previous admission whose cut the kernel refused is still closing: no admission
         // opens over it.
-        if AdmissionPhase::read(&previous.phase) != AdmissionPhase::Retired
+        if phase_of(core, previous) != AdmissionPhase::Retired
             && !close_admission(core, operation, sandbox)?
         {
             return Err(EngineError::Recorded {
@@ -656,14 +724,65 @@ pub(crate) fn await_served<D: Driver + 'static>(
 }
 
 /// The NICs of a VM a start boots: the plane's guest NIC where the start binds a network and
-/// the node runs a native one, else none. A restore keeps the NICs its checkpoint names.
+/// the node runs a native one, else none. A restore keeps the NICs its checkpoint names. A guest
+/// that is `told` its link at every start keeps none of it.
 pub(crate) fn guest_nics(
     plane: &dyn crate::subsystems::NetworkPlane,
     binding: Option<&NetworkBinding>,
+    told: bool,
 ) -> Vec<agentrun_vmm_ir::Nic> {
     match (binding, plane.native_guest()) {
-        (Some(_), Some(guest)) => vec![guest.nic],
+        (Some(_), Some(guest)) => vec![own_nic(guest.nic, told)],
         _ => Vec::new(),
+    }
+}
+
+/// The NIC this node gives, as a guest that is `told` its link at every start keeps it, or one
+/// that is not.
+fn own_nic(mut nic: agentrun_vmm_ir::Nic, told: bool) -> agentrun_vmm_ir::Nic {
+    nic.link = nic.link.filter(|_| !told);
+    nic
+}
+
+/// Gives the VM of saved disks the NIC of this node: it boots anew, and takes the link its boot
+/// line names.
+pub(crate) fn renew_nic(
+    plane: &dyn crate::subsystems::NetworkPlane,
+    spec: &mut agentrun_vmm_ir::VmSpec,
+) {
+    let told = crate::service_guest::is_service(spec);
+    if let (Some(nic), Some(guest)) = (spec.nics.first_mut(), plane.native_guest()) {
+        *nic = own_nic(guest.nic, told);
+    }
+}
+
+/// Refuses a restore of a guest that holds another link than this node gives its guests, and of
+/// one with none where the run is `networked`: its admission would be of a slot that no VM uses.
+pub(crate) fn check_link(
+    plane: &dyn crate::subsystems::NetworkPlane,
+    spec: &agentrun_vmm_ir::VmSpec,
+    networked: bool,
+) -> Result<()> {
+    let Some(guest) = plane.native_guest() else {
+        return Ok(());
+    };
+    let Some(nic) = spec.nics.first() else {
+        return match networked {
+            false => Ok(()),
+            true => Err(EngineError::Unsupported {
+                what: "a network for a guest whose checkpoint has no NIC".to_owned(),
+                location: snafu::location!(),
+            }),
+        };
+    };
+    match nic.first_difference(&guest.nic) {
+        None => Ok(()),
+        Some(part) => Err(EngineError::Unsupported {
+            what: format!(
+                "the checkpoint's guest holds another link than this node gives: {part} differs"
+            ),
+            location: snafu::location!(),
+        }),
     }
 }
 
@@ -676,6 +795,7 @@ pub(crate) fn lend_network<D: Driver + 'static>(
     sandbox: SandboxId,
     generation: u64,
     spec: &agentrun_vmm_ir::VmSpec,
+    until: std::time::Instant,
 ) -> Result<Option<crate::subsystems::LentNetwork>> {
     let queues: usize = spec
         .nics
@@ -685,7 +805,7 @@ pub(crate) fn lend_network<D: Driver + 'static>(
     if queues == 0 {
         return Ok(None);
     }
-    match core.network.lend(sandbox, generation, queues) {
+    match core.network.lend(sandbox, generation, queues, until) {
         Ok(Some(lent)) => Ok(Some(lent)),
         Ok(None) => Err(EngineError::Unsupported {
             what: "a VM with a NIC on a node with no native network".to_owned(),
@@ -770,7 +890,32 @@ pub(crate) fn close_admission<D: Driver + 'static>(
     operation: &OperationId,
     sandbox: SandboxId,
 ) -> Result<bool> {
-    close(core, operation, sandbox, false)
+    close(core, operation, sandbox, Close::Recorded)
+}
+
+/// Closes the sandbox's admission where one may be open, for a run that its row says goes no
+/// further (`killing`, `pausing`), and leaves the record to the commit that ends the run or seals
+/// its pause ([`drop_retired`], [`retire_cut`]). A process that ends in between leaves the record
+/// `open` under a row that no run goes on under, which a restart closes as one that says
+/// `closing`. Only a cut the kernel refuses is written here. Answers whether the admission is
+/// closed.
+pub(crate) fn cut_admission<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    sandbox: SandboxId,
+) -> Result<bool> {
+    close(core, operation, sandbox, Close::WithTheRow)
+}
+
+/// How the end of an admission is recorded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Close {
+    /// `closing` before the cut, `retired` after it.
+    Recorded,
+    /// `closing` before the cut, and its record goes after it: no admission follows.
+    Last,
+    /// By the next commit of the sandbox's row.
+    WithTheRow,
 }
 
 /// Closes the admission of a sandbox no run of which goes on (its row ended, or its start left
@@ -782,16 +927,14 @@ pub(crate) fn end_admission<D: Driver + 'static>(
     operation: &OperationId,
     sandbox: SandboxId,
 ) -> Result<bool> {
-    close(core, operation, sandbox, true)
+    close(core, operation, sandbox, Close::Last)
 }
 
-/// Closes the sandbox's admission; where it is the sandbox's `last`, its record is removed in
-/// place of the write that records it `retired`.
 fn close<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,
     sandbox: SandboxId,
-    last: bool,
+    how: Close,
 ) -> Result<bool> {
     let stored = core
         .store
@@ -801,8 +944,7 @@ fn close<D: Driver + 'static>(
     let Some(row) = stored else {
         return Ok(true);
     };
-    let phase = AdmissionPhase::read(&row.phase);
-    if phase != AdmissionPhase::Retired {
+    if phase_of(core, &row) != AdmissionPhase::Retired {
         let Some(record) = record_of(&row) else {
             return Err(EngineError::invalid(format!(
                 "the admission record of {sandbox} does not decode"
@@ -810,34 +952,39 @@ fn close<D: Driver + 'static>(
         };
         let mark =
             u32::try_from(row.mark).map_err(|_| EngineError::invalid("an admission mark"))?;
-        write_admission(
-            core,
-            operation,
-            sandbox,
-            row.generation,
-            mark,
-            AdmissionPhase::Closing,
-            &record,
-        )?;
-        // A refused cut leaves the admission closing, its mark still in the open sets: the
-        // next close, or a restart's reconciliation, finishes it.
-        if let Err(error) = core.network.retire(sandbox, record.epoch, mark) {
-            tracing::warn!(%sandbox, mark, %error, "an admission's cut was refused: it stays closing");
-            return Ok(false);
-        }
-        if !last {
+        let record_phase = |phase| {
             write_admission(
                 core,
                 operation,
                 sandbox,
                 row.generation,
                 mark,
-                AdmissionPhase::Retired,
+                phase,
                 &record,
-            )?;
+            )
+        };
+        if how != Close::WithTheRow {
+            record_phase(AdmissionPhase::Closing)?;
+        }
+        // A refused cut leaves the admission closing, its mark still in the open sets: the
+        // next close, or a restart's reconciliation, finishes it.
+        if let Err(error) = core.network.retire(sandbox, record.epoch, mark) {
+            tracing::warn!(%sandbox, mark, %error, "an admission's cut was refused: it stays closing");
+            if how == Close::WithTheRow {
+                record_phase(AdmissionPhase::Closing)?;
+            }
+            return Ok(false);
+        }
+        match how {
+            Close::Recorded => record_phase(AdmissionPhase::Retired)?,
+            Close::Last => {}
+            Close::WithTheRow => {
+                let cut = (row.generation, row.mark);
+                core.cut_admissions.lock().insert(sandbox, cut);
+            }
         }
     }
-    if last {
+    if how == Close::Last {
         core.check_alive()?;
         kp::before_commit(operation);
         core.store
@@ -850,18 +997,34 @@ fn close<D: Driver + 'static>(
 }
 
 /// In the transaction that commits a row `ended`: the record of the admission its run's close
-/// retired goes with it. A record still `closing` (the kernel refused its cut) stays for a
-/// restart's reconciliation.
+/// retired, or `cut`, goes with it. A record still `closing` (the kernel refused its cut) stays
+/// for a restart's reconciliation.
 pub(crate) fn drop_retired(
     txn: &mut agentrun_node_store::ShardTxn<'_>,
     sandbox: &SandboxId,
+    cut: Option<CutAdmission>,
 ) -> agentrun_node_store::Result<()> {
-    let retired = txn
-        .view()
-        .admission(sandbox)?
-        .is_some_and(|row| AdmissionPhase::read(&row.phase) == AdmissionPhase::Retired);
+    let retired = txn.view().admission(sandbox)?.is_some_and(|row| {
+        cut == Some((row.generation, row.mark))
+            || AdmissionPhase::read(&row.phase) == AdmissionPhase::Retired
+    });
     if retired {
         txn.delete_admission(sandbox)?;
+    }
+    Ok(())
+}
+
+/// In the transaction that commits a row `paused`: the record of the admission that was `cut` for
+/// the pause says `retired`, so the resume's admission may open.
+pub(crate) fn retire_cut(
+    txn: &mut agentrun_node_store::ShardTxn<'_>,
+    sandbox: &SandboxId,
+    cut: CutAdmission,
+) -> agentrun_node_store::Result<()> {
+    let held = txn.view().admission(sandbox)?;
+    if let Some(mut row) = held.filter(|row| cut == (row.generation, row.mark)) {
+        AdmissionPhase::Retired.as_str().clone_into(&mut row.phase);
+        txn.put_admission(&row)?;
     }
     Ok(())
 }
@@ -873,6 +1036,8 @@ pub struct StandingBinding {
     pub sandbox: SandboxId,
     /// The run whose admission it is.
     pub generation: u64,
+    /// The admission's mark, whose gates are open.
+    pub mark: u32,
     /// The effective policy digest it is admitted under.
     pub policy_digest: String,
     /// The new flows a second of the sandbox's own, where it has them.
@@ -905,11 +1070,13 @@ fn standing_binding(
     let runs = matches!(entry.state, NodeState::Running | NodeState::Warm)
         && entry.record.execution_generation.0 == row.generation;
     let policy_digest = record_of(row)?.policy_digest;
+    let mark = u32::try_from(row.mark).ok()?;
     let settled = section_of(&entry)
         .is_some_and(|section| section.policy_digest == policy_digest && !section.unsettled());
     (runs && settled).then_some(StandingBinding {
         sandbox: row.sandbox_id,
         generation: row.generation,
+        mark,
         policy_digest,
         new_flows_per_sec: (entry.record.limits().flows()).and_then(|flows| flows.new_per_sec()),
     })
@@ -1057,7 +1224,7 @@ fn standing_slot(
     })
 }
 
-/// After a restart: an admission recorded open of a run the node holds is told to the network
+/// After a restart: an admission recorded open of a run the node holds, or may hold yet, is told to the network
 /// plane again, unless its policy was revoked; every other admission that may be open is closed,
 /// and the record of a sandbox with no live row is removed. Answers the admissions told.
 pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize {
@@ -1077,10 +1244,17 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
             if phase == AdmissionPhase::Retired && held.is_some() {
                 continue;
             }
+            // A guest whose capture runs again keeps its network, as in every capture; so does one
+            // whose VM the node does not hold yet: nothing says that it does not run.
             let runs = held.as_ref().is_some_and(|entry| {
-                matches!(entry.state, NodeState::Running | NodeState::Warm)
-                    && entry.record.execution_generation.0 == row.generation
-            }) && core.live.filed(&sandbox).is_some();
+                matches!(
+                    entry.state,
+                    NodeState::Running
+                        | NodeState::Warm
+                        | NodeState::Snapshotting
+                        | NodeState::Forking
+                ) && entry.record.execution_generation.0 == row.generation
+            }) && (core.live.filed(&sandbox).is_some() || core.is_unheld(&sandbox));
             let revoked = held.as_ref().and_then(|entry| lapsed(core, entry));
             if let Some(why) = &revoked {
                 tracing::info!(%sandbox, %why, "a network does not open again after the start");
@@ -1126,9 +1300,15 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
 /// names the chain directory the disks are laid out in, and the start's `create` or `restore`
 /// claims it. Dropped, it is given back: a process no VM started in ends with its directories,
 /// and one a start claimed is no longer the driver's to give back.
+///
+/// It holds a copy of the TAP queue of its run's slot from the moment it is taken, so the network
+/// counts it from then on, and hears of its end from here where no VM came of it. A slot whose
+/// queue a process may still hold is readied for no other run.
 pub(crate) struct TakenProcess<'a, D: Driver> {
     driver: &'a D,
+    network: &'a dyn NetworkPlane,
     operation: OperationId,
+    run: (SandboxId, u64),
     backend_id: Option<agentrun_identity::BackendId>,
 }
 
@@ -1167,25 +1347,40 @@ pub(crate) fn claim_pooled<'a, D: Driver>(
         .claim_pooled(*operation, shape_of(spec), &|token| {
             network.take_pooled(sandbox, generation, token)
         })?;
-    // The process was born holding the slot's queue, so the slot counts it from the claim: a
-    // start that fails before its launch releases the slot while the process may still be
-    // ending, and the slot is never readied for a recycle under a queue the process holds. The
-    // launch counts the same VMM once; one whose exit is never reported leaves its slot to be
-    // destroyed at the release bound.
-    network.vmm_launched(sandbox, generation, backend_id);
-    Some(TakenProcess {
-        driver: &core.driver,
-        operation: *operation,
-        backend_id: Some(backend_id),
-    })
+    Some(TakenProcess::of(
+        core,
+        *operation,
+        (sandbox, generation),
+        Some(backend_id),
+    ))
 }
 
 impl<'a, D: Driver> TakenProcess<'a, D> {
-    /// Takes a process of the shape `spec` needs, with the TAP queues of `network`; a driver
-    /// with no process to take answers none, and the start spawns at its call.
-    pub(crate) fn take(
-        driver: &'a D,
+    /// The process `backend_id` that `run` took. The launch of its VM counts it no second time.
+    fn of(
+        core: &'a Core<D>,
         operation: OperationId,
+        run: (SandboxId, u64),
+        backend_id: Option<agentrun_identity::BackendId>,
+    ) -> Self {
+        if let Some(backend_id) = backend_id {
+            core.network.vmm_launched(run.0, run.1, backend_id);
+        }
+        TakenProcess {
+            driver: &core.driver,
+            network: core.network.as_ref(),
+            operation,
+            run,
+            backend_id,
+        }
+    }
+
+    /// Takes a process of the shape `spec` needs for `run`, with the TAP queues of `network`; a
+    /// driver with no process to take answers none, and the start spawns at its call.
+    pub(crate) fn take(
+        core: &'a Core<D>,
+        operation: OperationId,
+        run: (SandboxId, u64),
         spec: &agentrun_vmm_ir::VmSpec,
         network: &agentrun_vmm_driver::NetworkAttachment<'_>,
         deadline: std::time::Instant,
@@ -1197,18 +1392,21 @@ impl<'a, D: Driver> TakenProcess<'a, D> {
                 queues.iter().filter_map(|queue| queue.fd()).collect()
             }
         };
-        let backend_id = driver
+        let backend_id = (core.driver)
             .take_process(operation, shape, &taps, deadline)
             .map_err(|source| EngineError::Driver {
                 operation: "take a VMM process",
                 source,
                 location: snafu::location!(),
             })?;
-        Ok(TakenProcess {
-            driver,
-            operation,
-            backend_id,
-        })
+        Ok(TakenProcess::of(core, operation, run, backend_id))
+    }
+
+    /// The start that claimed it failed, and no VM of it runs.
+    pub(crate) fn left_no_vm(mut self) {
+        if let Some(backend_id) = self.backend_id.take() {
+            self.network.vmm_exited(self.run.0, self.run.1, backend_id);
+        }
     }
 
     /// The process's ID, where one was taken.
@@ -1219,8 +1417,10 @@ impl<'a, D: Driver> TakenProcess<'a, D> {
 
 impl<D: Driver> Drop for TakenProcess<'_, D> {
     fn drop(&mut self) {
-        if let Some(backend_id) = self.backend_id.take() {
-            self.driver.give_back_process(self.operation, backend_id);
+        if let Some(backend_id) = self.backend_id.take()
+            && self.driver.give_back_process(self.operation, backend_id) == GivenBack::Ended
+        {
+            self.network.vmm_exited(self.run.0, self.run.1, backend_id);
         }
     }
 }

@@ -9,8 +9,10 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use agentrun_ublk_sys::abi::{
     UBLK_DEVICE_INFO_LEN, UBLK_FEATURES_LEN, UBLK_PARAMS_LEN, UBLK_U_CMD_ADD_DEV,
@@ -23,14 +25,15 @@ use snafu::ResultExt;
 
 use crate::error::{IoSnafu, Result};
 use crate::lifecycle::ControlCommands;
-use crate::wake::{drain, notify};
+use crate::wake::Wake;
 
 /// The errno a command is answered with once the control thread is gone (`ESHUTDOWN`).
 const ESHUTDOWN: i32 = 108;
 /// The errno of an answer that broke the driver's contract (`EPROTO`).
 const EPROTO: i32 = 71;
-/// The errno of a command the full ring could not take (`EAGAIN`).
-const EAGAIN: i32 = 11;
+/// How long the thread rests before it enters again a ring that passingly refused, with no
+/// completion to take.
+const RING_REST: Duration = Duration::from_millis(1);
 const WAKE: u64 = u64::MAX;
 
 /// A command's answer: the kernel's result and the command's buffer as the kernel left it.
@@ -169,8 +172,9 @@ impl<T: ControlCall> ControlCommands for ControlClient<T> {
 #[derive(Debug)]
 pub struct ThreadCall {
     requests: Option<Sender<Request>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<Wake>,
     thread: Option<JoinHandle<()>>,
+    lost: Arc<AtomicBool>,
 }
 
 impl ControlCall for ThreadCall {
@@ -193,7 +197,7 @@ impl ControlCall for ThreadCall {
         if !sent {
             return Err(ESHUTDOWN);
         }
-        notify(&self.wake);
+        self.wake.notify();
         let (result, buffer) = answer.recv().map_err(|_| ESHUTDOWN)?;
         if result < 0 {
             return Err(-result);
@@ -205,7 +209,7 @@ impl ControlCall for ThreadCall {
 impl Drop for ThreadCall {
     fn drop(&mut self) {
         self.requests = None;
-        notify(&self.wake);
+        self.wake.notify();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -217,31 +221,46 @@ pub type ControlThread = ControlClient<ThreadCall>;
 
 impl ControlClient<ThreadCall> {
     /// Starts the control thread over `ring`: a caller writes `notify` after handing a command
-    /// over, and the thread's ring polls `poll` (one eventfd serves as both on Linux).
+    /// over, and the thread's ring polls `poll` (one eventfd serves as both on Linux). `again`
+    /// opens the ring that takes over, once, from one that can no longer be entered.
     pub fn start<R: ControlRingOps + Send + 'static>(
         ring: R,
         notify: Arc<OwnedFd>,
         poll: Arc<OwnedFd>,
+        again: impl FnOnce() -> io::Result<R> + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
+        let lost = Arc::new(AtomicBool::new(false));
+        let ended = Arc::clone(&lost);
+        let wake = Arc::new(Wake::new(notify, poll));
+        let woken = Arc::clone(&wake);
         let thread = std::thread::Builder::new()
             .name("ublk-control".to_owned())
-            .spawn(move || run(ring, rx, poll))
+            .spawn(move || run(ring, again, rx, &woken, &ended))
             .context(IoSnafu {
                 op: "spawn the ublk control thread",
             })?;
         Ok(ControlClient::over(ThreadCall {
             requests: Some(tx),
-            wake: notify,
+            wake,
             thread: Some(thread),
+            lost,
         }))
+    }
+
+    /// Whether the thread ended because no ring carries its commands any more. This process
+    /// starts, stops and takes back no device from then on; the next one does.
+    pub fn is_lost(&self) -> bool {
+        self.call.lost.load(Ordering::Acquire)
     }
 }
 
 /// What the control thread's loop needs of its ring.
 pub trait ControlRingOps {
-    /// Queues command `op` of `cmd` with `buffer`, answered later under `token`; a full ring
-    /// answers `WouldBlock`.
+    /// Whether the ring takes one more command before it is submitted.
+    fn has_room(&mut self) -> bool;
+    /// Queues command `op` of `cmd` with `buffer`, answered later under `token`. The caller
+    /// asked for the room.
     fn push(
         &mut self,
         op: u32,
@@ -257,17 +276,73 @@ pub trait ControlRingOps {
     fn reap(&mut self) -> Option<ControlCompletion>;
 }
 
-/// The control thread: hands each command to the ring, answers each completion.
-fn run<R: ControlRingOps>(mut ring: R, requests: Receiver<Request>, wake: Arc<OwnedFd>) {
-    let mut replies: HashMap<u64, SyncSender<Reply>> = HashMap::new();
-    let mut waiting: VecDeque<Request> = VecDeque::new();
-    let mut next: u64 = 0;
+/// The commands the control thread has: those in the ring by their tokens, and those that wait
+/// for room in it, in order.
+#[derive(Default)]
+struct Carried {
+    replies: HashMap<u64, SyncSender<Reply>>,
+    waiting: VecDeque<Request>,
+    next: u64,
+}
+
+/// The control thread: carries commands over `ring`, and over the one that `again` opens once
+/// the first can no longer be entered. A second ring that breaks, or none, is the end: `lost`
+/// is set, and every command from then on fails.
+fn run<R: ControlRingOps>(
+    mut ring: R,
+    again: impl FnOnce() -> io::Result<R>,
+    requests: Receiver<Request>,
+    wake: &Wake,
+    lost: &AtomicBool,
+) {
+    let mut carried = Carried::default();
+    let mut again = Some(again);
+    while let Err(error) = carry(&mut ring, &mut carried, &requests, wake) {
+        tracing::error!(
+            %error,
+            in_flight = carried.replies.len(),
+            "the ublk control ring cannot be entered; no command in it is answered"
+        );
+        let opened = again.take().map(|open| open());
+        let Some(Ok(new)) = opened else {
+            if let Some(Err(error)) = opened {
+                tracing::error!(%error, "no other ublk control ring opens");
+            }
+            lost.store(true, Ordering::Release);
+            carried.fail_in_flight();
+            return;
+        };
+        ring = new;
+        carried.fail_in_flight();
+    }
+}
+
+impl Carried {
+    /// Answers each command of a ring that answers nothing again: whether it ran is not known.
+    fn fail_in_flight(&mut self) {
+        for (_, reply) in self.replies.drain() {
+            let _ = reply.send((-EPROTO, None));
+        }
+    }
+}
+
+/// Hands each command to the ring and answers each completion, until no caller is left. An error
+/// says that the ring can no longer be entered.
+fn carry<R: ControlRingOps>(
+    ring: &mut R,
+    carried: &mut Carried,
+    requests: &Receiver<Request>,
+    wake: &Wake,
+) -> io::Result<()> {
+    // A wake that the ring before this one took is not lost with it: the requests are looked at
+    // from here on.
+    wake.acknowledge();
     let mut closed = false;
-    let mut polling = ring.push_poll(&wake, WAKE).is_ok();
+    let mut polling = false;
     loop {
         loop {
             match requests.try_recv() {
-                Ok(request) => waiting.push_back(request),
+                Ok(request) => carried.waiting.push_back(request),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     closed = true;
@@ -275,18 +350,19 @@ fn run<R: ControlRingOps>(mut ring: R, requests: Receiver<Request>, wake: Arc<Ow
                 }
             }
         }
-        while let Some(request) = waiting.pop_front() {
-            let token = next;
-            next = (next + 1) % WAKE;
+        if !polling {
+            polling = ring.push_poll(wake.poll(), WAKE).is_ok();
+        }
+        // What the ring has no room for waits here: no caller sees a full ring.
+        while !carried.waiting.is_empty() && ring.has_room() {
+            let Some(request) = carried.waiting.pop_front() else {
+                break;
+            };
+            let token = carried.next;
+            carried.next = (carried.next + 1) % WAKE;
             match ring.push(request.op, request.cmd, request.buffer, token) {
                 Ok(()) => {
-                    replies.insert(token, request.reply);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // A full ring (4,096 commands in flight) answers the caller `EAGAIN`; the
-                    // ring drains before the next request is handed over.
-                    let _ = request.reply.send((-EAGAIN, None));
-                    break;
+                    carried.replies.insert(token, request.reply);
                 }
                 Err(e) => {
                     let errno = e.raw_os_error().unwrap_or(EPROTO);
@@ -294,28 +370,39 @@ fn run<R: ControlRingOps>(mut ring: R, requests: Receiver<Request>, wake: Arc<Ow
                 }
             }
         }
-        if closed && replies.is_empty() {
-            return;
+        if closed && carried.replies.is_empty() && carried.waiting.is_empty() {
+            return Ok(());
         }
-        if !polling {
-            polling = ring.push_poll(&wake, WAKE).is_ok();
-        }
-        if ring.submit_and_wait(1).is_err() {
-            // A ring that cannot be entered answers nothing again: fail every waiter.
-            for (_, reply) in replies.drain() {
-                let _ = reply.send((-EPROTO, None));
-            }
-            return;
-        }
+        // Commands that wait need the ring's room, which its submission gives, and no answer.
+        let want = usize::from(carried.waiting.is_empty());
+        let refused = match ring.submit_and_wait(want) {
+            Ok(_) => false,
+            Err(error) if passes(&error) => true,
+            Err(error) => return Err(error),
+        };
+        let mut reaped = false;
         while let Some(done) = ring.reap() {
+            reaped = true;
             if done.token == WAKE {
-                drain(&wake);
+                wake.acknowledge();
                 polling = false;
-            } else if let Some(reply) = replies.remove(&done.token) {
+            } else if let Some(reply) = carried.replies.remove(&done.token) {
                 let _ = reply.send((done.result, done.buffer));
             }
         }
+        if refused && !reaped {
+            std::thread::sleep(RING_REST);
+        }
     }
+}
+
+/// Whether a ring that answered `error` to its entering takes the next one: the kernel was short
+/// of memory, or completions wait to be taken.
+fn passes(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::ResourceBusy
+    )
 }
 
 #[cfg(test)]

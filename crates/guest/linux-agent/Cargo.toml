@@ -37,15 +37,22 @@ agentrun-sentry-memory.workspace = true
 bytes.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "mount", "net", "process", "pty", "stdio", "termios", "time", "system", "thread", "pipe"] }
+rustix = { workspace = true, features = ["event", "fs", "mount", "net", "process", "pty", "stdio", "termios", "time", "system", "thread", "pipe", "param"] }
 serde.workspace = true
 snafu.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+agentrun-wire-scenarios.workspace = true
 prost.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+# Its main runs on the process's original thread, as the collector must.
+[[test]]
+name = "orphans"
+harness = false
 
 [lints]
 workspace = true

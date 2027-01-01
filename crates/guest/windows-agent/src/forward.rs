@@ -1,10 +1,12 @@
 //! The port-forward line protocol on vsock port 1025.
 //!
 //! The host sends one prelude line of at most 64 bytes naming a guest port; the service dials
-//! `127.0.0.1`, then `::1`, 2.2 s each, with `TCP_NODELAY`, retrying a port that refuses every
-//! 2 ms within the prelude's wait; it answers `OK` or `ERR <code>`, then copies bytes both ways
+//! `127.0.0.1`, then `::1`, 2.2 s each, with `TCP_NODELAY`, retrying a port that refuses within
+//! the prelude's wait, with pauses that grow with it; it answers `OK` or `ERR <code>`, then copies bytes both ways
 //! with half-close. An open forward reads with no deadline, so an idle forward wakes no thread.
-//! At its bound the service waits up to 1 s for the prelude, then answers `forward_exhausted`.
+//! A connection that breaks breaks the other: neither side takes what it got for all there was. At
+//! its bound the service waits up to 1 s for the prelude, then answers `forward_exhausted`; before
+//! the node bound the service it answers `guest_port_unavailable` the same way.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
@@ -12,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_guest_wire::forward::{
-    DIAL_TIMEOUT, DialFailure, MAX_PRELUDE_BYTES, PRELUDE_WAIT_AT_BOUND, RETRY_EVERY,
+    DIAL_TIMEOUT, DialFailure, MAX_PRELUDE_BYTES, PRELUDE_WAIT_AT_BOUND, retry_pause,
 };
 use agentrun_guest_wire::{ForwardPrelude, ForwardRefusal, ForwardReply};
 
@@ -53,7 +55,7 @@ pub fn dial(prelude: &ForwardPrelude) -> Result<TcpStream, ForwardRefusal> {
         if refusal != ForwardRefusal::GuestPortRefused || started.elapsed() >= wait {
             return Err(refusal);
         }
-        std::thread::sleep(RETRY_EVERY);
+        std::thread::sleep(retry_pause(started.elapsed()));
     }
 }
 
@@ -79,18 +81,18 @@ fn read_prelude(stream: &dyn Transport, deadline: Duration) -> Option<(Vec<u8>, 
     }
 }
 
-/// Serves one forward connection until both directions end. `at_bound` says the service holds
-/// its most forwards; `dial` reaches the guest port.
+/// Serves one forward connection until both directions end, or answers `refusal`; `dial` reaches
+/// the guest port.
 pub fn serve_forward<T: Transport>(
     stream: Arc<T>,
-    at_bound: bool,
+    refusal: Option<ForwardRefusal>,
     io_timeout: Duration,
     dial: impl Fn(&ForwardPrelude) -> Result<TcpStream, ForwardRefusal>,
 ) {
     let answer = |reply: ForwardReply| stream.send_all(reply.line().as_bytes());
-    if at_bound {
+    if let Some(refusal) = refusal {
         let _ = read_prelude(&*stream, PRELUDE_WAIT_AT_BOUND);
-        let _ = answer(ForwardReply::Refused(ForwardRefusal::ForwardExhausted));
+        let _ = answer(ForwardReply::Refused(refusal));
         stream.close();
         return;
     }
@@ -131,7 +133,7 @@ pub fn serve_forward<T: Transport>(
             .stack_size(64 << 10)
             .spawn(move || {
                 let mut buf = vec![0u8; 32 << 10];
-                copy(&*guest, &*stream, &mut buf);
+                copy(&*guest, &*stream, &mut buf)
             })
     };
     let Ok(back) = back else {
@@ -140,10 +142,12 @@ pub fn serve_forward<T: Transport>(
         return;
     };
     let mut buf = vec![0u8; 32 << 10];
-    copy(&*stream, &*guest, &mut buf);
-    let _ = back.join();
-    stream.close();
-    guest.close();
+    let there = copy(&*stream, &*guest, &mut buf);
+    // An aborted forward stays so: a close would tell both sides that they have all of it.
+    if matches!((there, back.join()), (Ok(_), Ok(Ok(_)))) {
+        stream.close();
+        guest.close();
+    }
 }
 
 #[cfg(test)]

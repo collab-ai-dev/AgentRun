@@ -146,3 +146,68 @@ fn a_stat_follows_a_link_only_when_asked() {
     .unwrap_err();
     assert_eq!(missing.code, AgentErrorCode::NotFound);
 }
+
+#[test]
+fn an_atomic_upload_replaces_what_a_link_names_and_keeps_the_link() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("shared")).unwrap();
+    std::fs::write(dir.path().join("shared/config"), b"before").unwrap();
+    let link = |name: &str, to: &str| {
+        let link = dir.path().join(name);
+        std::os::unix::fs::symlink(to, &link).unwrap();
+        link
+    };
+    let to_file = link("config", "shared/config");
+    let to_nothing = link("new", "shared/new");
+    let around = link("around", "around");
+    for (target, lands) in [(&to_file, "shared/config"), (&to_nothing, "shared/new")] {
+        let mut sink = open_upload(&open(target, TransferCommit::Atomic)).unwrap();
+        sink.write_at(0, b"after").unwrap();
+        sink.commit().unwrap();
+        assert!(std::fs::symlink_metadata(target).unwrap().is_symlink());
+        assert_eq!(std::fs::read(dir.path().join(lands)).unwrap(), b"after");
+    }
+    assert!(open_upload(&open(&around, TransferCommit::Atomic)).is_err());
+    let device = open(Path::new("/dev/null"), TransferCommit::Atomic);
+    let refused = open_upload(&device).err().unwrap();
+    assert_eq!(refused.code, AgentErrorCode::InvalidRequest);
+}
+
+#[test]
+fn an_atomic_upload_that_is_dropped_leaves_nothing_and_writes_through_no_leftover() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("t");
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::write(&elsewhere, b"another's").unwrap();
+    // A link where the upload writes: made by who knows its name.
+    let beside = dir.path().join(".t.agentrun-upload.42");
+    std::os::unix::fs::symlink(&elsewhere, &beside).unwrap();
+    let mut sink = open_upload(&open(&target, TransferCommit::Atomic)).unwrap();
+    sink.write_at(0, b"x").unwrap();
+    assert_eq!(std::fs::read(&elsewhere).unwrap(), b"another's");
+    let mode = std::fs::symlink_metadata(&beside)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o600);
+    drop(sink);
+    assert!(!beside.exists() && !target.exists());
+}
+
+#[test]
+fn a_replaced_file_s_owner_and_mode_go_on_unless_the_open_names_a_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let replaced = dir.path().join("replaced");
+    std::fs::write(&replaced, b"").unwrap();
+    std::fs::set_permissions(&replaced, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let replaced = std::fs::metadata(&replaced).unwrap();
+    let file = File::create(dir.path().join("new")).unwrap();
+    let mode = || file.metadata().unwrap().permissions().mode() & 0o7777;
+    settle(&file, Some(&replaced), None, Some((1, 1))).unwrap();
+    assert_eq!(mode(), 0o640);
+    settle(&file, Some(&replaced), Some(0o600), None).unwrap();
+    assert_eq!(mode(), 0o600);
+    settle(&file, None, None, None).unwrap();
+    assert_eq!(mode(), DEFAULT_MODE);
+    assert_eq!(file.metadata().unwrap().uid(), replaced.uid());
+}

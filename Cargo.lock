@@ -10,7 +10,6 @@ dependencies = [
  "agentrun-error",
  "agentrun-guest-wire",
  "agentrun-sentry-control",
- "base64 0.22.1",
  "bytes",
  "parking_lot",
  "prost",
@@ -26,12 +25,12 @@ name = "agentrun-agent-link"
 version = "0.1.0"
 dependencies = [
  "agentrun-error",
+ "agentrun-guest-client",
  "agentrun-guest-wire",
- "ahash",
- "base64 0.22.1",
  "bytes",
  "libc",
  "parking_lot",
+ "rustix",
  "serde_json",
  "snafu",
  "tempfile",
@@ -76,8 +75,11 @@ dependencies = [
  "agentrun-error",
  "agentrun-identity",
  "base64 0.22.1",
+ "crc-fast",
  "crc32c",
  "hex",
+ "proptest",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "snafu",
@@ -95,6 +97,7 @@ name = "agentrun-bench"
 version = "0.1.0"
 dependencies = [
  "agentrun-agent-core",
+ "agentrun-agent-link",
  "agentrun-agent-state",
  "agentrun-allocator",
  "agentrun-artifact-format",
@@ -137,6 +140,7 @@ dependencies = [
  "agentrun-ticket",
  "agentrun-tls",
  "agentrun-vmm-driver",
+ "agentrun-vmm-firecracker",
  "agentrun-vmm-ir",
  "agentrun-vmm-simulated",
  "ahash",
@@ -213,7 +217,6 @@ dependencies = [
  "serde",
  "serde_json",
  "snafu",
- "tempfile",
  "tracing",
 ]
 
@@ -230,6 +233,7 @@ dependencies = [
  "serde_json",
  "snafu",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -634,6 +638,7 @@ dependencies = [
  "agentrun-egress",
  "agentrun-error",
  "agentrun-fact-wire",
+ "agentrun-guest-wire",
  "agentrun-identity",
  "agentrun-image-builder",
  "agentrun-internal-api",
@@ -684,6 +689,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "toml",
  "tracing",
  "tracing-subscriber",
 ]
@@ -893,6 +899,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentrun-guest-client"
+version = "0.1.0"
+dependencies = [
+ "agentrun-error",
+ "agentrun-guest-wire",
+ "ahash",
+ "bytes",
+ "parking_lot",
+ "snafu",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "agentrun-guest-wire"
 version = "0.1.0"
 dependencies = [
@@ -949,7 +969,6 @@ dependencies = [
  "agentrun-identity",
  "agentrun-layer-codec",
  "base64 0.22.1",
- "crc32c",
  "flate2",
  "hex",
  "proptest",
@@ -1039,7 +1058,6 @@ dependencies = [
  "agentrun-artifact-format",
  "agentrun-error",
  "agentrun-identity",
- "crc32c",
  "hex",
  "lz4_flex",
  "parking_lot",
@@ -1061,6 +1079,7 @@ dependencies = [
  "agentrun-rtnl",
  "agentrun-sentry-control",
  "agentrun-sentry-memory",
+ "agentrun-wire-scenarios",
  "bytes",
  "libc",
  "parking_lot",
@@ -1082,6 +1101,7 @@ dependencies = [
  "agentrun-allocator",
  "agentrun-error",
  "agentrun-guest-wire",
+ "agentrun-wire-scenarios",
  "bytes",
  "libc",
  "parking_lot",
@@ -1193,6 +1213,7 @@ dependencies = [
  "snafu",
  "socket2",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -1232,6 +1253,7 @@ dependencies = [
  "agentrun-node-channel",
  "agentrun-node-config",
  "agentrun-node-store",
+ "agentrun-origin",
  "agentrun-placement-actor",
  "agentrun-publication",
  "agentrun-remote-reads",
@@ -1302,6 +1324,7 @@ dependencies = [
 name = "agentrun-node-channel"
 version = "0.1.0"
 dependencies = [
+ "agentrun-artifact-format",
  "agentrun-error",
  "agentrun-identity",
  "hex",
@@ -1317,10 +1340,12 @@ dependencies = [
 name = "agentrun-node-config"
 version = "0.1.0"
 dependencies = [
+ "agentrun-artifact-format",
  "agentrun-domain",
  "agentrun-error",
  "agentrun-identity",
  "agentrun-network-policy",
+ "agentrun-vmm-ir",
  "serde",
  "snafu",
  "toml",
@@ -1335,6 +1360,7 @@ dependencies = [
  "agentrun-identity",
  "agentrun-metrics",
  "ahash",
+ "crossbeam-utils",
  "hex",
  "parking_lot",
  "rusqlite",
@@ -1357,7 +1383,6 @@ dependencies = [
  "agentrun-metrics",
  "agentrun-secret-file",
  "bytes",
- "crc32c",
  "hex",
  "hmac 0.12.1",
  "http",
@@ -1420,14 +1445,15 @@ name = "agentrun-pager"
 version = "0.1.0"
 dependencies = [
  "agentrun-artifact-format",
- "agentrun-cow",
  "agentrun-error",
  "agentrun-identity",
  "agentrun-layer-codec",
  "agentrun-metrics",
  "agentrun-remote-reads",
  "agentrun-uffd-sys",
+ "futures-util",
  "parking_lot",
+ "proptest",
  "rustix",
  "serde",
  "serde_json",
@@ -1482,7 +1508,6 @@ dependencies = [
  "agentrun-node-channel",
  "agentrun-origin",
  "bytes",
- "crc32c",
  "parking_lot",
  "serde",
  "serde_json",
@@ -1515,6 +1540,7 @@ version = "0.1.0"
 dependencies = [
  "agentrun-artifact-format",
  "agentrun-capability",
+ "agentrun-chains",
  "agentrun-cow",
  "agentrun-error",
  "agentrun-fact-wire",
@@ -1533,6 +1559,7 @@ dependencies = [
  "agentrun-ublk-sys",
  "agentrun-uffd-sys",
  "ahash",
+ "arc-swap",
  "bytes",
  "ed25519-dalek",
  "hex",
@@ -1541,6 +1568,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "parking_lot",
+ "proptest",
  "prost",
  "rustix",
  "rustls",
@@ -1568,7 +1596,6 @@ dependencies = [
  "agentrun-singleflight",
  "ahash",
  "bytes",
- "crc32c",
  "http",
  "parking_lot",
  "rustix",
@@ -1583,6 +1610,7 @@ name = "agentrun-rtnl"
 version = "0.1.0"
 dependencies = [
  "agentrun-error",
+ "libc",
  "rustix",
  "snafu",
 ]
@@ -1607,6 +1635,7 @@ dependencies = [
  "agentrun-desktop-protocol",
  "agentrun-domain",
  "agentrun-error",
+ "agentrun-guest-client",
  "agentrun-guest-wire",
  "agentrun-identity",
  "bytes",
@@ -1799,6 +1828,7 @@ dependencies = [
 name = "agentrun-ublk"
 version = "0.1.0"
 dependencies = [
+ "agentrun-block-sys",
  "agentrun-capability",
  "agentrun-error",
  "agentrun-layer-codec",
@@ -1810,6 +1840,7 @@ dependencies = [
  "rustix",
  "snafu",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -1854,7 +1885,6 @@ dependencies = [
  "serde_json",
  "snafu",
  "tempfile",
- "tokio",
  "tracing",
 ]
 
@@ -1896,7 +1926,6 @@ dependencies = [
  "agentrun-telemetry",
  "agentrun-vmm-driver",
  "agentrun-vmm-ir",
- "ahash",
  "bytes",
  "http",
  "libc",
@@ -1944,7 +1973,6 @@ dependencies = [
  "serde_json",
  "snafu",
  "tempfile",
- "tracing",
 ]
 
 [[package]]
@@ -1955,12 +1983,13 @@ dependencies = [
  "agentrun-desktop-protocol",
  "agentrun-error",
  "agentrun-guest-wire",
- "base64 0.22.1",
+ "agentrun-wire-scenarios",
  "bytes",
  "parking_lot",
  "serde_json",
  "sha2 0.10.9",
  "snafu",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 
@@ -1976,6 +2005,19 @@ dependencies = [
  "sha2 0.10.9",
  "snafu",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "agentrun-wire-scenarios"
+version = "0.1.0"
+dependencies = [
+ "agentrun-error",
+ "agentrun-guest-wire",
+ "bytes",
+ "hex",
+ "serde_json",
+ "sha2 0.10.9",
+ "snafu",
 ]
 
 [[package]]
@@ -2540,6 +2582,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crc-fast"
+version = "1.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e75b2483e97a5a7da73ac68a05b629f9c53cff58d8ed1c77866079e18b00dba5"
+dependencies = [
+ "digest 0.10.7",
+ "spin",
 ]
 
 [[package]]
@@ -5236,6 +5288,12 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "spin"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "023a211cb3138dbc438680b32560ad89f699977624c9f8dbb95a47d5b4c07dd3"
 
 [[package]]
 name = "spki"

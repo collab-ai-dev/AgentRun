@@ -2,13 +2,18 @@
 //! allocation ahead and a data sync of one open file.
 //!
 //! [`PositionalIo`] runs each call as one system call on the calling thread. A test wraps it to
-//! inject failures; another driver may submit the same calls to a ring.
+//! inject failures. The requests of a drive's queue go through the engine's [`Submitter`], which
+//! runs these calls or gives the same operations to a ring; the headers, the index and the seal
+//! are read and written by these calls alone.
 
 use std::fmt;
 use std::fs::File;
 use std::io;
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+
+use super::submit::{Positional, Submitter};
 
 /// The calls the engine makes on one open file. Each call is one kernel operation; a call
 /// that transfers fewer bytes than asked is answered as it is, and the engine fails the request
@@ -30,6 +35,11 @@ pub trait FileIo: Send + Sync + fmt::Debug {
 
     /// Writes the file's data to its device.
     fn sync_data(&self) -> io::Result<()>;
+
+    /// The file, for a ring that runs the calls itself; none for I/O that only its calls run.
+    fn descriptor(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
 }
 
 /// What an open file is to the engine, so that a factory may treat each kind apart.
@@ -52,6 +62,11 @@ pub enum FileRole {
 pub trait IoFactory: Send + Sync + fmt::Debug {
     /// The I/O of `file`, opened for `role`.
     fn wrap(&self, file: File, role: FileRole) -> Arc<dyn FileIo>;
+
+    /// What runs the requests of one engine over the files this factory wraps.
+    fn submitter(&self) -> io::Result<Box<dyn Submitter>> {
+        Ok(Box::new(Positional::default()))
+    }
 }
 
 /// The default factory: [`PositionalIo`] for every file.

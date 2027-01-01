@@ -10,6 +10,7 @@ use std::path::Path;
 
 use agentrun_block_sys::{BlockIdentity, ExpectedDevice};
 use agentrun_cow::DeviceDescriptor;
+use agentrun_cow::device::DeviceRecord;
 use snafu::{ResultExt, ensure};
 
 use crate::error::{DeviceSnafu, FormatSnafu, IoSnafu, RefusedSnafu, Result};
@@ -88,6 +89,97 @@ pub fn bind_memory_device(
     };
     bind(vm, MEMORY_DEVICE_ALIAS, descriptor, node, device, content)?;
     Ok(device.size)
+}
+
+/// Whether the device that the descriptor `name` in `vm` binds is there, so that a chain over it can
+/// be read. Its presenter takes it away when the VMM's run is released, and the device that has its
+/// number then is another.
+///
+/// Linux only; elsewhere the block layer's `unsupported` where a file has the alias.
+pub fn device_stands(vm: &VmDir, name: &str) -> Result<bool> {
+    let path = vm.file(name);
+    let bytes = fs::read(&path).context(IoSnafu {
+        op: "read a device descriptor",
+        path: &path,
+    })?;
+    let descriptor = DeviceDescriptor::decode(&bytes).context(FormatSnafu)?;
+    let alias = vm.file(&descriptor.name);
+    let Some(device) = open_present(&alias)? else {
+        return Ok(false);
+    };
+    let identity = BlockIdentity::read(&device).context(DeviceSnafu)?;
+    Ok(identity
+        .verify(&ExpectedDevice {
+            device_number: descriptor.device_number,
+            size: descriptor.size,
+            disk_sequence: descriptor.disk_sequence,
+        })
+        .is_ok())
+}
+
+/// Refuses `base`, open as what the descriptor `name` in `dir` stands for, where it is another
+/// device than the one bound: a number is given to a new device once its last one is gone, and a
+/// reader of the chain would read another disk. A file in the device's place (the decoded copy of
+/// what it serves) is held to its size, and to nothing where the chain is a hold's: a hold keeps
+/// no descriptor, because it is no lease of a device.
+pub(crate) fn check_bound(dir: &Path, name: &str, base: &fs::File) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    let path = dir.join(name);
+    let held = base.metadata().context(IoSnafu {
+        op: "read what a chain stands on",
+        path: &path,
+    })?;
+    let is_device = held.file_type().is_block_device();
+    let bytes = match fs::read(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !is_device => return Ok(()),
+        read => read.context(IoSnafu {
+            op: "read a device descriptor",
+            path: &path,
+        })?,
+    };
+    if !is_device && DeviceRecord::decode(&bytes).is_ok() {
+        return Ok(());
+    }
+    let descriptor = DeviceDescriptor::decode(&bytes).context(FormatSnafu)?;
+    if !is_device {
+        ensure!(
+            held.len() == descriptor.size,
+            RefusedSnafu {
+                reason: "a base of another size than the device it stands for",
+            }
+        );
+        return Ok(());
+    }
+    BlockIdentity::read(base)
+        .and_then(|identity| {
+            identity.verify(&ExpectedDevice {
+                device_number: descriptor.device_number,
+                size: descriptor.size,
+                disk_sequence: descriptor.disk_sequence,
+            })
+        })
+        .context(DeviceSnafu)
+}
+
+/// Opens the device that `alias` leads to; none where it is gone: a link to a node that went with
+/// it, or a node of a number that no device has.
+pub fn open_present(alias: &Path) -> Result<Option<fs::File>> {
+    match fs::File::open(alias) {
+        Ok(device) => Ok(Some(device)),
+        Err(error) if is_gone(&error) => Ok(None),
+        Err(error) => Err(error).context(IoSnafu {
+            op: "open a served device",
+            path: alias,
+        }),
+    }
+}
+
+fn is_gone(error: &std::io::Error) -> bool {
+    use rustix::io::Errno;
+    error.kind() == std::io::ErrorKind::NotFound
+        || [Errno::NXIO, Errno::NODEV]
+            .iter()
+            .any(|gone| error.raw_os_error() == Some(gone.raw_os_error()))
 }
 
 /// Links `alias` to `node` in `vm` and writes the descriptor `name` binding it; refuses an

@@ -1,7 +1,9 @@
 use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
 use std::time::Duration;
 
-use agentrun_artifact_format::PAGE_SIZE;
+use agentrun_artifact_format::{GenerationData, MemoryChainDocument, PAGE_SIZE};
+use agentrun_remote_reads::{ChunkStore, ObjectRef, SparseCache};
 
 use super::{CANCEL_WAIT, Flattens};
 use crate::records::RecordVersion;
@@ -17,6 +19,7 @@ fn job(text: &str, roots: &std::path::Path, output: &std::path::Path) -> Flatten
         tenant_id: tenant(),
         grants: Vec::new(),
         roots: vec![roots.to_path_buf()],
+        chunks: false,
         output: output.to_path_buf(),
         onto: None,
         keep_writable: false,
@@ -66,6 +69,55 @@ async fn a_chain_held_whole_flattens_into_its_image() {
 }
 
 #[tokio::test]
+async fn a_part_is_filled_from_the_sparse_cache_where_no_root_holds_its_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(16);
+    let store = dir.path().join("store");
+    chain.write_to(&store);
+    // The base's data is nowhere, and the part's own in chunks alone.
+    let cache = SparseCache::new(&dir.path().join("sparse"));
+    let document = MemoryChainDocument::decode(chain.text.as_bytes()).unwrap();
+    let data = |generation: usize| match &document.document().generations[generation].data {
+        GenerationData::Raw { object } | GenerationData::Zfile { object, .. } => object.clone(),
+        GenerationData::Empty => panic!("no data"),
+    };
+    std::fs::remove_file(store.join(data(0).name.to_string())).unwrap();
+    let own = store.join(data(1).name.to_string());
+    let bytes = std::fs::read(&own).unwrap();
+    std::fs::remove_file(own).unwrap();
+    let output = dir.path().join("memory.img");
+    std::fs::write(&output, vec![0xeeu8; chain.image.len()]).unwrap();
+    let ask = |chunks: bool| FlattenJob {
+        chunks,
+        onto: Some(Onto {
+            generations: vec![1],
+        }),
+        ..job(&chain.text, &store, &output)
+    };
+    let cache: Arc<dyn ChunkStore> = Arc::new(cache);
+    let flattens = Flattens::over(Some(Arc::clone(&cache)));
+    let not_here = |end: &FlattenEnd| matches!(end, FlattenEnd::Failed { reason, retryable: true, .. } if reason.contains("not held whole"));
+    let outcome = flattens.flatten(ask(true)).await.unwrap();
+    assert!(not_here(&outcome.end), "no chunk is here: {outcome:?}");
+    let object = ObjectRef::new(data(1).name, bytes.len() as u64);
+    cache.write_run(&object, 0, &[bytes.into()]).unwrap();
+    let outcome = flattens.flatten(ask(false)).await.unwrap();
+    assert!(
+        not_here(&outcome.end),
+        "the job reads its roots alone: {outcome:?}"
+    );
+    let outcome = flattens.flatten(ask(true)).await.unwrap();
+    let FlattenEnd::Flattened { data_pages, .. } = outcome.end else {
+        panic!("{outcome:?}");
+    };
+    // The newest generation holds pages 1 and 2.
+    assert_eq!(data_pages, 2);
+    let filled = std::fs::read(&output).unwrap();
+    let pages = PAGE_SIZE as usize..3 * PAGE_SIZE as usize;
+    assert_eq!(filled[pages.clone()], chain.image[pages]);
+}
+
+#[tokio::test]
 async fn onto_places_only_the_named_generations() {
     let dir = tempfile::tempdir().unwrap();
     let chain = memory_chain(16);
@@ -99,6 +151,30 @@ async fn onto_places_only_the_named_generations() {
         page(3).iter().all(|b| *b == 0xee),
         "a base page stays as it was"
     );
+}
+
+/// A round of a move places one generation in the stop: it reads nothing of those beneath it.
+#[tokio::test]
+async fn onto_checks_only_what_it_places() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(16);
+    let store = dir.path().join("store");
+    chain.write_to(&store);
+    let base = store.join(chain.data[0].to_string());
+    let damaged = vec![0xeeu8; std::fs::metadata(&base).unwrap().len() as usize];
+    std::fs::write(&base, damaged).unwrap();
+    let output = dir.path().join("memory.img");
+    std::fs::write(&output, vec![0u8; chain.image.len()]).unwrap();
+    let mut onto = job(&chain.text, &store, &output);
+    onto.onto = Some(Onto {
+        generations: vec![1],
+    });
+    let outcome = Flattens::new().flatten(onto).await.unwrap();
+    let FlattenEnd::Flattened { verified_bytes, .. } = outcome.end else {
+        panic!("{outcome:?}");
+    };
+    let newer = std::fs::metadata(store.join(chain.data[1].to_string())).unwrap();
+    assert_eq!(verified_bytes, newer.len());
 }
 
 #[tokio::test]
@@ -414,4 +490,156 @@ async fn a_cancel_with_nothing_running_answers_at_once() {
         .await
         .unwrap();
     assert_eq!(CANCEL_WAIT, Duration::from_secs(20));
+}
+
+/// Whether `end` is a failure that a retry does not mend.
+fn is_refused(end: &FlattenEnd) -> bool {
+    matches!(
+        end,
+        FlattenEnd::Failed {
+            retryable: false,
+            ..
+        }
+    )
+}
+
+/// The output's path is another process's: what lies there already is never removed, followed or
+/// written to unless it is a file of the image that the node made.
+#[tokio::test]
+async fn a_file_that_is_not_the_flatten_s_is_left_as_it_is() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(16);
+    let store = dir.path().join("store");
+    chain.write_to(&store);
+    let onto = |output: &std::path::Path, generations: Vec<u32>| {
+        let mut onto = job(&chain.text, &store, output);
+        onto.onto = Some(Onto { generations });
+        onto
+    };
+    let file = |name: &str, bytes: usize| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, vec![0xeeu8; bytes]).unwrap();
+        path
+    };
+    let image = chain.image.len();
+    let taken = file("taken", image);
+    let short = file("short", image - 1);
+    let linked = file("linked", image);
+    std::fs::hard_link(&linked, dir.path().join("second-name")).unwrap();
+    let target = file("target", image);
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let past = file("past", image);
+    let jobs = [
+        (&taken, job(&chain.text, &store, &taken)),
+        (&target, job(&chain.text, &store, &link)),
+        (&short, onto(&short, vec![1])),
+        (&linked, onto(&linked, vec![1])),
+        (&target, onto(&link, vec![1])),
+        (&past, onto(&past, vec![1, 2])),
+    ];
+    for (path, job) in jobs {
+        let seen = |path| {
+            let meta = std::fs::metadata(path).unwrap();
+            (meta.ino(), meta.mode(), std::fs::read(path).unwrap())
+        };
+        let before = seen(path);
+        let outcome = Flattens::new().flatten(job).await.unwrap();
+        assert!(is_refused(&outcome.end), "{}: {outcome:?}", path.display());
+        assert!(before == seen(path), "{} changed", path.display());
+    }
+    assert!(link.is_symlink());
+}
+
+#[tokio::test]
+async fn a_flatten_that_fails_leaves_no_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(16);
+    let store = dir.path().join("store");
+    chain.write_to(&store);
+    let newer = store.join(chain.data[1].to_string());
+    let bytes = std::fs::read(&newer).unwrap();
+    std::fs::remove_file(&newer).unwrap();
+    let output = dir.path().join("m.img");
+    let ask = || job(&chain.text, &store, &output);
+    let outcome = Flattens::new().flatten(ask()).await.unwrap();
+    assert!(matches!(outcome.end, FlattenEnd::Failed { .. }));
+    assert!(!output.exists());
+    // The same name serves the retry.
+    std::fs::write(&newer, bytes).unwrap();
+    let outcome = Flattens::new().flatten(ask()).await.unwrap();
+    assert!(
+        matches!(outcome.end, FlattenEnd::Flattened { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(std::fs::read(&output).unwrap(), chain.image);
+}
+
+/// What was made goes with its flatten unless that ended well, and another file that took the name
+/// meanwhile stays.
+#[test]
+fn an_output_goes_unless_it_is_kept() {
+    use super::Output;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("deep").join("m.img");
+    drop(Output::create(&path, 8192).unwrap());
+    assert!(!path.exists());
+    let output = Output::create(&path, 8192).unwrap();
+    assert!(is_refused(&Output::create(&path, 8192).unwrap_err()));
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+    output.keep();
+    assert!(path.exists());
+    std::fs::remove_file(&path).unwrap();
+    let output = Output::create(&path, 8192).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b"another's").unwrap();
+    drop(output);
+    assert_eq!(std::fs::read(&path).unwrap(), b"another's");
+}
+
+/// Pages that a newer generation zeroes give their blocks back.
+#[cfg(target_os = "linux")] // Only Linux makes holes here.
+#[test]
+fn zeros_onto_an_image_are_holes() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.img");
+    std::fs::write(&path, vec![0xeeu8; 1 << 20]).unwrap();
+    let output = super::Output::existing(&path, Some(1 << 20)).unwrap();
+    let before = std::fs::metadata(&path).unwrap().blocks();
+    let written = output.zero(256 << 10, &vec![0u8; 512 << 10]).unwrap();
+    let after = std::fs::metadata(&path).unwrap();
+    assert_eq!(after.len(), 1 << 20);
+    if written == 0 {
+        assert!(after.blocks() < before, "{} of {before}", after.blocks());
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes[256 << 10..768 << 10].iter().all(|byte| *byte == 0));
+    assert!(bytes[..256 << 10].iter().all(|byte| *byte == 0xee));
+}
+
+/// Two asks of one key that name two files are two pieces of work: the second is not told that its
+/// file is written.
+#[tokio::test]
+async fn a_key_that_runs_answers_for_its_own_output_alone() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(16);
+    let store = dir.path().join("store");
+    chain.write_to(&store);
+    let flattens = Flattens::new();
+    let (_running, done) = tokio::sync::watch::channel(None);
+    flattens.running.lock().insert(
+        "memory-flat".to_owned(),
+        super::Running {
+            stop: Arc::new(AtomicBool::new(false)),
+            output: dir.path().join("one.img"),
+            done,
+        },
+    );
+    let other = job(&chain.text, &store, &dir.path().join("other.img"));
+    let error = flattens.flatten(other).await.unwrap_err();
+    assert!(error.to_string().contains("another file"), "{error}");
 }

@@ -133,3 +133,31 @@ fn on_linux_a_hole_between_writes_is_found_exactly() {
     assert!(runs[0].end <= MIB);
     assert!(runs[1].start >= MIB && runs[1].start <= 2 * MIB);
 }
+
+#[test]
+fn the_next_data_is_at_or_after_the_offset_and_before_the_end() {
+    let written = [MIB..MIB + 4096, 3 * MIB..3 * MIB + 4096];
+    let (_dir, file) = sparse(4 * MIB, &written);
+    let mut from = 0;
+    let mut found = Vec::new();
+    while let Some(at) = data_from(&file, from, 4 * MIB).unwrap() {
+        assert!((from..4 * MIB).contains(&at));
+        found.push(at);
+        from = at + MIB;
+    }
+    // Every written byte is within a step of one that was found, whether or not the filesystem
+    // tells its holes.
+    for range in &written {
+        assert!(
+            found
+                .iter()
+                .any(|at| (*at..at + MIB).contains(&range.start))
+        );
+    }
+    assert_eq!(data_from(&file, 4 * MIB, 4 * MIB).unwrap(), None);
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(found, [MIB, 3 * MIB]);
+        assert_eq!(data_from(&file, 2 * MIB, 3 * MIB).unwrap(), None);
+    }
+}

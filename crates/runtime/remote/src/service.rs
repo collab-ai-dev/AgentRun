@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, SandboxId};
+use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, SandboxId, TenantId};
 use agentrun_node_channel::remote::v1::{self as wire, answer, request};
 use agentrun_publication::PublicationStep;
 use agentrun_remote_reads::{Engine, PeerEndpoint, Seed};
@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use crate::backing::{BackingKey, BackingKind, Backings};
 use crate::clock::{deadline, unix_millis, unix_secs};
-use crate::durable::{DurableOrigin, FetchInto, StoreSource};
+use crate::durable::{DurableOrigin, FetchInto, FetchPurpose, StoreSource};
 use crate::error::{RemoteError, Result};
 use crate::fill::{FillTarget, Fills};
 use crate::flatten::{self, Flattens};
@@ -41,6 +41,46 @@ pub enum Phase {
     Recovering,
     /// Every backing it holds is served or recorded as ended.
     Serving,
+    /// It ends: its devices are the next process's.
+    Stopping,
+}
+
+/// Whether a process that recovers or stops does what `request` asks. It tells what it is, takes
+/// what it is told and ends work; it begins none, whose reads and device commands the devices of
+/// waiting guests need, and changes no backing. Every kind is named, so that a new one is judged.
+fn answers_always(request: &request::Request) -> bool {
+    use request::Request as R;
+    match request {
+        R::Hello(_)
+        | R::Watch(_)
+        | R::List(_)
+        | R::HeldManifests(_)
+        | R::SeedPeers(_)
+        | R::CancelFill(_)
+        | R::CancelFlatten(_)
+        | R::CancelPublication(_)
+        | R::AcknowledgePublication(_)
+        | R::CancelPeerImport(_)
+        | R::FetchWaited(_) => true,
+        R::OpenMemory(_)
+        | R::OpenRootfs(_)
+        | R::Close(_)
+        | R::FlushMemory(_)
+        | R::Fill(_)
+        | R::Forget(_)
+        | R::Flatten(_)
+        | R::Publish(_)
+        | R::AbortUploads(_)
+        | R::Store(_)
+        | R::FetchFiles(_)
+        | R::FetchDocument(_)
+        | R::ReadRoot(_)
+        | R::ImportPeer(_)
+        | R::FetchPeerDocument(_)
+        | R::FetchPeerObjects(_)
+        | R::VerifyObjects(_)
+        | R::ReleaseStock(_) => false,
+    }
 }
 
 /// Releases the device stock: deletes every stocked device with its record, stocks none until
@@ -59,6 +99,15 @@ pub enum Reply {
     Answer(answer::Answer),
     /// `Accepted` at once, then the outcome on the same connection.
     Background(agentrun_remote_reads::BoxFuture<'static, answer::Answer>),
+    /// The same for a wait for work that runs by itself: the wait is dropped with its connection,
+    /// and what the work does without it is its own rule.
+    Joined(agentrun_remote_reads::BoxFuture<'static, answer::Answer>),
+    /// The same for a fetch of files, which ends with its connection; what they are fetched for
+    /// may change while it runs.
+    Fetch {
+        outcome: agentrun_remote_reads::BoxFuture<'static, answer::Answer>,
+        purpose: tokio::sync::watch::Sender<FetchPurpose>,
+    },
 }
 
 impl std::fmt::Debug for Reply {
@@ -66,6 +115,8 @@ impl std::fmt::Debug for Reply {
         match self {
             Reply::Answer(answer) => f.debug_tuple("Answer").field(answer).finish(),
             Reply::Background(_) => f.write_str("Background"),
+            Reply::Joined(_) => f.write_str("Joined"),
+            Reply::Fetch { .. } => f.write_str("Fetch"),
         }
     }
 }
@@ -110,6 +161,8 @@ pub struct ServiceParts {
     pub origin: Option<Arc<DurableOrigin>>,
     pub imports: Option<Arc<PeerImports>>,
     pub stock: Option<Arc<dyn StockRelease>>,
+    /// The sparse cache, which a flatten may read.
+    pub chunks: Option<Arc<dyn agentrun_remote_reads::ChunkStore>>,
 }
 
 fn record<T: Serialize>(value: &T) -> wire::Record {
@@ -145,7 +198,7 @@ impl RemoteService {
         let (phase, _) = watch::channel(Phase::Recovering);
         METRICS
             .start_time_seconds
-            .set(i64::try_from(parts.start_time).unwrap_or(i64::MAX));
+            .set(i64::try_from(unix_secs()).unwrap_or(i64::MAX));
         Arc::new(RemoteService {
             pid: parts.pid,
             start_time: parts.start_time,
@@ -153,7 +206,7 @@ impl RemoteService {
             backings: parts.backings,
             engine: parts.engine,
             fills: parts.fills,
-            flattens: Flattens::new(),
+            flattens: Flattens::over(parts.chunks),
             publications: parts.publications,
             origin: parts.origin,
             imports: parts.imports,
@@ -188,8 +241,26 @@ impl RemoteService {
         self.answered_at.store(at_unix_millis, Ordering::Release);
     }
 
-    fn recovering(&self) -> bool {
-        self.phase() == Phase::Recovering
+    /// The process ends: from now on it begins no work.
+    pub fn set_stopping(&self) {
+        self.phase.send_replace(Phase::Stopping);
+    }
+
+    /// Why the process does not do what `request` asks now, where it does not: it will once it
+    /// serves, or the next process will.
+    pub fn refuses_now(&self, request: &request::Request) -> Option<&'static str> {
+        let reason = match self.phase() {
+            Phase::Serving => return None,
+            Phase::Recovering => "the remote process is recovering",
+            Phase::Stopping => "the remote process stops",
+        };
+        (!answers_always(request)).then_some(reason)
+    }
+
+    /// Whether the process can do what it is for no longer, whatever it still answers: it starts
+    /// and stops no device any more. A new process can, and takes the devices back.
+    pub fn is_lost(&self) -> bool {
+        self.backings.driver().is_lost()
     }
 
     /// The process's status, as `Hello` and each beat answer it.
@@ -212,11 +283,16 @@ impl RemoteService {
             pid: self.pid,
             start_time: self.start_time,
             phase: match self.phase() {
-                Phase::Recovering => wire::Phase::Recovering,
+                // The next process recovers: until then nothing is served either.
+                Phase::Recovering | Phase::Stopping => wire::Phase::Recovering,
                 Phase::Serving => wire::Phase::Serving,
             } as i32,
             backings: serving as u64,
-            devices: self.backings.driver().device_recovery().map(|d| d as i32),
+            // One that is lost presents no further device.
+            devices: (!self.is_lost())
+                .then(|| self.backings.driver().device_recovery())
+                .flatten()
+                .map(|recovery| recovery as i32),
             unanswered_ms,
             device_room_low: self.backings.driver().device_room_low(),
         }
@@ -225,6 +301,9 @@ impl RemoteService {
     /// Handles every request but `Watch` and the opens, which own their connection.
     pub async fn handle(self: &Arc<Self>, request: request::Request) -> Reply {
         use request::Request as R;
+        if let Some(reason) = self.refuses_now(&request) {
+            return Reply::Answer(refuse(reason, true));
+        }
         match request {
             R::Hello(_) => Reply::Answer(answer::Answer::Hello(self.status())),
             R::List(_) => Reply::Answer(answer::Answer::Listed(wire::Listed {
@@ -252,6 +331,7 @@ impl RemoteService {
             R::AbortUploads(abort) => Reply::Answer(self.abort_uploads(abort).await),
             R::Store(store) => self.store(store),
             R::FetchFiles(fetch) => self.fetch_files(fetch),
+            R::FetchWaited(_) => Reply::Answer(refuse("no fetch runs on this connection", false)),
             R::FetchDocument(fetch) => Reply::Answer(self.fetch_document(&fetch).await),
             R::ReadRoot(read) => Reply::Answer(self.read_root(&read).await),
             R::HeldManifests(update) => {
@@ -275,9 +355,6 @@ impl RemoteService {
     }
 
     async fn close(&self, close: wire::Close) -> answer::Answer {
-        if self.recovering() {
-            return refuse("the remote process is recovering", true);
-        }
         let kind = match wire::BackingKind::try_from(close.kind) {
             Ok(wire::BackingKind::Memory) => BackingKind::Memory,
             Ok(wire::BackingKind::Rootfs) => BackingKind::Rootfs,
@@ -315,10 +392,7 @@ impl RemoteService {
             .await
         {
             Ok(true) => answer::Answer::Flushed(wire::Flushed {}),
-            Ok(false) => refuse(
-                format!("no {what} backing of that execution serves"),
-                self.recovering(),
-            ),
+            Ok(false) => refuse(format!("no {what} backing of that execution serves"), false),
             Err(error) => refused(&error),
         }
     }
@@ -344,7 +418,7 @@ impl RemoteService {
             Ok(job) => job,
             Err(error) => return Reply::Answer(refused(&error)),
         };
-        Reply::Background(Box::pin(async move {
+        Reply::Joined(Box::pin(async move {
             match fills.fill(job, target).await {
                 Ok(outcome) => answer::Answer::Filled(record(&outcome)),
                 Err(error) => refused(&error),
@@ -371,7 +445,7 @@ impl RemoteService {
             Ok(ranges) => ranges,
             Err(error) => return refused(&error),
         };
-        match fills.forget(&ranges.ranges).await {
+        match fills.forget(ranges.ranges).await {
             Ok((chunks, bytes)) => answer::Answer::Forgotten(wire::Forgotten {
                 withdrawn_chunks: chunks,
                 reclaimed_bytes: bytes,
@@ -511,6 +585,13 @@ impl RemoteService {
         let Some(until) = deadline(fetch.deadline_unix_millis) else {
             return Reply::Answer(refuse("the fetch's deadline passed", true));
         };
+        let purpose = match fetch.purpose() {
+            wire::FetchPurpose::StartWaits => FetchPurpose::StartWaits,
+            wire::FetchPurpose::LaterStarts => FetchPurpose::LaterStarts,
+            wire::FetchPurpose::Unspecified => {
+                return Reply::Answer(refuse("the fetch names no purpose", false));
+            }
+        };
         let files = fetch
             .files
             .into_iter()
@@ -518,14 +599,20 @@ impl RemoteService {
                 object: file.digest,
                 size: file.size,
                 path: path_of(file.path),
+                source: (file.source.as_deref())
+                    .and_then(|digest| <[u8; 32]>::try_from(digest).ok())
+                    .map(ObjectDigest::from_bytes),
             })
             .collect();
-        Reply::Background(Box::pin(async move {
-            match origin.fetch_files(files, until).await {
+        let reader = (fetch.reader.as_deref()).and_then(|reader| TenantId::parse(reader).ok());
+        let (purpose, read_for) = tokio::sync::watch::channel(purpose);
+        let outcome = Box::pin(async move {
+            match origin.fetch_files(files, reader, until, read_for).await {
                 Ok(bytes) => answer::Answer::Fetched(wire::Fetched { bytes }),
                 Err(error) => refused(&error),
             }
-        }))
+        });
+        Reply::Fetch { outcome, purpose }
     }
 
     fn verify_objects(self: &Arc<Self>, verify: wire::VerifyObjects) -> Reply {
@@ -535,7 +622,7 @@ impl RemoteService {
         let Some(until) = deadline(verify.deadline_unix_millis) else {
             return Reply::Answer(refuse("the read's deadline passed", true));
         };
-        Reply::Background(Box::pin(async move {
+        Reply::Joined(Box::pin(async move {
             let mut holds = Vec::with_capacity(verify.objects.len());
             for object in &verify.objects {
                 let Ok(digest) = ObjectDigest::parse(&object.digest) else {
@@ -643,6 +730,11 @@ impl RemoteService {
         }))
     }
 
+    /// The client that dials the node's peers, where the process has one.
+    pub fn peer_client(&self) -> Option<&Arc<crate::peer::PeerClient>> {
+        self.imports.as_ref().map(|imports| imports.client())
+    }
+
     async fn cancel_import(&self, json: &wire::Record) -> answer::Answer {
         let Some(imports) = &self.imports else {
             return refuse("this remote process dials no peer", false);
@@ -732,10 +824,14 @@ impl RemoteService {
     }
 
     async fn release_stock(&self) -> answer::Answer {
-        let Some(stock) = self.stock.clone() else {
-            return answer::Answer::StockReleased(wire::StockReleased { devices: 0 });
-        };
-        match tokio::task::spawn_blocking(move || stock.release()).await {
+        let (driver, stock) = (Arc::clone(self.backings.driver()), self.stock.clone());
+        let released = tokio::task::spawn_blocking(move || {
+            let idle = driver.release_idle();
+            stock
+                .map_or(Ok(0), |stock| stock.release())
+                .map(|devices| idle + devices)
+        });
+        match released.await {
             Ok(Ok(devices)) => answer::Answer::StockReleased(wire::StockReleased { devices }),
             Ok(Err(error)) => refused(&error),
             Err(error) => refuse(error.to_string(), true),
@@ -753,6 +849,11 @@ impl RemoteService {
     /// The held manifests' index, for the range provider's inventory.
     pub fn held_manifests(&self) -> Vec<ObjectDigest> {
         self.held.lock().manifests().copied().collect()
+    }
+
+    /// Where the held manifests' index stands: while it stands there it holds the same.
+    pub fn held_position(&self) -> (u64, u64) {
+        self.held.lock().position()
     }
 
     /// Each held manifest with the objects held for it, for the range provider's inventory.

@@ -10,6 +10,8 @@
 
 mod bitmap;
 mod chunk;
+mod compression;
+mod crc;
 mod disk_chain;
 mod error;
 mod frozen;
@@ -26,9 +28,12 @@ mod root;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod version;
+mod zero;
 
 pub use bitmap::GenerationBitmap;
 pub use chunk::{CHUNK_RECORD_BYTES, ChunkRecord, PUBLICATION_CHUNK_BYTES};
+pub use compression::Compression;
+pub use crc::{crc32c, crc32c_append, crc32c_raw};
 pub use disk_chain::{
     AssemblyDigest, BootstrapExtent, CHAIN_MAJOR, DiskChainDocument, DiskLayer, INDEX_ENTRY_BYTES,
     MAX_BOOTSTRAP_BYTES, MAX_CHAIN_DOCUMENT_BYTES, MAX_DISK_PREFETCH, MAX_INDEX_ENTRIES,
@@ -49,16 +54,16 @@ pub use memory_chain::{
     MAX_GUEST_MEMORY, MAX_MEMORY_PREFETCH, MAX_STATE_BYTES, MemoryChainDocument, PAGE_SIZE,
     PageRun, Region, VmmIdentity, empty_bitmap_name,
 };
-pub use names::{ChainObject, Extent, MAX_SHORT_TEXT, ObjectName, SizedObject};
+pub use names::{ChainObject, Extent, MAX_OBJECT_BYTES, MAX_SHORT_TEXT, ObjectName, SizedObject};
 pub use node_class::{
     FAMILY_SEPARATOR, MAX_FAMILY_BYTES, MAX_REVISION, NodeClass, RestoreFormat, StateFamily, Virt,
 };
-pub use profile::{DESKTOP_FRAMEBUFFER_BYTES, LaunchProfile};
+pub use profile::{Bootstrap, DESKTOP_FRAMEBUFFER_BYTES, GuestOperation, GuestProfile};
 pub use recovery::RecoveryBinding;
 pub use roles::{
     Architecture, Boot, FilesystemProfile, Firmware, MAX_DIRECT_PATH_BYTES, MAX_DIRECT_SUBTREES,
-    MAX_OVERLAY_LAYERS, Os, Platform, RESERVED_DIRECT_PATHS, RootRole, Runtime, SectorGeometry,
-    VmShape, check_direct,
+    MAX_OVERLAY_LAYERS, Os, Platform, RESERVED_DIRECT_PATHS, RUNTIME_CAPABILITY_PREFIX, RootRole,
+    Runtime, SectorGeometry, VmShape, check_direct,
 };
 pub use root::{
     AgentVersion, ChainRef, ChainedFile, Closure, CopyEntry, DecodedRoot,
@@ -66,3 +71,4 @@ pub use root::{
     root_name,
 };
 pub use version::{CHAIN_BLOB, VersionImages};
+pub use zero::is_zero;

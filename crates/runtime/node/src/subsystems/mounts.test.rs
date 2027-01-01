@@ -129,6 +129,32 @@ fn a_sandbox_whose_mounts_hold_no_live_mount_is_capturable_and_torn_down() {
 }
 
 #[test]
+fn a_scratch_base_goes_only_where_no_session_holds_it_and_nothing_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = plane(dir.path());
+    let bases = dir.path().join("scratch-bases");
+    std::fs::create_dir_all(&bases).unwrap();
+    for name in ["ext4-1g.img", "ext4-2g.img", "ext4-3g.img"] {
+        std::fs::write(bases.join(name), vec![7; 8_192]).unwrap();
+    }
+    let held = SessionRecord::acquiring(
+        SessionIdentity::ScratchBase {
+            shape: agentrun_mounts::ScratchShape::new(ScratchFs::Ext4, 1).unwrap(),
+        },
+        OperationId::new_create(),
+        0,
+    );
+    assert!(mounts.plane().ledger().insert_session(&held).unwrap());
+
+    let evicted = mounts
+        .evict_scratch_bases(&|name| name == "ext4-2g.img")
+        .unwrap();
+    assert_eq!(evicted, (1, 8_192));
+    let left = ["ext4-1g.img", "ext4-2g.img", "ext4-3g.img"].map(|name| bases.join(name).exists());
+    assert_eq!(left, [true, true, false]);
+}
+
+#[test]
 fn a_boot_and_a_restore_carry_a_scratch_disk_that_a_take_and_stock_refuse() {
     let dir = tempfile::tempdir().unwrap();
     let mounts = plane(dir.path());

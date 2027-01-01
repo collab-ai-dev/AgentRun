@@ -151,6 +151,7 @@ pub(super) fn view_of(
         source: recovery.source.clone(),
         artifact_id: recovery.commit.artifact.artifact_id.clone(),
         manifest_digest: recovery.commit.artifact.manifest_digest.clone(),
+        restore_format: recovery.commit.artifact.restore_format.clone(),
         mode: mode_of(&recovery.plan),
         expires_at_ms: Some(recovery.commit.expires_at),
         expiry_action: None,

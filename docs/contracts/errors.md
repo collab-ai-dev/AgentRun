@@ -20,6 +20,7 @@ Every public error answers this body, on the cell's API servers and on a standal
 | `sandbox_ids` | array of sandbox IDs, optional | Only on a failed create: every attempt it dispatched. A delete of each is safe. |
 | `retry_after_ms` | integer, optional | Present where `Retry-After` is sent |
 | `replicated_at_ms` | integer, optional | Only on `owner_unavailable` of a protected sandbox whose node is silent: when its last replica was committed |
+| `reason` | string, optional | Only on `owner_unavailable` of a guest port whose sandbox runs: what the guest's agent said of the port, `guest_port_refused` (nothing listens there, as while a server starts), `guest_port_timeout`, `guest_port_unreachable`, `guest_port_unavailable` or `forward_exhausted`. A client reads a reason it does not know as none |
 
 `Retry-After` (whole seconds, at least 1) is sent on every retryable `429` and `503`.
 
@@ -124,6 +125,7 @@ worker and nodes ([contracts/node-control.md](node-control.md), [contracts/place
 | `remote_unavailable`, `network_unavailable`, `backing_failed`, `store_failed`, `vmm_failed`, `budget_exhausted` | A host fault with a known outcome | A create: retried on another node, then `capacity_unavailable`; another operation: `capacity_unavailable` |
 | `start_failed` | The template's start command or its readiness probe failed, or a hook declared that its failure aborts the operation: the application's own failure, which another node would start no better | A guest fault: a create fails and is never retried; `invalid_request` (400, not retryable) |
 | `guest_not_ready` | The guest did not become ready | `sandbox_not_ready` |
+| `build_spoiled` | The guest of a startup build was ready and is no longer whole at its capture: nothing was captured, and the next build boots another guest | `capacity_unavailable` |
 | `cancelled` | The attempt was cancelled | `not_found` for a read of it |
 | `conflict` | The state does not accept the command | `lifecycle_conflict` |
 | `idempotency_conflict` | An operation ID replayed with another request digest | `idempotency_conflict` |
@@ -148,11 +150,12 @@ at least 1, on a retryable one. Its HTTP mapping:
 | Archived; a sandbox that resumes only when asked | `explicit_resume_required` | 409 | no |
 | An idempotency conflict | `idempotency_conflict` | 409 | no |
 | A capture that the mounts, disks or devices do not allow | `not_capturable` | 409 | where its reason is a busy holder |
-| Capacity, the warm ceiling, busy, a spent budget, a create's host fault | `capacity_unavailable` | 503 | yes |
+| Capacity, the warm ceiling, busy, a spent budget, a create's host fault, `build_spoiled` | `capacity_unavailable` | 503 | yes |
 | An admission cancelled, expired, fenced | `attempt_cancelled`, `attempt_expired`, `lifecycle_conflict` | 409 | no |
 | A fault, an artifact or remote process unavailable, an origin error other than integrity | `artifact_unavailable` | 503 | yes |
 | Recovering, a take in flight, the network unavailable, mounts not reconciled, an archive settling, a store refusing writes | `owner_unavailable` | 503 | yes |
-| `guest_not_ready` | `operation_outcome_ambiguous` | 503 | yes |
+| `guest_not_ready` of a create, whose VM ended with it | `sandbox_not_ready` | 422 | no |
+| `guest_not_ready` of another operation | `operation_outcome_ambiguous` | 503 | yes |
 | `ambiguous` | `operation_outcome_ambiguous` | 500 | no |
 | `snapshot_not_ready` | `snapshot_not_ready` | 503 while being prepared, else 409 | while being prepared |
 | `snapshot_not_restorable` | `snapshot_not_restorable` | 503 | yes |
@@ -197,19 +200,20 @@ answers `503 owner_unavailable`; it never reaches a client.
 | 404 | `not_found` | no | No such sandbox |
 | 409 | `explicit_resume_required` | no | A paused sandbox that traffic may not wake |
 | 409 | `owner_unresolved` | no | Archived, as an API server answered |
-| 409 | `unsupported` | no | A screen or pointer route on a VM with no display |
+| 409 | `unsupported` | no | A desktop route on a guest that has no such desktop, or no program for it |
+| 409 | `guest_refused` | no | A desktop's helper refused the request: the element is gone or is another one now. The message is the guest's |
 | 410 | `gone` | no | Deleted, as an API server or the owner answered |
-| 429 | `connection_limit` | yes | A replica's, a node's or a sandbox's connection bound |
+| 429 | `connection_limit` | yes | A replica's, a node's or a sandbox's connection bound, or a sandbox's bound of agent streams |
 | 503 | `restoring` | yes | A restore of the sandbox is on its way, as an API server answered; `Retry-After` is the server's |
 | 503 | `owner_unavailable` | yes | The owner or the guest cannot be reached, or drains; `Retry-After: 1`, or what an API server said |
 | 503 | `route_closed` | yes | The SDK route is closed while the daemon starts; `Retry-After: 1` |
-| 504 | `outcome_unknown` | yes for `GET`, `HEAD`, `OPTIONS` and `TRACE`, with `Retry-After: 1`; no for every other method | The request went to the owner, or from the owner to the guest, and no answer head came: it may have run |
+| 504 | `outcome_unknown` | yes for `GET`, `HEAD`, `OPTIONS` and `TRACE` and for a read of a desktop's elements, with `Retry-After: 1`; no for every other request | The request went to the owner, or from the owner to the guest, and no answer head came: it may have run |
 
 On the SDK origin the public ingress says these errors in the SDK's words, with the native code beside
 ([contracts/e2b-facade.md](e2b-facade.md#errors-on-the-sdk-origin)).
 
 **`owner_unavailable` says that nothing of the request reached a guest**, so every method may be sent again; a request that may have
-run is never answered with it. The SDK maps `outcome_unknown` to `operation_outcome_ambiguous`.
+run is never answered with it. The SDK maps `outcome_unknown` to `operation_outcome_ambiguous`, and `guest_refused` to `lifecycle_conflict`.
 
 ## Vectors
 

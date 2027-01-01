@@ -191,6 +191,12 @@ pub struct CheckpointRecord {
     pub agent_wire: u32,
     /// The CPU template the run started as.
     pub cpu_template: String,
+    /// The format of the VM's state, as its capture wrote it: a node may write another one since.
+    pub restore_format: agentrun_vmm_ir::RestoreFormatKey,
+    /// The name of the link the guest configured and holds in its memory: a node of another one
+    /// does not restore it. None where its memory holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_link: Option<String>,
     /// The startup checkpoint whose memory lies under this one's; a startup checkpoint is its
     /// own. None where the guest booted, and for a checkpoint of the disks alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -210,7 +216,8 @@ pub struct CheckpointRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolkits: Option<crate::entry::toolkits::ToolkitStart>,
     /// The scratch disks the capture dropped, which each restore of the checkpoint lays fresh
-    /// over their bases and its guest mounts again; none where it kept them or had none.
+    /// over their bases and its guest mounts again; none where it kept them, which the chains it
+    /// retained say, or had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch: Option<Vec<agentrun_mounts::Declaration>>,
     /// The SDK daemon that the captured memory holds. None where the template runs none, for a
@@ -261,6 +268,9 @@ pub enum OperationRequest {
         artifact_id: ArtifactId,
         /// The generation of the restored run.
         generation: u64,
+        /// The template's application is replaced before the run is called running.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        restart_application: bool,
     },
     /// A snapshot: a fork source with no children.
     ForkSource {
@@ -270,6 +280,9 @@ pub enum OperationRequest {
         directory: String,
         /// The digest of the child plan; a snapshot's is empty.
         child_plan: Option<String>,
+        /// How long the guest may take to prepare, in milliseconds; none where it is not asked to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hook_wait_ms: Option<u64>,
     },
     /// A rollback.
     Rollback {

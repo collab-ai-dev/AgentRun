@@ -9,6 +9,7 @@ use http::{HeaderMap, Method};
 use super::{
     Answer, S3Origin, condition_header, metadata_headers, metadata_of, refuses, tag_value,
 };
+use crate::client::request_id;
 use crate::error::{RequestSnafu, Result, StatusSnafu, refused};
 use crate::origin::{Metadata, WriteCondition, WriteOutcome};
 use crate::{sigv4, xml};
@@ -174,6 +175,7 @@ impl S3Origin {
                 what,
                 status: 500u16,
                 code: answer.error_code(),
+                request: request_id(&answer.headers),
             }
             .fail();
         }

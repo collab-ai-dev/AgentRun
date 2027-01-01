@@ -41,6 +41,8 @@ fn record() -> SandboxRecord {
         archive_after_secs: None,
         replica_period_secs: None,
         diagnostics: None,
+        early_kill: None,
+        idle_reclaim: None,
         network: None,
         mounts: None,
         toolkits: None,
@@ -50,7 +52,9 @@ fn record() -> SandboxRecord {
         hooks: None,
         application: None,
         environment: None,
+        runs_again: false,
         backend_id: None,
+        display: false,
         end_reason: None,
         ended_here: None,
         commit_may_land: false,
@@ -233,7 +237,10 @@ fn what_a_pause_gives_up_stays_charged_until_its_vmm_exits() {
     let paused = book.charge_of(&entry(id, NodeState::Paused));
     assert_eq!(book.view().committed, paused);
     assert_eq!(book.view().exiting, full.saturating_sub(&paused));
+    // The wait for its exit is timed from here, and once.
+    assert!(book.exiting_since.contains_key(&vmm));
     assert_eq!(book.release_exited(vmm), Some(full.saturating_sub(&paused)));
+    assert!(book.exiting_since.is_empty());
     assert!(book.view().exiting.is_zero());
 }
 
@@ -257,6 +264,7 @@ fn an_exit_before_the_commit_keeps_nothing_charged() {
         Some(NodeState::Ended),
     ));
     assert!(book.view().exiting.is_zero());
+    assert!(book.exiting_since.is_empty());
     assert!(book.view().committed.is_zero());
 }
 
@@ -375,6 +383,46 @@ fn the_live_rows_are_counted_and_found_by_their_operation() {
         step(NodeState::Running, NodeState::Ended),
         (rows(0, 1, 0), None)
     );
+}
+
+/// A scheduler asks a node that refused it again once the revision rises, so it rises only where
+/// a refused create could succeed now.
+#[test]
+fn an_offer_moves_the_revision_where_it_gives_room_back_and_tells_of_every_change() {
+    let mut book = book();
+    let moves = Moves::default();
+    let mut told = moves.subscribe();
+    book.count_from(1_000, moves);
+    let conditions = AdmitConditions::OPEN;
+    let room = Charge::new(1, 1_000, 100, 100, 0);
+    let op = |n: u128| OperationId::from_uuid(agentrun_identity::Uuid::from_bytes(n.to_be_bytes()));
+    let first = book.revision();
+
+    for n in 1..=3 {
+        book.reserve_offer(op(n), room, conditions).unwrap();
+        book.settle();
+        assert_eq!(book.revision(), first, "room was taken");
+        assert!(told.has_changed().unwrap(), "the offered room is stated");
+        told.mark_unchanged();
+    }
+    book.release_offer(&op(1)).unwrap();
+    book.settle();
+    assert_eq!(book.revision(), first + 1, "room came back");
+    assert!(told.has_changed().unwrap());
+    told.mark_unchanged();
+
+    // One offer ends and another takes more memory and less of nothing else.
+    book.release_offer(&op(2)).unwrap();
+    book.reserve_offer(op(4), Charge::new(1, 500, 200, 100, 0), conditions)
+        .unwrap();
+    book.settle();
+    assert_eq!(book.revision(), first + 2, "some of one resource came back");
+
+    // Offered room its create takes becomes room held, in one change.
+    let taken = book.accept_offer(op(3), tenant());
+    assert_eq!(taken.unwrap(), first + 3);
+    book.settle();
+    assert_eq!(book.revision(), first + 3);
 }
 
 #[test]

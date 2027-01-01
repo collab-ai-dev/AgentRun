@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -19,19 +18,26 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
     std::fs::write(dir.join("group"), "root:x:0:\n").unwrap();
     let births = Births::start().unwrap();
     let launcher = Launcher {
-        passwd_path: dir.join("passwd").to_str().unwrap().to_string(),
-        group_path: dir.join("group").to_str().unwrap().to_string(),
-        children: Arc::new(Mutex::new(HashSet::new())),
+        users: Arc::new(crate::users::UserFiles::at(
+            dir.join("passwd"),
+            dir.join("group"),
+        )),
         privileged: false,
-        reaped: Arc::new(tokio::sync::Notify::new()),
+        oom: Arc::default(),
     };
-    let application = Arc::new(crate::application::Application::new(Arc::new(
-        crate::application::LinuxAppHost {
+    let environment = Arc::new(crate::application::HeldEnvironment::new(
+        crate::application::Environment::new(EPOCH.to_owned()),
+        dir.join("environment.env"),
+    ));
+    let held = Arc::clone(&environment);
+    let application = Arc::new(crate::application::Application::new(
+        Arc::new(crate::application::LinuxAppHost {
             births: births.clone(),
             launcher: launcher.clone(),
             sentry: None,
-        },
-    )));
+        }),
+        Arc::new(move || held.get()),
+    ));
     LinuxGuest {
         rootfs: RootfsState {
             transport: RootfsTransport::Block,
@@ -52,6 +58,16 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
             crate::reclaim::ReclaimPaths::of_guest(),
             Arc::new(crate::reclaim::ReclaimHold::default()),
         ),
+        free_lists: Arc::new(crate::free_lists::FreeLists::new(
+            Arc::new(crate::reclaim::KernelReclaim),
+            crate::free_lists::FreeListPaths::of_guest(),
+            4096,
+        )),
+        idle_caches: Arc::new(crate::idle_caches::IdleCaches::new(
+            Arc::new(crate::reclaim::KernelReclaim),
+            Arc::new(crate::idle_caches::KernelClock),
+            crate::idle_caches::IdlePaths::of(&dir.join("user")),
+        )),
         seed: SeedTaker {
             machine_id_file: dir.join("machine-id"),
             reclaim_hold: Arc::new(AtomicBool::new(true)),
@@ -80,10 +96,7 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         oom: Arc::new(OomRecord::default()),
         metadata: Arc::new(Metadata::default()),
         started: Instant::now(),
-        environment: crate::application::HeldEnvironment::new(
-            crate::application::Environment::new(EPOCH.to_owned()),
-            dir.join("environment.env"),
-        ),
+        environment,
         application,
         places: crate::within::Places::root(),
         storage: crate::storage::Storage::new(crate::within::Places::root(), None),
@@ -93,6 +106,7 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
             workload: None,
             shm: None,
             damon: dir.join("damon"),
+            reclaim: Arc::default(),
             sentry: false,
         },
         sentry: None,
@@ -146,12 +160,19 @@ impl Host {
     }
 
     async fn hello(&mut self, restore: Option<RestoreSeed>) -> GuestFrame {
-        self.send(&HostFrame::Hello(Hello {
+        self.say(Hello {
             wire: GuestWireVersion::CURRENT,
             restore,
             reclaim_min_age_ms: None,
-        }))
-        .await;
+            trim_free_lists_secs: None,
+            idle_reclaim: None,
+        })
+        .await
+    }
+
+    /// Says `hello`: what the agent answers after its version.
+    async fn say(&mut self, hello: Hello) -> GuestFrame {
+        self.send(&HostFrame::Hello(hello)).await;
         assert!(matches!(self.control().await, GuestFrame::HelloAck(_)));
         self.control().await
     }
@@ -235,6 +256,54 @@ async fn an_exec_of_sh_answers_ok() {
         }
     }
     assert_eq!(stdout, b"ok\n");
+}
+
+/// Every connection after the start's says a hello that names no interval.
+#[tokio::test]
+async fn a_hello_sets_how_often_the_free_lists_are_looked_at_and_an_absent_one_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Arc::new(guest(dir.path()));
+    let agent = Agent::new(Arc::clone(&platform), AgentBounds::DEFAULT);
+    let secs = |secs| Some(std::time::Duration::from_secs(secs));
+    assert_eq!(platform.free_lists.every(), secs(10));
+    for (said, then) in [
+        (Some(0), None),
+        (None, None),
+        (Some(60), secs(60)),
+        (None, secs(60)),
+    ] {
+        let mut host = Host::connect(&agent);
+        let answer = host.say(Hello::fresh().resting(said, None)).await;
+        assert!(matches!(answer, GuestFrame::Ready(_)), "{answer:?}");
+        assert_eq!(platform.free_lists.every(), then, "{said:?}");
+    }
+}
+
+/// The guest's kernel has the file that a reclaim writes, or the ask is refused.
+#[tokio::test]
+async fn a_guest_whose_kernel_reclaims_from_no_cgroup_refuses_the_ask() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Agent::new(Arc::new(guest(dir.path())), AgentBounds::DEFAULT);
+    let ask = IdleReclaim {
+        after_secs: 60,
+        ..IdleReclaim::OFF
+    };
+    let refused = Host::connect(&agent)
+        .say(Hello::fresh().resting(None, Some(ask)))
+        .await;
+    assert!(
+        matches!(&refused, GuestFrame::Error(error)
+            if error.error.code == agentrun_guest_wire::AgentErrorCode::Unsupported),
+        "{refused:?}"
+    );
+    std::fs::create_dir(dir.path().join("user")).unwrap();
+    std::fs::write(dir.path().join("user/memory.reclaim"), "").unwrap();
+    for said in [ask, IdleReclaim::OFF] {
+        let answer = Host::connect(&agent)
+            .say(Hello::fresh().resting(None, Some(said)))
+            .await;
+        assert!(matches!(answer, GuestFrame::Ready(_)), "{answer:?}");
+    }
 }
 
 #[tokio::test]
@@ -413,6 +482,11 @@ async fn a_hook_runs_as_a_process_of_the_guest_with_the_sandbox_environment() {
         .environment
         .set(&serde_json::from_value(request).unwrap())
         .unwrap();
+    // Every process takes it, under what its request names.
+    assert_eq!(
+        platform.sandbox_environment(),
+        [("FROM_SANDBOX".to_string(), "s".to_string())]
+    );
     let agent = Agent::new(Arc::clone(&platform), AgentBounds::DEFAULT);
     let mut host = Host::connect(&agent);
     host.hello(None).await;
@@ -444,8 +518,8 @@ async fn a_hook_runs_as_a_process_of_the_guest_with_the_sandbox_environment() {
     };
     assert_eq!(ran.exit_code, Some(2), "{ran:?}");
     assert_eq!(ran.stderr_tail.as_deref(), Some("failing\n"));
-    // A freeze holds the supervised checks.
-    assert!(!platform.checks_held());
+    // Neither a freeze nor a hold of the workload holds the supervised checks.
+    assert!(!platform.check_holds().held);
 }
 
 #[tokio::test]
@@ -494,4 +568,66 @@ fn the_build_names_the_agent() {
     assert!(format!("{:?}", guest(dir.path())).contains("LinuxGuest"));
     assert!(uptime_us(Instant::now()) < u64::MAX);
     assert_eq!(token().len(), 32);
+}
+
+/// The list of wire scenarios that every guest agent keeps, over this platform's processes and
+/// files.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_keeps_the_wire_scenarios() {
+    use agentrun_wire_scenarios::{Commands, Retention, Stream, System, run};
+
+    let dir = tempfile::tempdir().unwrap();
+    let agent = Agent::new(Arc::new(guest(dir.path())), AgentBounds::DEFAULT);
+    let system = System {
+        commands: Commands::Unix,
+        directory: dir.path().to_str().unwrap().to_string(),
+    };
+    let retention = Retention {
+        executions: AgentBounds::DEFAULT.exited_kept,
+        uploads: AgentBounds::DEFAULT.completed_uploads,
+    };
+    let runtime = tokio::runtime::Handle::current();
+    let kept = tokio::task::spawn_blocking(move || {
+        let mut open = || {
+            let (host, guest) = std::os::unix::net::UnixStream::pair()?;
+            host.set_read_timeout(Some(Duration::from_secs(20)))?;
+            guest.set_nonblocking(true)?;
+            let slot = agent.admit_connection().unwrap();
+            let agent = agent.clone();
+            runtime.spawn(async move {
+                let guest = tokio::net::UnixStream::from_std(guest).unwrap();
+                agent.serve(guest, slot, 1).await;
+            });
+            Ok(Box::new(host) as Box<dyn Stream>)
+        };
+        run(&mut open, &system, retention)
+    });
+    kept.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_metadata_redirect_that_does_not_attach_is_tried_again_beside_one_server() {
+    let metadata = Metadata {
+        cgroup: Some("/sys/fs/cgroup".to_owned()),
+        ..Metadata::default()
+    };
+    let ports = Mutex::new(Vec::new());
+    let attach = |_: &str, port| {
+        let mut ports = ports.lock();
+        ports.push(port);
+        if ports.len() < 4 {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        let program = || Ok::<_, std::io::Error>(std::fs::File::open("/dev/null")?.into());
+        Ok([program()?, program()?])
+    };
+    for turn in 1..=5 {
+        let served = metadata
+            .serve_with(format!("document {turn}"), attach)
+            .await;
+        assert_eq!(served.is_ok(), turn >= 4, "{turn}");
+    }
+    let ports = ports.lock();
+    assert_eq!(ports.len(), 4, "an attached redirect is left alone");
+    assert!(ports.iter().all(|port| *port == ports[0]), "{ports:?}");
 }

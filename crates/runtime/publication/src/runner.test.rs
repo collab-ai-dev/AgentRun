@@ -1,12 +1,13 @@
 use std::fs;
 use std::path::Path;
 
+use agentrun_artifact_format::Compression;
 use agentrun_origin::{DirectoryOrigin, Origin};
 
 use super::*;
 use crate::FailureClass;
-use crate::record::{Compression, SendOrder};
-use crate::target::OriginTarget;
+use crate::record::SendOrder;
+use crate::target::{NoOrigin, OriginTarget};
 use crate::testkit::{Checkpoint, Registry};
 
 fn publisher(root: &Path) -> Publisher<OriginTarget, Registry> {
@@ -17,7 +18,100 @@ fn publisher(root: &Path) -> Publisher<OriginTarget, Registry> {
         Arc::new(OriginTarget::new(origin)),
         Registry::default(),
         "agentrun-test 1",
+        StepLanes::default(),
     )
+}
+
+#[test]
+fn a_step_that_no_stopped_guest_waits_for_runs_aside() {
+    let runtime = |name: &str| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name(name)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let (serving, aside) = (runtime("serving"), runtime("aside"));
+    let root = tempfile::tempdir().unwrap();
+    let origin = DirectoryOrigin::new("o1", &root.path().join("origin")).unwrap();
+    let registry = Arc::new(Registry::default());
+    let publisher = Publisher::new(
+        PublicationStore::open(&root.path().join("published")).unwrap(),
+        StepJournal::open(&root.path().join("state")).unwrap(),
+        Arc::new(OriginTarget::new(Origin::Directory(origin))),
+        Arc::clone(&registry),
+        "agentrun-test 1",
+        StepLanes {
+            background: Some(aside.handle().clone()),
+            frames: Some(FramePool::new(2).unwrap()),
+        },
+    );
+    let checkpoint = Checkpoint::new(root.path());
+    let content = |record: StepRecord| match record.outcome {
+        PublicationOutcome::Encoded { content } => content,
+        other => panic!("not encoded: {other:?}"),
+    };
+    serving.block_on(async {
+        let publish = |fence, step| {
+            let publisher = publisher.clone();
+            tokio::spawn(async move { publisher.publish(fence, step).await.unwrap() })
+        };
+        let encoded = publish(1, encode_step(&checkpoint)).await.unwrap();
+        publish(2, send_step(&checkpoint, &encoded)).await.unwrap();
+        assert_eq!(*registry.asked_on.lock(), "aside");
+        // The pool's threads wrote the generation that one thread wrote, byte for byte: it has
+        // the same name.
+        let mut handoff = checkpoint.encode_order(Compression::Lz4);
+        handoff.class = StepClass::Handoff;
+        let step = PublicationStep::Encode(Box::new(handoff));
+        let pooled = content(publish(3, step).await.unwrap());
+        let alone = content(encoded);
+        assert!(alone.memory_chain.is_some());
+        assert_eq!(pooled.memory_chain, alone.memory_chain);
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handoff_s_steps_take_places_that_no_other_step_takes() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let root = tempfile::tempdir().unwrap();
+    let publisher = publisher(root.path());
+    let (running, leave) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let steps: Vec<_> = (0..=HANDOFF_STEPS)
+        .map(|_| {
+            let (publisher, running, leave) =
+                (publisher.clone(), Arc::clone(&running), Arc::clone(&leave));
+            tokio::spawn(async move {
+                let work = move |_: &_, _: &_| {
+                    running.fetch_add(1, Ordering::SeqCst);
+                    while !leave.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Ok(())
+                };
+                publisher.blocking(StepClass::Handoff, work).await.unwrap();
+            })
+        })
+        .collect();
+    while running.load(Ordering::SeqCst) < HANDOFF_STEPS {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // Another step does not wait for them, and the handoff past the places does.
+    publisher
+        .blocking(StepClass::Background, |_, _| Ok(()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(running.load(Ordering::SeqCst), HANDOFF_STEPS);
+    leave.store(true, Ordering::SeqCst);
+    for step in steps {
+        step.await.unwrap();
+    }
+    assert_eq!(running.load(Ordering::SeqCst), HANDOFF_STEPS + 1);
 }
 
 fn encode_step(checkpoint: &Checkpoint) -> PublicationStep {
@@ -151,6 +245,49 @@ async fn failures_are_recorded_with_their_class() {
 }
 
 #[tokio::test]
+async fn a_node_with_no_origin_encodes_what_it_hands_over_and_refuses_a_send() {
+    let root = tempfile::tempdir().unwrap();
+    let publisher = Publisher::new(
+        PublicationStore::open(&root.path().join("published")).unwrap(),
+        StepJournal::open(&root.path().join("state")).unwrap(),
+        Arc::new(NoOrigin),
+        Registry::default(),
+        "agentrun-test 1",
+        StepLanes::default(),
+    );
+    let checkpoint = Checkpoint::new(root.path());
+    let mut encode = checkpoint.encode_order(Compression::Lz4);
+    // What a peer is to serve is named by its content.
+    if let Some(crate::DiskPlan::Local(local)) = &mut encode.disk {
+        local.content_names = true;
+    }
+    let encoded = publisher
+        .publish(1, PublicationStep::Encode(Box::new(encode)))
+        .await
+        .unwrap();
+    let send = send_step(&checkpoint, &encoded);
+    let refused = publisher.publish(2, send.clone()).await.unwrap();
+    let PublicationOutcome::Failed { class, reason, .. } = &refused.outcome else {
+        panic!("{refused:?}");
+    };
+    // It waits for a configuration that names an origin.
+    assert_eq!(*class, FailureClass::Blocked);
+    assert!(reason.contains("no durable origin"), "{reason}");
+    let PublicationStep::Send(mut order) = send else {
+        panic!("{send:?}");
+    };
+    order.peers_only = true;
+    let held = publisher
+        .publish(3, PublicationStep::Send(order))
+        .await
+        .unwrap();
+    assert!(
+        matches!(held.outcome, PublicationOutcome::Held { .. }),
+        "{held:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_cancel_with_nothing_running_answers_at_once() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
@@ -159,7 +296,7 @@ async fn a_cancel_with_nothing_running_answers_at_once() {
     let left = publisher
         .abort_uploads(&BTreeMap::from([(
             "objects/sha256:00.c".to_owned(),
-            "no-such-upload".to_owned(),
+            "16777216/no-such-upload".to_owned(),
         )]))
         .await;
     assert!(left.is_empty(), "{left:?}");

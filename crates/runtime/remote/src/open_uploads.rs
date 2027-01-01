@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_origin::{
-    Origin, PartPermits, PhysicalCopy, Upload, UploadBody, UploadReport, part_size,
+    OpenUpload, Origin, PartPermits, PhysicalCopy, Upload, UploadBody, UploadReport, part_size,
 };
 use ahash::AHashMap;
 use parking_lot::Mutex;
@@ -28,7 +28,7 @@ pub const KEPT: Duration = Duration::from_secs(24 * 3_600);
 #[derive(Debug)]
 struct Open {
     /// The upload at the origin, once there is one. The store that sends holds this.
-    upload: tokio::sync::Mutex<Option<String>>,
+    upload: tokio::sync::Mutex<Option<OpenUpload>>,
     /// Ends the store that sends.
     given_up: CancellationToken,
     used_at: Mutex<Instant>,
@@ -55,8 +55,10 @@ impl OpenUploads {
             copy,
             size,
             resume,
+            minted: false,
         };
-        if size <= part_size(origin.upload_settings().part_bytes, size) {
+        let part_bytes = part_size(origin.upload_settings().part_bytes, size);
+        if size <= part_bytes {
             // One put: there is nothing to go on with.
             return upload(None).send(body, permits).await.context(OriginSnafu);
         }
@@ -75,7 +77,8 @@ impl OpenUploads {
             // Known before the first part goes out: whatever ends this store, the next one finds
             // the parts. Nothing cuts this call short, or an upload would be open that nobody
             // knows of.
-            *id = Some(origin.create_upload(&key).await.context(OriginSnafu)?);
+            let upload = origin.create_upload(&key).await.context(OriginSnafu)?;
+            *id = Some(OpenUpload::new(part_bytes, upload));
         }
         let resumed = upload(id.clone());
         let sent = tokio::select! {
@@ -87,7 +90,7 @@ impl OpenUploads {
         if let Err(error) = &sent
             && let Some(open) = error.resumable_upload()
         {
-            *id = Some(open.to_owned());
+            *id = Some(open.clone());
         }
         *open.used_at.lock() = Instant::now();
         drop(id);
@@ -108,9 +111,9 @@ impl OpenUploads {
             open.given_up.cancel();
             let upload = open.upload.lock().await.take();
             if let Some(upload) = upload
-                && let Err(error) = origin.abort_upload(key, &upload).await
+                && let Err(error) = origin.abort_upload(key, &upload.id).await
             {
-                tracing::warn!(key, upload, %error, "an upload that was given up stays open");
+                tracing::warn!(key, %upload, %error, "an upload that was given up stays open");
                 left.push(key.clone());
             }
         }

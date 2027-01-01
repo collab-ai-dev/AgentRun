@@ -12,10 +12,12 @@ use std::sync::Arc;
 
 use agentrun_capability::{
     Access, CapabilityKind, HostCapabilities, HostCapability, HostProber, PathAccess, ProbeContext,
-    ProbeSource, Prober, Process, Setting,
+    ProbeOutcome, ProbeSource, Prober, Process, Setting,
 };
 use agentrun_node::flat::{DiskMeter, DiskReading};
-use agentrun_node_config::{Backend as Configured, Choice, GuestProfile, NodeConfiguration};
+use agentrun_node_config::{
+    Backend as Configured, Choice, GuestProfile, NodeConfiguration, ProcessPoolSettings,
+};
 use agentrun_vmm_cloud_hypervisor::features::BinaryVersion;
 use agentrun_vmm_cloud_hypervisor::{CloudHypervisorDriver, MemoryAnswer};
 use agentrun_vmm_driver::Driver;
@@ -119,7 +121,6 @@ pub fn probe_context(configuration: Option<&NodeConfiguration>) -> ProbeContext 
     let profile = configuration.network.native.guest_profile;
     context.ipv4 = profile != GuestProfile::Ipv6Only;
     context.ipv6 = profile != GuestProfile::Ipv4Only;
-    context.neighbour_stock = u64::from(configuration.pool.slot.high_watermark);
     let read = Access {
         read: true,
         write: false,
@@ -134,7 +135,7 @@ pub fn probe_context(configuration: Option<&NodeConfiguration>) -> ProbeContext 
         ..read
     };
     let mut paths: Vec<PathAccess> = Vec::new();
-    // The named backend's binary and kernel; under `auto`, each backend's whose binary is there.
+    // The named backend's binary and its kernel or firmware; under `auto`, each backend's whose binary is there.
     // Another backend's files are not this node's to judge: a Firecracker node runs on a host
     // with no Cloud Hypervisor.
     let used = |backend: Configured, binary: &Option<PathBuf>| match vmm.backend {
@@ -142,7 +143,8 @@ pub fn probe_context(configuration: Option<&NodeConfiguration>) -> ProbeContext 
         Some(named) => named == backend,
         None => false,
     };
-    for (backend, binary, kernel) in [
+    let uefi = vmm.cloud_hv.runtime.is_uefi();
+    for (backend, binary, booted) in [
         (
             Configured::Firecracker,
             &vmm.firecracker.binary,
@@ -151,7 +153,11 @@ pub fn probe_context(configuration: Option<&NodeConfiguration>) -> ProbeContext 
         (
             Configured::CloudHv,
             &vmm.cloud_hv.binary,
-            &vmm.cloud_hv.kernel,
+            if uefi {
+                &vmm.cloud_hv.firmware
+            } else {
+                &vmm.cloud_hv.kernel
+            },
         ),
     ] {
         if !used(backend, binary) {
@@ -161,7 +167,7 @@ pub fn probe_context(configuration: Option<&NodeConfiguration>) -> ProbeContext 
             path: path.clone(),
             access: run,
         }));
-        paths.extend(kernel.iter().map(|path| PathAccess {
+        paths.extend(booted.iter().map(|path| PathAccess {
             path: path.clone(),
             access: read,
         }));
@@ -218,30 +224,33 @@ fn setting(choice: Choice) -> Setting {
     }
 }
 
-/// The node file's setting of an optional capability, where the node file has one.
-fn configured_setting(
-    configuration: &NodeConfiguration,
-    capability: HostCapability,
-    key: Option<&str>,
-) -> Option<Setting> {
+/// What the node file sets an optional capability's `key` to; none for a key it does not have.
+fn configured_setting(configuration: &NodeConfiguration, key: &str) -> Option<Setting> {
     let vmm = &configuration.vmm;
-    let choice = match (capability, key) {
-        (HostCapability::CgroupIo, _) => vmm.cgroup_io,
-        (HostCapability::CgroupPids, _) => vmm.cgroup_pids,
-        (_, Some("vmm.firecracker.memory_device")) => vmm.firecracker.memory_device,
-        (_, Some("written_pages")) => vmm.firecracker.written_pages,
-        (_, Some("discard_writable_drives")) => vmm.firecracker.discard_writable_drives,
-        (_, Some("burst_restores_at")) if vmm.firecracker.burst_restores_at == 0 => Choice::Off,
-        (_, Some("remote_memory.userfaultfd")) => configuration.remote_memory.userfaultfd,
-        (_, Some("remote_block.lower_dax")) => configuration.remote_block.lower_dax,
-        (_, Some("node.landlock")) => configuration.node.landlock,
-        (_, Some("pool.ublk.update_size")) => configuration.pool.ublk.update_size,
+    let block = &configuration.remote_block;
+    let choice = match key {
+        "vmm.cgroup_io" => vmm.cgroup_io,
+        "vmm.cgroup_pids" => vmm.cgroup_pids,
+        "vmm.firecracker.memory_device" => vmm.firecracker.memory_device,
+        "vmm.firecracker.written_pages" => vmm.firecracker.written_pages,
+        "vmm.firecracker.discard_writable_drives" => vmm.firecracker.discard_writable_drives,
+        "vmm.firecracker.burst_restores_at" if vmm.firecracker.burst_restores_at == 0 => {
+            Choice::Off
+        }
+        "vmm.firecracker.burst_restores_at" => Choice::Auto,
+        "remote_memory.userfaultfd" => configuration.remote_memory.userfaultfd,
+        "remote_block.lower_dax" => block.lower_dax,
+        "remote_block.device.worker_recovery" => block.device.worker_recovery,
+        "node.landlock" => configuration.node.landlock,
+        "pool.ublk.update_size" => configuration.pool.ublk.update_size,
+        "pool.ublk.cachestat" => configuration.pool.ublk.cachestat,
         _ => return None,
     };
     Some(setting(choice))
 }
 
-fn belongs_to(capability: HostCapability, kind: BackendKind) -> bool {
+/// Whether a node of backend `kind` can use `capability` at all.
+pub fn belongs_to(capability: HostCapability, kind: BackendKind) -> bool {
     let name = capability.as_str();
     match kind {
         BackendKind::Firecracker => !name.starts_with("cloud_hypervisor"),
@@ -250,8 +259,18 @@ fn belongs_to(capability: HostCapability, kind: BackendKind) -> bool {
     }
 }
 
+/// What a control process proves of its host itself, before anything of the node is made on it
+/// ([`node_proof_answers`]).
+pub const NODE_PROOFS: [HostCapability; 4] = [
+    HostCapability::CgroupV2,
+    HostCapability::CloneIntoCgroup,
+    HostCapability::NfTablesDestroy,
+    HostCapability::NativeNetwork,
+];
+
 /// What a process decides of its host at its start: every capability it uses that the
-/// capability crate probes whole (a kernel or a binary probe), and each one the backend's driver
+/// capability crate probes whole (a kernel or a binary probe), each one the node proves itself
+/// ([`NODE_PROOFS`]), and each one the backend's driver
 /// crate proves before the driver is composed (Firecracker's [`START_PROOFS`], Cloud
 /// Hypervisor's pmem proof), of the backend it runs, with the node file's setting where it has one. Any other capability whose proof needs a
 /// VMM booted is not decided here, and the path it would open stays closed. Required
@@ -266,6 +285,7 @@ pub fn decided_capabilities(
         .filter(|capability| {
             let spec = capability.spec();
             let probed_whole = matches!(spec.source, ProbeSource::Kernel | ProbeSource::Binary)
+                || (NODE_PROOFS.contains(capability) && kind != Some(BackendKind::Simulated))
                 || (kind == Some(BackendKind::Firecracker) && START_PROOFS.contains(capability))
                 || (kind == Some(BackendKind::CloudHypervisor)
                     && agentrun_vmm_cloud_hypervisor::pmem_proof::START_PROOFS
@@ -285,7 +305,7 @@ pub fn decided_capabilities(
         .map(|capability| {
             let setting = match capability.spec().kind {
                 CapabilityKind::Optional { setting, .. } => {
-                    configured_setting(configuration, capability, setting)
+                    setting.and_then(|key| configured_setting(configuration, key))
                 }
                 CapabilityKind::Required | CapabilityKind::Automatic => None,
             };
@@ -302,8 +322,9 @@ const QUALIFIES_BEFORE_PROOFS: [HostCapability; 3] = [
     HostCapability::FirecrackerThreadsAhead,
 ];
 
-/// Hands `prober` the answer of each proof of the backend `kind` the decision of `wanted` asks
-/// before the driver is composed: Firecracker's ([`start_proof_answers`]) or Cloud
+/// Hands `prober` the answer of each proof the decision of `wanted` asks before the driver is
+/// composed: the node's own ([`node_proof_answers`]), and beside them those of the backend `kind`,
+/// Firecracker's ([`start_proof_answers`]) or Cloud
 /// Hypervisor's ([`cloud_hypervisor_proof_answers`]). Only the node's own backend proves: a
 /// Cloud Hypervisor node whose node file also names a Firecracker binary runs none of
 /// Firecracker's proofs, which would answer `lower_dax` for the wrong VMM.
@@ -313,16 +334,91 @@ pub fn prove_at_start(
     wanted: &[(HostCapability, Option<Setting>)],
     configuration: &NodeConfiguration,
 ) {
-    let answers = match kind {
-        BackendKind::Firecracker => start_proof_answers(prober, wanted, configuration),
-        BackendKind::CloudHypervisor => {
-            cloud_hypervisor_proof_answers(prober, wanted, configuration)
-        }
-        BackendKind::Simulated => Vec::new(),
-    };
+    let host = &*prober;
+    let answers = std::thread::scope(|scope| {
+        let own = scope.spawn(|| node_proof_answers(wanted, configuration));
+        let mut answers = match kind {
+            BackendKind::Firecracker => start_proof_answers(host, wanted, configuration),
+            BackendKind::CloudHypervisor => {
+                cloud_hypervisor_proof_answers(host, wanted, configuration)
+            }
+            BackendKind::Simulated => Vec::new(),
+        };
+        answers.extend(own.join().unwrap_or_default());
+        answers
+    });
     for (capability, outcome) in answers {
         prober.add_proof(capability, outcome);
     }
+}
+
+/// Runs the node's own proofs that the decision of `wanted` asks, and answers what each found:
+/// the cgroup tree and a process born in a leaf of it, in a group of the proof alone; and the
+/// whole of the native network, in a network namespace of the proof alone. They start no VMM.
+#[cfg(target_os = "linux")]
+pub fn node_proof_answers(
+    wanted: &[(HostCapability, Option<Setting>)],
+    configuration: &NodeConfiguration,
+) -> Vec<(HostCapability, ProbeOutcome)> {
+    use HostCapability as C;
+
+    let asks = |of: [C; 2]| wanted.iter().any(|(capability, _)| of.contains(capability));
+    fn answer<E: std::error::Error>(
+        proof: std::result::Result<(), E>,
+        holds: &str,
+    ) -> ProbeOutcome {
+        match proof {
+            Ok(()) => ProbeOutcome::present(holds),
+            Err(error) => ProbeOutcome::absent(crate::guest_firmware::with_causes(&error)),
+        }
+    }
+    let mut answers = Vec::new();
+    if asks([C::CgroupV2, C::CloneIntoCgroup]) {
+        let (tree, born) = CgroupTree::prove(Path::new(CGROUP_MOUNT));
+        let holds = "a tree with cpu and memory was made and removed";
+        answers.push((C::CgroupV2, answer(tree, holds)));
+        let holds = "a process was made in a leaf of it";
+        answers.push((C::CloneIntoCgroup, answer(born, holds)));
+    }
+    if asks([C::NfTablesDestroy, C::NativeNetwork]) {
+        match network_proof(configuration) {
+            Ok(proof) => {
+                let holds = "a set gave up an element it held and one it did not";
+                answers.push((C::NfTablesDestroy, answer(proof.destroys, holds)));
+                let holds = "a hub, a slot and a sweep of it were made in a namespace and removed";
+                answers.push((C::NativeNetwork, answer(proof.builds, holds)));
+            }
+            Err(why) => answers.extend(
+                [C::NfTablesDestroy, C::NativeNetwork]
+                    .map(|capability| (capability, ProbeOutcome::absent(why.clone()))),
+            ),
+        }
+    }
+    answers
+}
+
+#[cfg(target_os = "linux")]
+fn network_proof(
+    configuration: &NodeConfiguration,
+) -> std::result::Result<agentrun_net::NetworkProof, String> {
+    let text = crate::guest_firmware::with_causes;
+    // Of no node: whatever the node's name and marks are, the kernel is asked for the same.
+    let node = agentrun_identity::NodeId::parse("proof").map_err(|error| text(&error))?;
+    let marks = agentrun_net::MarkRange::DEFAULT;
+    let settings =
+        crate::native::NativeSettings::of(configuration, node, (marks.prefix(), marks.mask()))
+            .map_err(|error| text(&error))?;
+    let tables = agentrun_net::HubTables::new(settings.hub);
+    agentrun_net::prove_network(&settings.plan, &tables).map_err(|error| text(&error))
+}
+
+/// Off Linux there is no host to prove.
+#[cfg(not(target_os = "linux"))]
+pub fn node_proof_answers(
+    _wanted: &[(HostCapability, Option<Setting>)],
+    _configuration: &NodeConfiguration,
+) -> Vec<(HostCapability, ProbeOutcome)> {
+    Vec::new()
 }
 
 /// The Cloud Hypervisor proofs the decision of `wanted` asks before the driver is composed: the
@@ -334,7 +430,7 @@ pub fn cloud_hypervisor_proof_answers(
     prober: &(dyn Prober + Sync),
     wanted: &[(HostCapability, Option<Setting>)],
     configuration: &NodeConfiguration,
-) -> Vec<(HostCapability, agentrun_capability::ProbeOutcome)> {
+) -> Vec<(HostCapability, ProbeOutcome)> {
     if !start_proofs::asks_proof(wanted, HostCapability::LowerDax) {
         return Vec::new();
     }
@@ -373,7 +469,7 @@ pub fn start_proof_answers(
     prober: &(dyn Prober + Sync),
     wanted: &[(HostCapability, Option<Setting>)],
     configuration: &NodeConfiguration,
-) -> Vec<(HostCapability, agentrun_capability::ProbeOutcome)> {
+) -> Vec<(HostCapability, ProbeOutcome)> {
     let settings = &configuration.vmm.firecracker;
     let Some(binary) = settings.binary.as_deref() else {
         return Vec::new();
@@ -599,12 +695,7 @@ impl BackendInputs<'_> {
                     tracing::warn!(controller, %error, "the VMMs' cgroups go without a controller");
                 }
             }
-            let node = &self.configuration.node;
-            let data_dir = node
-                .data_dirs()
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| node.system_dir.clone());
+            let data_dir = self.first_data_dir();
             let mib = crate::control::schedulable_memory_mib(self.configuration, kind, &data_dir)?;
             tree.write_vms_memory_max(mib.saturating_mul(1 << 20))
                 .map_err(|error| {
@@ -620,13 +711,40 @@ impl BackendInputs<'_> {
         Ok(())
     }
 
-    fn pool(&self) -> PoolConfig {
-        let pool = &self.configuration.pool;
+    fn first_data_dir(&self) -> PathBuf {
+        let node = &self.configuration.node;
+        (node.data_dirs().into_iter().next()).unwrap_or_else(|| node.system_dir.clone())
+    }
+
+    /// The stock of VMMs and of ready leaves: as the node file says, and where it tells how large
+    /// the node's guests are, no more than the guests that the node's memory admits. A VMM of the
+    /// stock costs a few MiB and a dozen threads, and one past the last guest is never taken.
+    fn process_stock(&self, kind: BackendKind) -> Result<ProcessPoolSettings> {
+        let wanted = self.configuration.pool.process;
+        let Some(guest_mib) = self.configuration.guests_mem_mib() else {
+            return Ok(wanted);
+        };
+        let sold = crate::control::sellable(self.configuration, kind, &self.first_data_dir())?;
+        let guests = sold.memory_mib() / guest_mib.max(1);
+        let stock = wanted.at_most(u32::try_from(guests).unwrap_or(u32::MAX));
+        if stock != wanted {
+            tracing::info!(
+                guests,
+                low_watermark = stock.low_watermark,
+                high_watermark = stock.high_watermark,
+                ready_leaves = stock.ready_leaves,
+                "the stock of VMMs is held to the guests the node has memory for"
+            );
+        }
+        Ok(stock)
+    }
+
+    fn pool(&self, stock: &ProcessPoolSettings) -> PoolConfig {
         PoolConfig {
-            low_watermark: pool.process.low_watermark as usize,
-            high_watermark: pool.process.high_watermark as usize,
-            resizable_percent: pool.process.resizable_percent as usize,
-            refill_concurrency: pool.refill_concurrency as usize,
+            low_watermark: stock.low_watermark as usize,
+            high_watermark: stock.high_watermark as usize,
+            resizable_percent: stock.resizable_percent as usize,
+            refill_concurrency: self.configuration.pool.refill_concurrency as usize,
             ..PoolConfig::default()
         }
     }
@@ -802,6 +920,8 @@ pub fn firecracker_config(
     let disk_queues = u16::try_from(settings.disk_queues)
         .map_err(|_| DaemonError::refused("vmm.firecracker.disk_queues is too large"))?;
     let node = &configuration.node;
+    let shadow_pages = matches!(host.kvm_abi, KvmAbiClass::Linux { pvm: true, .. });
+    let processes = inputs.process_stock(BackendKind::Firecracker)?;
     let host_config = NodeHostConfig {
         system_dir: node.system_dir.clone(),
         binary: binary.clone(),
@@ -820,13 +940,15 @@ pub fn firecracker_config(
         netns: inputs.netns.clone(),
         max_sandbox_connections: u64::from(configuration.network.ingress.max_sandbox_connections),
         direct_io: features.direct_io_block_devices,
-        pool: inputs.pool(),
+        given_back_huge_pages: configuration.machine.given_back_huge_pages,
+        shadow_pages,
+        pool: inputs.pool(&processes),
         stock: firecracker_stock(configuration.network.native.enabled),
         spawn_threads: crate::control::spawn_threads(
             configuration,
             &crate::control::host_lanes(configuration),
         ),
-        ready_leaves: configuration.pool.process.ready_leaves as usize,
+        ready_leaves: processes.ready_leaves as usize,
         api_ready: Timeouts::FIRECRACKER.api_ready,
         change_owners: host.root,
     };
@@ -838,6 +960,7 @@ pub fn firecracker_config(
         host_cpu_identity: host.cpu_identity.clone(),
         facts,
         kvm_abi: host.kvm_abi,
+        guest_mark: guest_mark(configuration, BackendKind::Firecracker)?,
         features,
         track_dirty_pages: configuration.snapshot.mode
             == agentrun_node_config::SnapshotMode::SoftDirty,
@@ -850,10 +973,34 @@ pub fn firecracker_config(
         burst_restores_at: settings.burst_restores_at,
         netns_path,
         timeouts: Timeouts::FIRECRACKER,
-        overhead: MemoryOverhead::default(),
+        overhead: memory_overhead(configuration, shadow_pages),
         runtime: inputs.runtime.clone(),
     };
     Ok((config, host_config))
+}
+
+/// What the state of this node's guests is marked with.
+fn guest_mark(configuration: &NodeConfiguration, kind: BackendKind) -> Result<Option<String>> {
+    crate::control::guest_base(configuration, kind).map(|base| base.runtime_of_roots().state_mark())
+}
+
+/// What the kernel's limit of a VMM allows beside its guest's memory: what the ledger charges
+/// for it (`capacity.overhead`), and the page cache that nobody charges. A host that runs its
+/// guests with `shadow_pages` holds their page tables in the VMM's group too: the limit has room
+/// for all that KVM may keep, and the ledger charges what a guest is expected to use.
+fn memory_overhead(configuration: &NodeConfiguration, shadow_pages: bool) -> MemoryOverhead {
+    let overhead = configuration.capacity.overhead;
+    let shadow_mib = if shadow_pages {
+        overhead.pvm_shadow_limit_per_guest_gib_mib
+    } else {
+        0
+    };
+    MemoryOverhead {
+        base_mib: overhead.memory_base_mib,
+        per_guest_gib_mib: overhead.memory_per_guest_gib_mib.saturating_add(shadow_mib),
+        per_vcpu_mib: overhead.memory_per_vcpu_mib,
+        page_cache_mib: configuration.capacity.memory.vmm_page_cache_mib,
+    }
 }
 
 impl Backend for FirecrackerDriver {
@@ -864,7 +1011,7 @@ impl Backend for FirecrackerDriver {
     fn metric_collections() -> &'static [&'static dyn agentrun_metrics::Collection] {
         static COLLECTIONS: [&dyn agentrun_metrics::Collection; 3] = [
             &agentrun_vmm_driver::pool_metrics::METRICS,
-            &agentrun_vmm_firecracker::slow_steps::METRICS,
+            &agentrun_vmm_driver::slow_steps::METRICS,
             &agentrun_vmm_firecracker::burst::METRICS,
         ];
         &COLLECTIONS
@@ -873,8 +1020,7 @@ impl Backend for FirecrackerDriver {
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
         let (config, host_config) = firecracker_config(inputs)?;
         inputs.make_cgroups(Self::KIND)?;
-        let host = NodeHost::new(host_config, inputs.runtime.clone())
-            .map_err(boxed("prepare the Firecracker host"))?;
+        let host = NodeHost::new(host_config).map_err(boxed("prepare the Firecracker host"))?;
         FirecrackerDriver::new(config, host).map_err(boxed("compose the Firecracker driver"))
     }
 
@@ -951,8 +1097,8 @@ impl Backend for FirecrackerDriver {
     }
 }
 
-/// The memory device proof's answer, kept per binary and kernel in the system directory: a
-/// kept answer for the same files is taken as found, any other runs the proof and is kept.
+/// The memory device proof's answer. One that held is kept in the system directory for the same
+/// files on the same host kernel; any other runs the proof again at the next start.
 fn memory_device_proof(
     driver: &FirecrackerDriver,
     kernel: &std::path::Path,
@@ -962,7 +1108,7 @@ fn memory_device_proof(
     let config = driver.config();
     let dir = configuration.node.system_dir.join("proofs");
     let file = dir.join("memory-device.json");
-    let key = match proofs::proof_key(&config.binary, kernel) {
+    let key = match proofs::host_answer_key(&[&config.binary, kernel]) {
         Ok(key) => key,
         Err(error) => {
             return (
@@ -971,29 +1117,30 @@ fn memory_device_proof(
             );
         }
     };
-    if let Some(kept) = proofs::kept_answer(&file, &key) {
-        return (kept.proved, format!("kept: {}", kept.found));
+    if let Some(kept) = proofs::kept_answer(&file, &key)
+        && kept.proved
+    {
+        return (true, format!("kept: {}", kept.found));
     }
-    let (proved, found) =
-        match proofs::memory_device(&config.binary, kernel, &dir.join("memory-device")) {
-            Ok(found) => (true, found),
-            Err(why) => (false, why),
-        };
+    let answer = proofs::memory_device(&config.binary, kernel, &dir.join("memory-device"));
     let _ = std::fs::remove_dir_all(dir.join("memory-device"));
+    let found = match answer {
+        Ok(found) => found,
+        Err(why) => return (false, why),
+    };
     let kept = proofs::KeptProof {
         key,
-        proved,
+        proved: true,
         found: found.clone(),
     };
     if let Err(error) = proofs::keep_answer(&file, &kept) {
         tracing::warn!(%error, "the memory device proof's answer is not kept");
     }
-    (proved, found)
+    (true, found)
 }
 
-/// The memory hotplug proofs' answer, kept per binary, kernel and tools drive in the system
-/// directory as the memory device proof's is: whether a step plugged, whether it unplugged, and
-/// what was found.
+/// The memory hotplug proofs' answer: whether a step plugged, whether it unplugged, and what was
+/// found. It is kept as the memory device proof's is, and so is a guest kernel's refusal.
 fn memory_hotplug_proof(
     driver: &FirecrackerDriver,
     kernel: &std::path::Path,
@@ -1004,12 +1151,9 @@ fn memory_hotplug_proof(
     let config = driver.config();
     let dir = configuration.node.system_dir.join("proofs");
     let file = dir.join("memory-hotplug.json");
-    let key = match (
-        proofs::proof_key(&config.binary, kernel),
-        proofs::proof_key(tools, tools),
-    ) {
-        (Ok(key), Ok(tools)) => format!("{key}{tools}"),
-        (Err(error), _) | (_, Err(error)) => {
+    let key = match proofs::host_answer_key(&[&config.binary, kernel, tools]) {
+        Ok(key) => key,
+        Err(error) => {
             return (
                 false,
                 false,
@@ -1028,6 +1172,9 @@ fn memory_hotplug_proof(
     }
     let answer = proofs::memory_hotplug(&config.binary, kernel, tools, &dir.join("memory-hotplug"));
     let _ = std::fs::remove_dir_all(dir.join("memory-hotplug"));
+    if !answer.is_final {
+        return (answer.grow, answer.shrink, answer.found);
+    }
     let word = if answer.shrink { "shrink" } else { "grow" };
     let kept = proofs::KeptProof {
         key,
@@ -1068,6 +1215,7 @@ pub fn cloud_hypervisor_config(
     if let Some(abi) = landlock_abi(inputs.capabilities) {
         config.ruleset.landlock_abi = abi;
     }
+    config.guest_mark = guest_mark(configuration, BackendKind::CloudHypervisor)?;
     config.kernel.clone_from(&settings.kernel);
     config.ruleset.read_only_dirs = inputs.read_only_dirs(settings.kernel.as_deref());
     if settings.runtime.is_uefi() {
@@ -1091,20 +1239,26 @@ pub fn cloud_hypervisor_config(
     config.disk_queues = settings.disk_queues;
     config.guest_disk_read_ahead_kib = settings.guest_disk_read_ahead_kib;
     config.guest_flush = settings.guest_flush;
+    config.overhead = memory_overhead(configuration, false);
     config.settle_wait = std::time::Duration::from_millis(configuration.local_cow.settle_wait_ms);
     config.burst_restores_at = settings.burst_restores_at;
     config.timeouts = Timeouts::cloud_hypervisor(std::time::Duration::from_millis(
         settings.api_ready_timeout_ms,
     ));
-    config.pool = inputs.pool();
-    config.ready_leaves = configuration.pool.process.ready_leaves as usize;
-    config.balloon_free_page_reporting = configuration.machine.balloon_free_page_reporting;
+    let processes = inputs.process_stock(BackendKind::CloudHypervisor)?;
+    config.pool = inputs.pool(&processes);
+    config.ready_leaves = processes.ready_leaves as usize;
+    // Only a guest of the node's kernel has a balloon: a stocked VMM of another starts no thread for
+    // one.
+    config.balloon_free_page_reporting =
+        configuration.machine.balloon_free_page_reporting && !settings.runtime.is_uefi();
+    config.given_back_huge_pages = configuration.machine.given_back_huge_pages;
     config.max_sandbox_connections =
         u64::from(configuration.network.ingress.max_sandbox_connections);
     Ok(config)
 }
 
-/// The directory of a desktop guest's display files, under the run directory (a memory
+/// The directory of the desktop guests' display directories, under the run directory (a memory
 /// filesystem).
 pub const DISPLAY_DIR: &str = "display";
 
@@ -1150,8 +1304,7 @@ fn apply_uefi_runtime(
     }
     config.max_phys_bits = profile.address_bits;
     if profile.desktop {
-        // Each VMM maps its framebuffer from here: the directory exists, and every VMM's jail
-        // grants it, before any is spawned.
+        // Each VMM maps its framebuffer from its own directory here.
         let display_dir = configuration.node.run_dir.join(DISPLAY_DIR);
         std::fs::create_dir_all(&display_dir)
             .map_err(|error| DaemonError::io("create", &display_dir, error))?;
@@ -1170,8 +1323,9 @@ impl Backend for CloudHypervisorDriver {
     const LAYERED_MEMORY: bool = true;
 
     fn metric_collections() -> &'static [&'static dyn agentrun_metrics::Collection] {
-        static COLLECTIONS: [&dyn agentrun_metrics::Collection; 2] = [
+        static COLLECTIONS: [&dyn agentrun_metrics::Collection; 3] = [
             &agentrun_vmm_driver::pool_metrics::METRICS,
+            &agentrun_vmm_driver::slow_steps::METRICS,
             &agentrun_vmm_cloud_hypervisor::advice::METRICS,
         ];
         &COLLECTIONS
@@ -1180,7 +1334,7 @@ impl Backend for CloudHypervisorDriver {
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
         let config = cloud_hypervisor_config(inputs)?;
         inputs.make_cgroups(Self::KIND)?;
-        let host = cloud_hypervisor_host(&inputs.netns, &inputs.runtime)?;
+        let host = cloud_hypervisor_host(&inputs.netns)?;
         CloudHypervisorDriver::new(config, host)
             .map_err(boxed("compose the Cloud Hypervisor driver"))
     }
@@ -1225,21 +1379,20 @@ const CLOUD_HYPERVISOR_VCPU_RESIZE: &str = "cloud_hypervisor_vcpu_resize";
 const CLOUD_HYPERVISOR_MEMORY_HOTPLUG: &str = "cloud_hypervisor_memory_hotplug";
 const CLOUD_HYPERVISOR_MEMORY_UNPLUG: &str = "cloud_hypervisor_memory_unplug";
 
-/// The memory resize proof's answer on Cloud Hypervisor, kept per binary and kernel in the
-/// system directory as Firecracker's memory proofs' are: a kept answer for the same files is
-/// taken as found, any other runs the proof, and an answer its guest booted for is kept.
+/// The memory resize proof's answer on Cloud Hypervisor, kept in the system directory as
+/// Firecracker's memory hotplug proofs' is.
 fn cloud_hypervisor_memory_proof(
     driver: &CloudHypervisorDriver,
     kernel: &Path,
     configuration: &NodeConfiguration,
 ) -> MemoryAnswer {
-    use agentrun_vmm_firecracker::proofs::{KeptProof, keep_answer, kept_answer, proof_key};
+    use agentrun_vmm_driver::proofs::{KeptProof, host_answer_key, keep_answer, kept_answer};
     let file = configuration
         .node
         .system_dir
         .join("proofs")
         .join("cloud-hypervisor-memory-resize.json");
-    let key = match proof_key(&driver.config().binary, kernel) {
+    let key = match host_answer_key(&[&driver.config().binary, kernel]) {
         Ok(key) => key,
         Err(error) => {
             return MemoryAnswer::failed(format!("the binary or kernel is unreadable: {error}"));
@@ -1255,11 +1408,11 @@ fn cloud_hypervisor_memory_proof(
             grow: kept.proved,
             shrink: kept.proved && kept.found.starts_with("shrink:"),
             found: format!("kept: {found}"),
-            booted: true,
+            is_final: true,
         };
     }
     let answer = driver.prove_memory_resize(kernel);
-    if answer.booted {
+    if answer.is_final {
         let word = if answer.shrink { "shrink" } else { "grow" };
         let kept = KeptProof {
             key,
@@ -1276,9 +1429,8 @@ fn cloud_hypervisor_memory_proof(
 #[cfg(target_os = "linux")]
 fn cloud_hypervisor_host(
     netns: &Path,
-    runtime: &tokio::runtime::Handle,
 ) -> Result<Arc<dyn agentrun_vmm_cloud_hypervisor::host::ChHost>> {
-    let host = agentrun_vmm_cloud_hypervisor::linux::LinuxHost::new(netns, runtime.clone())
+    let host = agentrun_vmm_cloud_hypervisor::linux::LinuxHost::new(netns)
         .map_err(|error| DaemonError::io("open the VMMs' namespace", netns, error))?;
     Ok(Arc::new(host))
 }
@@ -1286,7 +1438,6 @@ fn cloud_hypervisor_host(
 #[cfg(not(target_os = "linux"))]
 fn cloud_hypervisor_host(
     _netns: &Path,
-    _runtime: &tokio::runtime::Handle,
 ) -> Result<Arc<dyn agentrun_vmm_cloud_hypervisor::host::ChHost>> {
     Err(crate::error::UnsupportedSnafu {
         what: "Cloud Hypervisor",

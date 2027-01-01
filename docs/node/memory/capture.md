@@ -24,10 +24,13 @@ before the guest stops, with a reason that names the setting to change.
 
 A pause, a fork source and a publication with memory do these steps:
 
-1. Have the guest trim its disks while it runs, with no sandbox lock held, within
-`reclaim.trim_budget_ms` (1000). Where the request sets `drop_page_cache: true`, have it drop its
-clean page cache, still with no lock held. For a pause, run the pre-pause reclaim steps; the stop
-of a handoff that took rounds runs none.
+1. Have the guest trim its disks while it runs, with no sandbox lock held, within `reclaim.trim_budget_ms` (1000).
+Every capture of a running guest asks for this, the node's own pauses, a move and a root-disk checkpoint too; one that
+comes while the guest trims for another takes that trim for its own. A trim that fails never fails its capture, and a
+repeated request asks for none. A template publication asks for a round: every free extent once, however small, in
+turns of that budget, for at most 60 s. Where the request sets `drop_page_cache: true`, have it drop its clean page
+cache, still with no lock held. For a pause, run the pre-pause reclaim steps; the stop of a handoff that took rounds
+runs none.
 
 2. Give back the memory rounds taken of the VM, so the capture holds every page written since its
 base; a handoff's held capture keeps them ([Rounds](#rounds)).
@@ -161,7 +164,7 @@ except a handoff's held one gives the journal back first. A journal the node can
 it cannot give back, never as an empty one.
 
 A **harvest that times out stays indeterminate.** The node keeps `round-set/` and its file, takes no later round, and ends
-the rounds as failed: the stop captures every page. The directory has one name per VM; "fresh" means the node removes it and
+the rounds as failed ([When rounds stop](#when-rounds-stop)). The directory has one name per VM; "fresh" means the node removes it and
 makes it empty for each request, and it does so only after it **settles** the request before. Before every later exchange of
 the VM's dirty record (a harvest, a give back, a capture, an adoption), the node sends the VMM one request it answers at once
 and waits for it for at most the snapshot request bound (120 s). The VMM answers its API one request at a time, so an answer
@@ -193,15 +196,17 @@ these takes no round, and the stop captures every page.
 
 | Reason | Condition |
 |---|---|
-| `converged` | The last round copied `round_residual_mib` or less and took `round_residual_ms` or less from the start of its copy to the end of its target's fetch |
+| `converged` | The last round copied `round_residual_mib` or less, the blocks of the root that its cut sealed among them, and took `round_residual_ms` or less from the start of its copy to the end of its target's fetch |
 | `most_rounds` | `rounds` rounds were taken |
-| `out_of_time` | The next round, if it takes as long as the last, ends after `rounds_secs` |
+| `out_of_time` | The next round, if it takes as long as the last, ends after `rounds_secs`. After a round that the target did not take: if its copy alone takes as long as the last one's |
 | `deepest` | The root's chain has no room for another cut beside the stop's seal. The memory chain never ends the rounds: a round that would pass its 64 generations folds the newest of them ([README.md](README.md)) |
 | `stalled` | With at least three rounds taken, each of the last two copied more than 90 percent of the round before (90 is a design goal, not measured) |
 
 Only `converged` is convergence. After any other end, the plan's `on_timeout` decides
-([lifecycle/migration.md](../../lifecycle/migration.md#4-rounds-while-the-guest-runs)). A failure of a
-round gives the journal back, and the stop captures every page as if no round ran.
+([lifecycle/migration.md](../../lifecycle/migration.md#4-rounds-while-the-guest-runs)). A round that the target did not take
+stays in the chain, and is neither `converged` nor `stalled`; if the last round is one that the target refused, the move fails before the
+stop. A round that the source cannot take or encode gives the journal back: the move fails before the stop where
+`on_timeout` is `abort`, and else the stop captures every page as if no round ran.
 
 ### The stop after rounds
 
@@ -282,8 +287,14 @@ The seal applies the cap **at capture time**, so a restore never waits for backg
 that reads as zero costs the same; no bound limits covered zero pages.
 
 2. Below the cap, also make each merge that costs at most 4 pages (the join bound), cheapest
-first, **except in a held capture** (join 0), whose seal is a handoff's stop. No VMM joins a gap inside the
+first, **except in a held capture** (join 0), whose seal is a handoff's stop, and over a memory device (join 0),
+which may have to fetch the pages between two runs while the guest is stopped. No VMM joins a gap inside the
 stop.
+
+   **A base that a device serves counts as data everywhere**, and the pages that a merge needs of it are read from the device, which
+stays until the seal ends. A page the device does not give fails the capture: a pause is taken back and the guest runs on. Where the
+device is gone (a seal that a restart of the node repeats for a VMM that ended), the layer is sealed with the runs it has, and
+the guest's next capture brings the chain below the cap.
 
 3. A publication of the layered checkpoint keeps the runs the seal planned. Its generation may leave
 out a page equal to the chain beneath only before the first page of a run that stays and after the
@@ -359,8 +370,8 @@ A capture whose run table would pass the cap fails, and the guest runs on.
 | The control process dies between the VMM's write and the checkpoint's publication | The writer holds the pages | Recovery runs the pause or the fork source again under the same operation, which finds the pages in the writer |
 | The read-record retrieval of a served guest fails after the capture | The capture is whole | The checkpoint is sealed without a read record; the next restore plays back no hint |
 | A hook fails after the capture (`after_restore` of the source) | The checkpoint is sealed | The source's failure is reported; the checkpoint stands |
-| The disk seal fails after the memory write | The memory writer and the disk writer are both unsealed | The capture fails `not_applied` where the guest still runs; both writers stay the VM's |
-| The pager's record of given-back pages cannot be read, or another step that plans or prepares the seal fails | Nothing sealed | The seal fails as a failed preparation ([lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md#capture-failure)); the operation ends `failed`, no row stays capturing, and the files go to the node's sweep |
+| The disk seal fails after the memory write | A disk may be sealed, and the memory writer holds the capture's pages | The driver moves each sealed disk to a new writer over its seal and gives the pages back, then runs the guest: `still_running`. A guest that cannot be given back is not run: `indeterminate` |
+| The pager's record of given-back pages cannot be read, or another step that plans or prepares the seal fails | Nothing sealed | The seal fails as a failed preparation ([lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md#capture-failure)); the operation ends `failed`, the guest runs on, and the checkpoint's files are removed |
 | The run table would pass the cap | Nothing sealed | The capture fails; the guest runs on |
 | A capture finds the pages its VM wrote since its base nowhere | Nothing sealed | Refused `not_applied`; every later capture of the VM is refused the same way |
 

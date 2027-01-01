@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use agentrun_chains::names::{base_name, image_name, index_name, sealed_name, writer_name};
 use agentrun_chains::writer::is_sealed;
-use agentrun_chains::{DiskChain, HOLD_MOST, Hold};
+use agentrun_chains::{DiskChain, HOLD_MOST, Hold, Shards};
+use agentrun_error::ErrorExt as _;
 use agentrun_identity::{BackendId, BackendKind, ExecutionGeneration, SandboxId};
 use agentrun_vmm_driver::{Capture, CaptureForm, MemoryForm};
 use agentrun_vmm_ir::test_support::linux_spec;
@@ -118,6 +119,28 @@ impl Fixture {
 }
 
 #[test]
+fn a_node_opens_no_delta_root_that_its_file_system_s_probe_refuses() {
+    let dir = crate::testing::extent_dir("probed");
+    let mut settings = LocalSettings::new(
+        dir.path().join("data"),
+        dir.path().join("templates"),
+        "memory.img",
+    );
+    settings.probe_file_systems = true;
+    let opened = LocalAssembly::open(settings.clone());
+    // What the file system of a test's directory can do is its host's: the probe says it.
+    let root = Shards::open(&settings.shard_dirs()).unwrap();
+    let root = root.first().path();
+    match (opened, agentrun_cow::probe(root, true)) {
+        (Ok(_), Ok(())) => {}
+        (Err(refused), Err(probed)) => assert_eq!(refused.to_string(), probed.to_string()),
+        (opened, probed) => panic!("{:?} {probed:?}", opened.map(|_| ())),
+    }
+    let mut names = fs::read_dir(root).unwrap().map(|name| name.unwrap());
+    assert!(names.all(|name| !name.file_name().to_string_lossy().starts_with(".probe")));
+}
+
+#[test]
 fn a_template_is_held_by_its_record_and_read_again_after_a_restart() {
     let fixture = fixture();
     let resolved = fixture.assembly.resolve_template(TEMPLATE).unwrap();
@@ -135,6 +158,50 @@ fn a_template_is_held_by_its_record_and_read_again_after_a_restart() {
     assert_eq!(again.resolve_template(TEMPLATE).unwrap(), resolved);
     let missing = again.resolve_template("t0a1b2c3/other:1").unwrap_err();
     assert!(missing.to_string().contains("not held here"), "{missing}");
+}
+
+#[test]
+fn a_template_whose_record_is_torn_or_whose_image_is_gone_is_not_held() {
+    let fixture = fixture();
+    let open = || {
+        LocalAssembly::open(LocalSettings::new(
+            fixture.dir.path().join("data"),
+            fixture.dir.path().join("templates"),
+            "memory.img",
+        ))
+        .unwrap()
+    };
+    let decoded = fixture.dir.path().join("data").join("decoded");
+    fs::create_dir_all(&decoded).unwrap();
+    let base = decoded.join("base.img");
+    fs::write(&base, b"decoded").unwrap();
+    let mut record = TemplateRecord::clone(&fixture.assembly.template(TEMPLATE).unwrap());
+    record.disk_base = Some(base.clone());
+    fixture.assembly.install_template(record.clone()).unwrap();
+    assert!(open().resolve_template(TEMPLATE).is_ok());
+
+    // The decoded store was filled in another boot of the host, and is a fresh one now.
+    fs::remove_file(&base).unwrap();
+    let assembly = open();
+    let gone = assembly.resolve_template(TEMPLATE).unwrap_err();
+    assert!(gone.to_string().contains("not held here"), "{gone}");
+    // The next registration decodes the image again and finds the record good.
+    fs::write(&base, b"decoded").unwrap();
+    assert!(assembly.resolve_template(TEMPLATE).is_ok());
+
+    let path = fixture
+        .dir
+        .path()
+        .join("templates")
+        .join(crate::subsystems::local::record_name(TEMPLATE));
+    let length = fs::metadata(&path).unwrap().len();
+    fs::write(&path, vec![0u8; usize::try_from(length).unwrap()]).unwrap();
+    let assembly = open();
+    let torn = assembly.resolve_template(TEMPLATE).unwrap_err();
+    assert!(torn.to_string().contains("not held here"), "{torn}");
+    assert!(!path.exists(), "a torn record goes");
+    assembly.install_template(record).unwrap();
+    assert!(open().resolve_template(TEMPLATE).is_ok());
 }
 
 #[test]
@@ -380,6 +447,47 @@ fn a_snapshot_cuts_the_running_disk_and_a_rollback_restores_the_cut() {
 }
 
 #[test]
+fn a_seal_that_a_kill_waits_for_folds_nothing() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    let sealed_of = |name: &str| {
+        let capture = fixture.capture(name, &spec, CaptureForm::Resumes);
+        fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+        let hold = Hold::open(fixture.assembly.delta_root(), name).unwrap();
+        let chain = hold.chain(&sealed_name(name, drive, None)).unwrap();
+        chain.sealed().len()
+    };
+    let assembly = &fixture.assembly;
+    assembly.hurry(crate::testing::sandbox());
+    let mut deepest = 0;
+    let folded = |deepest: usize, now: usize| now <= deepest;
+    let mut at = 0;
+    loop {
+        let now = sealed_of(&format!("snap-{at}"));
+        at += 1;
+        if folded(deepest, now) {
+            break;
+        }
+        deepest = now;
+        assert!(at < 32, "no capture ever folded");
+    }
+    // Two kills wait: the end of one leaves the other's wait.
+    assembly.hurry(sandbox);
+    assembly.hurry(sandbox);
+    assembly.hurried(sandbox);
+    let mut before = sealed_of("hurried-0");
+    for more in 1..=deepest {
+        let now = sealed_of(&format!("hurried-{more}"));
+        assert_eq!(now, before + 1);
+        before = now;
+    }
+    assembly.hurried(sandbox);
+    assert!(sealed_of("calm") <= before);
+}
+
+#[test]
 fn a_hold_stays_within_its_depth_over_many_pauses() {
     let fixture = fixture();
     let sandbox = sandbox();
@@ -412,6 +520,39 @@ fn a_hold_stays_within_its_depth_over_many_pauses() {
             .unwrap()
             .spec;
     }
+}
+
+/// A move's rounds sent each delta that they cut: its stop holds those very files, where a pause
+/// folds four of one level.
+#[test]
+fn the_stop_of_a_move_holds_the_deltas_that_its_rounds_cut() {
+    let stopped = |form| {
+        let fixture = fixture();
+        let sandbox = sandbox();
+        let spec = fixture.boot(sandbox, 1);
+        let drive = root_drive(&spec);
+        let inodes = |chain: &DiskChain| -> Vec<_> {
+            chain.sealed().iter().map(|delta| delta.inode).collect()
+        };
+        for round in 1..=3 {
+            let name = format!("round-{round}");
+            let capture = fixture.capture(&name, &spec, CaptureForm::Resumes);
+            fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+        }
+        let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(1));
+        let writer = agentrun_chains::names::newest_writer_name(&run, drive);
+        let cut = inodes(&DiskChain::from_writer(&run, &writer).unwrap());
+        let capture = fixture.capture("stop", &spec, form);
+        fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+        let hold = Hold::open(fixture.assembly.delta_root(), "stop").unwrap();
+        let chain = hold.chain(&sealed_name("stop", drive, None)).unwrap();
+        (cut, inodes(&chain))
+    };
+    let (cut, held) = stopped(CaptureForm::Held);
+    assert_eq!((cut.len(), held.len()), (3, 4));
+    assert_eq!(held[1..], cut[..]);
+    let (_, paused) = stopped(CaptureForm::Ends);
+    assert_eq!(paused.len(), 1);
 }
 
 #[test]
@@ -473,6 +614,94 @@ fn a_flat_closure_is_linked_into_the_run_and_a_writer_laid_over_it() {
     assert_eq!(fs::metadata(&base).unwrap().len(), 1 << 30);
 }
 
+/// The guard takes a laid-out disk back between a start's read of the served record and its look
+/// for the disk's delta: the record names the disk by then, and a file of holes has its name.
+#[test]
+fn a_disk_the_guard_took_back_meanwhile_is_no_flat_disk() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    let saved = VmDescription::new(spec).unwrap();
+    let closure = crate::subsystems::ServedClosure {
+        source: "sha256:source".to_owned(),
+        artifact: None,
+        grants: Vec::new(),
+        memory: None,
+        disks: vec![crate::subsystems::ServedDisk {
+            drive,
+            chain: crate::subsystems::ServedChain {
+                manifest: String::new(),
+                document: agentrun_identity::ObjectDigest::from_bytes([1; 32]),
+            },
+        }],
+        images: Vec::new(),
+        image_reads: None,
+    };
+    for (name, is_refused) in [("remote-taken-back", true), ("captured-here", false)] {
+        let dir = fixture.checkpoint(name);
+        fs::File::create(dir.join(image_name(drive)))
+            .unwrap()
+            .set_len(1 << 30)
+            .unwrap();
+        super::write_served(&closure, &dir).unwrap();
+        let checked = super::not_taken_back(&dir, drive);
+        assert_eq!(checked.is_err(), is_refused, "{name}");
+        super::not_taken_back(&dir, drive + 1).unwrap();
+        let run = fixture.dir.path().join(format!("{name}.run"));
+        fs::create_dir(&run).unwrap();
+        let laid = fixture.assembly.lay_out_disks(
+            &agentrun_chains::VmDir::at(&run),
+            &dir,
+            &saved,
+            None,
+            None,
+            &mut super::LayoutLaps::new(),
+        );
+        match laid {
+            Ok(_) => assert!(!is_refused, "{name}"),
+            Err(error) => {
+                assert!(is_refused, "{name}: {error}");
+                assert!(matches!(
+                    error.as_any().downcast_ref::<crate::EngineError>(),
+                    Some(crate::EngineError::ArtifactUnavailable { .. })
+                ));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_flat_closure_of_a_store_s_image_stands_on_the_store_s_file_and_links_nothing() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    let store = fixture.dir.path().join("data/decoded");
+    fs::create_dir_all(&store).unwrap();
+    let kept = store.join("shared.img");
+    fs::File::create(&kept).unwrap().set_len(1 << 30).unwrap();
+    let dir = fixture.checkpoint("remote-shared");
+    fs::hard_link(&kept, dir.join(image_name(drive))).unwrap();
+    let saved = VmDescription::new(spec).unwrap();
+    let laid = fixture
+        .assembly
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(2),
+            &dir,
+            &saved,
+            None,
+            crate::flat::PlannedMemory::default(),
+        )
+        .unwrap();
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
+    assert_eq!(root_writer(&laid.spec), run.join(writer_name(drive)));
+    assert_eq!(fs::read_link(run.join(base_name(drive))).unwrap(), kept);
+    let links = std::os::unix::fs::MetadataExt::nlink(&fs::metadata(&kept).unwrap());
+    assert_eq!(links, 2, "the store's and the closure's");
+}
+
 #[test]
 fn an_unwound_start_gives_its_directory_back() {
     let fixture = fixture();
@@ -502,6 +731,21 @@ fn a_seal_interrupted_after_its_hold_is_finished_by_the_next() {
     let second = fixture.assembly.seal(sandbox, &capture).unwrap();
     assert_eq!(first, second);
     assert!(capture.dir.join(image_name(drive)).exists());
+}
+
+#[test]
+fn a_checkpoint_that_lacks_the_writer_of_a_disk_is_not_kept() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let capture = fixture.capture("cp-m", &spec, CaptureForm::Ends);
+    fs::remove_file(root_writer(&spec)).unwrap();
+    let error = fixture.assembly.seal(sandbox, &capture).unwrap_err();
+    assert!(error.to_string().contains("does not read"), "{error}");
+    assert!(
+        Hold::open(fixture.assembly.delta_root(), "cp-m").is_err(),
+        "no hold names the checkpoint"
+    );
 }
 
 // ---------------------------------------------------------------- the engine over local chains
@@ -662,6 +906,45 @@ fn a_vmm_exit_released_before_the_seal_keeps_the_disk_for_the_seal() {
         .resume(id, crate::testing::mutation())
         .unwrap();
     assert_eq!(resumed.state(), NodeState::Running);
+}
+
+/// A child that the node forks for something else holds the files that were open at that moment,
+/// with their locks, until it executes. The next step of an import waits for it.
+#[test]
+fn an_import_goes_on_where_a_forked_child_still_holds_its_delta() {
+    let fixture = fixture();
+    let holes = fixture.dir.path().join("holes");
+    fs::File::create(&holes).unwrap().set_len(1 << 20).unwrap();
+    let dir = fixture.dir.path().join("merging");
+    fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(&holes, dir.join(base_name(0))).unwrap();
+    let head = "import.d0.cow".to_owned();
+    let delta = agentrun_chains::Writer::create(
+        &dir,
+        &head,
+        agentrun_cow::delta::ParentKind::RawFile,
+        &base_name(0),
+        1 << 20,
+        agentrun_chains::WriterOptions::default(),
+    )
+    .unwrap();
+    let staged = crate::subsystems::StagedDelta {
+        dir,
+        head,
+        drive: 0,
+        size: 1 << 20,
+        base: (holes, 0),
+        names: Vec::new(),
+    };
+    let held = fs::File::open(&delta.path).unwrap();
+    held.lock().unwrap();
+    let child = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(held);
+    });
+    let mut engine = super::open_import(&staged).unwrap();
+    engine.write(0, &[7; 4096]).unwrap();
+    child.join().unwrap();
 }
 
 /// Writes `byte` into page `page` of the memory writer at `path` as a VMM's diff does (and its
@@ -995,6 +1278,43 @@ fn a_seal_that_died_after_its_plan_was_written_plans_and_seals_the_same_again() 
     assert_eq!(read_memory(&hold, &head, &base, PAGES), expected);
 }
 
+/// A guest whose memory a device serves: its release takes the device, and a seal that a restart
+/// of the node repeats after that finds none to read a base page from.
+#[test]
+fn a_memory_chain_whose_device_is_gone_is_sealed_as_it_was_written() {
+    const PAGES: u64 = 64;
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let vm = root_writer(&spec).parent().unwrap().to_path_buf();
+    let alias = agentrun_chains::MEMORY_DEVICE_ALIAS;
+    std::os::unix::fs::symlink(fixture.dir.path().join("ublkb7"), vm.join(alias)).unwrap();
+    let descriptor = agentrun_cow::DeviceDescriptor {
+        size: PAGES * 4096,
+        device_number: 7,
+        disk_sequence: 1,
+        content: [9; 32],
+        name: alias.to_owned(),
+        metadata_len: 0,
+    };
+    fs::write(vm.join(super::MEMORY_BASE), descriptor.encode().unwrap()).unwrap();
+    agentrun_chains::Writer::create(
+        &vm,
+        super::MEMORY_WRITER,
+        agentrun_cow::delta::ParentKind::DeviceDescriptor,
+        super::MEMORY_BASE,
+        PAGES * 4096,
+        agentrun_chains::WriterOptions::default(),
+    )
+    .unwrap();
+    let writer = vm.join(super::MEMORY_WRITER);
+    let data = fixture.assembly.memory_base_data(&vm, &writer).unwrap();
+    // Every page of a device counts as data.
+    assert_eq!(data.as_slice(), std::slice::from_ref(&(0..PAGES)));
+    let plan = fixture.assembly.plan_memory(&vm, &writer, &data, 0, &[]);
+    assert!(plan.unwrap().is_none());
+}
+
 #[test]
 fn a_bases_data_is_sought_once_and_again_for_another_base() {
     const PAGES: u64 = 64;
@@ -1015,6 +1335,17 @@ fn a_bases_data_is_sought_once_and_again_for_another_base() {
     let again = fixture.assembly.memory_base_data(&vm, &writer).unwrap();
     assert_eq!(first, again);
     assert_eq!(sought(), 1, "the same base is sought once");
+    // Each start links the base, and each end unlinks it.
+    let of_another = vm.join("of-another-guest");
+    fs::hard_link(
+        fs::canonicalize(vm.join(super::MEMORY_BASE)).unwrap(),
+        &of_another,
+    )
+    .unwrap();
+    fixture.assembly.memory_base_data(&vm, &writer).unwrap();
+    fs::remove_file(&of_another).unwrap();
+    fixture.assembly.memory_base_data(&vm, &writer).unwrap();
+    assert_eq!(sought(), 1, "a link changes nothing of a base's bytes");
     // Another base in its place (a new file) is sought anew.
     let base = vm.join(super::MEMORY_BASE);
     let real = fs::canonicalize(&base).unwrap();
@@ -1771,12 +2102,12 @@ fn a_recorder_maps_its_recorded_images_through_aliases_of_their_devices() {
     let overlay = laid.spec.overlay.as_ref().unwrap();
     // The recorded image maps through an alias of its device; the other keeps its file.
     let alias = run.join("image-1.device");
-    assert_eq!(overlay.images[1].path.as_path(), alias);
+    assert_eq!(overlay.opened(1).unwrap().as_path(), alias);
     assert_eq!(
         fs::read_link(&alias).unwrap(),
         devices.join("ublkb1-lower0")
     );
-    assert_eq!(overlay.images[0].path.as_path(), files[0]);
+    assert_eq!(overlay.opened(0).unwrap().as_path(), files[0]);
     // One root backing of the images alone, each a recording device over its decoded file.
     let root = backings.roots.lock()[0].clone();
     assert!(root.manifest.is_empty());
@@ -1962,12 +2293,14 @@ fn a_restore_maps_each_image_it_has_not_decoded_from_the_device_that_serves_it()
     // The image not decoded here maps through an alias of its served device; the other keeps
     // its decoded file.
     let alias = run.join("image-1.device");
-    assert_eq!(overlay.images[1].path.as_path(), alias);
+    assert_eq!(overlay.opened(1).unwrap().as_path(), alias);
     assert_eq!(
         fs::read_link(&alias).unwrap(),
         devices.join("ublkb1-lower0")
     );
-    assert_eq!(overlay.images[0].path.as_path(), decoded[0]);
+    assert_eq!(overlay.opened(0).unwrap().as_path(), decoded[0]);
+    // It keeps its name in the decoded store.
+    assert_eq!(overlay.images[1].path.as_path(), decoded[1]);
     // One root backing of the images alone, a shared image's device that plays back the
     // checkpoint's record.
     let root = backings.roots.lock()[0].clone();
@@ -2025,11 +2358,59 @@ fn a_restore_maps_each_image_it_has_not_decoded_from_the_device_that_serves_it()
         )
         .unwrap();
     let overlay = laid.spec.overlay.as_ref().unwrap();
-    assert_eq!(overlay.images[1].path.as_path(), decoded[1]);
+    assert_eq!(overlay.opened(1).unwrap().as_path(), decoded[1]);
     assert_eq!(backings.roots.lock().len(), 1);
     fixture
         .assembly
         .unwind(sandbox, ExecutionGeneration(4))
+        .unwrap();
+
+    // A run that opened its image through a device is captured, and its directory goes with it.
+    // The next run finds the image by its name in the store: from a device of its own while the
+    // node has not decoded it, and from the file once it has.
+    let restore = |generation: u64, dir: &Path, saved: &VmDescription| {
+        let planned = crate::flat::PlannedMemory::default();
+        let laid = fixture.assembly.lay_out_restore(
+            sandbox,
+            ExecutionGeneration(generation),
+            dir,
+            saved,
+            None,
+            planned,
+        );
+        laid.unwrap().spec
+    };
+    let device_of = |generation: u64| {
+        let run = fixture
+            .assembly
+            .run_dir(sandbox, ExecutionGeneration(generation));
+        run.join("image-1.device")
+    };
+    let opened = |spec: &VmSpec| {
+        let overlay = spec.overlay.as_ref().unwrap();
+        overlay.opened(1).unwrap().as_path().to_path_buf()
+    };
+    fs::remove_file(&decoded[1]).unwrap();
+    let served = restore(5, &capture.dir, &saved);
+    assert_eq!(opened(&served), device_of(5));
+    fixture
+        .assembly
+        .launched(sandbox, ExecutionGeneration(5), backend(5));
+    let next = fixture.capture("cp-of-a-served-run", &served, CaptureForm::Ends);
+    fixture.assembly.seal(sandbox, &next).unwrap();
+    fixture.assembly.release(sandbox, backend(5)).unwrap();
+    assert!(fs::symlink_metadata(device_of(5)).is_err());
+    let next_saved = next.description.clone().for_next_run();
+    assert_eq!(opened(&restore(6, &next.dir, &next_saved)), device_of(6));
+    fixture
+        .assembly
+        .unwind(sandbox, ExecutionGeneration(6))
+        .unwrap();
+    fs::write(&decoded[1], b"decoded").unwrap();
+    assert_eq!(opened(&restore(7, &next.dir, &next_saved)), decoded[1]);
+    fixture
+        .assembly
+        .unwind(sandbox, ExecutionGeneration(7))
         .unwrap();
 }
 
@@ -2233,6 +2614,21 @@ fn a_launch_tied_to_nothing_goes_to_the_shard_its_key_ranks_first_with_room() {
     let shard_of = |root: &agentrun_chains::DeltaRoot| {
         assembly.shards().data_dir_of(root).unwrap().to_path_buf()
     };
+    let key = backend(1).to_string();
+    let ranked: Vec<PathBuf> = assembly
+        .shards()
+        .ranked(key.as_bytes())
+        .into_iter()
+        .map(|(dir, _)| dir.to_path_buf())
+        .collect();
+    // One whose filesystem cannot be measured is passed over: it may be a disk that fails.
+    disk.set_at(&ranked[1], 100_000);
+    let placed = assembly
+        .place("a boot", &[], id, ExecutionGeneration(1), Some(backend(1)))
+        .unwrap();
+    assert_eq!(shard_of(placed), ranked[1]);
+    disk.set_at(&ranked[0], 100_000);
+
     let mut seen = std::collections::BTreeSet::new();
     for n in 1..=16 {
         let key = backend(n).to_string();
@@ -2246,13 +2642,6 @@ fn a_launch_tied_to_nothing_goes_to_the_shard_its_key_ranks_first_with_room() {
     assert_eq!(seen.len(), 2, "16 keys spread over both shards");
 
     // A full first-ranked shard is passed over; with every shard full, the first ranked.
-    let key = backend(1).to_string();
-    let ranked: Vec<PathBuf> = assembly
-        .shards()
-        .ranked(key.as_bytes())
-        .into_iter()
-        .map(|(dir, _)| dir.to_path_buf())
-        .collect();
     disk.set_at(&ranked[0], 970_000);
     let placed = assembly
         .place("a boot", &[], id, ExecutionGeneration(1), Some(backend(1)))
@@ -2420,11 +2809,15 @@ fn on_two_data_directories_each_run_and_its_checkpoints_stay_in_the_shard_it_sta
 fn on_two_data_directories_a_full_tied_shard_refuses_root_full_with_nothing_laid_out() {
     let node = sharded_node();
     let second = node.settings.data_dir.join("data-2");
+    // The first one has room: a directory that cannot be measured has none.
+    node.disk.set_at(&node.settings.data_dir, 100_000);
+    node.engine().observe_disk_pressure();
     let running = crate::testing::sandbox();
     node.engine()
         .create(decoded_request(&node, running))
         .unwrap();
     node.disk.set_at(&second, 970_000);
+    node.engine().observe_disk_pressure();
 
     let refused = crate::testing::sandbox();
     let error = node
@@ -2549,6 +2942,64 @@ fn concurrent_starts_of_one_size_share_one_base_of_holes() {
 }
 
 #[test]
+fn a_base_of_holes_at_its_limit_of_links_gives_its_name_to_a_new_file() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let inode = |path: &Path| fs::metadata(path).unwrap().ino();
+    let path = super::holes_linked(&data, 1 << 20, 3).unwrap();
+    let runs = ["a", "b"].map(|name| data.join(name));
+    for run in &runs {
+        fs::hard_link(super::holes_linked(&data, 1 << 20, 3).unwrap(), run).unwrap();
+    }
+    let first = inode(&runs[0]);
+    assert_eq!(inode(&runs[1]), first);
+    // The third name was the last: the next run is given another file under the same name.
+    assert_eq!(super::holes_linked(&data, 1 << 20, 3).unwrap(), path);
+    assert_ne!(inode(&path), first);
+    assert_eq!(fs::metadata(&path).unwrap().len(), 1 << 20);
+    assert_eq!(inode(&runs[0]), first, "what linked the old one keeps it");
+    let again = super::holes_linked(&data, 1 << 20, 3).unwrap();
+    assert_eq!(inode(&again), inode(&path));
+}
+
+/// A file with as many names as its filesystem allows, and a run on another filesystem.
+#[test]
+fn a_memory_base_that_cannot_be_linked_is_made_anew_only_where_it_is_holes() {
+    let dir = tempfile::tempdir().unwrap();
+    let limit = |from: &Path, _: &Path| {
+        Err(agentrun_chains::ChainError::LinkLimit {
+            path: from.to_path_buf(),
+            location: snafu::location!(),
+        })
+    };
+    let apart = |_: &Path, _: &Path| Ok(false);
+    let holes = dir.path().join("holes");
+    fs::File::create(&holes).unwrap().set_len(1 << 20).unwrap();
+    let meta = fs::metadata(&holes).unwrap();
+    let own = |name: &str| dir.path().join(name);
+    super::link_base_with(&holes, &own("a"), &meta, limit).unwrap();
+    super::link_base_with(&holes, &own("b"), &meta, apart).unwrap();
+    for name in ["a", "b"] {
+        let made = fs::read(own(name)).unwrap();
+        assert!(made.len() == 1 << 20 && made.iter().all(|byte| *byte == 0));
+    }
+    let data = dir.path().join("data.img");
+    fs::write(&data, [7u8; 8_192]).unwrap();
+    let meta = fs::metadata(&data).unwrap();
+    super::link_base_with(&data, &own("c"), &meta, limit).unwrap_err();
+    let refused = super::link_base_with(&data, &own("d"), &meta, apart).unwrap_err();
+    assert!(matches!(
+        engine_error(&refused),
+        crate::EngineError::ArtifactUnavailable { .. }
+    ));
+    assert!(
+        !own("c").exists() && !own("d").exists(),
+        "nothing was copied"
+    );
+}
+
+#[test]
 fn boots_over_holes_spread_over_the_shards_each_over_holes_of_its_own() {
     let (fixture, _disk) = sharded();
     let assembly = &fixture.assembly;
@@ -2658,4 +3109,24 @@ fn layout_laps_print_each_step_in_order() {
         "{printed}"
     );
     assert!(steps[1].1 >= 2_000, "{printed}");
+}
+
+/// Pauses of one moment over one base wait for one pass of seeks.
+#[test]
+fn seals_of_one_moment_seek_a_base_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base");
+    fs::write(&base, vec![7u8; 1 << 20]).unwrap();
+    let cache = super::BaseDataCache::default();
+    let meta = fs::metadata(&base).unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let data = cache.data(&base, &meta, 1 << 20).unwrap();
+                assert!(!data.is_empty());
+            });
+        }
+    });
+    let sought = cache.sought.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(sought, 1);
 }

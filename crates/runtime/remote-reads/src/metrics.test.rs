@@ -61,7 +61,7 @@ fn the_scheduler_families_encode_by_class_and_why() {
     static REGISTRY: Registry = Registry::new();
     REGISTRY.register_collection(&METRICS);
     METRICS.places(RequestClass::Startup, 3, 2);
-    METRICS.floors([8, 1, 1]);
+    METRICS.floors([8, 64, 1, 1]);
     METRICS.started(RequestClass::Demand);
     METRICS.floor_changed(FloorChange::Cut { from: 8, to: 4 });
     METRICS.scheduler_bounds(128, 1024);
@@ -137,6 +137,10 @@ fn the_rooms_held_bytes_and_the_seeded_reads_encode() {
     assert_eq!(METRICS.seeded_reads(), 2);
     METRICS.peer_fetched(4096);
     assert_eq!(METRICS.peer_fetched_bytes(), 4096);
+    METRICS.peer_read_failed(false);
+    METRICS.peer_read_failed(true);
+    METRICS.peer_read_failed(true);
+    assert_eq!(METRICS.peer_reads_failed(), (1, 2));
     let text = TextEncoder::encode_to_string(&REGISTRY);
     for sample in [
         "agentrun_remote_scheduler_window_held_bytes 262144",
@@ -144,6 +148,8 @@ fn the_rooms_held_bytes_and_the_seeded_reads_encode() {
         "agentrun_remote_scheduler_write_behind_held_bytes{class=\"background\"} 0",
         "agentrun_remote_peer_seeded_reads_total 2",
         "agentrun_remote_peer_fetched_bytes_total 4096",
+        "agentrun_remote_peer_failed_reads_total 1",
+        "agentrun_remote_peer_busy_reads_total 2",
     ] {
         assert!(text.contains(sample), "{sample}: {text}");
     }

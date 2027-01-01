@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 
 use agentrun_artifact_format::{ObjectName, Region, VmmIdentity};
 use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest};
+use agentrun_remote_reads::{ChunkStore, SparseCache};
 
 use super::*;
 use crate::flat::ReadRun;
@@ -294,7 +295,7 @@ fn a_restore_of_an_image_has_the_driver_read_its_first_reads_ahead() {
     let node = FakeNode::new();
     let engine = node.engine();
     let (artifact, chain) = paused_with_chain(&node);
-    let (_, document) = engine.core.chain_document(chain).unwrap();
+    let document = engine.core.chain_document(chain).unwrap().document.clone();
     let root = engine.core.flat.roots()[0].clone();
     let (id, staged) = engine.core.flat.stage().unwrap();
     let image = staged.join(IMAGE_FILE);
@@ -685,6 +686,48 @@ fn a_build_reads_a_chain_s_objects_from_the_hydration_stores() {
 }
 
 #[test]
+fn a_part_whose_chunks_are_all_in_the_sparse_cache_is_made_a_file() {
+    let mut node = FakeNode::layered();
+    let cache = node.dir.path().join("chunks");
+    node.settings.sparse_cache_dir = Some(cache.clone());
+    node.restart();
+    serving(&node);
+    let base = seed_chain(&node, true);
+    let engine = node.engine();
+    let core = &engine.core;
+    core.flat_builds.note(base, tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let chain = seed_generations(&node, true, &[7, 9]);
+    let document = core.chain_document(chain).unwrap().document.clone();
+    let data = |generation: usize| match &document.generations[generation].data {
+        GenerationData::Raw { object } => object.name,
+        other => panic!("raw data, not {other:?}"),
+    };
+    // The template's data went when its image was made: a part over the image reads none of it.
+    let published = node.settings.data_dir.join("published").join("objects");
+    fs::remove_file(published.join(data(0).to_string())).unwrap();
+    let own = published.join(data(1).to_string());
+    let bytes = fs::read(&own).unwrap();
+    fs::remove_file(own).unwrap();
+    // Its own are here in no form: no file is made, and nobody is asked for them.
+    core.flat_builds.note(chain, tenant());
+    let asked = node.remote.flattens.lock().len();
+    let report = engine.build_flat(&|| false);
+    assert_eq!((report.built, report.waiting), (0, 1));
+    assert_eq!(node.remote.flattens.lock().len(), asked);
+    // A hot fill, or a guest's reads, left every chunk of them.
+    let object = ObjectRef::new(data(1), bytes.len() as u64);
+    let chunks = SparseCache::new(&cache);
+    chunks.write_run(&object, 0, &[bytes.into()]).unwrap();
+    core.flat_builds.note(chain, tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let job = node.remote.flattens.lock().last().cloned().unwrap();
+    assert!(job.chunks, "the decode reads the sparse cache too");
+    assert_eq!(job.onto.unwrap().generations, vec![1]);
+    assert!(core.plan_flat(Some(chain)).unwrap().part.is_some());
+}
+
+#[test]
 fn a_chain_over_an_image_of_its_older_generations_gets_a_filled_part_and_maps_both() {
     let node = FakeNode::layered();
     serving(&node);
@@ -716,14 +759,123 @@ fn a_chain_over_an_image_of_its_older_generations_gets_a_filled_part_and_maps_bo
     // The lease holds the part as it holds the image.
     let device = {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(core.parts.root()).unwrap().dev()
+        fs::metadata(&core.parts.roots()[0]).unwrap().dev()
     };
-    let (lease, mapped) = core.lease_flat(&offer).unwrap();
+    let (lease, mapped) = core.lease_flat(&offer).unwrap().unwrap();
     assert_eq!(mapped.part, Some(part.clone()));
     assert_eq!(core.parts.evict(device, u64::MAX).parts, 0);
     drop(lease);
-    assert_eq!(core.parts.evict(device, u64::MAX).parts, 1);
+    // The part goes after the first plan: the restore is planned again with what is left.
+    let plans = std::cell::Cell::new(0);
+    let leased = core.plan_and_lease(&|| {
+        let offer = core.plan_flat(Some(chain));
+        if plans.replace(plans.get() + 1) == 0 {
+            assert_eq!(core.parts.evict(device, u64::MAX).parts, 1);
+        }
+        offer
+    });
+    assert!(leased.unwrap().is_none());
+    assert_eq!(plans.get(), 2);
     assert!(core.plan_flat(Some(chain)).is_none());
+    // One whose every offer is gone is refused rather than planned for ever.
+    let refused = core.plan_and_lease(&|| Some(offer.clone())).unwrap_err();
+    assert!(refused.to_string().contains("went before"), "{refused}");
+}
+
+/// The checkpoint of a paused sandbox that started from the startup checkpoint of `template`.
+fn paused_from_startup(node: &FakeNode, template: &str) -> ArtifactId {
+    let id = crate::testing::sandbox();
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Startup {
+        template: template.to_owned(),
+    };
+    node.engine().create(request).unwrap();
+    let paused = node
+        .engine()
+        .pause(
+            id,
+            crate::PauseRequest {
+                mutation: crate::testing::mutation(),
+                filesystem_only: false,
+                drop_page_cache: false,
+                hook_timeout_ms: None,
+                archived: false,
+            },
+        )
+        .unwrap();
+    paused.checkpoint().unwrap()
+}
+
+/// The first checkpoint of a template that is restored here stays on the template's device; once a
+/// second one is, what both stand on is decoded, and of each what its guest wrote.
+#[test]
+fn what_several_checkpoints_stand_on_is_decoded_once_and_no_chain_of_them_whole() {
+    let node = FakeNode::layered();
+    serving(&node);
+    let engine = node.engine();
+    let core = &engine.core;
+    engine
+        .build_startup(
+            crate::testing::TEMPLATE,
+            agentrun_domain::Size::new(1, 512).unwrap(),
+        )
+        .unwrap();
+    let images = catalog_images(&node);
+    let over_a_template = |fill: u8| {
+        let chain = seed_generations(&node, true, &[7, fill]);
+        let artifact = paused_from_startup(&node, crate::testing::TEMPLATE);
+        let record = engine.checkpoint_record(&artifact).unwrap();
+        assert!(record.memory_base.is_some());
+        core.checkpoint_chains.note(artifact, chain);
+        core.flat_builds.note(chain, tenant());
+        chain
+    };
+    let first = over_a_template(20);
+    for _ in 0..2 {
+        assert_eq!(engine.build_flat(&|| false).built, 0);
+        // Restored again and again, it is still alone.
+        core.flat_builds.note(first, tenant());
+    }
+    assert!(node.remote.flattens.lock().is_empty());
+
+    let mut chains = vec![first];
+    chains.extend((21..24).map(over_a_template));
+    while engine.build_flat(&|| false).built > 0 {}
+    assert!(core.flat_builds.is_empty());
+    let jobs = node.remote.flattens.lock().clone();
+    let (whole, parts): (Vec<_>, Vec<_>) = jobs.iter().partition(|job| job.onto.is_none());
+    assert_eq!((whole.len(), parts.len()), (1, chains.len()));
+    let base = MemoryChainDocument::decode(whole[0].manifest.as_bytes()).unwrap();
+    assert_eq!(base.document().generations.len(), 1);
+    for part in parts {
+        assert_eq!(part.onto.as_ref().unwrap().generations, vec![1]);
+    }
+    assert_eq!(catalog_images(&node), images + 1);
+    for chain in chains {
+        let offer = core.plan_flat(Some(chain)).expect("the image and its part");
+        assert_eq!(offer.generations, 1);
+        assert_eq!(offer.part.unwrap().chain, chain);
+    }
+}
+
+/// A checkpoint that restores from one file alone gets it, whatever else stands on its base; and
+/// so does one that stands on nothing.
+#[test]
+fn a_chain_that_is_needed_as_one_file_is_decoded_whole() {
+    let node = FakeNode::layered();
+    serving(&node);
+    let engine = node.engine();
+    let core = &engine.core;
+    let chains = [20, 21].map(|fill| seed_generations(&node, true, &[7, fill]));
+    let beside = node.settings.snapshots_dir().join("a-checkpoint");
+    core.flat_builds.note_whole(chains[0], tenant(), &beside);
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let offer = core.plan_flat(Some(chains[0])).unwrap();
+    assert_eq!((offer.generations, offer.part), (2, None));
+    core.flat_builds.note(chains[1], tenant());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    let offer = core.plan_flat(Some(chains[1])).unwrap();
+    assert_eq!((offer.generations, offer.part), (2, None));
 }
 
 #[test]
@@ -846,4 +998,64 @@ fn a_restore_maps_no_image_of_another_data_directory_and_wants_one_of_its_own() 
         mapped(&node, &first.join("snapshots").join("s1"), chain),
         Some(in_first)
     );
+}
+
+/// A decode of a previous life may still run in the remote process, which outlives this one: what
+/// it writes to stays, and no other decode starts, until the remote process says it is over.
+#[test]
+fn what_a_previous_life_left_goes_once_nothing_writes_to_it() {
+    let node = FakeNode::new();
+    serving(&node);
+    let chain = seed_chain(&node, true);
+    let engine = node.engine();
+    let left = engine.core.flat.roots()[0]
+        .join(crate::flat::STAGING_DIR)
+        .join(crate::flat::ImageId::new().to_string());
+    fs::create_dir_all(&left).unwrap();
+    engine.core.flat_builds.note(chain, tenant());
+    node.remote
+        .refuses_flatten_cancels
+        .store(1, Ordering::SeqCst);
+    assert_eq!(engine.build_flat(&|| false).built, 0);
+    assert!(left.exists());
+    assert!(node.remote.flattens.lock().is_empty());
+    assert_eq!(engine.build_flat(&|| false).built, 1);
+    assert!(!left.exists());
+    let cancels = node.remote.flatten_cancels.lock().clone();
+    assert_eq!(cancels.len(), 2);
+    assert_eq!(cancels[0], super::job_key(&left));
+}
+
+/// A decode that gave no answer is over once the remote process says so, and its room and its files
+/// are given back only then. A node that stops before leaves them to its next life.
+#[test]
+fn a_decode_that_gave_no_answer_is_stopped_before_its_files_go() {
+    let node = FakeNode::new();
+    serving(&node);
+    let chain = seed_chain(&node, true);
+    let engine = node.engine();
+    let staged = || {
+        fs::read_dir(engine.core.flat.roots()[0].join(crate::flat::STAGING_DIR))
+            .map(|names| names.count())
+            .unwrap_or(0)
+    };
+    node.remote.loses_flattens.store(true, Ordering::SeqCst);
+    node.remote
+        .refuses_flatten_cancels
+        .store(1, Ordering::SeqCst);
+    engine.core.flat_builds.note(chain, tenant());
+    assert_eq!(engine.build_flat(&|| false).failed, 1);
+    let key = node.remote.flattens.lock()[0].key.clone();
+    assert_eq!(*node.remote.flatten_cancels.lock(), [key.clone(), key]);
+    assert_eq!(staged(), 0);
+
+    // The node stops while the remote process does not say that nothing runs.
+    let job = node.remote.flattens.lock()[0].clone();
+    node.remote
+        .refuses_flatten_cancels
+        .store(usize::MAX, Ordering::SeqCst);
+    let marks = engine.core.settings.disk_watermarks;
+    let root = engine.core.settings.data_dir.clone();
+    let left = super::flatten_watched(&engine.core, &job, &root, marks, &|| true);
+    assert!(!left.unwrap_err().is_over());
 }

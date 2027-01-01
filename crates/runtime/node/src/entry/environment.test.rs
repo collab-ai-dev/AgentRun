@@ -306,3 +306,95 @@ fn the_longest_restart_is_what_the_guest_and_the_control_plane_may_ask() {
     assert_eq!(taken(longest), [true, true]);
     assert_eq!(taken(longest + 1), [false, false]);
 }
+
+fn restart_of(node: &FakeNode, id: agentrun_identity::SandboxId) -> ApplicationRestartRequest {
+    let environment = node.engine().environment(id).unwrap();
+    ApplicationRestartRequest {
+        mutation: mutation(),
+        expected_epoch: environment.epoch,
+        expected_revision: environment.revision,
+        expected_generation: node.engine().application(id).unwrap().generation,
+        timeout: Some(Duration::from_secs(5)),
+    }
+}
+
+fn pause() -> PauseRequest {
+    PauseRequest {
+        mutation: mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    }
+}
+
+/// The guest may be between two applications: nothing captures it until the outcome is read, or
+/// until the restart's own limit is over.
+#[test]
+fn nothing_captures_a_guest_whose_restart_lost_its_answer_until_its_outcome_is_known() {
+    for retried in [true, false] {
+        let node = FakeNode::new();
+        let engine = node.engine();
+        let id = create_with(&node, &[("A", "1")]);
+        let restart = restart_of(&node, id);
+        node.guest.script.lock().lose_replacements = 1;
+        engine.restart_application(id, restart.clone()).unwrap_err();
+        let conflicts = |result: Result<(), EngineError>| {
+            let error = result.unwrap_err();
+            assert!(matches!(error, EngineError::Conflict { .. }), "{error}");
+        };
+        conflicts(engine.pause(id, pause()).map(drop));
+        conflicts(
+            engine
+                .restart_application(id, restart_of(&node, id))
+                .map(drop),
+        );
+        // Another digest under its operation is no retry of it.
+        let mut other = restart.clone();
+        other.mutation.digest = mutation().digest;
+        assert!(matches!(
+            engine.restart_application(id, other),
+            Err(EngineError::IdempotencyConflict { .. })
+        ));
+        if retried {
+            let outcome = engine.restart_application(id, restart.clone()).unwrap();
+            assert_eq!(outcome.phase, "ready");
+            assert_eq!(engine.restart_application(id, restart).unwrap(), outcome);
+        } else {
+            node.clock.advance(14_000);
+            conflicts(engine.pause(id, pause()).map(drop));
+            node.clock.advance(1_001);
+        }
+        assert_eq!(node.guest.script.lock().restarts.len(), 1);
+        let paused = engine.pause(id, pause()).unwrap();
+        assert_eq!(paused.state(), NodeState::Paused);
+    }
+}
+
+/// A restart that failed its check and one that the guest refused have an outcome; and a kill
+/// waits for none.
+#[test]
+fn a_restart_that_failed_or_was_refused_holds_up_no_capture_and_one_without_outcome_no_kill() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let failed = create_with(&node, &[("A", "1")]);
+    node.guest.script.lock().fail_readiness.push(failed);
+    let restart = restart_of(&node, failed);
+    let answer = engine.restart_application(failed, restart).unwrap();
+    assert_eq!(answer.phase, "failed");
+    engine.pause(failed, pause()).unwrap();
+
+    let refused = create_with(&node, &[("A", "1")]);
+    let mut stale = restart_of(&node, refused);
+    stale.expected_generation += 1;
+    engine.restart_application(refused, stale).unwrap_err();
+    let row = engine.get(refused).unwrap();
+    assert!(row.entry().record.application.is_none());
+    engine.pause(refused, pause()).unwrap();
+
+    let killed = create_with(&node, &[("A", "1")]);
+    node.guest.script.lock().lose_replacements = 1;
+    let restart = restart_of(&node, killed);
+    engine.restart_application(killed, restart).unwrap_err();
+    engine.kill(killed, mutation()).unwrap();
+}

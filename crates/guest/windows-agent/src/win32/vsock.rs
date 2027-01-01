@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use windows_sys::Win32::Networking::WinSock::{
-    INVALID_SOCKET, POLLWRNORM, SD_BOTH, SD_SEND, SO_RCVTIMEO, SO_SNDTIMEO, SOCK_STREAM, SOCKET,
-    SOCKET_ERROR, SOL_SOCKET, WSADATA, WSAENOBUFS, WSAETIMEDOUT, WSAEWOULDBLOCK, WSAEnumProtocolsW,
-    WSAGetLastError, WSAPOLLFD, WSAPROTOCOL_INFOW, WSAPoll, WSAStartup, accept, bind, closesocket,
-    listen, recv, send, setsockopt, shutdown,
+    FD_SET, INVALID_SOCKET, SD_BOTH, SD_SEND, SO_RCVTIMEO, SO_SNDTIMEO, SOCK_STREAM, SOCKET,
+    SOCKET_ERROR, SOL_SOCKET, TIMEVAL, WSADATA, WSAETIMEDOUT, WSAEnumNetworkEvents,
+    WSAEnumProtocolsW, WSAGetLastError, WSANETWORKEVENTS, WSAPROTOCOL_INFOW, WSAStartup, accept,
+    bind, closesocket, listen, recv, select, send, setsockopt, shutdown,
 };
 
 use crate::listen::AttemptError;
@@ -148,9 +148,9 @@ impl VsockListener {
         Ok(listener)
     }
 
-    /// Accepts a connection and its peer's address.
+    /// Accepts a connection and its peer's address, or answers the Winsock error.
     #[allow(unsafe_code)]
-    pub fn accept(&self, io_timeout: Duration) -> io::Result<(VsockStream, Option<VsockAddress>)> {
+    pub fn accept(&self, io_timeout: Duration) -> Result<(VsockStream, Option<VsockAddress>), i32> {
         let mut address = AddressBuffer([0; 32]);
         let mut length = address.0.len() as i32;
         // SAFETY: the buffer holds `length` bytes, aligned; `length` is a valid in-out pointer.
@@ -162,7 +162,7 @@ impl VsockListener {
             )
         };
         if raw == INVALID_SOCKET {
-            return Err(io::Error::from_raw_os_error(last_code()));
+            return Err(last_code());
         }
         let stream = VsockStream {
             socket: Socket(AtomicUsize::new(raw)),
@@ -223,33 +223,51 @@ impl RawSend for VsockStream {
         // SAFETY: `bytes` holds at least `length` bytes.
         let sent = unsafe { send(self.socket.raw(), bytes.as_ptr(), length, 0) };
         if sent == SOCKET_ERROR {
-            let code = last_code();
-            if code == WSAEWOULDBLOCK || code == WSAENOBUFS {
-                return SendOutcome::NoCredit;
-            }
-            return SendOutcome::Failed(io::Error::from_raw_os_error(code));
+            return SendOutcome::of_error(last_code());
         }
         SendOutcome::Sent(usize::try_from(sent).unwrap_or(0))
     }
 
-    fn clear_notifications(&self) {
-        // Readiness is polled, not signalled: there is no notification to clear.
+    // No event is ever selected for the socket: that would make it nonblocking. The reader waits
+    // in `recv` and uses no notification.
+    #[allow(unsafe_code)]
+    fn clear_notifications(&self) -> io::Result<()> {
+        let mut events = WSANETWORKEVENTS::default();
+        // SAFETY: the output is writable, and with no event handle the call resets only what the
+        // provider recorded for this socket.
+        let read = unsafe { WSAEnumNetworkEvents(self.socket.raw(), 0, &mut events) };
+        if read == SOCKET_ERROR {
+            return Err(io::Error::from_raw_os_error(last_code()));
+        }
+        Ok(())
     }
 
     #[allow(unsafe_code)]
     fn wait_writable(&self, timeout: Duration) -> io::Result<bool> {
-        let mut entry = WSAPOLLFD {
-            fd: self.socket.raw(),
-            events: POLLWRNORM,
-            revents: 0,
+        // Some of the provider's versions take a timeout of nothing for one without an end.
+        let timeout = timeout.max(Duration::from_micros(1));
+        let timeout = TIMEVAL {
+            tv_sec: i32::try_from(timeout.as_secs()).unwrap_or(i32::MAX),
+            tv_usec: timeout.subsec_micros().cast_signed(),
         };
-        let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
-        // SAFETY: one valid entry, passed with its count.
-        let ready = unsafe { WSAPoll(&mut entry, 1, millis) };
+        let mut writable = FD_SET {
+            fd_count: 1,
+            ..FD_SET::default()
+        };
+        writable.fd_array[0] = self.socket.raw();
+        // SAFETY: the set of one socket and the timeout live through the call; the other sets
+        // may be null.
+        let ready = unsafe {
+            select(
+                0,
+                std::ptr::null_mut(),
+                &mut writable,
+                std::ptr::null_mut(),
+                &timeout,
+            )
+        };
         if ready == SOCKET_ERROR {
-            // A provider that cannot poll is retried after a short pause.
-            std::thread::sleep(timeout.min(Duration::from_millis(10)));
-            return Ok(true);
+            return Err(io::Error::from_raw_os_error(last_code()));
         }
         Ok(ready > 0)
     }

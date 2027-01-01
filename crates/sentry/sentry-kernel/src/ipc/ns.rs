@@ -346,6 +346,7 @@ pub struct Shared {
 /// One IPC namespace.
 pub struct IpcNamespace {
     id: u64,
+    number: crate::task::nsnum::NsNumber,
     /// The filesystem uid of the process that made it, 0 for the first.
     creator_uid: u32,
     first: bool,
@@ -398,6 +399,7 @@ impl IpcNamespace {
     fn with(shared: Arc<Shared>, id: u64, first: bool, creator_uid: u32) -> IpcNamespace {
         IpcNamespace {
             id,
+            number: Default::default(),
             creator_uid,
             first,
             shared,
@@ -413,6 +415,11 @@ impl IpcNamespace {
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The number `/proc/<pid>/ns/ipc` shows of a namespace a process made.
+    pub fn number(&self) -> u32 {
+        self.number.get()
     }
 
     pub fn creator_uid(&self) -> u32 {

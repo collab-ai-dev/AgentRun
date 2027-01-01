@@ -33,22 +33,26 @@ it holds no thread, so a burst of one kind never takes the threads another needs
 | Lane | Calls | Bound |
 |---|---|---|
 | `reads` | Get, query, warm list, network policy reads, disposition, restore status, publication status, metrics | `lanes.reads` (16) |
-| `mutations` | Kill, delete, patch, touch, pause, snapshot, cancel, take, warm kill, fence, discard, condemnations, template targets, network policy updates, the start of a fork source, a startup build or a publication | `lanes.mutations` (64) |
+| `ends` | What ends a run: kill, delete, cancel, warm kill, fence, discard. None of them waits for a guest | `lanes.ends` (32) |
+| `mutations` | What waits for the host alone: patch, touch, resize, condemnations, template targets, network policy updates, the start of a startup build or a publication | `lanes.mutations` (64) |
+| `captures` | Pause, snapshot, fork source, the pause of a move. Each waits for its guest's hook, for up to 600 s, so a tenant has at most a quarter of the places and its next capture waits for one of its own | `lanes.captures` (64) |
 | `starts` | Everything that starts a guest, whichever entry asked: a direct create or batch, a placed create, a restore, a fork child, a take that waits for its guest, an API or traffic resume, a rollback, a tenant's fork; and the artifact transfers (publish an object, seal). Each holds its place for as long as it runs | `lanes.starts`: one for each CPU, from 32 to 256 |
-| `background` | The worker of a fork source and of an archived pause after their answer, the lay-out of a pushed startup checkpoint | `lanes.background` (8) |
+| `background` | The worker of an archived pause after its answer, the lay-out of a pushed startup checkpoint | `lanes.background` (8) |
 | `versions` | The take of a disk version. It waits up to 60 s for its guest to write the disk back, so it shares no place with a kill or a pause | `lanes.versions` (64) |
 
 - The starts lane is the one bound on the guests the node starts at once. A restore also takes a
 place in the **restore gate**, which bounds the restores the node holds, running or waiting for a
-place of the lane. The gate refuses rather than waits (`max_concurrent_restores`). A fork child's
-materialize waits for a place in the gate, because no other node can take it. A placement worker
+place of the lane. The gate refuses rather than waits (`max_concurrent_restores`). A call takes its place in the gate first, then one of the
+lane, then a thread; a placed restore takes it when the node accepts it. A fork child's
+materialize waits for a place in the gate, because no other node can take it, and holds neither a lane place nor a thread
+meanwhile. A placement worker
 takes a place of the lane before it runs the create it took from its queue. A call keeps its gate
 place and its lane place until it returns, even where its caller stops waiting. A startup build
 starts its guest on a thread of its own, outside the lane: the control plane bounds builds.
 
 - The runtime's blocking threads are the **blocking budget**: every lane at its bound, 16 archive
 calls, 2 handoff round prefetches, 8 template pulls, 8 restore closures laid out ahead, and one
-thread for each of the 17 resident loops: 171 threads with 32 starts, 379 with 240, 395 with 256. A
+thread for each of the 18 resident loops: 332 threads with 32 starts, 540 with 240, 556 with 256. A
 restore the gate admits runs on a thread of its lane place and adds none. A call that blocks names its term
 of the budget; a code rule refuses any other blocking thread, and refuses a call to a store method
 that takes a writer from an async body.
@@ -57,18 +61,23 @@ that takes a writer from an async body.
 budget, the placement workers (as many as the starts by default), the pool refill
 (`pool.refill_concurrency`, 16, at most 256), the hydration fill waiters (8), the template pulls'
 fan-out to their images (8 × 5), the diagnostics drain (4) and its writer (1), the watch thread, its chore threads (2 death threads, 4 daemon threads), the launch release workers
-(32), the settling workers, the memory frame pool (`snapshot.encode_threads`), the handoff
-publication threads (16), and the threads every process starts: 469 threads with up to 32 CPUs,
-885 with 240 and 917 with 256 or more at the defaults (design goal, not measured). None grows with
-`max_sandboxes`.
+(32), the network stock's workers (8), the settling workers (16), the handoff
+publication threads (16), the node's own pauses (4), the waits that a kill cuts short (one for each place of the captures, starts and
+background lanes and 8 more: a capture or a move waits for its guest, or for the target of the move, on one thread more, so that a kill
+need not wait), the guests told that they run on (one for each place of the captures lane), the VMM driver's own (36: its VMMs' exits, their leaves, the read-ahead of
+memory images, the end of a burst's read advice, and the 32 that close held KVM VMs), and the threads every process starts (8): 744
+threads with up to 32 CPUs, 1,368 with 240 and 1,416 with 256 or more at the defaults (design goal, not measured). None
+grows with `max_sandboxes`.
 It refuses to start where `pids.max` of its cgroup or an ancestor, `kernel.pid_max` or
 `kernel.threads-max` allows fewer.
 
 - It raises its open-descriptor limit to its hard limit, and refuses to start where the hard limit
-is less than `8 × max_sandboxes + 4096 + 2 × (blocking threads + refill threads)`: 37,238 at the defaults with up to
-32 CPUs, 37,654 with 240 and 37,686 with 256 or more, against the unit's 1,048,576 (design goal, not measured). It
-then sizes its descriptor table for that many descriptors while it still has one thread: it opens one descriptor at
-the highest number and closes it. A table that grows under a burst stops every thread that opens a descriptor for
+is less than `8 × max_sandboxes + 4096 + 2 × (blocking threads + refill threads)` and what its pools hold at their
+fullest: three for each pooled VMM (its pidfd, its leaf's limit, its TAP queue), one for each stocked network slot and
+each worker that builds one, and one for each ready cgroup leaf. That is 47,396 at the defaults with up to
+32 CPUs, 47,812 with 240 and 47,844 with 256 or more, against the unit's 1,048,576 (design goal, not measured). It
+then sizes its descriptor table for that many descriptors while it still has one thread, before it makes its runtime: it
+opens one descriptor at the highest number and closes it. A table that grows under a burst stops every thread that opens a descriptor for
 the growth (M-289); a table that cannot be sized is left to grow, with a warning. Before it opens anything long-lived it takes the service manager's
 listeners, notify socket and watchdog, removes `LISTEN_*`, `NOTIFY_SOCKET` and `WATCHDOG_*` from its environment, moves
 the listeners above the block a spawn needs, and reserves that block.
@@ -106,10 +115,10 @@ or later, outside the development backend.
 
 11. Claim the node's marks and write the native policy table ([node/network/enforcement.md](network/enforcement.md)).
 
-12. Establish the cgroup tree. Claim each data directory's decoded store and the first data directory's
-scratch bases for this host incarnation, and remove, on a thread of its own, decoded disks an artifact root
-holds from an earlier layout; refuse to start where the artifact root is not on the first data directory's
-filesystem. Prepare the VMM drivers and CPU templates.
+12. Establish the cgroup tree. Claim every store of the node for this boot of the host
+([node/disks/roots.md](disks/roots.md#data-directories)), and remove, on a thread of its own, what a claim moved
+aside; a claim that fails refuses the start. Refuse to start where the artifact root is not on the first data
+directory's filesystem. Prepare the VMM drivers and CPU templates.
 
 13. Attach the network feed to the store; open the native admissions.
 
@@ -189,7 +198,8 @@ body limit is 8 MiB.
 A template name on a node is an alias for one identity (backend, root digest): registering other content under a held name is
 refused (`409 lifecycle_conflict`), the same content is idempotent, because every sealed fingerprint covers the name and the
 identity. A name is 1 to 128 bytes of `[A-Za-z0-9_.-]`. A registration checks that the backend is linked, the guest runtime is
-the driver's, the root's role is `overlay_upper` or `whole_disk` (a whole disk with its imported manifest), the start's argv is
+the driver's, the root's role is `overlay_upper` or `whole_disk` (the disk of the node's own `vmm.cloud_hv.runtime`, to its firmware's
+digest, its sectors and its shape, on the agent disk `vmm.tools_drive` names), the start's argv is
 not empty and holds no empty argument, no live mount is declared, the size is above zero and a device-only VM specification
 (1 vCPU, 1 MiB) passes. The manifest is read at registration only, from an absolute path within its size bound, and the
 lowers from the files their digests name, in attach order. A registration saves the row, prepares the scratch bases, tells the
@@ -223,6 +233,7 @@ every change to a sandbox: the per-sandbox lock, the operation journal, and the 
 | Loop | Period | Work |
 |---|---|---|
 | Lifecycle sweep | `lifecycle.sweep_interval_secs` (10) | Disk guard, expiry, idle pause, unreserved launches, write probe and unrecorded kills, unaccounted VMMs, aged kept copies, expired refusals and cancellations, unclaimed checkpoints, orphan snapshots, unnamed layers, history retention, lock pruning |
+| Own pauses (4) | What the sweep finds due | The pauses the node makes by itself, the longest due first ([lifecycle/pause-resume.md](../lifecycle/pause-resume.md#a-nodes-own-pause)) |
 | WAL checkpointer | 5 s, and a writer's wake | [node/store.md](store.md#pragmas-and-durability) |
 | Maintenance | `remote_block.maintenance_interval_secs` (15) | Export disk cuts, compact and publish chains |
 | Settling | Event; maintenance interval as fallback | Settle what the node holds whole: disk and memory images, laid-out disks, filled memory parts ([node/memory/layers.md](memory/layers.md#settled-forms)) |
@@ -237,11 +248,13 @@ every change to a sandbox: the per-sandbox lock, the operation journal, and the 
 | Agent probe | `lifecycle.agent_probe_period_secs` (60) | [lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#an-agent-that-stops-answering) |
 | Diagnostics drain | `diagnostics.drain_period_secs` (30) | Take what each recording guest kept; a non-answering guest costs a task until its bound, never a thread |
 | Replicas | Event | [lifecycle/protection-and-host-loss.md](../lifecycle/protection-and-host-loss.md) |
+| Warm refill | 1 s | Build what the node's own warm profiles miss, apart from the probe: a build takes as long as a create ([node/warm-stock.md](warm-stock.md)) |
 | Warm probe | `warm.probe_period_secs` (30) | [node/warm-stock.md](warm-stock.md#probe) |
 | Network policy maintenance | 1 s | Maintain the network policies and the native activations |
 | Range discovery | 2 s | Ask the control plane which peers hold ranges |
 
-Every loop is woken by events where an event exists; its timer is a fallback. A periodic per-guest
+Every loop is woken by events where an event exists; its timer is a fallback. **A loop outlives a turn that panics**: the turn is
+logged and counted (`agentrun_background_panics_total{loop}`), and after a pause the loop begins its next one. A periodic per-guest
 loop follows the density rules: below its watermark it exits at once and collects nothing; each pass
 starts with the cheapest decisive check at a random start offset; its concurrent workers are
 bounded. The sweep never ends a sandbox with a create or restore in flight, and never writes a
@@ -261,26 +274,41 @@ whose guest had written a few GiB on a node with room to spare): the ceiling is 
 `capacity.disk.evict_above`, and a job fits where used bytes plus `held` stay under it and the available bytes cover `held`,
 `held` being what every running job holds, counted whole since it may not be written yet, plus the job's new bytes.
 
-A **foreground** job (a seal, a publication's cut) waits for room until its deadline, and while one waits no background job
-is admitted, so the room a running job gives back goes to the caller; with no job running it is answered at once, since
-nothing could give room back. A **background** job is admitted only where there is room now and no foreground job waits;
-otherwise it is refused as capacity and its owner tries again, woken by a release. The ledger bounds bytes outstanding only: it
+A **foreground** job (a seal, a publication's cut, what a start brings from an origin) waits for room until its deadline, and while one waits no background job
+is admitted, so the room a running job gives back goes to the caller; with no job and no capture running it is answered at once, since
+nothing could give room back. A **capture** (a pause) holds its bytes in the same ledger before it stops its guest, on every
+filesystem it writes to or on none, and against `capacity.disk.refuse_above`: a capture frees a guest's memory and cannot
+wait for a job to end ([node/disks/roots.md](disks/roots.md#the-pause-reservation)). A **background** job is admitted only where there is room now and no foreground job waits;
+otherwise it is refused as capacity and its owner tries again, woken by a release. The encode of a publication holds what it is
+about to write (the written bytes of the memory image and of the disk's deltas) and is admitted wherever the filesystem can hold
+it beside what the others hold, also above both marks: only a publication lets the node drop its own copies. **What comes from an
+origin** (a template's image, a file of its pool, the layers of a disk that a restore lays out here) has its room before its first
+byte: the encoded objects that are not here yet as staging and at most what the layers decode to as output. A start waits for that
+room, and a pull that no start waits for is refused at once; both refusals are retryable, so the start finds another node rather
+than fill this one's disk. The ledger bounds bytes outstanding only: it
 isolates no CPU, disk queue or network bandwidth, which is a qualification measurement, not a property of a counter.
 
 ## Health
 
-- `/livez` answers `200` while the engine runs, and `503` once it stopped. That a start step, a settling
-check or the backing keeper has not moved for 300 s turns it to `503` too is not built.
+- `/livez` answers `200` while the engine runs and makes progress. It answers `503` once the engine
+stopped, or when one of four things that must move has stood for `node.progress_stall_secs` (300):
+a step of the start, a step of the recovery, the oldest ask of a guest, or a pass of the backing
+keeper. A wait on purpose (a store that refuses writes, a discovery that fails and is made again)
+moves its mark at each try, so it is not a stall: a restart would only begin it again.
 
 - `/readyz` answers `200` only in the serving phase. Both carry the phase, the fence reasons, the
-counts of unanswered and retrying sandboxes, the current step, `traffic_degraded` and the age of
-the last sweep. The sweep's age is reported and never judged.
+counts of sandboxes not held, not answered and not finished
+([restart-and-adoption.md](restart-and-adoption.md#sandboxes-that-wait)), the current step,
+`traffic_degraded` and the age of the last sweep. `/livez` also names what stands and for how long;
+the log says more. The sweep's age is reported and never judged.
 
-- The systemd watchdog (`WatchdogSec=60`) is fed from the same verdict. When the verdict fails, the
-feed stops, and systemd aborts and restarts the process.
+- The systemd watchdog (`WatchdogSec=60`) is fed from the same verdict, each half of its period. When the verdict fails, the
+feed stops, and systemd aborts and restarts the process. A process that has no watchdog is asked as well, and its log says when it
+makes no progress and when it does again. One that has a watchdog and no socket to feed it at refuses to start.
 
 - A stop sends `STOPPING=1`, ends accepting, and gives exchanges in flight `node.stop_drain_secs`
-(10, range 1 to 300) before it ends them. It then writes its metrics to
+(10, range 1 to 300) before it ends them. It cancels every start under way, and each that would begin: none of them waits
+out its guest. A create ends, and a resume or a rollback is left for the next process. It then writes its metrics to
 `<run_dir>/metrics/exit.prom`, keeping the file it replaces as `exit.prom.last`.
 
 ## Admission fence
@@ -370,6 +398,7 @@ and the address pool could hand out a recovering sandbox's address.
 
 The control process serves its own `/metrics` on the control listener. It never forwards or merges
 another process's metrics. Each lane reports its bound, the calls that run and the calls that wait for room, and how
-long each call waited; a start's own timings begin once it has room, so a burst past the lane's bound shows only in the
-wait. Each create writes one `perf=debug` line of its stages, whatever entry brought it. The families are in
+long each call waited; a start's own time begins at the receipt of its request, and what it waited for until its first line
+ran are its first stages. A start that took as long as `node.slow_start_ms` (1,000), or failed on its way, is told in one line
+with every stage. The families are in
 [operations/metrics.md](../operations/metrics.md#control-process).

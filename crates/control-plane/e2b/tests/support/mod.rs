@@ -1033,6 +1033,7 @@ pub fn operation(state: OperationState, error: Option<(&str, bool)>) -> Operatio
         sandbox_ids: None,
         retry_after_ms: retryable.then_some(2_500),
         replicated_at_ms: None,
+        reason: None,
     });
     op
 }

@@ -1153,6 +1153,57 @@ async fn a_pause_and_a_capture_pass_their_fields_on() {
     }
 }
 
+/// A hook has from a tenth of a second to ten minutes; what lies outside is refused, never cut.
+#[tokio::test]
+async fn the_time_of_a_hook_has_two_ends_that_no_capture_passes() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let ask = async |verb: &str, mut body: Value, ms: u64| {
+        body["hook_timeout_ms"] = json!(ms);
+        let path = format!("/v1/sandboxes/{id}:{verb}");
+        let name = format!("h-{verb}-{ms}");
+        let name = key(&name);
+        cell.call_with(Method::POST, &path, Some(TENANT_TOKEN), Some(body), &name)
+            .await
+    };
+    let asked = |cell: &Cell| {
+        let verbs = cell.nodes[0].verbs.lock();
+        let captures = verbs
+            .iter()
+            .filter(|(name, _)| name == "pause" || name == "fork-source");
+        captures
+            .map(|(_, body)| body["hook_timeout_ms"].clone())
+            .collect::<Vec<_>>()
+    };
+    for ms in [0, 99, 600_001, u64::from(u32::MAX) + 100] {
+        for (verb, body) in [
+            ("pause", json!({})),
+            ("snapshot", json!({})),
+            ("fork", json!({"count": 1})),
+        ] {
+            let refused = ask(verb, body, ms).await;
+            let status = refused.status;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{verb} {ms}: {}",
+                refused.body
+            );
+            assert_eq!(refused.body["code"], "invalid_request", "{verb} {ms}");
+        }
+    }
+    assert!(asked(&cell).is_empty(), "no node is asked");
+    for ms in [100, 600_000] {
+        let paused = ask("pause", json!({"retention": "node_local"}), ms).await;
+        assert!(paused.status.is_success(), "{ms}: {}", paused.body);
+        assert_eq!(asked(&cell).pop(), Some(json!(ms)));
+        let mut records = cell.nodes[0].records.lock();
+        let record = records.get_mut(&id.to_string()).unwrap();
+        record.state = agentrun_internal_api::models::NodeSandboxLifecycle::Running;
+        record.execution_id = Some(agentrun_identity::Uuid::from_bytes([7; 16]));
+    }
+}
+
 #[tokio::test]
 async fn a_fork_is_an_operation_after_its_checks() {
     let cell = Cell::new().await;

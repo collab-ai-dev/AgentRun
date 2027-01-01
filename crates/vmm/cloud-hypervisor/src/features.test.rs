@@ -26,6 +26,16 @@ fn a_binary_with_every_required_feature_qualifies() {
     );
     let desktop = BinaryVersion::parse(&listed(&DESKTOP_FEATURES)).unwrap();
     desktop.check(true).unwrap();
+    for missing in DESKTOP_FEATURES {
+        let others: Vec<&str> = DESKTOP_FEATURES
+            .into_iter()
+            .filter(|feature| *feature != missing)
+            .collect();
+        let version = BinaryVersion::parse(&listed(&others)).unwrap();
+        version.check(false).unwrap();
+        let error = version.check(true).unwrap_err();
+        assert!(error.to_string().contains(missing), "{error}");
+    }
 }
 
 #[test]

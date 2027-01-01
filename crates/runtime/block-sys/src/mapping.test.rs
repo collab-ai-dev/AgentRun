@@ -80,6 +80,53 @@ fn elsewhere_the_extent_map_is_unsupported() {
     assert!(matches!(error, crate::BlockError::Unsupported { .. }));
 }
 
+#[test]
+fn the_data_runs_are_those_that_the_seeks_find() {
+    const PAGE: u64 = 4096;
+    let dir = extent_dir();
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dir.path().join("f"))
+        .unwrap();
+    let length = 3000 * PAGE + 700;
+    file.set_len(length).unwrap();
+    // Allocated and not written: one part of it gets bytes, which wait in the page cache.
+    #[cfg(target_os = "linux")]
+    {
+        let keep = rustix::fs::FallocateFlags::KEEP_SIZE;
+        let _ = rustix::fs::fallocate(&file, keep, 1000 * PAGE, 400 * PAGE);
+    }
+    // Single pages far apart, some that touch, and the file's last bytes.
+    let pages = (0..2990u64).filter(|page| page % 3 == 0 || page % 50 == 1);
+    for page in pages {
+        if page == 1500 {
+            // This reading of the extents has what was written so far put on the disk first.
+            let _ = FileMapping::extents(&file, 0..length);
+        }
+        file.write_all_at(&[7u8; PAGE as usize], page * PAGE)
+            .unwrap();
+    }
+    file.write_all_at(b"end", length - 3).unwrap();
+    for range in [
+        0..length,
+        0..length + 10 * PAGE,
+        900 * PAGE + 100..1200 * PAGE + 9,
+    ] {
+        let mut sought = Vec::new();
+        for run in DataExtents::new(&file, range.clone()) {
+            push_joined(&mut sought, run.unwrap());
+        }
+        assert_eq!(FileMapping::data(&file, range).unwrap(), sought);
+    }
+    assert!(
+        FileMapping::data(&file, 5 * PAGE..5 * PAGE)
+            .unwrap()
+            .is_empty()
+    );
+}
+
 // Linux only: an allocation that keeps the size (`FALLOC_FL_KEEP_SIZE`) and an extent map exist
 // only there.
 #[cfg(target_os = "linux")]

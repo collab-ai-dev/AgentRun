@@ -7,7 +7,8 @@ use agentrun_internal_api::feed::FeedMark;
 use agentrun_internal_api::models::{
     ObjectCopyRef, PushedToolkit, PushedToolkits, StoreToolkit, StoreToolkitCatalog,
     StoreToolkitState, ToolkitHosts, ToolkitPushRequest, ToolkitReadyRequest, ToolsImage,
-    ToolsRelease, ToolsReleaseStage, ToolsReleaseState, ToolsReleases,
+    ToolsKernel, ToolsRelease, ToolsReleaseStage, ToolsReleaseState, ToolsReleases, Virt,
+    tools_kernel,
 };
 
 use super::{Pushed, artifacts, copies, from_json, operations, to_json};
@@ -458,8 +459,9 @@ fn check_image(image: &ToolsImage) -> Result<()> {
 }
 
 /// Stages a release. Staging is idempotent only when both images and kernels are equal; it
-/// refuses two kernels of one backend and architecture, and a kernel whose switcher revision is not
-/// the sentry revision of each sentry drive of its architecture.
+/// refuses two kernels of one backend, architecture and kind of node, a kernel of a PVM node that
+/// no such node boots, and a kernel of a hardware node whose switcher revision is not the sentry
+/// revision of each sentry drive of its architecture. No PVM guest runs a sentry.
 pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result<ToolsRelease> {
     // In one order, whichever the caller listed them in: the same set is the same release.
     let mut request = request.clone();
@@ -471,7 +473,7 @@ pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result
         )
     });
     if let Some(kernels) = &mut request.kernels {
-        kernels.sort_by_key(|k| (text_of(&k.backend), text_of(&k.architecture)));
+        kernels.sort_by_key(|k| (text_of(&k.backend), text_of(&k.architecture), k.virt));
     }
     let request = &request;
     for (i, image) in request.images.iter().enumerate() {
@@ -486,14 +488,26 @@ pub fn stage(tx: &mut dyn Tx, name: &str, request: &ToolsReleaseStage) -> Result
     }
     let kernels = request.kernels.clone().unwrap_or_default();
     for (i, k) in kernels.iter().enumerate() {
-        if kernels[..i].iter().any(|o| {
-            text_of(&o.backend) == text_of(&k.backend)
-                && text_of(&o.architecture) == text_of(&k.architecture)
-        }) {
+        let key = |o: &ToolsKernel| (o.backend, o.architecture, o.virt);
+        if kernels[..i].iter().any(|o| key(o) == key(k)) {
             return refuse(
                 Refusal::InvalidRequest,
-                "two kernels of one backend and architecture",
+                "two kernels of one backend, architecture and kind of node",
             );
+        }
+        if k.virt == Virt::Pvm {
+            if (k.backend, k.architecture)
+                != (
+                    tools_kernel::Backend::Firecracker,
+                    tools_kernel::Architecture::X8664,
+                )
+            {
+                return refuse(
+                    Refusal::InvalidRequest,
+                    "a kernel for pvm nodes is of firecracker and of x86_64",
+                );
+            }
+            continue;
         }
         for image in &request.images {
             if let Some(sentry) = image.sentry_revision

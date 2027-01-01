@@ -41,12 +41,19 @@ impl DeviceTurns {
     }
 
     /// Takes a stop's turn: at most [`MAX_STOPS`] at once, one at a time while a device starts,
-    /// waiting at most `wait` before going ahead.
+    /// waiting at most `wait` before going ahead, which is counted and logged.
     pub fn stop_turn(self: &Arc<Self>, wait: Duration) -> StopTurn {
         let deadline = Instant::now() + wait;
         let mut state = self.state.lock();
         while !(state.stops < MAX_STOPS && (state.starts == 0 || state.stops == 0)) {
             if self.changed.wait_until(&mut state, deadline).timed_out() {
+                crate::metrics::METRICS.late_stop();
+                tracing::warn!(
+                    stops = state.stops,
+                    starts = state.starts,
+                    ?wait,
+                    "a stop had no turn in time and goes ahead"
+                );
                 break;
             }
         }

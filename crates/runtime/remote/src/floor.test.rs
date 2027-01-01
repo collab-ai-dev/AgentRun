@@ -86,6 +86,7 @@ async fn the_floor_rises_while_startups_wait_behind_a_guest_and_the_follow_ends_
     let scheduler = RequestScheduler::new(SchedulerSettings {
         startup_floor: 4,
         background_budget: 32,
+        memory_fill_floor: 8,
         floor_rules: FloorRules::default(),
         ..SchedulerSettings::default()
     });

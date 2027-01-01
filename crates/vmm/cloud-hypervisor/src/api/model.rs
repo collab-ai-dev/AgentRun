@@ -52,6 +52,34 @@ pub struct CpusConfig {
     pub profile: Option<PathBuf>,
     /// Off: a core-scheduling cookie would keep the node's processes from sharing a core.
     pub core_scheduling: CoreScheduling,
+    /// What the guest reads in place of the host's CPUID. The VMM drops a field that it does not
+    /// know without a word, so the name is its own.
+    #[serde(rename = "x-cpuid-overrides", skip_serializing_if = "Vec::is_empty")]
+    pub cpuid_overrides: Vec<CpuidOverride>,
+}
+
+/// The four registers of one CPUID leaf and subleaf, each as the VMM reads them: `0x`, then
+/// hexadecimal digits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct CpuidOverride {
+    pub leaf: &'static str,
+    pub subleaf: &'static str,
+    pub eax: &'static str,
+    pub ebx: &'static str,
+    pub ecx: &'static str,
+    pub edx: &'static str,
+}
+
+impl CpuidOverride {
+    /// The leaf of the performance counters, saying that there are none.
+    pub const NO_PERFORMANCE_COUNTERS: CpuidOverride = CpuidOverride {
+        leaf: "0xa",
+        subleaf: "0x0",
+        eax: "0x0",
+        ebx: "0x0",
+        ecx: "0x0",
+        edx: "0x0",
+    };
 }
 
 /// Core scheduling of the vCPU threads.
@@ -213,7 +241,7 @@ pub struct InputConfig {
 }
 
 /// What an input device is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputKind {
     /// Absolute axes, buttons and touch: moves, taps and drags at display pixels.
     Tablet,

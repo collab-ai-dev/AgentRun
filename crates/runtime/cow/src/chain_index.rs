@@ -318,12 +318,53 @@ impl IndexHeader {
         Ok(())
     }
 
+    /// Checks owner page `page`, which is marked as holding an owner other than the base: its
+    /// CRC, each owner byte, and that it holds one.
+    pub fn check_owners(&self, page: u64, owners: &[u8]) -> Result<()> {
+        self.check_page(page, owners)?;
+        self.check_owner_bytes(page, owners)
+    }
+
+    fn check_owner_bytes(&self, page: u64, owners: &[u8]) -> Result<()> {
+        for (block, byte) in (page * INDEX_PAGE..).zip(owners) {
+            let valid = if block < self.layout.blocks {
+                Owner::from_byte(*byte, self.count()).is_some()
+            } else {
+                *byte == 0
+            };
+            ensure!(
+                valid,
+                ValueSnafu {
+                    format: FORMAT,
+                    field: "owner",
+                    value: block,
+                    reason: "the owner byte is past the chain",
+                }
+            );
+        }
+        ensure!(
+            owners.iter().any(|b| *b != 0),
+            ValueSnafu {
+                format: FORMAT,
+                field: "page_bits",
+                value: page,
+                reason: "a page marked as holding an owner holds only the base",
+            }
+        );
+        Ok(())
+    }
+
     /// The owner of `block` read from its owner page `owners`, which the caller checked.
     pub fn owner_in_page(&self, block: u64, owners: &[u8]) -> Result<Owner> {
         let byte = owners
             .get((block % INDEX_PAGE) as usize)
             .copied()
             .unwrap_or(u8::MAX - 1);
+        self.owner_of(block, byte)
+    }
+
+    /// The owner of `block`, whose owner byte is `byte`.
+    pub fn owner_of(&self, block: u64, byte: u8) -> Result<Owner> {
         Owner::from_byte(byte, self.count()).ok_or_else(|| {
             ValueSnafu {
                 format: FORMAT,
@@ -401,39 +442,11 @@ impl<'a> ChainIndex<'a> {
     /// marked as holding an owner other than the base does.
     pub fn decode(file: &'a [u8]) -> Result<Self> {
         let index = Self::attach(file)?;
-        let blocks = index.header.layout.blocks;
         for page in 0..index.header.layout.owner_pages as usize {
-            if !page_bit(&index.header.page_bits, page) {
-                continue;
+            if page_bit(&index.header.page_bits, page) {
+                let owners = index.checked_page(page)?;
+                index.header.check_owner_bytes(page as u64, owners)?;
             }
-            let owners = index.checked_page(page)?;
-            let start = page as u64 * INDEX_PAGE;
-            for (i, byte) in owners.iter().enumerate() {
-                let block = start + i as u64;
-                let valid = if block < blocks {
-                    Owner::from_byte(*byte, index.count()).is_some()
-                } else {
-                    *byte == 0
-                };
-                ensure!(
-                    valid,
-                    ValueSnafu {
-                        format: FORMAT,
-                        field: "owner",
-                        value: block,
-                        reason: "the owner byte is past the chain",
-                    }
-                );
-            }
-            ensure!(
-                owners.iter().any(|b| *b != 0),
-                ValueSnafu {
-                    format: FORMAT,
-                    field: "page_bits",
-                    value: page as u64,
-                    reason: "a page marked as holding an owner holds only the base",
-                }
-            );
         }
         Ok(index)
     }
@@ -441,6 +454,17 @@ impl<'a> ChainIndex<'a> {
     /// Encodes the index of a chain of `size` bytes: `inodes` names its sealed files newest
     /// first, `owners` holds one owner byte per block.
     pub fn encode(size: u64, inodes: &[u64], owners: &[u8]) -> Result<Vec<u8>> {
+        Self::encode_pages(size, inodes, owners, 0..IndexLayout::new(size).owner_pages)
+    }
+
+    /// Encodes the index that [`ChainIndex::encode`] encodes, where only the pages `pages` of
+    /// `owners` hold an owner other than the base: no other is looked at.
+    pub fn encode_pages(
+        size: u64,
+        inodes: &[u64],
+        owners: &[u8],
+        pages: impl Iterator<Item = u64>,
+    ) -> Result<Vec<u8>> {
         check_size(FORMAT, size)?;
         check_count(inodes.len())?;
         if let Some(i) = inodes.iter().position(|inode| *inode == 0) {
@@ -464,23 +488,23 @@ impl<'a> ChainIndex<'a> {
         );
         // `count` is at most 32 after `check_count`.
         let count = inodes.len() as u8;
-        if let Some(block) = owners
-            .iter()
-            .position(|b| Owner::from_byte(*b, count).is_none())
-        {
-            return ValueSnafu {
-                format: FORMAT,
-                field: "owner",
-                value: block as u64,
-                reason: "the owner byte is past the chain",
-            }
-            .fail();
-        }
         let mut file = vec![0u8; to_usize(FORMAT, "file_length", layout.file_length)?];
         let owners_at = layout.owners_offset as usize;
-        for (page, chunk) in owners.chunks(PAGE).enumerate() {
+        for page in pages.take_while(|page| *page < layout.owner_pages) {
+            let page = page as usize;
+            let chunk = &owners[page * PAGE..owners.len().min((page + 1) * PAGE)];
             if chunk.iter().all(|b| *b == 0) {
                 continue;
+            }
+            let past = |b: &u8| Owner::from_byte(*b, count).is_none();
+            if let Some(at) = chunk.iter().position(past) {
+                return ValueSnafu {
+                    format: FORMAT,
+                    field: "owner",
+                    value: (page * PAGE + at) as u64,
+                    reason: "the owner byte is past the chain",
+                }
+                .fail();
             }
             let at = owners_at + page * PAGE;
             file[at..at + chunk.len()].copy_from_slice(chunk);

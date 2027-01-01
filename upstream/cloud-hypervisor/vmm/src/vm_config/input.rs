@@ -34,9 +34,8 @@ pub struct InputConfig {
 
 impl ApplyLandlock for InputConfig {
     fn apply_landlock(&self, landlock: &mut Landlock) -> LandlockResult<()> {
-        // The device removes a stale socket and binds its own.
         if let Some(parent) = self.socket.parent() {
-            landlock.add_rule(parent, AccessFs::MakeSock | AccessFs::RemoveFile)?;
+            landlock.add_rule(parent, AccessFs::MakeSock.into())?;
         }
         landlock.add_rule_with_access(&self.socket, "rw")
     }

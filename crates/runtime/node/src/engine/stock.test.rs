@@ -53,6 +53,8 @@ fn stock_a_probe_holds_answers_stock_held_and_a_kill_claim_is_passed_over() {
     stock.claim(&probed, StockClaim::Probe).unwrap();
     stock.claim(&killed, StockClaim::Kill).unwrap();
     assert_eq!(stock.pick(tenant(), KEY, op(), None), Pick::StockHeld);
+    // The one comes back, the other does not.
+    assert_eq!(stock.counts()[0].1.ready, 1);
     assert_eq!(
         stock.claim(&probed, StockClaim::Kill),
         Err(Some(StockClaim::Probe))

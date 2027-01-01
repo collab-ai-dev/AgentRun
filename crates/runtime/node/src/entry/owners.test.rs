@@ -8,6 +8,7 @@ use agentrun_node_store::NodeState;
 
 use super::*;
 use crate::entry::custody::{CustodyPhase, CustodyRecord};
+use crate::metrics::ReclaimWait;
 use crate::testing::{FakeNode, mutation, sandbox};
 
 fn object(n: u8) -> ObjectDigest {
@@ -27,7 +28,7 @@ fn put(published: &Path, path: &str) {
 fn owners(node: &FakeNode) -> Owners {
     match node.engine().core.gather_owners(Except::Nothing).unwrap() {
         Gathered::Owners(owners) => owners,
-        Gathered::Waits(why) => panic!("the gathering waits: {why}"),
+        Gathered::Waits(wait) => panic!("the gathering waits: {}", wait.why),
     }
 }
 
@@ -123,7 +124,7 @@ fn a_served_closure_names_its_grants_and_a_record_that_does_not_read_stops_the_g
 
     std::fs::write(directory.join(crate::subsystems::SERVED_CLOSURE), b"{").unwrap();
     let gathered = node.engine().core.gather_owners(Except::Nothing).unwrap();
-    assert!(matches!(gathered, Gathered::Waits(why) if why.contains("does not read")));
+    assert!(matches!(gathered, Gathered::Waits(wait) if wait.on == ReclaimWait::Unreadable));
 }
 
 #[test]
@@ -135,7 +136,7 @@ fn a_gathering_waits_while_a_maintenance_job_runs() {
         .background(&node.settings.data_dir, &crate::ledger::Need::default())
         .unwrap();
     let gathered = core.gather_owners(Except::Nothing).unwrap();
-    assert!(matches!(gathered, Gathered::Waits(why) if why.contains("maintenance")));
+    assert!(matches!(gathered, Gathered::Waits(wait) if wait.on == ReclaimWait::Maintenance));
     drop(charge);
     assert!(matches!(
         core.gather_owners(Except::Nothing).unwrap(),

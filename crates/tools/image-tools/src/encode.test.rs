@@ -223,6 +223,7 @@ fn runtimes_name_an_overlay_roots_system() {
     for bad in [
         r#"{"platform":{"os":"windows","architecture":"x86_64"},"boot":{"kind":"linux_kernel"}}"#,
         r#"{"platform":{"os":"linux","architecture":"riscv64"},"boot":{"kind":"linux_kernel"}}"#,
+        r#"{"platform":{"os":"android","architecture":"aarch64"},"boot":{"kind":"linux_kernel"}}"#,
         r#"{"platform":{"os":"linux","architecture":"x86_64"},"boot":{"kind":"uefi"}}"#,
         r#"{"platform":{"os":"linux","architecture":"x86_64"},"boot":{"kind":"linux_kernel"},"x":1}"#,
         "not json",

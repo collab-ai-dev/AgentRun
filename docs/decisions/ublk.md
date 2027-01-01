@@ -47,7 +47,7 @@ its issues 096, 445, 453, 554, 556, 557 and 558. Numbers are from its shared lab
 | Alternatives | An add on each start; a flat-file clone for each restore (waited 1.2 to 1.3 s at the median in a burst of 1,000, and once gave guests a disk of zeros) |
 | Cost | A stocked device costs its queues' requests, a character device and its ring: about 0.1 MiB for one queue of 64 tags and 0.25 MiB for four. A started device kept ahead or between two disks costs the host about 1.5 MiB (M-297): 256 of them about 0.4 GiB on an idle node. Where the driver resizes, no added device of the memory or disk-base shape is stocked from the start, so a burst of more than 128 distinct checkpoints or images adds each further device on its path (not measured) |
 | Failure | `START_DEV` took 350 to 380 ms at the median at 1,000 concurrent starts, on the kernel's one `kernfs` lock (DR-375); `ENOMEM` from per-CPU allocations hit about a tenth of a burst (retried) |
-| Evidence | DR-231 (`ADD_DEV` 1,078 and 2,268 ms at p50 and p99 in a burst, on the driver's control mutex), DR-375, issue 445 |
+| Evidence | DR-231 (`ADD_DEV` 1,078 and 2,268 ms at p50 and p90 in a burst, on the driver's control mutex), DR-375, issue 445 |
 | Qualification | The device bench of [implementation/benchmarks.md](../implementation/benchmarks.md) at 1,000 starts |
 | Reversal | A driver without host-wide serialization of add and start |
 
@@ -69,10 +69,10 @@ its issues 096, 445, 453, 554, 556, 557 and 558. Numbers are from its shared lab
 | Field | Record |
 |---|---|
 | Problem | Devices outlive the process that made them; a sweep must never delete a device another live process serves |
-| Baseline | Each device carries its process's random mark in `ublksrv_flags`; a sweep deletes an unstarted device only under its mark's file lock ([node/ublk-devices.md](../node/ublk-devices.md#device-marks)) |
+| Baseline | Each device carries its process's random mark in `ublksrv_flags`; a sweep deletes a device only under its mark's file lock: an unstarted one by its mark, a started one where a record of the node names its mark and its disk's sequence number ([node/ublk-devices.md](../node/ublk-devices.md#device-marks)) |
 | Alternatives | Sweeping by age or by ID |
-| Cost | One file lock a mark |
-| Failure | A started device of a dead process is never swept (a leak until the host resets) |
+| Cost | One file lock a mark; two small records in memory for each start and stop |
+| Failure | A started device that no readable record names is never swept (a leak until the host resets) |
 | Evidence | DR-330 |
 | Qualification | Sweep tests with two processes |
 | Reversal | None |
@@ -82,7 +82,7 @@ its issues 096, 445, 453, 554, 556, 557 and 558. Numbers are from its shared lab
 | Field | Record |
 |---|---|
 | Problem | A dying remote process must release what its replacement needs before a block device's last close, which may wait for a read only the replacement answers |
-| Baseline | Block devices sit on the process's lowest descriptors (a dying process releases them last); the node lock is a record lock; a new process takes devices back by the recovery sequence and never deletes one it failed to recover; a teardown stops while queues serve, joins, deletes, and runs every step even after a failure ([node/ublk-devices.md](../node/ublk-devices.md#recovery-by-a-new-remote-process)) |
+| Baseline | Block devices sit on the process's lowest descriptors (a dying process releases them last); the node lock is a record lock; a new process takes devices back by the recovery sequence, sends no device a second recovery, and stops one that it failed to recover after telling its members; a teardown stops while queues serve, joins, deletes, and runs every step even after a failure ([node/ublk-devices.md](../node/ublk-devices.md#recovery-by-a-new-remote-process)) |
 | Alternatives | A helper process that holds descriptors; unsharing the descriptor table; `UBLK_F_USER_RECOVERY_FAIL_IO` (absent on the kernels measured) |
 | Cost | The release order is the kernel's behavior, not a contract |
 | Failure | Without the reissue flag a recovered device drops the guest's writes that were at the dead server |
@@ -95,7 +95,7 @@ its issues 096, 445, 453, 554, 556, 557 and 558. Numbers are from its shared lab
 | Field | Record |
 |---|---|
 | Problem | A guest's fault reads around itself the read-ahead its device had when its VMM opened it, and a host's tuning raises every disk to megabytes some time after the disk is added |
-| Baseline | The remote process sets 128 KiB with the block layer's ioctl as it presents the device, and again during the first 1.6 s on a device it started for the restore ([node/ublk-devices.md](../node/ublk-devices.md#a-memory-devices-read-ahead)) |
+| Baseline | The remote process sets 128 KiB with the block layer's ioctl as it presents the device, and again during the first 1.6 s on a device it started for the restore ([node/ublk-devices.md](../node/ublk-devices.md#the-read-ahead-of-memory-and-image-devices)) |
 | Alternatives | The host's window (4 MiB: bursts 50 to 220 ms slower with devices started ahead); writing `read_ahead_kb` (freezes the queue on kernels from 6.14); 16, 32 and 512 KiB and 4 MiB (slower in the measured bursts, M-299) |
 | Cost | One more open of each memory device, on a reserved descriptor, until the device stops |
 | Failure | A refused set leaves the host's read-ahead; the restore goes on |

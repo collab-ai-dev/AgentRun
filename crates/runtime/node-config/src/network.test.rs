@@ -51,7 +51,7 @@ fn the_defaults_are_the_documented_ones_and_valid() {
     assert_eq!(i.transport, Transport::LoopbackCleartext);
     assert_eq!(
         (i.max_node_connections, i.max_sandbox_connections),
-        (65_536, 1_024)
+        (65_536, 959)
     );
     assert_eq!(
         (i.handshake_timeout_ms, i.response_header_timeout_ms),
@@ -290,12 +290,26 @@ fn ingress_bounds_are_checked() {
     };
     assert!(keys(|c| edge.check(c)).is_empty());
     let connections = IngressSettings {
-        max_sandbox_connections: 65_537,
+        max_node_connections: 958,
         ..base.clone()
     };
     assert_eq!(
         keys(|c| connections.check(c)),
         ["network.ingress.max_node_connections"]
+    );
+    // A VM's device carries no more, and the node needs its own.
+    let too_many = IngressSettings {
+        max_sandbox_connections: 960,
+        ..base.clone()
+    };
+    assert_eq!(
+        keys(|c| too_many.check(c)),
+        ["network.ingress.max_sandbox_connections"]
+    );
+    assert_eq!(
+        (VSOCK_SESSIONS, agentrun_vmm_ir::VSOCK_CONNECTIONS),
+        (959, 1_023),
+        "the refusal names both"
     );
     let zeros = IngressSettings {
         handshake_timeout_ms: 0,
@@ -312,7 +326,7 @@ fn ingress_bounds_are_checked() {
 #[test]
 fn each_pools_low_watermark_is_at_most_its_high() {
     type Set = fn(&mut PoolSettings, bool);
-    let cases: [(&str, Set); 7] = [
+    let cases: [(&str, Set); 8] = [
         ("pool.ublk.disk.low_watermark", |p, bad| {
             p.ublk.disk.low_watermark = p.ublk.high_watermark + u32::from(bad)
         }),
@@ -329,7 +343,10 @@ fn each_pools_low_watermark_is_at_most_its_high() {
             p.process.resizable_percent = 100 + u32::from(bad)
         }),
         ("pool.slot.refill_workers", |p, bad| {
-            p.slot.refill_workers = 256 + u32::from(bad)
+            p.slot.refill_workers = 64 + u32::from(bad)
+        }),
+        ("pool.slot.inline_builds", |p, bad| {
+            p.slot.inline_builds = 64 + u32::from(bad)
         }),
         ("pool.refill_concurrency", |p, bad| {
             p.refill_concurrency = 256 + u32::from(bad)
@@ -481,4 +498,29 @@ fn a_workers_flows_fit_its_memory_and_leave_every_execution_a_part() {
     let sandbox = "network.native.workers.max_flows_per_sandbox";
     assert_eq!(refused(384, 385, 320), [sandbox]);
     assert_eq!(refused(384, 0, 320), [sandbox]);
+}
+
+#[test]
+fn a_stock_holds_no_more_processes_than_the_node_has_guests() {
+    let shipped = ProcessPoolSettings::default();
+    let of = |guests| {
+        let stock = shipped.at_most(guests);
+        (
+            stock.low_watermark,
+            stock.high_watermark,
+            stock.ready_leaves,
+        )
+    };
+    assert_eq!(of(64), (64, 64, 64));
+    assert_eq!(of(1_500), (1_024, 1_500, 1_024));
+    assert_eq!(shipped.at_most(4_096), shipped);
+    assert_eq!(of(0), (1, 1, 1), "a node of no guest keeps one");
+    // What the node file sets lower stands.
+    let small = ProcessPoolSettings {
+        low_watermark: 8,
+        high_watermark: 16,
+        ready_leaves: 4,
+        ..shipped
+    };
+    assert_eq!(small.at_most(64), small);
 }

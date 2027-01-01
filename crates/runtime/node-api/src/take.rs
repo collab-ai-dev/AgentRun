@@ -90,7 +90,7 @@ pub(crate) async fn run<D: Driver + 'static>(
         metadata: std::collections::BTreeMap::new(),
         restart_application: restarted,
     };
-    let options = StartOptions {
+    let mut options = StartOptions {
         mounts: crate::start::live_mounts(take.mounts.as_ref(), take.live_fs.as_ref())?,
         network: crate::start::network_binding(&take.network, &tenant, &shared.settings.native())?,
         environment: take.env.clone().unwrap_or_default().into_iter().collect(),
@@ -99,13 +99,24 @@ pub(crate) async fn run<D: Driver + 'static>(
             take.export_path.as_ref(),
         ),
         early_kill: take.memory_guard.as_ref().map(|guard| guard.early_kill),
+        idle_reclaim: crate::start::idle_reclaim_of(take.idle_reclaim.as_ref())?,
         diagnostics,
         replica_period_secs: take.replica_period_secs,
         ..StartOptions::default()
     };
     let owner = shared.owner.clone();
+    // Stock that runs is handed over in milliseconds, also while every place of the starts is
+    // taken by guests that boot.
+    let (lane, place) = if shared.engine.take_starts_a_guest(&request) {
+        // Before it waits for the lane: past the gate's bound another node may take it.
+        (LaneKind::Starts, Some(shared.engine.hold_take()?))
+    } else {
+        (LaneKind::Mutations, None)
+    };
+    options.place_held = place.is_some();
     shared
-        .run(LaneKind::Starts, move |engine| {
+        .run(lane, move |engine| {
+            let _place = place;
             match engine.take_with(request, options) {
                 Ok(CreateOutcome { sandbox, .. }) => Ok(Took::Sandbox {
                     sandbox: sandbox.sandbox_id(),

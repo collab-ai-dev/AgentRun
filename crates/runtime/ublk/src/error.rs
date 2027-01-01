@@ -35,6 +35,15 @@ pub enum UblkError {
         location: Location,
     },
 
+    #[snafu(display("{op} of device {dev_id} was answered, and the driver did not take {what}"))]
+    NotTaken {
+        op: &'static str,
+        dev_id: u32,
+        what: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("{op} failed"))]
     Io {
         op: String,
@@ -64,6 +73,16 @@ pub enum UblkError {
         location: Location,
     },
 
+    #[snafu(display(
+        "the recovery of device {dev_id} cannot be recorded, and is not begun: {reason}"
+    ))]
+    NotBegun {
+        dev_id: u32,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("device {dev_id}'s node {path} is missing after its start"))]
     NodeMissing {
         dev_id: u32,
@@ -75,12 +94,6 @@ pub enum UblkError {
     #[snafu(display("the device mark is refused: {reason}"))]
     Mark {
         reason: String,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("the device has ended; no member joins it"))]
-    Ended {
         #[snafu(implicit)]
         location: Location,
     },
@@ -97,6 +110,13 @@ pub enum UblkError {
         location: Location,
     },
 
+    #[snafu(display("an open device does not tell which disk it is"))]
+    Block {
+        source: agentrun_block_sys::BlockError,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the host holds {count} of its {limit} ublk devices"))]
     NoRoom {
         count: u32,
@@ -107,6 +127,15 @@ pub enum UblkError {
 }
 
 impl UblkError {
+    /// The recovery of device `dev_id` that is not begun, because it cannot be recorded.
+    pub fn not_begun(dev_id: u32, reason: impl Into<String>) -> Self {
+        NotBegunSnafu {
+            dev_id,
+            reason: reason.into(),
+        }
+        .build()
+    }
+
     /// The errno a failed command answered, if this is one.
     pub fn errno(&self) -> Option<i32> {
         match self {
@@ -120,16 +149,18 @@ impl UblkError {
 impl ErrorExt for UblkError {
     fn status_code(&self) -> StatusCode {
         match self {
+            UblkError::Block { source, .. } => source.status_code(),
             UblkError::Unsupported { .. } => StatusCode::Internal(InternalCode::Unsupported),
             UblkError::Settings { .. } => StatusCode::Public(PublicCode::Internal.answer()),
             UblkError::NoRoom { .. } => StatusCode::Internal(InternalCode::CapacityUnavailable),
             UblkError::NodeMissing { .. } => StatusCode::Internal(InternalCode::StartFailed),
             UblkError::Command { .. }
+            | UblkError::NotTaken { .. }
             | UblkError::Io { .. }
             | UblkError::ShapeMismatch { .. }
             | UblkError::NotQuiesced { .. }
+            | UblkError::NotBegun { .. }
             | UblkError::Mark { .. }
-            | UblkError::Ended { .. }
             | UblkError::Abandoned { .. }
             | UblkError::ControlGone { .. } => StatusCode::Internal(InternalCode::BackingFailed),
         }

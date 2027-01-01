@@ -181,10 +181,19 @@ fn gates_bindings_and_the_seal() {
         tables.bind(generation, true).render(),
         "add element inet ar_hub intercept_inspected { 0x00100001 }\n"
     );
-    assert_eq!(tables.unbind(generation).commands().len(), 2);
+    // No key goes and comes back in one transaction: an unchanged profile's stays.
+    for inspected in [false, true] {
+        assert!(tables.rebind(generation, inspected, inspected).is_empty());
+    }
+    assert_eq!(
+        tables.rebind(generation, false, true).render(),
+        "destroy element inet ar_hub intercept_dns { 0x00100001 }\n\
+         add element inet ar_hub intercept_inspected { 0x00100001 }\n"
+    );
     let next = MarkRange::DEFAULT.mark(6).unwrap();
     assert_eq!(tables.transfer(admission, next).commands().len(), 2);
     let live = |new_flows_per_sec| LiveBinding {
+        admission,
         generation,
         inspected: false,
         new_flows_per_sec,
@@ -192,8 +201,24 @@ fn gates_bindings_and_the_seal() {
     let seal = tables.seal(&[slot(2)], &[live(None)]).render();
     assert!(seal.starts_with("flush map inet ar_hub slot_mark\n"));
     assert!(seal.contains("flush map netdev ar_steer steer"));
-    assert!(!seal.contains("flush set inet ar_hub guest_open"));
-    assert!(seal.ends_with("add element inet ar_hub intercept_dns { 0x00100001 }\n"));
+    // The gates that stood are gone, but for the live run's.
+    for set in ["guest_open", "open"] {
+        assert!(seal.contains(&format!("flush set inet ar_hub {set}\n")));
+    }
+    assert!(seal.ends_with(
+        "add element inet ar_hub intercept_dns { 0x00100001 }\n\
+         add element inet ar_hub open { 0x80000005 }\n\
+         add element inet ar_hub guest_open { 0x00100001 }\n"
+    ));
+    let names = settings(true).names;
+    assert_eq!(
+        seal_host_gates(&names, &[admission, next]).render(),
+        format!(
+            "flush set inet {0} open\nadd element inet {0} open {{ 0x80000005, 0x80000006 }}\n",
+            names.claim_table()
+        )
+    );
+    assert_eq!(seal_host_gates(&names, &[]).commands().len(), 1);
     // What a run that ended meanwhile left goes, and a live run's own rate is written again.
     for set in ["own_tcp", "own_datagrams"] {
         assert!(
@@ -237,18 +262,19 @@ fn a_seal_joins_the_slots_of_a_map_into_few_messages() {
         .iter()
         .take(bound)
         .map(|slot| LiveBinding {
+            admission: MarkRange::DEFAULT.mark(u64::from(slot.index) + 1).unwrap(),
             generation: slot.generation.mark(),
             inspected: true,
             new_flows_per_sec: Some(5),
         })
         .collect();
     let seal = tables.seal(&elements, &live);
-    // Every map's flush, then six maps' elements, 256 a message, one of the bound slots and one
-    // for each set of rates: the kernel acknowledges each message, and all of them wait in the
+    // Every map's flush, then six maps' elements, 256 a message, one of the bound slots, one for
+    // each set of rates and one for each set of gates: the kernel acknowledges each message, and all of them wait in the
     // socket's buffer.
     assert_eq!(
         seal.encode().len(),
-        10 + 6 * slots.div_ceil(256) as usize + 1 + 2
+        12 + 6 * slots.div_ceil(256) as usize + 1 + 2 + 2
     );
     let text = seal.render();
     // Its TAP names a slot in `slot_mark`, `slot_zone` and `steer`.

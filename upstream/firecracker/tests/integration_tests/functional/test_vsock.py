@@ -266,10 +266,9 @@ def test_vsock_transport_reset_h2g(
     2. Start host workers that ping-pong data between guest and host,
     without closing any of them
     3. Pause VM -> Create snapshot -> Resume VM
-    4. Check that worker sockets no longer work by setting a timeout
-    so the sockets won't block and do a recv operation.
-    5. If the recv operation timeouts, the connection was closed.
-       Else, the connection was not closed and the test fails.
+    4. Check that each worker socket still works: what a worker sends
+    comes back. A snapshot leaves the connections of its source open.
+    5. The reset is the restored VM's: it starts with none of them.
     6. Close VM -> Load VM from Snapshot -> check that vsock
        device is still working.
     """
@@ -302,22 +301,19 @@ def test_vsock_transport_reset_h2g(
         snapshot = test_vm.snapshot_full()
         test_vm.resume()
 
-        # Check that sockets are no longer working on workers.
+        # Check that sockets still work on workers.
         for worker in workers:
             # Whatever we send to the server, it should return the same
             # value.
             buf = bytearray("TEST\n".encode("utf-8"))
-            try:
-                worker.sock.send(buf)
-                # Arbitrary timeout, we set this so the socket won't block as
-                # it shouldn't receive anything.
-                worker.sock.settimeout(0.25)
-                response = worker.sock.recv(32)
-                assert (
-                    response == b""
-                ), f"Connection not closed: response received '{response.decode('utf-8')}'"
-            except (SocketTimeout, ConnectionResetError, BrokenPipeError):
-                pass
+            worker.sock.settimeout(5)
+            worker.sock.sendall(buf)
+            response = b""
+            while len(response) < len(buf):
+                part = worker.sock.recv(32)
+                assert part, "The snapshot closed a connection of its source"
+                response += part
+            assert response == buf
 
         # Terminate VM.
         metrics = test_vm.flush_metrics()
@@ -357,10 +353,14 @@ def test_vsock_transport_reset_g2h(vsock_uvm, microvm_factory):
         new_vm = microvm_factory.build_from_snapshot(snapshot)
 
         # After snap restore all vsock connections should be
-        # dropped. This means guest socat should exit same way
-        # as it did after snapshot was taken.
-        code, _, _ = new_vm.ssh.run("pidof socat")
-        assert code == 1
+        # dropped. This means guest socat should exit, which it
+        # did not when the snapshot was taken.
+        # Note: it might take some time for guest socat to detect closed socket
+        for attempt in Retrying(
+            wait=wait_fixed(0.1), stop=stop_after_delay(1.0), reraise=True
+        ):
+            with attempt:
+                assert new_vm.ssh.run("pidof socat").returncode == 1
 
         host_socket_path = os.path.join(
             new_vm.path, f"{VSOCK_UDS_PATH}_{ECHO_SERVER_PORT}"
@@ -396,14 +396,9 @@ def test_vsock_transport_reset_g2h(vsock_uvm, microvm_factory):
             snapshot = new_vm.snapshot_full()
             new_vm.resume()
 
-            # Note: it might take some time for guest socat to detect closed socket
-            for attempt in Retrying(
-                wait=wait_fixed(0.1), stop=stop_after_delay(1.0), reraise=True
-            ):
-                with attempt:
-                    # After `create_snapshot` + 'resume' calls, connection should be dropped
-                    code, _, _ = new_vm.ssh.run("pidof socat")
-                    assert code == 1
+            # After `create_snapshot` + 'resume' calls, connection should go on
+            time.sleep(1.0)
+            assert new_vm.ssh.run("pidof socat").returncode == 0
         finally:
             # Kill host socat as it is not useful anymore, together with the
             # child it forked for the guest connection, which would otherwise

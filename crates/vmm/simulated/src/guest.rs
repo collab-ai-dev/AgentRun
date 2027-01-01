@@ -29,7 +29,7 @@ use agentrun_guest_wire::{
 use agentrun_identity::BackendId;
 use parking_lot::{Condvar, Mutex};
 
-pub use agentrun_guest_wire::transport::{AGENT_PORT, FORWARD_PORT};
+pub use agentrun_guest_wire::transport::{AGENT_PORT, FORWARD_PORT, MANAGEMENT_PORT};
 /// The agent build the simulated guest reports.
 pub const SIMULATED_AGENT: &str = concat!("agentrun-simulated/", env!("CARGO_PKG_VERSION"));
 
@@ -321,7 +321,7 @@ fn connection(
         return Ok(());
     };
     match port {
-        AGENT_PORT => {
+        AGENT_PORT | MANAGEMENT_PORT => {
             let local = ports.fetch_add(1, Ordering::SeqCst);
             writer.write_all(connect_reply(local).as_bytes())?;
             match workload {
@@ -522,16 +522,8 @@ fn agent(
                 };
                 send(writer, &frame)?;
             }
-            HostFrame::ExecutionInput(_) => {}
-            HostFrame::KillExecution(kill) => send(
-                writer,
-                &refusal(
-                    None,
-                    AgentErrorCode::NotFound,
-                    &format!("no execution {}", kill.execution_id),
-                ),
-            )?,
-            HostFrame::Keepalive(_) => {}
+            // It runs nothing and has no transfer: what would end one ends nothing.
+            HostFrame::KillExecution(_) | HostFrame::EndTransfer(_) | HostFrame::Keepalive(_) => {}
         }
     }
 }

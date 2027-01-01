@@ -271,21 +271,6 @@ impl FlatCatalog {
             held: held.len(),
             ..ReconcileReport::default()
         };
-        for path in &removed {
-            let gone = match fs::symlink_metadata(path) {
-                Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
-                Ok(_) => fs::remove_file(path),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-            };
-            match gone {
-                Ok(()) => report.removed += 1,
-                Err(error) => {
-                    report.failed += 1;
-                    tracing::warn!(path = %path.display(), %error, "a flat memory name was not removed");
-                }
-            }
-        }
         let kept = offered
             .into_iter()
             .map(|kept| (kept, true))
@@ -309,6 +294,25 @@ impl FlatCatalog {
         METRICS
             .flat_memory_leases
             .set(i64::try_from(state.leases()).unwrap_or(i64::MAX));
+        drop(state);
+        // The catalog names none of these, and an image of tens of GiB takes its time to go: no
+        // restore waits for it.
+        for path in &removed {
+            let gone = match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+                Ok(_) => fs::remove_file(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            };
+            match gone {
+                Ok(()) => report.removed += 1,
+                Err(error) => {
+                    report.failed += 1;
+                    tracing::warn!(path = %path.display(), %error, "a flat memory name was not removed");
+                }
+            }
+        }
+        self.state.lock().reconciled = Some(report);
         report
     }
 
@@ -348,28 +352,7 @@ impl FlatCatalog {
     /// and then by canonical path; else the first, so that a build always has a root. None only
     /// for a catalog of no root.
     pub fn root_for(&self, path: &Path) -> Option<&Path> {
-        if let [only] = self.roots.as_slice() {
-            return Some(only.as_path());
-        }
-        let innermost = |path: &Path, canonical: bool| {
-            self.roots
-                .iter()
-                .filter_map(|root| {
-                    let dir = root.parent()?;
-                    let dir = if canonical {
-                        dir.canonicalize().ok()?
-                    } else {
-                        dir.to_path_buf()
-                    };
-                    path.starts_with(&dir)
-                        .then(|| (dir.as_os_str().len(), root.as_path()))
-                })
-                .max_by_key(|(length, _)| *length)
-                .map(|(_, root)| root)
-        };
-        innermost(path, false)
-            .or_else(|| innermost(&path.canonicalize().ok()?, true))
-            .or_else(|| self.roots.first().map(PathBuf::as_path))
+        crate::flat::root_holding(&self.roots, path)
     }
 
     fn offer_among(&self, generations: &[GenerationNames], root: Option<&Path>) -> Option<Offer> {
@@ -583,10 +566,10 @@ impl FlatCatalog {
         Ok((id, dir))
     }
 
-    /// Removes what the staging directories hold that this catalog's life did not stage: builds
-    /// a previous life of the node left unfinished. Answers the names removed.
-    pub fn clear_staging(&self) -> usize {
-        let mut removed = 0;
+    /// What the staging directories hold that this catalog's life did not stage: builds a previous
+    /// life of the node left unfinished.
+    pub fn left_staged(&self) -> Vec<PathBuf> {
+        let mut left = Vec::new();
         for root in &self.roots {
             let Ok(names) = fs::read_dir(root.join(STAGING_DIR)) else {
                 continue;
@@ -597,24 +580,12 @@ impl FlatCatalog {
                     .to_str()
                     .and_then(ImageId::parse)
                     .is_some_and(|id| self.state.lock().staged.contains(&id));
-                if ours {
-                    continue;
-                }
-                let path = entry.path();
-                let gone = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
-                match gone {
-                    Ok(()) => removed += 1,
-                    Err(error) => {
-                        tracing::warn!(path = %path.display(), %error, "a staged flat memory image was not removed")
-                    }
+                if !ours {
+                    left.push(entry.path());
                 }
             }
         }
-        removed
+        left
     }
 
     /// Installs the empty base of `length` bytes in the first data directory: see
@@ -769,6 +740,20 @@ impl FlatCatalog {
         METRICS.flat_memory_installed_total.inc();
         METRICS.flat_memory_installed_bytes_total.add(bytes);
         Ok(Installed::Offered(id))
+    }
+
+    /// Each image on offer: the chain it was made of, the generations of it that the image holds,
+    /// and its file. The image of an empty base names a chain that only starts with it.
+    pub(crate) fn images(&self) -> Vec<(ChainIdentity, Vec<GenerationNames>, PathBuf)> {
+        let state = self.state.lock();
+        let images = state.images.values().filter(|image| image.offered);
+        images
+            .filter_map(|image| {
+                let entry = image.entry.as_ref()?;
+                let path = entry.image_path(&image.dir);
+                Some((entry.chain, entry.generations.clone(), path))
+            })
+            .collect()
     }
 
     /// Every image the catalog keeps, by ID.

@@ -72,7 +72,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         core.check_alive()?;
         let mutation = request.mutation;
-        let _lock = core.lock(sandbox, Access::Mutate)?;
+        let _lock = core.lock(sandbox, Access::Beside)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
             if entry.record.digest != Some(mutation.digest) {
                 return Err(EngineError::IdempotencyConflict {
@@ -93,7 +93,7 @@ impl<D: Driver + 'static> Engine<D> {
             )));
         }
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Patch)?;
+        check_accepts(core, &entry, Command::Patch)?;
         check_run(&entry, mutation.run)?;
         let now = core.now_ms();
         let mut patched = entry.to_draft();
@@ -103,6 +103,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         if let Some(lifecycle) = request.lifecycle {
             let lifecycle = lifecycle.over(&entry.record.lifecycle)?;
+            core.admit_expiry(lifecycle.expiry_pause_kind.as_deref())?;
             let unattended = Unattended {
                 expiry_pause: lifecycle.on_expiry == ExpiryAction::Pause,
                 idle_pause: lifecycle.idle_timeout_secs.is_some_and(|secs| secs > 0),

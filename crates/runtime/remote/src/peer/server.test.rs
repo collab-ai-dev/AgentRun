@@ -10,7 +10,7 @@ fn read() -> RangeRead {
         artifact_id: String::new(),
         manifest_digest: vec![2; 32],
         blob: "memory".into(),
-        object_digest: vec![3; 32],
+        object: format!("sha256:{}", "03".repeat(32)),
         object_size: 1 << 20,
         first_chunk: 0,
         chunk_count: 4,
@@ -25,8 +25,12 @@ fn read() -> RangeRead {
 }
 
 #[test]
-fn a_well_formed_range_read_passes() {
-    assert_eq!(check_range(&read(), 4 << 20), Ok(()));
+fn a_well_formed_range_read_passes_with_either_kind_of_name() {
+    let mut read = read();
+    let named = |read: &RangeRead| check_range(read, 4 << 20).map(|name| name.to_string());
+    assert_eq!(named(&read), Ok(read.object.clone()));
+    read.object = "uuid7:t0a1b2c3-0192f1c0a0b07000800000000000000a".into();
+    assert_eq!(named(&read), Ok(read.object.clone()));
 }
 
 #[test]
@@ -34,7 +38,10 @@ fn the_semantic_refusals_are_bad_requests() {
     type Case = Box<dyn Fn(&mut RangeRead)>;
     let cases: Vec<Case> = vec![
         Box::new(|r| r.request_id.truncate(15)),
-        Box::new(|r| r.object_digest.truncate(31)),
+        Box::new(|r| r.object.truncate(70)),
+        Box::new(|r| r.object.clear()),
+        Box::new(|r| r.object = "../sha256".into()),
+        Box::new(|r| r.object = "uuid7:t0a1b2c3-0192f1c0".into()),
         Box::new(|r| r.manifest_digest.truncate(31)),
         Box::new(|r| r.offset = (1 << 20) - 100),
         Box::new(|r| r.priority = 7),

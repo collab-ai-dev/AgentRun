@@ -109,6 +109,7 @@ pub(crate) fn record(
         limits: internal::SandboxLimits::default(),
         diagnostics: None,
         memory_guard: None,
+        idle_reclaim: None,
         labels: HashMap::new(),
         effective_lifecycle: internal::LifecyclePolicy {
             ttl_secs: Some(3_600),
@@ -559,10 +560,12 @@ pub(crate) fn node(
         fact_address: None,
         peer: None,
         restore_format: format.map(|(f, r)| (f.to_owned(), r)),
+        guest_link: None,
         cpu_templates: templates.iter().map(|t| (*t).to_owned()).collect(),
         kind: None,
         memory_bytes: memory_mib * MIB,
         captures_disks: true,
+        guests: &agentrun_artifact_format::profile::LINUX,
         builds_toolkits: true,
     }
 }
@@ -573,6 +576,7 @@ pub(crate) fn class(family: &str, revision: u64, template: &str) -> internal::No
             family: family.to_owned(),
             revision,
             virt: None,
+            guest_link: None,
         },
         cpu_template: template.to_owned(),
     }

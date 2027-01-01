@@ -66,7 +66,7 @@ pub fn catalog() -> Vec<Scenario> {
         Scenario::run("r2.store-outage", "R2", "With the store down creates go on and store writes fail retryably; the cell converges after", store_outage),
         Scenario::run("r2.redis-loss", "R2", "With Redis lost, ownership, termination and authorization are unchanged", redis_loss),
         Scenario::run("r2.replica-loss", "R2", "A replica killed mid-burst: every answered create usable, every dead replica's attempt listed and deletable", replica_loss).within(Duration::from_secs(300)),
-        Scenario::run("r2.cold-restores", "R2", "Restores of published checkpoints on nodes that hold nothing, from the origin and a peer, under five bursts of 1,000", crate::cold::cold_restores).within(Duration::from_secs(5400)),
+        Scenario::run("r2.cold-restores", "R2", "Restores of published checkpoints on nodes that hold nothing, from the origin and a peer, in five bursts", crate::cold::cold_restores).within(Duration::from_secs(5400)),
         Scenario::run("r2.churn", "R2", "A cell holds a population that turns over, with pauses, archives, forks, callers that leave and a replica that restarts: nothing it keeps grows, and it ends as it began", crate::churn::churn).within(crate::churn::bound()).apart(),
         Scenario::run("r2.encode-crash", "R2", "A crash at each step of the selected-result protocol installs exactly one chain", encode_crash),
         Scenario::run("r2.published-trees", "R2", "A changed sandbox published as the next version, four times over: a boot of each version shows every path as its publisher's kernel showed it", crate::published::published_trees).within(Duration::from_secs(1200)),
@@ -445,7 +445,7 @@ fn startup_distributed() -> Outcome {
 /// A template distributed `hot` on a cell of two nodes: on real hardware the node that did not
 /// build its startup checkpoint holds the template at its head, decoding nothing, lays the
 /// checkpoint out and warms its memory chain's playback plan into the sparse cache, cut at
-/// `hydration.hot_cap_bytes`; its metrics count the hot entries; with the builder drained, a
+/// `hydration.hot_memory_cap_bytes`; its metrics count the hot entries; with the builder drained, a
 /// startup restore lands there, maps the template's images from served devices and pulls the
 /// template in the background.
 fn startup_hot() -> Outcome {
@@ -1200,8 +1200,11 @@ fn cell_pty() -> Outcome {
             match event {
                 SessionEvent::Output { data, .. } => seen.push_str(&String::from_utf8_lossy(&data)),
                 SessionEvent::Exit(_) => break,
-                SessionEvent::InputRefused(error) => {
-                    return Err(format!("input refused: {error:?}"));
+                SessionEvent::Lost { from, to, .. } => {
+                    return Err(format!("the output from {from} to {to} is gone"));
+                }
+                SessionEvent::InputRefused { reason } => {
+                    return Err(format!("input refused: {reason}"));
                 }
             }
         }
@@ -1848,6 +1851,12 @@ fn archived_resume_replay() -> Outcome {
 
 /// Kills the remote process of `node` and starts another: the new one takes the devices back.
 fn kill_remote(node: &mut crate::node::Node) -> Outcome {
+    end_remote(node)?;
+    node.start_remote()
+}
+
+/// Kills the remote process of `node`, which then has none.
+pub(crate) fn end_remote(node: &mut crate::node::Node) -> Outcome {
     let pid = node
         .remote_pid()
         .ok_or("the node runs no remote process of its own")?;
@@ -1864,7 +1873,7 @@ fn kill_remote(node: &mut crate::node::Node) -> Outcome {
     )?;
     node.forget_remote();
     node.stop_remote();
-    node.start_remote()
+    Ok(())
 }
 
 /// Runs `command` every 500 ms until it answers `want`, up to `bound`.

@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
@@ -20,8 +20,8 @@ use super::kernel::{HubKernel, SlotQueue};
 /// What the fake kernel holds and was asked.
 #[derive(Debug, Default)]
 pub(crate) struct KernelState {
-    /// The TAPs in the hub.
-    pub taps: BTreeSet<String>,
+    /// The TAPs in the hub, with their indexes.
+    pub taps: BTreeMap<String, u32>,
     /// Every TAP ever made.
     pub made: usize,
     /// The TAPs attached to again, by name.
@@ -38,6 +38,12 @@ pub(crate) struct KernelState {
     pub sweeps: Vec<usize>,
     /// Fail the next TAP builds.
     pub fail_taps: usize,
+    /// Panic in each TAP build.
+    pub panic_taps: bool,
+    /// Fail each attach of a queue.
+    pub fail_attaches: bool,
+    /// Fail the next removals of a TAP.
+    pub fail_removals: usize,
     /// Fail hub transactions of this kind.
     pub fail_hub: Option<&'static str>,
     /// Fail the hub transaction of this kind once this many of its kind were applied.
@@ -74,11 +80,11 @@ pub(crate) struct KernelState {
     /// Root transactions of this kind apply and answer a failure, their answer lost.
     pub lose_root: Option<&'static str>,
     /// The root's set elements, by table, set and key: their comment.
-    pub elements: std::collections::BTreeMap<(String, String, Vec<u8>), Option<String>>,
+    pub elements: BTreeMap<(String, String, Vec<u8>), Option<String>>,
     /// The hub's set elements, by set and key.
     pub hub_elements: BTreeSet<(String, Vec<u8>)>,
     /// The guests' own rates of new flows, by set and generation mark.
-    pub own_rates: std::collections::BTreeMap<(String, Vec<u8>), u32>,
+    pub own_rates: BTreeMap<(String, Vec<u8>), u32>,
     next_index: u32,
 }
 
@@ -88,6 +94,15 @@ fn stuck(zone: u16) -> Refusal {
 }
 
 impl KernelState {
+    fn remove(&mut self, tap: &str) -> Result<(), BoxError> {
+        if self.fail_removals > 0 {
+            self.fail_removals -= 1;
+            return Err(refused("the TAP stays"));
+        }
+        self.taps.remove(tap);
+        Ok(())
+    }
+
     fn apply_root(&mut self, transaction: &Transaction) {
         use agentrun_net::nft::model::{Command, Item};
         for command in transaction.commands() {
@@ -112,6 +127,10 @@ impl KernelState {
                             ));
                         }
                     }
+                }
+                Command::FlushSet { table, name, .. } => {
+                    self.elements
+                        .retain(|(of, set, _), _| *of != table.name || set != name);
                 }
                 _ => {}
             }
@@ -198,6 +217,13 @@ impl SlotQueue for FakeQueue {
         self.index
     }
 
+    fn attach(&self) -> Result<bool, BoxError> {
+        if self.state.lock().fail_attaches {
+            return Err(refused("no such TAP"));
+        }
+        Ok(self.hold().is_ok())
+    }
+
     fn lend(&self) -> Result<OwnedFd, BoxError> {
         {
             let mut state = self.state.lock();
@@ -214,9 +240,8 @@ impl SlotQueue for FakeQueue {
         self.hold()
     }
 
-    fn destroy(self: Box<Self>) -> Result<(), BoxError> {
-        self.state.lock().taps.remove(&self.name);
-        Ok(())
+    fn destroy(&self) -> Result<(), BoxError> {
+        self.state.lock().remove(&self.name)
     }
 
     fn take_back(&self, queue: OwnedFd) -> Result<bool, BoxError> {
@@ -236,12 +261,10 @@ fn refused(what: &str) -> BoxError {
 }
 
 impl FakeKernel {
-    fn queue(&self, name: &IfName, held: bool) -> Box<dyn SlotQueue> {
-        let mut state = self.state.lock();
-        state.next_index += 1;
-        Box::new(FakeQueue {
+    fn queue(&self, name: &IfName, index: u32, held: bool) -> Arc<dyn SlotQueue> {
+        Arc::new(FakeQueue {
             name: name.as_str().to_owned(),
-            index: state.next_index,
+            index,
             state: Arc::clone(&self.state),
             held: Mutex::new(held),
         })
@@ -249,44 +272,41 @@ impl FakeKernel {
 }
 
 impl HubKernel for FakeKernel {
-    fn make_tap(&self, name: &IfName, _mtu: u32) -> Result<Box<dyn SlotQueue>, BoxError> {
-        {
+    fn make_tap(
+        &self,
+        name: &IfName,
+        _settings: agentrun_net::TapSettings,
+    ) -> Result<Arc<dyn SlotQueue>, BoxError> {
+        let index = {
             let mut state = self.state.lock();
+            assert!(!state.panic_taps, "a TAP's making panics");
             if state.fail_taps > 0 {
                 state.fail_taps -= 1;
                 return Err(refused("no TAP"));
             }
-            if !state.taps.insert(name.as_str().to_owned()) {
+            if state.taps.contains_key(name.as_str()) {
                 return Err(refused("a link already has the TAP's name"));
             }
             state.made += 1;
-        }
-        Ok(self.queue(name, true))
+            state.next_index += 1;
+            let index = state.next_index;
+            state.taps.insert(name.as_str().to_owned(), index);
+            index
+        };
+        Ok(self.queue(name, index, true))
     }
 
-    fn attach_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError> {
-        {
-            let mut state = self.state.lock();
-            if !state.taps.contains(name.as_str()) {
-                return Err(refused("no such TAP"));
-            }
-            if state.busy.contains(name.as_str()) {
-                return Err(refused("the TAP's queue is attached (busy)"));
-            }
-            state.attached.push(name.as_str().to_owned());
-        }
-        Ok(self.queue(name, true))
+    fn found_tap(&self, name: &IfName, index: u32) -> Arc<dyn SlotQueue> {
+        self.state.lock().found.push(name.as_str().to_owned());
+        self.queue(name, index, false)
     }
 
-    fn find_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError> {
-        {
-            let mut state = self.state.lock();
-            if !state.taps.contains(name.as_str()) {
-                return Err(refused("no such TAP"));
-            }
-            state.found.push(name.as_str().to_owned());
-        }
-        Ok(self.queue(name, false))
+    fn remove_tap(&self, name: &IfName) -> Result<(), BoxError> {
+        self.state.lock().remove(name.as_str())
+    }
+
+    fn gate(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
+        self.hub(transaction, what)
     }
 
     fn hub(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
@@ -351,13 +371,17 @@ impl HubKernel for FakeKernel {
         )
     }
 
-    fn links(&self) -> Result<Vec<IfName>, BoxError> {
+    fn links(&self) -> Result<Vec<(IfName, u32)>, BoxError> {
         let state = self.state.lock();
-        let links = ["lo".to_owned(), "eth0".to_owned()];
-        Ok(links
+        let links = [("lo".to_owned(), 1), ("eth0".to_owned(), 2)];
+        let taps = state
+            .taps
             .iter()
-            .chain(&state.taps)
-            .map(|name| IfName::new(name.clone()).unwrap())
+            .map(|(name, index)| (name.clone(), *index));
+        Ok(links
+            .into_iter()
+            .chain(taps)
+            .map(|(name, index)| (IfName::new(name).unwrap(), index))
             .collect())
     }
 
@@ -370,6 +394,7 @@ impl HubKernel for FakeKernel {
         state.purges.push(purge.clone());
         Ok(Purged {
             deleted: 0,
+            sockets: 0,
             refused: state.stuck.iter().copied().map(stuck).collect(),
         })
     }
@@ -411,7 +436,7 @@ impl HubKernel for FakeKernel {
     }
 
     fn tap_counters(&self, name: &IfName) -> Result<agentrun_net::LinkCounters, BoxError> {
-        if self.state.lock().taps.contains(name.as_str()) {
+        if self.state.lock().taps.contains_key(name.as_str()) {
             Ok(agentrun_net::LinkCounters::default())
         } else {
             Err(refused("no such TAP"))

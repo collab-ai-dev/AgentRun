@@ -22,6 +22,8 @@ pub struct HandoffRoundRequest {
     pub rootfs_chain: Option<String>,
     #[serde(rename = "rootfs_base", skip_serializing_if = "Option::is_none")]
     pub rootfs_base: Option<models::RootfsChainBase>,
+    #[serde(rename = "rootfs_drive", skip_serializing_if = "Option::is_none")]
+    pub rootfs_drive: Option<u32>,
 }
 
 impl HandoffRoundRequest {
@@ -42,6 +44,7 @@ impl HandoffRoundRequest {
             deadline_at,
             rootfs_chain: None,
             rootfs_base: None,
+            rootfs_drive: None,
         }
     }
 }

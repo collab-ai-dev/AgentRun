@@ -4,11 +4,12 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 
+use agentrun_artifact_format::Compression;
 use agentrun_chains::round_owned::OwnedRuns;
 
 use super::*;
-use crate::record::{MemoryImage, PublicationStep};
-use crate::testkit::{PAGE, PAGES, artifact, from_store, read_memory};
+use crate::record::{ChainBase, DiskBase, DiskPlan, MemoryImage, PublicationStep, RegisteredBase};
+use crate::testkit::{Checkpoint, PAGE, PAGES, artifact, from_store, read_memory, template_of};
 
 /// A round's directory: each `(page, byte)` written whole at its offset and named as owned.
 fn round(dir: &Path, written: &[(u64, u8)]) {
@@ -31,9 +32,8 @@ fn order(dir: &Path, number: u32, parent: Option<ChainIdentity>) -> RoundOrder {
         dir: dir.to_path_buf(),
         parent,
         lineage: false,
-        root_cut: None,
+        root: None,
         memory_compression: crate::Compression::Lz4,
-        disk_compression: crate::Compression::Lz4,
     }
 }
 
@@ -68,6 +68,83 @@ fn rounds_encoded_again_answer_the_same_chain() {
     first.parent = Some(two.memory_chain);
     first.round = 3;
     assert!(encode_round(&store, &first, "agentrun-test 1", &Stop::new()).is_err());
+}
+
+/// The root of a guest over a registered template: each round names the template's layers as the
+/// stop does and says which they are, and the stop encodes no delta that a round encoded.
+#[test]
+fn a_round_sends_the_root_in_the_form_of_the_stop() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let (document, layer) = template_of(root.path(), &checkpoint);
+    let template = crate::disk::read_document(&document).unwrap();
+    let DiskPlan::Local(plan) = checkpoint.disk_plan(Compression::Lz4) else {
+        panic!("no local plan");
+    };
+    let stop = LocalDisk {
+        base: DiskBase::Registered(RegisteredBase {
+            document: document.clone(),
+            copies: Vec::new(),
+            image: Some(checkpoint.base.clone()),
+        }),
+        content_names: true,
+        derived_from: Some(document),
+        shared: ChainBase::of(template.document(), 1),
+        ..plan
+    };
+    let mut parent = None;
+    let mut rounds = Vec::new();
+    // The first round's cut sealed the older delta, the second round's the newer.
+    for (number, deltas) in [(1, &stop.deltas[1..]), (2, &stop.deltas[..])] {
+        let dir = root.path().join(format!("{number:04}"));
+        round(&dir, &[(u64::from(number), 0x11)]);
+        let order = RoundOrder {
+            artifact_id: checkpoint.artifact,
+            root: Some(LocalDisk {
+                deltas: deltas.to_vec(),
+                ..stop.clone()
+            }),
+            ..order(&dir, number, parent)
+        };
+        let encoded = encode_round(&store, &order, "agentrun-test 1", &Stop::new()).unwrap();
+        let base = encoded.rootfs_base.unwrap();
+        assert_eq!(base.layers, 1);
+        assert_eq!(
+            base.image.as_bytes(),
+            template.document().assembly_digest().as_bytes()
+        );
+        assert_eq!(base.size, template.document().virtual_size);
+        parent = Some(encoded.memory_chain);
+        let name = agentrun_artifact_format::ObjectName::Content(
+            agentrun_identity::ObjectDigest::from_bytes(*encoded.rootfs_chain.unwrap().as_bytes()),
+        );
+        rounds.push(crate::disk::read_document(&store.object_path(&name)).unwrap());
+    }
+    let (one, two) = (rounds[0].document(), rounds[1].document());
+    assert_eq!((one.lowers.len(), two.lowers.len()), (2, 3));
+    assert_eq!(
+        one.lowers[..],
+        two.lowers[..2],
+        "a later round adds a layer"
+    );
+    assert_eq!(one.lowers[0].name, layer);
+    assert!(!store.holds(&layer, one.lowers[0].encoded_size));
+
+    let reused = crate::METRICS.layers_reused_total.value();
+    let encoded = crate::encode::encode(
+        &store,
+        &crate::EncodeOrder {
+            disk: Some(DiskPlan::Local(stop)),
+            ..checkpoint.encode_order(Compression::Lz4)
+        },
+        "agentrun-test 1",
+        &Stop::new(),
+    )
+    .unwrap();
+    assert!(crate::METRICS.layers_reused_total.value() >= reused + 2);
+    let last = encoded.rootfs_chain.unwrap().identity().unwrap();
+    assert_eq!(last.as_bytes(), rounds[1].identity().as_bytes());
 }
 
 #[test]

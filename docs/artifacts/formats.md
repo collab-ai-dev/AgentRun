@@ -94,7 +94,11 @@ layer it cannot interpret is refused.
 A writer writes the exact upstream layout forward into a bounded sink. A layer of a sealed delta is
 read from the delta's own map: each owned data block is a mapping into the layer's data, each owned
 zero a `zeroed` mapping; nothing is compared. Before anything publishes a layer, a verify step reads
-it back against its input: it hashes each data run, and checks an owned zero by its mapping alone.
+it back once against its input, from the disk's start to its end: the CRC32C of each data run must be that of the bytes
+given, an owned zero is checked by its mapping alone, and between them the layer must map nothing, since a block it owned
+too much would hide the data of the layers beneath. Only a layer named by its content is hashed, once: its archive's header
+states its size, so its name is known when it is whole. A memory generation is hashed while it is written, and its pages are
+read back once, by their CRC32C too.
 
 ## ZFile
 
@@ -135,7 +139,9 @@ final geometry. The writer never sets bit 3, so a reader takes the geometry from
 checked where it is set) covers all 512 bytes with bytes 28..32 read as zero; `index_crc` covers the jump table's bytes only; a block's CRC covers its
 compressed bytes only and follows them as a little-endian u32. "Raw" CRC32C starts from the seed as its internal state and omits the final complement.
 A reader refuses a frame of 4 bytes or fewer, or longer than `block + block / 255 + 128 + 4`, and an `original_size` that is not
-`ceil(size / block) × entries`.
+`ceil(size / block) × entries`. A layer a document describes is opened against it: its decoded length, its index's offset and entries and
+its disk's size are compared before the index is read, so a layer of another object allocates nothing. Every layer of a chain
+is of the chain's own disk size.
 
 A reader takes the geometry from the header where the header says it is authoritative, and from the
 sealed trailer otherwise. A block's checksum is CRC32C seeded with the salt 100,007, in upstream's raw
@@ -149,9 +155,12 @@ fetches it again alone once, then fails the read.
 | Memory generation, `zstd:1` (default) or `zstd:N` | zstd | 64 KiB frames | Every frame and record |
 | Memory generation, `lz4` | LZ4 | 64 KiB frames | Every frame and record |
 
+A compression has one spelling (`zstd:3`, never `zstd:03` or `zstd:+3`), in a setting, an order and a key alike; another is refused.
+
 A compressed generation's frame index object is its header, jump table and trailer back to back, exactly `1024 + 4 × frames` bytes; its reader
-requires block checksums, the generation's codec, a block size equal to `frame_bytes` (65,536, the only size read), a decoded size of `data pages × 4096`
-and an encoded size equal to the object's `size`. **A compressed generation holds at most 16,777,216 frames, 1 TiB of packed pages.** The base
+requires block checksums, records whose own CRC32C hold, no byte between the jump table and the trailer, the generation's codec, a block size
+equal to `frame_bytes` (65,536, the only size read), a decoded size of `data pages × 4096` and an encoded size equal to the object's `size`: an
+object read by ranges is hashed by nothing, so no byte of it may lack a checksum. **A compressed generation holds at most 16,777,216 frames, 1 TiB of packed pages.** The base
 generation is sized by the whole guest, so the compressed memory of a guest above 1 TiB is refused at the writer's start (`publication_failed`, not
 retried); a later generation is sized by its owned pages. A compressed disk layer of 16 KiB blocks holds at most 256 GiB.
 
@@ -172,6 +181,10 @@ in the order of its table below, not sorted** (no whitespace, no map), at most 1
 bytes it received and keeps them: it never re-encodes a document to check it. Unknown keys are refused (a layer's extents excepted). Inside a
 document an object is named by its digest as 64 lowercase hexadecimal digits with no prefix, or by an assigned name `uuid7-<tenant>-<32 hex>`.
 
+What a reader answers of a document it does not decode depends on the cause. Bytes that are damaged (a checksum, a length) are
+`artifact_unavailable`: another copy may be whole. A version the reader does not know is `node_infeasible`: a node of a later build may read
+it. A document that breaks a rule is `unsupported` and is not tried again: it is named by its bytes, so every copy breaks the same rule on every node.
+
 ### Disk chain document
 
 | # | Key | Type | Rule |
@@ -188,11 +201,11 @@ document an object is named by its digest as 64 lowercase hexadecimal digits wit
 | 10 | `writable_upper_alignment` | u32 | A power of two, at least the block size |
 | 11 | `max_layer_depth` | u16 | The deepest chain the producer qualified |
 | 12 | `producer` | string | 1 to 256 printable ASCII bytes: the producer build |
-| 13 | `bootstrap` | array, at least 1 | `{object, extent, bytes?}`: the extents a node must hold before the first guest read; `bytes` (standard base64 with padding) present on every entry or on none |
+| 13 | `bootstrap` | array, at least 1 | `{object, extent, bytes?}`: the extents a node must hold before the first guest read, each a non-empty extent inside one of the chain's own layers; `bytes` (standard base64 with padding) present on every entry or on none |
 | 14 | `prefetch` | array, at most 4,096 | `{"logical": {offset, length}}`: advisory recorded first reads; the key is left out when empty |
 
-A **layer** is, in this order: `media_type` (string), `digest`, `encoded_size` (u64), `payload` (`{offset, length}`, the extent inside the
-tar), `layer_size` (u64, decoded), `index` (`{offset, length}`), `index_entries` (u64, 1 to 67,108,864, and `index.length` = 16 × entries).
+A **layer** is, in this order: `media_type` (1 to 256 printable ASCII bytes), `digest`, `encoded_size` (u64), `payload` (`{offset, length}`, the
+non-empty extent inside the tar), `layer_size` (u64, decoded, at least 8,192: its header and its trailer), `index` (`{offset, length}`), `index_entries` (u64, 1 to 67,108,864, and `index.length` = 16 × entries).
 An image or a delta that maps nothing is no layer: a publication leaves out a delta the guest wrote nothing to, and a base of holes, as a disk laid out whole in its delta stands on.
 A document carries inline bootstrap bytes only when every extent has them, their total is at most 256 KiB, and the root is not `overlay_lower` or
 `overlay_metadata`.
@@ -205,6 +218,7 @@ A document carries inline bootstrap bytes only when every extent has them, their
 | Index entries | 67,108,864 per layer |
 | Prefetch ranges | 4,096 |
 | A media type or producer | 256 bytes |
+| An object's size, here, in a memory chain document and in a root | 4 TiB: what a reader keeps for an object grows with its size |
 
 A document carries its bootstrap bytes for all its extents or for none. A node that holds such a
 document makes no request to the origin before the first guest read. The bytes appear only in the
@@ -227,22 +241,26 @@ assembly.
 | `erofs` | `block_size`, `inline_data` (bool), `incompat_features`, `extra_devices` (u16) |
 | `whole_disk` | `logical_sector_bytes`, `physical_sector_bytes` (a Windows or macOS disk) |
 
-The profile is read from the superblock at offset 1024. An EROFS image whose file data is compressed
-is refused. A template's filesystems use 4,096-byte blocks.
+The profile is read from the superblock at offset 1024. An EROFS image has blocks of 4,096 bytes, the page a guest maps, and no incompatible
+feature but the zero padding its writers note whether they compress or not (0x1), chunked files (0x4) and a device table (0x8): one whose file data is
+compressed is refused. A template's filesystems use 4,096-byte blocks; a guest may make another ext4 on its own disk, whose block size
+nothing limits.
 
 | Role | Filesystem |
 |---|---|
 | `disk`, `overlay_upper` | Writable ext4 |
 | `overlay_lower` | EROFS, `inline_data: false`, no extra device |
 | `overlay_metadata {layers}` | EROFS, `inline_data: false`, one extra device per layer |
-| `whole_disk {runtime}` | `whole_disk`: a firmware-booted guest's disk |
+| `whole_disk {runtime}` | `whole_disk`: a firmware-booted guest's disk, with the sectors its runtime's `boot.disk` presents |
 
 Roots: `{"kind": "disk"}`; `{"kind": "whole_disk", "runtime"}`; `{"kind": "overlay_upper", "layers" (1 to 4, unique, base first), "metadata"?, "direct" (strictly ascending, disjoint, at most 16), "runtime"?}`; `{"kind": "overlay_lower"}`; `{"kind": "overlay_metadata", "layers" (2 to 4)}`. A
 `runtime` is `{platform: {os: linux | windows | android | macos, architecture: x86_64 | aarch64}, boot}`, `boot` being `{"kind": "linux_kernel"}` or
-`{"kind": "uefi", firmware: {sha256, size_bytes}, firmware_state: "volatile", disk: {logical_sector_bytes, physical_sector_bytes}, vm_shape?: {vcpus, memory_mib}}`.
+`{"kind": "uefi", firmware: {sha256, size_bytes}, firmware_state: "volatile", disk: {logical_sector_bytes, physical_sector_bytes}, vm_shape?: {vcpus, memory_mib}}`. A `uefi`
+boot's firmware is not empty, and its sectors are 512 bytes, logical and physical, or both 4,096; a macOS runtime names its `vm_shape` and no other
+runtime does. The runtime of an `overlay_upper` boots a Linux kernel, since no firmware mounts an overlay.
 
 An `overlay_upper` names 1 to 4 layers, each once, and the image of metadata exactly when it names 2 or
-more. The **image of metadata** holds the directories and inodes of the merged view and none of the
+more; that image is none of its layers. The **image of metadata** holds the directories and inodes of the merged view and none of the
 file data: each file maps its data by one chunk from the layer that holds it. Its device table entry
 `i` is tagged with layer `i`'s superblock UUID and spans that layer's blocks; it is padded to whole
 2 MiB units and is at most 256 MiB.
@@ -255,9 +273,9 @@ file data: each file maps its data by one chunk from the layer that holds it. It
 | 2 | `minimum_reader_major` | u16 |  |
 | 3 | `subject` | string | The artifact ID of the checkpoint these objects realize |
 | 4 | `geometry` | object | `{page_size (4096 only), regions: [{guest_base, len}]}`: regions page-aligned, ascending, not overlapping, 1 byte to 2 TiB in all |
-| 5 | `vmm` | object | `{backend, snapshot_format, cpu_template}`, strings the restore needs |
+| 5 | `vmm` | object | `{backend, snapshot_format, cpu_template}`, what the restore needs, each 1 to 256 printable ASCII bytes; `rounds` in all three for a handoff's round, which no guest is restored from |
 | 6 | `generations` | array | Base first (the base owns every page), 1 to min(`max_generation_depth`, 64) |
-| 7 | `state` | object | The VMM state object, fetched whole before a restore (at most 64 MiB) |
+| 7 | `state` | object | The VMM state object, fetched whole before a restore (at most 64 MiB); empty for a handoff's round, and for nothing else |
 | 8 | `max_generation_depth` | u16 | Above 0 |
 | 9 | `producer` | string | Provenance |
 | 10 | `prefetch` | array | `[{first_page, pages}]`, **always written, even empty**: advisory recorded first reads inside the image, not overlapping, at most 16,384 |
@@ -270,8 +288,11 @@ A **generation** is, in this order, `owned` (the bitmap object), `zero` (the bit
 | `data` | Stored as |
 |---|---|
 | `empty` | No object: every owned page reads as zero |
-| `raw` | The owned non-zero pages packed in page order |
+| `raw` | The owned non-zero pages packed in page order: at least one |
 | `zfile_lz4`, `zfile_zstd` | A ZFile of 64 KiB frames of the packed pages, and a separate frame index object (header, jump table, trailer) |
+
+Every generation owns a page: one that would own none is not written. A compressed generation's object is at least the
+two records and, for each frame, one byte, its checksum and its jump table entry: `1024 + 9 × frames` bytes.
 
 A page's offset in the data object is its rank among the generation's owned, non-zero pages. A reader
 resolves a page from the newest generation that owns it.
@@ -298,7 +319,9 @@ crc:    u32, little-endian: CRC32C (standard) of the words' bytes
 
 A reader checks the CRC32C before it reads a bit: a bitmap has an assigned name, which nothing checks
 the bytes against, and damage that kept the count of set bits would move every later page. A count
-that differs from `owned_pages` or `zero_pages` refuses the generation.
+that differs from `owned_pages` or `zero_pages` refuses the generation, and so does a zero page that the generation does
+not own: a page is zero because its generation says so, and one that it does not own is an earlier generation's. A frame
+index of another codec than the document names for the generation's data is refused as well.
 
 ## Image-reads document
 
@@ -343,18 +366,18 @@ objects that `bundle` names, in that order. The body holds no newline.
 | 7 | `closure` | `{"kind": "directory", manifest, memory_image, rootfs}` (each chained file `{name, size}` or `null`) or `{"kind": "descriptor", path}` |
 | 8 | `memory_chain` | `{document, objects: [{digest, size}]}`, the memory chain's document and objects, or `null` |
 | 9 | `rootfs_chain` | The same for the disk chain, except the registered template's layers, or `null` |
-| 10 | `rootfs_base` | `{layers, image: {digest, size}}`: how many base layers assemble to a flat image, and that image; or `null` |
+| 10 | `rootfs_base` | `{layers, image: {digest, size}}`: how many of the disk chain's lowest layers are the ones that its template shares with other chains, and the image that they make: `digest` is their assembly digest, which names the image wherever a node holds it decoded, and `size` the disk's. A statement and no object: no origin stores the image and `copies` does not name it. `null` where the publishing node knows no such layers |
 | 11 | `tools` | `{digest, size}` of the tools drive the guest booted from, or `null` |
 | 12 | `toolkits` | The checkpoint's toolkit mounts, export path and exports; the key is left out when there are none |
 | 13 | `image_reads` | `{digest, size}` of the build's [image-reads document](#image-reads-document); the key is left out when the build recorded none. A reader that does not know the key refuses the root |
 | 14 | `bundle` | `[{digest, size}]`: the objects whose bytes follow the body, in order, copies of objects the publication also stores on their own |
-| 15 | `copies` | `[{name, copy}]`, sorted by name, each name once: for every object the root references (the chain documents and objects, the base image, the tools drive, the image-reads document, the closure's files), the physical copy on the root's origin that the publication stored or reused. A reader makes an object's key `objects/<name>.<copy>` from it and never asks the store ([artifacts/publication.md](publication.md#object-keys-and-copies)). A name in a document the root references and missing here, a name twice, or a copy that is not a lowercase UUIDv7 text refuses the root |
+| 15 | `copies` | `[{name, copy}]`, sorted by name, each name once: for every object the root references (the chain documents and objects, the tools drive, the image-reads document, the closure's files), the physical copy on the root's origin that the publication stored or reused. A reader makes an object's key `objects/<name>.<copy>` from it and never asks the store ([artifacts/publication.md](publication.md#object-keys-and-copies)). A name in a document the root references and missing here, a name twice, or a copy that is not a lowercase UUIDv7 text refuses the root |
 
 The body is compact JSON in this key order; the stored root is the body, one newline (`0x0A`), then the bundle's bytes, and its name is the SHA-256 of
 the whole stored bytes.
 
 A root is at most 4 MiB with its bundle; the body alone, the embedded manifest included, must fit, so a publication whose body would pass 4 MiB is refused (`publication_failed`, not retryable) and its bundle is filled only with what still fits. A reader checks that the bundle's lengths add up to the bytes
-after the body and takes each carried object as the bytes the body names; it reads a root under its
+after the body and that it holds only objects the root or its manifest names, each once and at the size stated there, and takes each carried object as the bytes the body names; it reads a root under its
 name without hashing it. A publication fills the bundle with what a restore reads before its guest
 runs, each group whole or not at all, in this order, while the root fits: the disk chain document; the
 memory chain document; the manifest; the closure's other files; every bitmap and frame index of the
@@ -384,7 +407,9 @@ decoder checks it.
 | Sparse chunk record, generation bitmap, local delta metadata, run table, dirty set | CRC32C, standard | — |
 
 CRC32C uses the Castagnoli polynomial; an implementation folds with carry-less multiplication where
-the CPU offers it. Unit vectors pin both the raw and the standard forms.
+the CPU offers it. Unit vectors pin both the raw and the standard forms. `agentrun-artifact-format` has the one function of
+both forms, chosen by the CPU when the program runs; the local COW engine, which both VMMs link, computes its page and
+header checksums with the `crc32` instruction.
 
 ## Interoperability
 

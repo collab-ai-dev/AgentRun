@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use agentrun_artifact_format::{DiskChainDocument, MemoryChainDocument};
+use agentrun_artifact_format::{Compression, DiskChainDocument, MemoryChainDocument};
 
 use super::*;
 use crate::FailureClass;
 use crate::error::PublicationError;
-use crate::record::{Compression, MemoryPlan};
+use crate::record::MemoryPlan;
 use crate::testkit::{Checkpoint, from_store, read_disk, read_memory};
 
 const PRODUCER: &str = "agentrun-test 1";
@@ -138,6 +138,7 @@ fn a_plan_that_disagrees_with_the_row_is_refused() {
     sealed_elsewhere.memory = Some(MemoryPlan::Sealed {
         file: "memory.bin".to_owned(),
         chain,
+        referenced: Vec::new(),
     });
     let mut encode_over_chain = checkpoint.encode_order(Compression::Lz4);
     if let Some(row) = &mut encode_over_chain.artifact {
@@ -164,6 +165,33 @@ fn a_plan_that_disagrees_with_the_row_is_refused() {
 }
 
 #[test]
+fn a_written_drive_with_no_plan_of_its_own_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = store_of(root.path());
+    let order = |disk: Option<DiskPlan>, written: &[u32]| {
+        let mut order = checkpoint.encode_order(Compression::Lz4);
+        order.disk = disk;
+        order.written_drives = written.to_vec();
+        order
+    };
+    let planned = || Some(checkpoint.disk_plan(Compression::Lz4));
+    // No plan, a blob, a plan of another drive, and two drives of which one has a plan.
+    for order in [
+        order(None, &[0]),
+        order(Some(DiskPlan::Blob), &[0]),
+        order(planned(), &[1]),
+        order(planned(), &[0, 1]),
+    ] {
+        let error = encode(&store, &order, PRODUCER, &Stop::new()).unwrap_err();
+        assert_eq!(error.class(), FailureClass::Blocked, "{error}");
+        assert!(!store.closure_dir(&checkpoint.artifact).exists());
+    }
+    // A drive that nobody wrote to may go as a chain or as its file.
+    encode(&store, &order(planned(), &[]), PRODUCER, &Stop::new()).unwrap();
+}
+
+#[test]
 fn an_artifact_the_node_no_longer_holds_is_terminal() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
@@ -186,6 +214,7 @@ fn blob_plans_publish_the_files_as_blobs() {
     let mut order = checkpoint.encode_order(Compression::Lz4);
     order.memory = Some(MemoryPlan::Blob);
     order.disk = Some(DiskPlan::Blob);
+    order.written_drives.clear();
     let encoded = encode(&store, &order, PRODUCER, &Stop::new()).unwrap();
     let manifest = encoded.frozen_manifest().unwrap();
     assert_eq!(manifest.blobs.len(), 5);
@@ -222,6 +251,7 @@ fn a_sealed_plan_names_the_chain_the_control_process_encoded() {
     order.memory = Some(MemoryPlan::Sealed {
         file: "memory.bin".to_owned(),
         chain,
+        referenced: Vec::new(),
     });
     if let Some(row) = &mut order.artifact {
         row.memory_chain = Some(chain);

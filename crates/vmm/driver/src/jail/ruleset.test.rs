@@ -104,6 +104,8 @@ fn the_plan_grants_each_path_its_rights_and_nothing_else() {
 #[test]
 fn an_older_abi_drops_the_rights_it_does_not_know() {
     let plan = RulesetPlan::new(4, &inputs());
+    assert_eq!(plan.handled_net, net::BIND_TCP | net::CONNECT_TCP);
+    assert_eq!(plan.ports, [], "no port is granted");
     assert_eq!(plan.scoped, 0);
     for rule in &plan.rules {
         assert_eq!(rule.access & access::IOCTL_DEV, 0);

@@ -146,14 +146,14 @@ async fn an_upload_that_is_given_up_ends_with_its_parts() {
         .unwrap_err();
     let known = Arc::clone(&uploads.open.lock()[&key]);
     let id = known.upload.lock().await.clone().unwrap();
-    assert!(origin.list_parts(&key, &id).await.unwrap().is_some());
+    assert!(origin.list_parts(&key, &id.id).await.unwrap().is_some());
     assert!(
         uploads
             .give_up(&origin, slice::from_ref(&key))
             .await
             .is_empty()
     );
-    assert!(origin.list_parts(&key, &id).await.unwrap().is_none());
+    assert!(origin.list_parts(&key, &id.id).await.unwrap().is_none());
     assert_eq!(open(), 0);
 
     // One that runs: its store ends, though nothing it waits for ever comes.

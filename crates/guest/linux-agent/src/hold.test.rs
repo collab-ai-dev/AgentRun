@@ -79,7 +79,7 @@ fn the_workload_stops_before_its_mounts_are_written_back_and_starts_after_the_th
     let answer = hold.hold(&request(&["/data"], 5_000)).unwrap();
     assert_eq!(answer.synced, ["/data"]);
     assert_eq!(script.take(), ["leave", "freeze", "/data"]);
-    assert!(hold.is_held());
+    assert!(hold.is_held() && hold.check_holds().held);
     assert!(!is_born(&births), "no process starts outside the cgroup");
     // An answer that was lost is asked for again.
     hold.hold(&request(&["/data"], 5_000)).unwrap();

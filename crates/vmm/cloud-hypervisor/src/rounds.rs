@@ -146,24 +146,35 @@ pub fn pages(runs: &[SetRun]) -> u64 {
     runs.iter().map(|run| run.length.div_ceil(PAGE_BYTES)).sum()
 }
 
-/// The set of the data runs of `file`, each widened to whole pages: what a capture wrote into
-/// it. A filesystem that shows no holes names the whole file, a superset.
-pub fn runs_of_file(file: &File, operation: &'static str) -> Result<Vec<SetRun>> {
-    let size = file
+/// The set of the data runs of the memory that `file` holds in `image` (its range of the file),
+/// each widened to whole pages: what a capture wrote into it. A filesystem that shows no holes
+/// names the whole image, a superset.
+pub fn runs_of_file(
+    file: &File,
+    image: std::ops::Range<u64>,
+    operation: &'static str,
+) -> Result<Vec<SetRun>> {
+    let end = file
         .metadata()
         .map_err(|error| {
             DriverError::io(operation, agentrun_error::Disposition::NotApplied, error)
         })?
-        .len();
-    let found = DataExtents::collect(file, 0..size).map_err(|error| {
+        .len()
+        .min(image.end)
+        .max(image.start);
+    let found = DataExtents::collect(file, image.start..end).map_err(|error| {
         crate::error::backend_error(operation, agentrun_error::Disposition::NotApplied, error)
     })?;
+    let size = end - image.start;
     let pages_end = size.div_ceil(PAGE_BYTES).saturating_mul(PAGE_BYTES);
     let mut runs: Vec<SetRun> = Vec::with_capacity(found.len());
     for run in found {
-        let start = run.start - run.start % PAGE_BYTES;
-        let end = run
-            .end
+        let (start, end) = (
+            run.start.saturating_sub(image.start),
+            run.end.saturating_sub(image.start),
+        );
+        let start = start - start % PAGE_BYTES;
+        let end = end
             .div_ceil(PAGE_BYTES)
             .saturating_mul(PAGE_BYTES)
             .min(pages_end);

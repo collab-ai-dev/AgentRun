@@ -120,8 +120,8 @@ pub struct RegisteredTemplate {
     pub lower_manifests: Vec<serde_json::Value>,
     /// The tools image the version pins.
     pub tools: Option<PinnedTools>,
-    /// The kernel the version pins.
-    pub kernel: Option<PoolPin>,
+    /// The kernels the version pins, each for one kind of node.
+    pub kernels: Vec<(internal::Virt, PoolPin)>,
     /// What the version's start asks of the VM, whichever start or push the version is pulled for.
     pub start_vm: Option<internal::TemplateStartVm>,
 }
@@ -153,17 +153,53 @@ fn pool_pin(digest: &str, size: u64, copy: Option<&String>) -> Result<PoolPin> {
     })
 }
 
-/// The files of the tools pool a boot of the registered template `reference` names opens: the
-/// tools image its version pins, and the kernel it pins beside a tools drive (a firmware guest
-/// boots its agent disk with none).
-pub(crate) fn pinned_files(reference: &internal::RegisteredTemplateRef) -> Result<Vec<PoolPin>> {
+/// The kind of node whose guests' state `key` names; none where no KVM runs them.
+pub fn virt_of(key: &agentrun_vmm_ir::RestoreFormatKey) -> Option<internal::Virt> {
+    match key.projected().virt()?.as_str() {
+        "hardware" => Some(internal::Virt::Hardware),
+        "pvm" => Some(internal::Virt::Pvm),
+        _ => None,
+    }
+}
+
+/// The restore format of `key`, as the control plane places a restore by it.
+pub fn restore_format_of(key: &agentrun_vmm_ir::RestoreFormatKey) -> internal::RestoreFormat {
+    let projected = key.projected();
+    internal::RestoreFormat {
+        family: projected.family().to_owned(),
+        revision: projected.revision(),
+        virt: virt_of(key),
+        guest_link: None,
+    }
+}
+
+/// The restore format of `checkpoint`, with the guest link its memory holds.
+pub fn checkpoint_format_of(checkpoint: &crate::CheckpointRecord) -> internal::RestoreFormat {
+    internal::RestoreFormat {
+        guest_link: checkpoint.guest_link.clone(),
+        ..restore_format_of(&checkpoint.restore_format)
+    }
+}
+
+/// Whether a node of the kind `own` boots a kernel built for `kernel` nodes. The guests of a node
+/// with no KVM run no kernel, and it takes any.
+pub fn boots_kernel_of(own: Option<internal::Virt>, kernel: internal::Virt) -> bool {
+    own.is_none_or(|own| own == kernel)
+}
+
+/// The files of the tools pool a boot of the registered template `reference` names opens on a node
+/// of the kind `own`: the tools image its version pins, and the kernel it pins for the kind beside
+/// a tools drive (a firmware guest boots its agent disk with none).
+pub(crate) fn pinned_files(
+    reference: &internal::RegisteredTemplateRef,
+    own: Option<internal::Virt>,
+) -> Result<Vec<PoolPin>> {
     let tools = reference.tools.as_ref();
     let firmware =
         tools.is_some_and(|image| image.format == internal::tools_image::Format::AgentDiskFat32);
     let tools = tools.map(|image| pool_pin(&image.digest, image.size_bytes, image.copy.as_ref()));
-    let kernel = reference
-        .kernel
-        .as_ref()
+    let kernel = (reference.kernels.iter().flatten())
+        .find(|kernel| boots_kernel_of(own, kernel.virt))
         .filter(|_| !firmware)
         .map(|kernel| pool_pin(&kernel.digest, kernel.size_bytes, kernel.copy.as_ref()));
     tools.into_iter().chain(kernel).collect()
@@ -220,11 +256,12 @@ impl RegisteredTemplate {
                 })
             })
             .transpose()?;
-        let kernel = reference
-            .kernel
-            .as_ref()
-            .map(|kernel| pool_pin(&kernel.digest, kernel.size_bytes, kernel.copy.as_ref()))
-            .transpose()?;
+        let kernels = (reference.kernels.iter().flatten())
+            .map(|kernel| {
+                let file = pool_pin(&kernel.digest, kernel.size_bytes, kernel.copy.as_ref())?;
+                Ok((kernel.virt, file))
+            })
+            .collect::<Result<_>>()?;
         Ok(RegisteredTemplate {
             artifact: reference.artifact_id.clone(),
             manifest: ContentDigest::parse(&reference.manifest_digest)
@@ -234,9 +271,24 @@ impl RegisteredTemplate {
             copies,
             lower_manifests,
             tools,
-            kernel,
+            kernels,
             start_vm: reference.start_vm.clone(),
         })
+    }
+
+    /// The kernel a boot of the version on a node of the kind `own` takes: the one pinned for the
+    /// kind; none where the version pins no kernel at all, and the node's own boots it. A version
+    /// that pins kernels for the other kind alone runs on no such node.
+    fn kernel_of(&self, own: Option<internal::Virt>) -> Result<Option<&PoolPin>> {
+        let found = (self.kernels.iter()).find(|(virt, _)| boots_kernel_of(own, *virt));
+        match found {
+            Some((_, pin)) => Ok(Some(pin)),
+            None if self.kernels.is_empty() => Ok(None),
+            None => Err(EngineError::refused(agentrun_launch::Refusal::new(
+                agentrun_launch::RefusalCode::NodeInfeasible,
+                "the template's version pins no kernel for this kind of node",
+            ))),
+        }
     }
 
     /// The key an object is read by: its copy, else its name alone.
@@ -278,7 +330,7 @@ fn read_chain(
         return Err(unavailable(format!("the document at {key} is not {name}")));
     }
     let document = DiskChainDocument::decode(&bytes)
-        .map_err(|error| unavailable(format!("the document at {key} does not decode: {error}")))?
+        .map_err(|error| EngineError::undecoded(format!("the document at {key}"), &error))?
         .into_parts()
         .0;
     Ok((bytes, document))
@@ -342,9 +394,8 @@ pub fn read_registered(
             )));
         }
     };
-    let mut images = Vec::with_capacity(named.len());
-    for (digest, role) in named {
-        let manifest = manifest_of(&template.lower_manifests, &digest)?;
+    let image_of = |(digest, role): &(ContentDigest, RootRole)| -> Result<Vec<u8>> {
+        let manifest = manifest_of(&template.lower_manifests, digest)?;
         let chain = manifest
             .blobs
             .iter()
@@ -352,15 +403,30 @@ pub fn read_registered(
             .ok_or_else(|| unavailable(format!("the manifest {digest} names no chain")))?;
         let key = template.key_of(&chain.digest.to_string());
         let (bytes, image) = read_chain(reads, &key, &chain.digest, deadline_unix_ms)?;
-        if image.root != role {
+        if image.root != *role {
             return Err(unavailable(format!(
                 "the image {digest} is a `{}`, not the `{}` its root names",
                 image.root.kind(),
                 role.kind()
             )));
         }
-        images.push(bytes);
-    }
+        Ok(bytes)
+    };
+    // Every image is known once the root is read, so they are asked for at once: one after another,
+    // each would add its round trips to a template's first start. A root names a few.
+    let read: Vec<Result<Vec<u8>>> = std::thread::scope(|scope| {
+        let asked: Vec<_> = (named.iter())
+            .map(|named| scope.spawn(|| image_of(named)))
+            .collect();
+        (asked.into_iter())
+            .map(|asked| {
+                asked
+                    .join()
+                    .unwrap_or_else(|_| Err(unavailable("a read of an image's document ended")))
+            })
+            .collect()
+    });
+    let images = read.into_iter().collect::<Result<Vec<_>>>()?;
     Ok(RegisteredRoot {
         template,
         root,
@@ -376,6 +442,18 @@ pub(crate) fn decoded_path(data_dir: &Path, document: &DiskChainDocument) -> Pat
     )
 }
 
+/// The image of `document` in the decoded store of the first of the data directories `dirs` that
+/// holds it whole.
+pub(crate) fn held_path(dirs: &[PathBuf], document: &DiskChainDocument) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| decoded_path(dir, document))
+        .find(|path| {
+            crate::entry::image_uses::uses(path);
+            std::fs::metadata(path)
+                .is_ok_and(|meta| meta.is_file() && meta.len() == document.virtual_size)
+        })
+}
+
 /// Points each overlay image of a restored run at this node's decoded store: a checkpoint names
 /// the images where the node that captured it decoded them, and every node decodes a template's
 /// images under its own data directory by the same name. An image this node does not hold is
@@ -385,9 +463,8 @@ pub(crate) fn decoded_path(data_dir: &Path, document: &DiskChainDocument) -> Pat
 /// its home, which may be any of them.
 ///
 /// Answers the index of each image left in another node's decoded store: a file this node's VMM
-/// is not let read. An image under one of `dirs` (a device that serves it, aliased in the run's
-/// directory) is this node's, and one a template names outside any decoded store is left as
-/// named, as before.
+/// is not let read. An image that this run opens through the device that serves it needs no file
+/// here, and one a template names outside any decoded store is left as named.
 pub(crate) fn localize_overlay(
     overlay: Option<&mut OverlayStack>,
     dirs: &[std::path::PathBuf],
@@ -397,7 +474,11 @@ pub(crate) fn localize_overlay(
     };
     let mut left = Vec::new();
     for (index, image) in overlay.images.iter_mut().enumerate() {
+        if overlay.served.contains_key(&index) {
+            continue;
+        }
         let path = image.path.as_path();
+        crate::entry::image_uses::uses(path);
         if path.is_file() && dirs.iter().any(|dir| path.starts_with(dir.join("decoded"))) {
             continue;
         }
@@ -406,6 +487,7 @@ pub(crate) fn localize_overlay(
         let local = path.file_name().and_then(|name| {
             dirs.iter()
                 .map(|dir| dir.join("decoded").join(name))
+                .inspect(|local| crate::entry::image_uses::uses(local))
                 .find(|local| local.is_file())
         });
         match local.as_deref().map(HostPath::from_path) {
@@ -444,7 +526,34 @@ fn host_path(path: &Path) -> Result<HostPath> {
 fn decode(bytes: &[u8]) -> Result<DiskChainDocument> {
     DiskChainDocument::decode(bytes)
         .map(|frozen| frozen.into_parts().0)
-        .map_err(|error| unavailable(format!("a template's chain does not decode: {error}")))
+        .map_err(|error| EngineError::undecoded("a template's chain", &error))
+}
+
+/// The guest and the root's sectors of a whole disk of `runtime` on a node of `own`: it boots only
+/// under the node's exact runtime, its system, its firmware, its sectors and its shape.
+pub(super) fn whole_disk_vm(
+    runtime: &agentrun_artifact_format::Runtime,
+    own: Option<&agentrun_artifact_format::Runtime>,
+) -> Result<(GuestRuntime, BlockSize)> {
+    if own != Some(runtime) {
+        return Err(EngineError::refused(agentrun_launch::Refusal::new(
+            agentrun_launch::RefusalCode::NodeInfeasible,
+            "a whole disk boots only under this node's own runtime",
+        )));
+    }
+    let Boot::Uefi { disk, .. } = &runtime.boot else {
+        return Err(invalid("a whole disk's runtime boots UEFI firmware"));
+    };
+    // The guest sees the sectors its partition table was written in: at another size its firmware
+    // finds none.
+    let sectors = BlockSize::try_from(disk.logical_sector_bytes)
+        .map_err(|error| invalid(format!("the root's sectors: {error}")))?;
+    let guest = GuestRuntime {
+        os: runtime.platform.os.into(),
+        architecture: runtime.platform.architecture.into(),
+        boot: GuestBoot::Uefi,
+    };
+    Ok((guest, sectors))
 }
 
 /// What a version's start makes of its VM: the sentry's boot line, the hooks a capture and a
@@ -523,7 +632,8 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let upper = decode(&root.root)?;
         let upper_path = decoded_path(data_dir, &upper);
-        let (runtime, layout, overlay, kernel) = match &upper.root {
+        let mut pool = vec![tools.file.clone()];
+        let (runtime, layout, block_size, overlay, kernel) = match &upper.root {
             RootRole::OverlayUpper {
                 direct, runtime, ..
             } => {
@@ -535,7 +645,7 @@ impl<D: Driver + 'static> Engine<D> {
                     )));
                 }
                 let runtime = match runtime {
-                    None => base.runtime,
+                    None => GuestRuntime::linux(base.runtime.architecture),
                     Some(runtime) => {
                         if !matches!(runtime.boot, Boot::LinuxKernel) {
                             return Err(invalid("an overlay root's runtime boots a Linux kernel"));
@@ -564,37 +674,41 @@ impl<D: Driver + 'static> Engine<D> {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let kernel = match &template.kernel {
-                    Some(pin) => Some(host_path(&pin.path(data_dir))?),
+                let kernel = match template.kernel_of(self.virt())? {
+                    Some(_) if runtime.os == GuestOs::Android => {
+                        return Err(invalid(
+                            "an Android guest boots its node's own kernel, and its version pins one",
+                        ));
+                    }
+                    Some(pin) => {
+                        pool.push(pin.clone());
+                        Some(host_path(&pin.path(data_dir))?)
+                    }
                     None => base.kernel.clone(),
                 };
                 let overlay = OverlayStack {
                     images,
                     direct: direct.clone(),
                     transport: image_transport(&core.settings),
+                    served: std::collections::BTreeMap::new(),
                 };
-                (runtime, RootLayout::OverlayUpper, Some(overlay), kernel)
+                let blocks = BlockSize::B4096;
+                (
+                    runtime,
+                    RootLayout::OverlayUpper,
+                    blocks,
+                    Some(overlay),
+                    kernel,
+                )
             }
             RootRole::WholeDisk { runtime } => {
-                // A whole disk boots only under the node's exact runtime: its system, its
-                // firmware, its sectors and its shape.
-                if base.root_runtime.as_ref() != Some(runtime) {
-                    return Err(EngineError::refused(agentrun_launch::Refusal::new(
-                        agentrun_launch::RefusalCode::NodeInfeasible,
-                        "a whole disk boots only under this node's own runtime",
-                    )));
-                }
+                let (runtime, sectors) = whole_disk_vm(runtime, base.root_runtime.as_ref())?;
                 if !tools.agent_disk {
                     return Err(invalid(
                         "a whole disk boots an agent disk, not a tools drive",
                     ));
                 }
-                let runtime = GuestRuntime {
-                    os: runtime.platform.os.into(),
-                    architecture: runtime.platform.architecture.into(),
-                    boot: GuestBoot::Uefi,
-                };
-                (runtime, RootLayout::WholeDisk, None, None)
+                (runtime, RootLayout::WholeDisk, sectors, None, None)
             }
             other => {
                 return Err(invalid(format!(
@@ -603,10 +717,17 @@ impl<D: Driver + 'static> Engine<D> {
                 )));
             }
         };
-        if runtime.os == GuestOs::Linux && runtime.architecture != base.runtime.architecture {
+        if runtime != base.runtime {
+            let named = |runtime: &GuestRuntime| {
+                format!("{} {}", runtime.architecture.as_str(), runtime.os.as_str())
+            };
             return Err(EngineError::refused(agentrun_launch::Refusal::new(
                 agentrun_launch::RefusalCode::NodeInfeasible,
-                "the template's guests are not of this node's architecture",
+                format!(
+                    "the template's guests are {} ones, and this node boots {}",
+                    named(&runtime),
+                    named(&base.runtime)
+                ),
             )));
         }
         if tools.architecture != runtime.architecture {
@@ -631,7 +752,7 @@ impl<D: Driver + 'static> Engine<D> {
                     writer: host_path(&upper_path)?,
                     size_bytes: upper.virtual_size,
                 },
-                block_size: BlockSize::B4096,
+                block_size,
             },
             tools: ToolsDrive {
                 image: ImageFile {
@@ -657,12 +778,6 @@ impl<D: Driver + 'static> Engine<D> {
             .map_err(|error| invalid(format!("the template's VM: {error}")))?;
         check_description(&description, core.driver.capabilities(), &HostProofs::ALL)
             .map_err(|error| unsupported(format!("the template's VM: {error}")))?;
-        let mut pool = vec![tools.file.clone()];
-        if runtime.boot == GuestBoot::LinuxKernel
-            && let Some(pin) = &template.kernel
-        {
-            pool.push(pin.clone());
-        }
         let identity = serde_json::json!({
             "artifact": template.artifact,
             "root": template.manifest.to_string(),
@@ -687,6 +802,11 @@ impl<D: Driver + 'static> Engine<D> {
             pool,
             copies: template.copies.clone(),
         })
+    }
+
+    /// The kind of node this is; none where no KVM runs its guests.
+    pub fn virt(&self) -> Option<internal::Virt> {
+        virt_of(&self.driver().restore_format_key())
     }
 
     /// Whether the node holds the template `reference` names: a start of it pulls nothing.

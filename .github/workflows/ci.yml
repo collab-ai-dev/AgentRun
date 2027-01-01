@@ -92,6 +92,32 @@ jobs:
             cargo test -p agentrun-dp-desktop-gateway --test gateway -- --ignored the_page_opens_a_desktop_in_a_browser
           cargo test -p agentrun-dp-ingress --test browser -- --ignored
 
+  targets:
+    name: the Windows guests' and the browser's crates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The C compiler of the Windows target
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64
+      # The gates are those of scripts/ci.sh for other targets, so one that it gains runs here too.
+      - name: Toolchain (pinned by rust-toolchain.toml) and the targets
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          scripts/ci.sh --list | sed -n 's/^clippy://p' | xargs rustup target add
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-targets-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-targets-
+      - name: Each target's crates, linted as they are built for it
+        run: |
+          scripts/ci.sh --out "$RUNNER_TEMP/ci" --only "$(scripts/ci.sh --list | grep '^clippy:' | paste -sd, -)"
+
   upstream:
     name: upstream series and tests
     runs-on: ubuntu-latest

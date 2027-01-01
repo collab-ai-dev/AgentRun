@@ -27,9 +27,11 @@ pub mod launchd;
 pub mod log;
 pub mod net;
 pub mod platform;
+pub mod priority;
 pub mod profile;
 pub mod rootfs;
 pub mod service;
+pub mod signature;
 pub mod spawn;
 pub mod start;
 pub mod stream;
@@ -42,7 +44,7 @@ pub use service::{Service, ServiceSystem};
 
 /// The wire version line the binary's bytes carry; an agent disk's build reads it from the
 /// bytes, so it works for an agent of another architecture.
-pub const WIRE_VERSION_LINE: &str = "agentrun-agent-wire-version=1.6;";
+pub const WIRE_VERSION_LINE: &str = "agentrun-agent-wire-version=1.8;";
 
 /// The agent's build, for `HelloAck`.
 pub const BUILD: &str = concat!("agentrun-agent-macos ", env!("CARGO_PKG_VERSION"));
@@ -53,7 +55,8 @@ pub const AGENT_FILE: &str = "agentrun-agent-macos";
 pub const HELPER_FILE: &str = "agentrun-desktop-macos";
 
 /// Writes the agent disk holding `agent` and `helper` to `out`, and its attestation beside it as
-/// `<out>.manifest`.
+/// `<out>.manifest`. An agent that no certificate signed is refused: an image's privacy grants would
+/// not hold for the agent after it.
 pub fn write_agent_disk(
     out: &std::path::Path,
     agent: &std::path::Path,
@@ -61,6 +64,8 @@ pub fn write_agent_disk(
 ) -> Result<(), Error> {
     let agent = std::fs::read(agent).map_err(error::system("read the agent"))?;
     let helper = std::fs::read(helper).map_err(error::system("read the desktop helper"))?;
+    let requirement =
+        signature::requirement(&agent).or_else(|reason| error::DiskSnafu { reason }.fail())?;
     let image = disk::build(&[
         disk::DiskFile {
             name: AGENT_FILE,
@@ -71,7 +76,7 @@ pub fn write_agent_disk(
             bytes: &helper,
         },
     ])?;
-    let attestation = disk::attestation(&image, &agent, &helper);
+    let attestation = disk::attestation(&image, &agent, &helper, &requirement);
     std::fs::write(out, &image).map_err(error::system("write the agent disk"))?;
     let mut manifest = out.as_os_str().to_owned();
     manifest.push(".manifest");

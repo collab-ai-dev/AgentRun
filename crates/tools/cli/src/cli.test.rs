@@ -297,11 +297,85 @@ fn exec_takes_its_command_after_a_double_dash() {
 }
 
 #[test]
+fn exec_names_a_command_and_says_how_the_guest_looks_after_it() {
+    use agentrun_sdk::data_plane::{LivenessProbe, RestartPolicy};
+    let request = |options: &[&str]| {
+        let line = [&["exec", SANDBOX][..], options, &["--", "serve"]].concat();
+        let SandboxCommand::Exec(args) = sandbox_command(&line) else {
+            panic!("exec");
+        };
+        args.request()
+    };
+    let plain = request(&[]);
+    assert_eq!((plain.name, plain.supervision), (None, None));
+    let named = request(&["--name", "web"]);
+    assert_eq!(named.name.as_deref(), Some("web"));
+    assert_eq!(named.supervision, None);
+
+    let flaky = request(&["--name", "flaky", "--restart", "on-failure"]);
+    let supervision = flaky.supervision.unwrap();
+    assert_eq!(supervision.restart, Some(RestartPolicy::OnFailure));
+    assert_eq!(supervision.liveness, None);
+
+    let checked = request(&["--name", "web", "--liveness", "tcp:8099"]);
+    let liveness = checked.supervision.unwrap().liveness.unwrap();
+    assert!(matches!(&liveness.probe, LivenessProbe::Tcp(probe) if probe.port == 8_099));
+    let times = (liveness.period_ms, liveness.timeout_ms);
+    assert_eq!((times, liveness.failure_threshold), ((10_000, 1_000), 3));
+    let checked = request(&[
+        "--name",
+        "web",
+        "--restart",
+        "always",
+        "--liveness",
+        "http:80/health?deep=1",
+        "--liveness-period-ms",
+        "500",
+        "--liveness-timeout-ms",
+        "200",
+        "--liveness-failures",
+        "2",
+    ]);
+    let supervision = checked.supervision.unwrap();
+    assert_eq!(supervision.restart, Some(RestartPolicy::Always));
+    let liveness = supervision.liveness.unwrap();
+    let LivenessProbe::Http(probe) = &liveness.probe else {
+        panic!("{liveness:?}");
+    };
+    assert_eq!((probe.port, probe.path.as_str()), (80, "/health?deep=1"));
+    let times = (liveness.period_ms, liveness.timeout_ms);
+    assert_eq!((times, liveness.failure_threshold), ((500, 200), 2));
+
+    let refused = |options: &[&str]| {
+        refuse(&[&["sandbox", "exec", SANDBOX][..], options, &["--", "serve"]].concat())
+    };
+    for probe in [
+        "tcp:0",
+        "tcp:65536",
+        "tcp:",
+        "http:/health",
+        "udp:53",
+        "8099",
+    ] {
+        let kind = refused(&["--name", "web", "--liveness", probe]);
+        assert_eq!(kind, ErrorKind::ValueValidation, "{probe}");
+    }
+    for alone in [
+        &["--restart", "always"][..],
+        &["--liveness", "tcp:80"],
+        &["--name", "web", "--liveness-failures", "2"],
+    ] {
+        let kind = refused(alone);
+        assert_eq!(kind, ErrorKind::MissingRequiredArgument, "{alone:?}");
+    }
+}
+
+#[test]
 fn pty_defaults_its_program_and_size() {
     let SandboxCommand::Pty(args) = sandbox_command(&["pty", SANDBOX]) else {
         panic!("pty");
     };
-    assert!(args.argv.is_empty());
+    assert_eq!(args.program(), ["/bin/sh"]);
     assert!(args.rows.is_none() && args.cols.is_none());
     let SandboxCommand::Pty(args) = sandbox_command(&[
         "pty", SANDBOX, "--rows", "40", "--cols", "100", "--", "bash", "-l",
@@ -310,6 +384,50 @@ fn pty_defaults_its_program_and_size() {
     };
     assert_eq!(args.argv, vec!["bash", "-l"]);
     assert_eq!((args.rows, args.cols), (Some(40), Some(100)));
+}
+
+#[test]
+fn a_command_in_android_goes_through_the_agent_s_own_program() {
+    const ENTER: [&str; 3] = [
+        "/run/agentrun-tools/bin/agentrun-agent",
+        "--android-exec",
+        "--",
+    ];
+    let SandboxCommand::Exec(args) = sandbox_command(&[
+        "exec",
+        SANDBOX,
+        "--android",
+        "--",
+        "getprop",
+        "sys.boot_completed",
+    ]) else {
+        panic!("exec");
+    };
+    let request = args.request();
+    assert_eq!(request.argv[..3], ENTER);
+    assert_eq!(request.argv[3..], ["getprop", "sys.boot_completed"]);
+    let SandboxCommand::Pty(args) = sandbox_command(&["pty", SANDBOX, "--android"]) else {
+        panic!("pty");
+    };
+    assert_eq!(args.program()[..3], ENTER);
+    assert_eq!(args.program()[3..], ["/system/bin/sh"]);
+    // What does not reach a command in Android is refused, not dropped.
+    for option in ["--user", "--cwd", "--env"] {
+        assert_eq!(
+            refuse(&[
+                "sandbox",
+                "exec",
+                SANDBOX,
+                "--android",
+                option,
+                "A=1",
+                "--",
+                "id"
+            ]),
+            ErrorKind::ArgumentConflict,
+            "{option}"
+        );
+    }
 }
 
 #[test]
@@ -596,6 +714,52 @@ fn create(args: &[&str]) -> Result<CreateArgs, clap::Error> {
     match Cli::try_parse_from(all)?.command {
         Command::Sandbox(SandboxCommand::Create(args)) => Ok(*args),
         other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_create_names_when_its_guest_gives_its_caches_back() {
+    let asked = |options: &[&str]| {
+        let args = create(&[&["--template", "base"], options].concat())?;
+        Ok::<_, clap::Error>(args.request().unwrap().unwrap().idle_reclaim)
+    };
+    assert_eq!(asked(&[]).unwrap(), None);
+    let idle = asked(&["--idle-reclaim-after-secs", "60"])
+        .unwrap()
+        .unwrap();
+    assert_eq!((idle.after_secs, idle.min_growth_mib), (60, None));
+    let idle = asked(&[
+        "--idle-reclaim-after-secs",
+        "60",
+        "--idle-reclaim-min-growth-mib",
+        "8",
+        "--idle-reclaim-max-cpu-millicores",
+        "20",
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(idle.min_growth_mib, Some(8));
+    assert_eq!(idle.max_cpu_millicores, Some(20));
+    for refused in [
+        &["--idle-reclaim-after-secs", "86401"][..],
+        &["--idle-reclaim-min-growth-mib", "8"],
+        &[
+            "--idle-reclaim-after-secs",
+            "60",
+            "--idle-reclaim-min-growth-mib",
+            "0",
+        ],
+    ] {
+        assert!(asked(refused).is_err(), "{refused:?}");
+    }
+    let file = ["--request", "create.json"];
+    assert!(create(&file).is_ok());
+    for with in [
+        &["--idle-reclaim-after-secs", "60"][..],
+        &["--root-versions"],
+        &["--root-from-version", "dv1-x"],
+    ] {
+        assert!(create(&[&file, with].concat()).is_err(), "{with:?}");
     }
 }
 

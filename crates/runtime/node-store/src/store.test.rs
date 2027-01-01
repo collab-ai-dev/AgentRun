@@ -912,3 +912,87 @@ fn a_probe_that_meets_a_held_lock_says_nothing_of_the_filesystem() {
     holder.execute_batch("ROLLBACK").unwrap();
     assert_eq!(store.write_probe(2), ProbeOutcome::Landed);
 }
+
+/// The bytes the logs of the shards hold.
+fn shard_logs(fixture: &Fixture) -> u64 {
+    std::fs::read_dir(fixture.dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|file| {
+            let name = file.file_name().to_string_lossy().into_owned();
+            name.starts_with("live-") && name.ends_with("-wal")
+        })
+        .map(|file| file.metadata().unwrap().len())
+        .sum()
+}
+
+#[test]
+fn a_step_writes_the_page_of_its_row_and_no_page_of_an_index() {
+    const STEPS: u64 = 20;
+    // A page of the log: its frame header and the page.
+    const FRAME: u64 = 24 + 4096;
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let mut draw = Draw::new(7);
+    let sandbox = examples::sandbox(&mut draw);
+    let mut row = examples::row_of(&mut draw, sandbox, NodeState::Running);
+    // A body that fits its page, and an operation of its own.
+    row.record.metadata.clear();
+    row.record.labels.clear();
+    row.placement_operation_id = Some(OperationId::from_uuid(Uuid::now_v7()));
+    row.take_operation_id = None;
+    let mut step = operation(sandbox, OperationKind::Pause);
+    let write_operation = |step: &OperationDraft| {
+        let prepared = PreparedOperation::new(step.clone()).unwrap();
+        store
+            .shard_for(&sandbox)
+            .write(WriterUse::Step, |txn| txn.put_operation(prepared))
+            .unwrap();
+    };
+    put(&store, row.clone());
+    write_operation(&step);
+
+    let before = shard_logs(&fixture);
+    for at in 0..STEPS {
+        row.updated_at_ms += 1;
+        row.record.deadline_ms = i64::try_from(at).unwrap();
+        put(&store, row.clone());
+    }
+    let rows = shard_logs(&fixture) - before;
+    // One page each, and at most a few for the roster's floor.
+    assert!(
+        rows <= (STEPS + 4) * FRAME,
+        "{} pages for {STEPS} steps",
+        rows / FRAME
+    );
+
+    let before = shard_logs(&fixture);
+    for phase in [OperationPhase::Checkpointing, OperationPhase::Prepared]
+        .into_iter()
+        .cycle()
+        .take(STEPS as usize)
+    {
+        step.record.phase = phase;
+        write_operation(&step);
+    }
+    let operations = shard_logs(&fixture) - before;
+    assert!(
+        operations <= (STEPS + 1) * FRAME,
+        "{} pages for {STEPS} rewrites",
+        operations / FRAME
+    );
+
+    // The writes that do move an index entry still do.
+    let take = OperationId::from_uuid(Uuid::now_v7());
+    row.take_operation_id = Some(take);
+    put(&store, row.clone());
+    step.completed_at_ms = Some(9);
+    write_operation(&step);
+    drop(store);
+    let store = fixture.open();
+    let shard = store.shard_for(&sandbox);
+    let taken = shard.read(|view| view.row_by_take(&take)).unwrap().unwrap();
+    assert_eq!(taken.sandbox_id, sandbox);
+    assert_eq!(taken.record.deadline_ms, row.record.deadline_ms);
+    assert!(shard.journal().in_flight().unwrap().is_empty());
+}

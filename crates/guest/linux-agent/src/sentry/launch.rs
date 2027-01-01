@@ -232,7 +232,7 @@ impl ProcessControl for SentryProcess {
 
     fn reap(&self) {}
 
-    fn oom_killed(&self) -> bool {
+    fn oom_killed(&self, _ended: &ExitInfo) -> bool {
         self.leader.oom_killed()
     }
 }

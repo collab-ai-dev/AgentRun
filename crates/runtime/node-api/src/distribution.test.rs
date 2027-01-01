@@ -250,3 +250,29 @@ fn a_push_lets_go_of_the_heads_of_templates_it_no_longer_names() {
         ]
     );
 }
+
+#[test]
+fn a_remote_process_that_serves_again_makes_every_failed_target_due() {
+    let owner = PushedTemplates::new();
+    let node = Scripted::default();
+    let _ = owner.apply(&[head(1), head(2)]);
+    let mut now = Instant::now();
+    // Down for a while: the fifth wait is long.
+    for _ in 0..5 {
+        let _ = owner.step(&node, now);
+        let _ = owner.ended("template-1", &PullEnd::Failed("it is down".into()), now);
+        let _ = owner.ended("template-2", &PullEnd::Held, now);
+        node.held.lock().insert("template-2".to_owned());
+        now += LAST_RETRY;
+    }
+    let now = now - LAST_RETRY;
+    assert!(owner.step(&node, now).starts.is_empty());
+    owner.retry_now();
+    assert_eq!(phase(&owner, 2), TargetPhase::Held);
+    assert_eq!(owner.step(&node, now).starts.len(), 1);
+    // One that fails again waits no shorter than before.
+    let _ = owner.ended("template-1", &PullEnd::Failed("no origin".into()), now);
+    assert!(
+        matches!(phase(&owner, 1), TargetPhase::Failed { retry, .. } if retry == now + backoff(6))
+    );
+}

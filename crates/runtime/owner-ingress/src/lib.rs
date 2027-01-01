@@ -19,6 +19,7 @@ mod clock;
 mod config;
 mod control;
 pub mod desktop;
+mod dialing;
 mod error;
 mod exchange;
 mod forward;
@@ -26,6 +27,7 @@ pub mod guest;
 pub mod headers;
 mod metrics;
 pub mod process;
+mod program;
 mod refusal;
 pub mod relay;
 pub mod request;
@@ -39,6 +41,7 @@ mod session;
 #[path = "support.test.rs"]
 mod support;
 mod table;
+mod unit;
 pub mod upgrade;
 mod wake;
 
@@ -51,8 +54,11 @@ pub use metrics::{
     EVENTS, IngressMetrics, METRICS, NetEvent, REQUESTS, register as register_metrics,
 };
 pub use refusal::{Answer, Refusal, RefusalReason};
-pub use route::{DataPlane, Lifecycle, Meets, ResumeMode, Route, RouteRefusal, SdkRoute};
+pub use route::{
+    DataPlane, DesktopSystem, Lifecycle, Meets, ResumeMode, Route, RouteRefusal, SdkRoute,
+};
 pub use service::{Ingress, OpenedForwarded, Stops};
 pub use session::{LimitHit, SessionLimits, SessionPermit};
 pub use table::{ROUTE_SHARDS, RouteTable};
+pub use unit::{Unit, bind_once_closed};
 pub use wake::{WAKE_TIMEOUT, WakeOutcome, Wakes};

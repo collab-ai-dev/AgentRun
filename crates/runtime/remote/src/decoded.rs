@@ -63,6 +63,8 @@ pub struct DecodedReport {
     pub hits: u64,
     /// Reads it did not hold.
     pub misses: u64,
+    /// Blocks decoded though the cache had them by then: another reader was faster.
+    pub duplicates: u64,
 }
 
 /// A block the cache holds.
@@ -105,6 +107,7 @@ struct Shard {
     state: RwLock<State>,
     hits: AtomicU64,
     misses: AtomicU64,
+    duplicates: AtomicU64,
     /// The age the shard counts from; a read marks its block with it.
     age: AtomicU64,
     /// The bytes it holds at most.
@@ -125,6 +128,8 @@ pub struct DecodedCache {
     shards: Vec<Shard>,
     hasher: RandomState,
     capacity: usize,
+    /// The hits, misses and duplicates that the process's families have counted so far.
+    told: [AtomicU64; 3],
 }
 
 impl DecodedCache {
@@ -147,6 +152,7 @@ impl DecodedCache {
                     state: RwLock::new(State::default()),
                     hits: AtomicU64::new(0),
                     misses: AtomicU64::new(0),
+                    duplicates: AtomicU64::new(0),
                     age: AtomicU64::new(0),
                     capacity: each,
                 })
@@ -158,6 +164,7 @@ impl DecodedCache {
                 SHARD_SEEDS.3,
             ),
             capacity: capacity_bytes,
+            told: Default::default(),
         }
     }
 
@@ -205,6 +212,7 @@ impl DecodedCache {
         for shard in &self.shards {
             report.hits += shard.hits.load(Ordering::Relaxed);
             report.misses += shard.misses.load(Ordering::Relaxed);
+            report.duplicates += shard.duplicates.load(Ordering::Relaxed);
             let state = read(&shard.state);
             report.held_bytes += state.held as u64;
             report.blocks += state.blocks.len() as u64;
@@ -224,6 +232,19 @@ impl DecodedCache {
             .set(whole(report.held_bytes));
         metrics.decoded_cache_bytes.set(whole(report.held_bytes));
         metrics.decoded_cache_blocks.set(whole(report.blocks));
+        // The shards count, each on its own cache lines; the families take what was added since.
+        let since = |told: usize, now: u64| {
+            let before =
+                (self.told.get(told)).map_or(now, |told| told.swap(now, Ordering::Relaxed));
+            now.saturating_sub(before)
+        };
+        metrics.decoded_cache_hits_total.add(since(0, report.hits));
+        metrics
+            .decoded_cache_misses_total
+            .add(since(1, report.misses));
+        metrics
+            .decoded_cache_duplicate_decodes_total
+            .add(since(2, report.duplicates));
         metrics
             .decoded_cache_idle_released_blocks_total
             .add(released.blocks);
@@ -384,6 +405,8 @@ impl DecodedBlocks for DecodedCache {
         let mut state = write(&shard.state);
         // The first insert of a block wins; the others drop theirs.
         if state.blocks.contains_key(key) {
+            drop(state);
+            shard.duplicates.fetch_add(1, Ordering::Relaxed);
             return;
         }
         // A block the shard let go of once goes straight to the main queue; its key is taken

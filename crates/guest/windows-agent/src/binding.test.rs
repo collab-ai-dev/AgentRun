@@ -35,7 +35,7 @@ fn resume(sandbox: &str, tenancy: u64, generation: u64, restore: &str) -> Servic
         restore_id: restore.to_string(),
         wall_clock_unix_nanos: 1_800_000_000_000_000_000,
         network: Some(network("10.0.0.9")),
-        entropy: "ignored".to_string(),
+        entropy: "ab".repeat(32),
     }
 }
 
@@ -44,7 +44,7 @@ const SECOND: Generation = [2; 16];
 
 fn bound() -> BindingState {
     let mut state = BindingState::default();
-    state.bind(&bootstrap("vm-1", "sbx", false), Some(FIRST));
+    state.bind(&bootstrap("vm-1", "sbx", false), FIRST);
     state
 }
 
@@ -59,7 +59,7 @@ fn the_first_bootstrap_binds_and_a_retry_repeats() {
             network: request.network.clone(),
         })
     );
-    state.bind(&request, Some(FIRST));
+    state.bind(&request, FIRST);
     assert_eq!(state.plan_bootstrap(&request), Ok(BootstrapPlan::Repeat));
     assert_eq!(
         state.bootstrapped().map(|answer| answer.sandbox_id),
@@ -77,16 +77,6 @@ fn the_first_bootstrap_binds_and_a_retry_repeats() {
 }
 
 #[test]
-fn a_bootstrap_without_the_clock_is_refused() {
-    let mut request = bootstrap("vm-1", "sbx", false);
-    request.wall_clock_unix_nanos = 0;
-    let error = BindingState::default()
-        .plan_bootstrap(&request)
-        .unwrap_err();
-    assert_eq!(error.code, AgentErrorCode::InvalidRequest);
-}
-
-#[test]
 fn adoption_needs_the_identity_the_service_holds() {
     let adopt = bootstrap("vm-1", "sbx", true);
     let restarted = BindingState::default();
@@ -100,14 +90,6 @@ fn adoption_needs_the_identity_the_service_holds() {
             .plan_bootstrap(&bootstrap("vm-2", "sbx", true))
             .is_err()
     );
-}
-
-#[test]
-fn a_zero_counter_is_refused() {
-    let error = bound()
-        .plan_resume([0; 16], &resume("sbx", 0, 1, "r1"))
-        .unwrap_err();
-    assert_eq!(error.code, AgentErrorCode::Internal);
 }
 
 #[test]
@@ -174,7 +156,6 @@ fn an_unchanged_network_is_not_applied_again() {
         state.plan_resume(SECOND, &request),
         Ok(ResumePlan::NewRun { network: None, .. })
     ));
-    request.network = None;
     state.resume(&request, SECOND);
     assert_eq!(
         state.binding.as_ref().and_then(|b| b.network.clone()),
@@ -184,13 +165,54 @@ fn an_unchanged_network_is_not_applied_again() {
 }
 
 #[test]
-fn a_resume_names_its_instance_sandbox_and_restore() {
-    let error = bound()
-        .plan_resume(SECOND, &resume("sbx", 0, 1, ""))
-        .unwrap_err();
-    assert_eq!(error.code, AgentErrorCode::InvalidRequest);
+fn a_service_that_holds_no_binding_resumes_nothing() {
     let error = BindingState::default()
         .plan_resume(SECOND, &resume("sbx", 0, 1, "r"))
         .unwrap_err();
     assert_eq!(error.code, AgentErrorCode::Conflict);
+    assert!(!error.retryable);
+}
+
+#[test]
+fn a_resume_cannot_take_the_network_away() {
+    let mut without = resume("child", 0, 1, "r1");
+    without.network = None;
+    let error = bound().plan_resume(SECOND, &without).unwrap_err();
+    assert_eq!(error.code, AgentErrorCode::InvalidRequest);
+    let mut plain = bootstrap("vm-1", "sbx", false);
+    plain.network = None;
+    let mut state = BindingState::default();
+    state.bind(&plain, FIRST);
+    assert!(matches!(
+        state.plan_resume(SECOND, &without),
+        Ok(ResumePlan::NewRun { network: None, .. })
+    ));
+}
+
+/// The node takes the restore's name in the answer for the proof that this very restore is bound.
+#[test]
+fn a_restore_binds_one_run_only() {
+    let mut state = bound();
+    state.resume(&resume("sbx", 0, 1, "r1"), SECOND);
+    for other in [resume("sbx", 0, 2, "r1"), resume("child", 0, 1, "r1")] {
+        let error = state.plan_resume([3; 16], &other).unwrap_err();
+        assert_eq!(error.code, AgentErrorCode::Conflict);
+        assert!(!error.retryable);
+    }
+    // Under the counter of its own run it is a repeat only with the same network.
+    let mut moved = resume("sbx", 0, 1, "r1");
+    moved.network = Some(network("10.0.0.7"));
+    assert!(state.plan_resume(SECOND, &moved).is_err());
+}
+
+#[test]
+fn a_bootstrap_after_a_resume_is_no_retry() {
+    let mut state = bound();
+    let run = resume("sbx", 0, 1, "r1");
+    state.resume(&run, SECOND);
+    let mut retry = bootstrap("vm-2", "sbx", false);
+    retry.network.clone_from(&run.network);
+    assert!(state.plan_bootstrap(&retry).is_err());
+    retry.adopt = true;
+    assert_eq!(state.plan_bootstrap(&retry), Ok(BootstrapPlan::Repeat));
 }

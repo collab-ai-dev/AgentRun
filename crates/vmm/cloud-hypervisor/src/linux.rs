@@ -17,18 +17,20 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use agentrun_vmm_driver::discovery::{HostView, ProcFs, parse_start_ticks};
+use agentrun_vmm_driver::exits::{ExitWatcher, WatchedProcess};
 use agentrun_vmm_driver::jail::account::{NO_CORE_LIMIT_BYTES, VMM_UMASK};
 use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CpuShare, write_memory_max};
 use agentrun_vmm_driver::jail::descriptors::{DescriptorPlan, SHARED_DEVNULL_FD};
 use agentrun_vmm_driver::jail::run_dir::VMM_SUBDIR;
 use agentrun_vmm_driver::jail::spawn::{self as shared, SpawnBlock, SpawnPlan};
 use agentrun_vmm_driver::jail::usage::{read_usage, stat_value};
+use agentrun_vmm_driver::pool_metrics::{METRICS as POOL_METRICS, SpawnStep};
 use agentrun_vmm_driver::vmm_log::VMM_LOG_FILE;
-use agentrun_vmm_driver::{ExitSignal, ExitStatus, ExitWatch, VmUsage};
-use parking_lot::Mutex;
-use rustix::process::{Pid, PidfdFlags, Signal};
+use agentrun_vmm_driver::{ExitWatch, VmUsage};
+use rustix::process::{Pid, PidfdFlags};
 
 /// The kernel's Landlock ABI.
 pub use agentrun_vmm_driver::jail::spawn::landlock_abi;
@@ -46,21 +48,21 @@ pub struct LinuxHost {
     /// The spawn block: its shared `/dev/null` is every VMM's standard descriptors' source.
     _block: SpawnBlock,
     view: ProcFs,
-    /// The node's runtime, where a task waits on each VMM's exit and runs its callbacks.
-    runtime: tokio::runtime::Handle,
+    /// Sees every VMM's exit (`ch-exits`).
+    exits: ExitWatcher,
 }
 
 impl LinuxHost {
-    /// The host whose VMMs run in the namespace bound at `netns_path`, their exits watched on
-    /// `runtime`. It takes the spawn block the process reserved at its start, else reserves it.
-    pub fn new(netns_path: &Path, runtime: tokio::runtime::Handle) -> io::Result<Self> {
+    /// The host whose VMMs run in the namespace bound at `netns_path`. It takes the spawn block
+    /// the process reserved at its start, else reserves it.
+    pub fn new(netns_path: &Path) -> io::Result<Self> {
         drop(File::open(netns_path)?);
         let block = SpawnBlock::taken_or_reserved(1)?;
         Ok(LinuxHost {
             netns: netns_path.to_path_buf(),
             _block: block,
             view: ProcFs,
-            runtime,
+            exits: ExitWatcher::start("ch-exits")?,
         })
     }
 
@@ -70,8 +72,8 @@ impl LinuxHost {
     }
 
     /// Spawns `request`'s VMM by `plan`, this host's plan of it ([`LinuxHost::plan`]) or one
-    /// altered from it: the leaf and the directories made, the plan run, the process bound to
-    /// the clone's pidfd and reaped by its exit watcher. [`ChHost::spawn`] runs this host's own
+    /// altered from it: the leaf and the directories made, the plan run, the process watched
+    /// through the clone's pidfd, or ended where it cannot be. [`ChHost::spawn`] runs this host's own
     /// plan; a binary in the VMM's place that runs other words (a multi-call binary picks its
     /// program by its first word) is given its own argument list.
     pub fn spawn_planned(
@@ -79,19 +81,31 @@ impl LinuxHost {
         request: &SpawnRequest<'_>,
         plan: &SpawnPlan,
     ) -> io::Result<Spawned> {
+        let leaf_from = Instant::now();
         if !request.ready {
             request.leaf.make(request.resizable)?;
         } else if request.resizable {
             request.leaf.make_vcpus()?;
         }
+        POOL_METRICS.spawn_step(SpawnStep::Leaf, leaf_from.elapsed());
         for dir in request.make_dirs {
             fs::create_dir_all(dir)?;
         }
         let leaf = Arc::new(LinuxLeaf::open(request.leaf, request.resizable));
+        let cloned_from = Instant::now();
         let spawned = shared::execute(plan)?;
-        // The watcher reaps the child through the clone's pidfd.
-        let process =
-            LinuxProcess::with_pidfd(spawned.pid, spawned.pidfd, None, true, &self.runtime)?;
+        POOL_METRICS.spawn_step(SpawnStep::Clone, cloned_from.elapsed());
+        // Read first: the watcher reaps a child that ended, and its files in `/proc` go with it.
+        // A failure is told only once the watcher has the child, whose end it then sees.
+        let ticks = start_ticks_of(spawned.pid);
+        let watched = self.exits.watch(spawned.pid, spawned.pidfd, true)?;
+        let start_ticks = ticks.inspect_err(|_| {
+            let _ = watched.kill();
+        })?;
+        let process = Arc::new(LinuxProcess {
+            start_ticks,
+            watched,
+        });
         Ok(Spawned {
             process,
             leaf: leaf as Arc<dyn LeafControl>,
@@ -132,131 +146,31 @@ pub fn plan_spawn(netns: &Path, request: &SpawnRequest<'_>) -> io::Result<SpawnP
 }
 
 /// A VMM process this host started or bound.
+#[derive(Debug)]
 struct LinuxProcess {
-    pid: u32,
     start_ticks: u64,
-    pidfd: OwnedFd,
-    exit: ExitSignal,
-    watch: ExitWatch,
-    killed: Mutex<bool>,
+    watched: Arc<WatchedProcess>,
 }
 
-impl std::fmt::Debug for LinuxProcess {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LinuxProcess")
-            .field("pid", &self.pid)
-            .field("exit", &self.watch.status())
-            .finish()
-    }
+/// The start ticks of the process `pid`.
+fn start_ticks_of(pid: u32) -> io::Result<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    parse_start_ticks(&stat)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the process is gone"))
 }
 
-impl LinuxProcess {
-    /// Binds a process by pid: a pidfd, then the start ticks read again, so the pidfd names the
-    /// process the ticks name; a task on `runtime` waits on its exit.
-    pub(crate) fn bind(
-        pid: u32,
-        start_ticks: Option<u64>,
-        child: bool,
-        runtime: &tokio::runtime::Handle,
-    ) -> io::Result<Arc<Self>> {
-        let raw = i32::try_from(pid).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let Some(process) = Pid::from_raw(raw) else {
-            return Err(io::ErrorKind::InvalidInput.into());
-        };
-        let pidfd = rustix::process::pidfd_open(process, PidfdFlags::empty())?;
-        LinuxProcess::with_pidfd(pid, pidfd, start_ticks, child, runtime)
-    }
-
-    /// Binds a process through a pidfd that names it (the clone's, for a spawned VMM).
-    fn with_pidfd(
-        pid: u32,
-        pidfd: OwnedFd,
-        start_ticks: Option<u64>,
-        child: bool,
-        runtime: &tokio::runtime::Handle,
-    ) -> io::Result<Arc<Self>> {
-        let ticks = fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| parse_start_ticks(&stat))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "the process is gone"))?;
-        if start_ticks.is_some_and(|expected| expected != ticks) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "the pid now names another process",
-            ));
-        }
-        let (exit, watch) = ExitSignal::new();
-        let process = Arc::new(LinuxProcess {
-            pid,
-            start_ticks: ticks,
-            pidfd,
-            exit,
-            watch,
-            killed: Mutex::new(false),
-        });
-        watch_exit(&process, child, runtime)?;
-        Ok(process)
-    }
-
-    /// The status of the exited process: reaped through its pidfd where it is a child of this
-    /// process; an adopted VMM is `KILLED` where it was killed, else `Exited(-1)`.
-    fn reaped(&self, child: bool) -> ExitStatus {
-        if child {
-            match rustix::process::waitid(
-                rustix::process::WaitId::PidFd(self.pidfd.as_fd()),
-                rustix::process::WaitIdOptions::EXITED,
-            ) {
-                Ok(Some(status)) => match (status.exit_status(), status.terminating_signal()) {
-                    (Some(code), _) => ExitStatus::Exited(code),
-                    (None, Some(signal)) => ExitStatus::Signaled(signal),
-                    (None, None) => ExitStatus::KILLED,
-                },
-                _ => ExitStatus::KILLED,
-            }
-        } else if *self.killed.lock() {
-            ExitStatus::KILLED
-        } else {
-            ExitStatus::Exited(-1)
-        }
-    }
-}
-
-/// Waits on the process's exit with a task on `runtime`: the reap runs on a blocking thread, and
-/// the exit's callbacks on the task, with a runtime worker's stack. No thread waits per VMM.
-fn watch_exit(
-    process: &Arc<LinuxProcess>,
-    child: bool,
-    runtime: &tokio::runtime::Handle,
-) -> io::Result<()> {
-    use tokio::io::Interest;
-    use tokio::io::unix::AsyncFd;
-    let fd = process.pidfd.try_clone()?;
-    // A bind may run on a thread of no runtime, as a refill's.
-    let _guard = runtime.enter();
-    #[allow(unsafe_code)]
-    // SAFETY: `fd` is an `OwnedFd` the `AsyncFd` takes ownership of: it stays open and names the
-    // same pidfd until the `AsyncFd` drops it, and `as_raw_fd` always answers that number.
-    let fd = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }?;
-    let watched = Arc::clone(process);
-    runtime.spawn(async move {
-        // Only a reactor shutting down fails the wait: the node stops, so nothing fires and a
-        // process that may still run is not reaped.
-        if fd.readable().await.is_err() {
-            return;
-        }
-        drop(fd);
-        let reaping = Arc::clone(&watched);
-        let status = tokio::task::spawn_blocking(move || reaping.reaped(child))
-            .await
-            .unwrap_or(ExitStatus::KILLED);
-        watched.exit.fire(status);
-    });
-    Ok(())
+/// A pidfd of the process `pid`.
+fn open_pidfd(pid: u32) -> io::Result<OwnedFd> {
+    let process = i32::try_from(pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    Ok(rustix::process::pidfd_open(process, PidfdFlags::empty())?)
 }
 
 impl VmmProcess for LinuxProcess {
     fn pid(&self) -> u32 {
-        self.pid
+        self.watched.pid()
     }
 
     fn start_ticks(&self) -> u64 {
@@ -264,24 +178,20 @@ impl VmmProcess for LinuxProcess {
     }
 
     fn kill(&self) -> io::Result<()> {
-        *self.killed.lock() = true;
-        match rustix::process::pidfd_send_signal(&self.pidfd, Signal::KILL) {
-            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
-            Err(errno) => Err(errno.into()),
-        }
+        self.watched.kill()
     }
 
     fn exit(&self) -> ExitWatch {
-        self.watch.clone()
+        self.watched.exit()
     }
 
     fn exit_fd(&self) -> Option<BorrowedFd<'_>> {
-        Some(self.pidfd.as_fd())
+        Some(self.watched.pidfd())
     }
 
     fn set_oom_score_adj(&self, value: i32) -> io::Result<()> {
         fs::write(
-            format!("/proc/{}/oom_score_adj", self.pid),
+            format!("/proc/{}/oom_score_adj", self.watched.pid()),
             value.to_string(),
         )
     }
@@ -375,8 +285,23 @@ impl ChHost for LinuxHost {
         }
     }
 
+    fn write_share(&self, leaf: &CgroupLeaf, share: CpuShare) -> io::Result<()> {
+        leaf.write_share(share)
+    }
+
     fn adopt(&self, leaf: &CgroupLeaf, pid: u32, start_ticks: u64) -> io::Result<Spawned> {
-        let process = LinuxProcess::bind(pid, Some(start_ticks), false, &self.runtime)?;
+        // A pidfd first, then the ticks: the pidfd names the process the ticks name.
+        let pidfd = open_pidfd(pid)?;
+        if start_ticks_of(pid)? != start_ticks {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the pid now names another process",
+            ));
+        }
+        let process = Arc::new(LinuxProcess {
+            start_ticks,
+            watched: self.exits.watch(pid, pidfd, false)?,
+        });
         let resizable = leaf.vcpus().exists();
         Ok(Spawned {
             process,

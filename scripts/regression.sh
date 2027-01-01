@@ -9,7 +9,8 @@
 #          [--rootfs IMAGE] [--cloud-hypervisor BINARY] [--cloud-hypervisor-kernel KERNEL]
 #          [--kernel-source-dir DIR] [--report-dir DIR] [--scratch-dir DIR] [--images DIR[,DIR...]]
 #          [--mount-root DIR] [--oci-cache DIR] [--ci-tmpdir DIR] [--exec-samples N]
-#          [--transfer-bytes N] [--handoff-stops SPEC]
+#          [--transfer-bytes N] [--handoff-stops SPEC] [--android-kernel VMLINUX --android-oci LAYOUT]
+#          [--macos-inputs DIR]
 #          [--store-postgres FILE [--postgres-stop CMD --postgres-start CMD]] [--changed COMMIT]
 #          [--pool-stock SLOTS,DEVICES|shipped] [--strict] [--aio-latest] [--base REPORT_DIR]
 #          [--no-build] [--prepare-host]
@@ -27,6 +28,11 @@
 #                         schema of their own into; without it both are skipped
 #   --postgres-stop CMD, --postgres-start CMD
 #                         stop and start that database; without them cell-store is skipped
+#   --android-kernel VMLINUX, --android-oci LAYOUT
+#                         the kernel of build-kernel.sh --recipe android-x86_64, and an OCI layout that
+#                         holds one 64-bit Redroid image; without both, the android drills are skipped
+#   --macos-inputs DIR    disk.raw (a prepared macOS disk), runtime.json, firmware.fd and agent-disk.img;
+#                         without it, the macos drill is skipped
 #   --kvm-slot 0|auto     the native plane linux-kvm's node takes: auto (the default), the first
 #                         free one, or a number to insist on that plane and stop where it is held
 #   --envd BIN            the e2b daemon (with BIN.manifest beside it) the e2b drills' tools drive
@@ -146,6 +152,7 @@ REG_DRILLS=(
   linux-kvm-cloudhv paged-device-cloudhv paged-flat-cloudhv sentry-cloudhv
   aio cell-host-loss cell-lifecycle cell-fault cell-replicas cell-postgres cell-store cell-burst
   cell-renewals cell-versions cell-versions-cloudhv
+  android cell-android macos
 )
 # The options of the cell drill that no entry above uses, each with the reason.
 # --join-cold --toolkit-measure --memory-burst --placement: measurements, no verdict
@@ -164,7 +171,7 @@ drill_planes() {
     cell-migration-mounts | cell-migration-toolkits | cell-mounts) echo 3 ;;
     cell-host-loss) echo 3 ;;
     managed-template | cell-lifecycle | cell-fault | cell-postgres | cell-store | cell-renewals) echo 2 ;;
-    cell-versions | cell-versions-cloudhv) echo 2 ;;
+    cell-versions | cell-versions-cloudhv | cell-android) echo 2 ;;
     cloudhv-driver) echo 0 ;;
     *) echo 1 ;;
   esac
@@ -192,6 +199,7 @@ reg_tag() {
     cell-host-loss) echo chl ;; cell-lifecycle) echo clc ;; cell-fault) echo cft ;; cell-replicas) echo crp ;;
     cell-postgres) echo cpg ;; cell-store) echo cst ;; cell-burst) echo cbu ;; cell-renewals) echo crn ;;
     cell-versions) echo cdv ;; cell-versions-cloudhv) echo cvc ;;
+    android) echo adr ;; cell-android) echo cad ;; macos) echo mac ;;
     *) echo "$1" ;;
   esac
 }
@@ -242,6 +250,7 @@ reg_drills_of() {
     scripts/managed-cell-warm-acceptance.sh) echo cell-warm cell-join cell-mounts ;;
     scripts/managed-cell-e2b-acceptance.sh) echo cell-e2b cell-e2b-cloudhv ;;
     scripts/managed-cell-burst-acceptance.sh) echo cell-burst ;;
+    scripts/managed-cell-android.sh) echo cell-android ;;
     scripts/managed-cell-fault-acceptance.sh) echo cell-fault ;;
     scripts/replica-acceptance.sh | scripts/replica-writer.py) echo cell-host-loss ;;
     scripts/*-acceptance.sh)
@@ -344,6 +353,9 @@ ci_tmpdir=""
 exec_samples=""
 transfer_bytes=""
 handoff_stops="${AGENTRUN_HANDOFF_STOPS:-}"
+android_kernel=""
+android_oci=""
+macos_inputs=""
 pool_stock="${ACC_POOL_STOCK:-8,64}"
 kernel_source_dir=""
 source_file=""
@@ -389,6 +401,9 @@ while (( $# > 0 )); do
     --exec-samples) exec_samples="${2:-}"; shift 2 || usage ;;
     --transfer-bytes) transfer_bytes="${2:-}"; shift 2 || usage ;;
     --handoff-stops) handoff_stops="${2:-}"; shift 2 || usage ;;
+    --android-kernel) android_kernel="${2:-}"; shift 2 || usage ;;
+    --android-oci) android_oci="${2:-}"; shift 2 || usage ;;
+    --macos-inputs) macos_inputs="${2:-}"; shift 2 || usage ;;
     --kernel-source-dir) kernel_source_dir="${2:-}"; shift 2 || usage ;;
     # Read before the library was sourced; checked here.
     --source) source_file="${AGENTRUN_ENV_FILE:-}"; shift 2 || usage ;;
@@ -602,15 +617,21 @@ reg_ab_runtime() {
   recipe="$(basename "$(dirname "$(readlink -f "${kernel}")")")"
   tag="$(cat "${kernel}.source-tag" 2>/dev/null)" || acc_die "${kernel}.source-tag is missing: the kernel's pin cannot be read"
   kernel_commit="$(cat "${kernel}.source-commit" 2>/dev/null)" || acc_die "${kernel}.source-commit is missing"
-  # The tag names its line: kernel6.18-6.18.48-... is 6.18.
-  version="$(sed -n 's/^kernel\([0-9]*\.[0-9]*\)-.*/\1/p' <<< "${tag}")"
-  [[ -n "${version}" ]] || acc_die "${kernel}.source-tag holds ${tag}, which names no kernel line"
+  local -a recipe_pins=() kernel_pins=()
+  # The PVM recipe has one pin, and each tree its own.
+  if [[ "${recipe}" != pvm-* ]]; then
+    # The tag names its line: kernel6.18-6.18.48-... is 6.18.
+    version="$(sed -n 's/^kernel\([0-9]*\.[0-9]*\)-.*/\1/p' <<< "${tag}")"
+    [[ -n "${version}" ]] || acc_die "${kernel}.source-tag holds ${tag}, which names no kernel line"
+    recipe_pins=(--source-tag "${tag}" --source-commit "${kernel_commit}" --version "${version}")
+    kernel_pins=(--kernel-version "${version}" --kernel-tag "${tag}" --kernel-commit "${kernel_commit}")
+  fi
   if ! fc_digest="$("${here}/install-firecracker-build.sh" --source-dir "${tree}/upstream/firecracker" --source-digest 2>>"${report_dir}/ab-runtime.log")"; then
     acc_note "NOTE ${tree}'s Firecracker source digest cannot be computed (see ${report_dir}/ab-runtime.log): its drills get the runtime given"
     return 0
   fi
-  kernel_digest="$("${tree}/scripts/guest/build-kernel.sh" --recipe "${recipe}" --source-tag "${tag}" \
-    --source-commit "${kernel_commit}" --version "${version}" --recipe-digest 2>>"${report_dir}/ab-runtime.log" | tail -1)" || kernel_digest=""
+  kernel_digest="$("${tree}/scripts/guest/build-kernel.sh" --recipe "${recipe}" \
+    ${recipe_pins[@]+"${recipe_pins[@]}"} --recipe-digest 2>>"${report_dir}/ab-runtime.log" | tail -1)" || kernel_digest=""
   local fc_same=0 kernel_same=0
   [[ "$(basename "$(readlink -f "${firecracker}")")" == *"-source-sha256-${fc_digest}-"* ]] && fc_same=1
   if [[ -z "${kernel_digest}" ]]; then
@@ -632,7 +653,7 @@ reg_ab_runtime() {
     --install-dir "${fc_dir}" 2>>"${report_dir}/ab-runtime.log")" \
     || acc_die "${tree}'s Firecracker did not build; see ${report_dir}/ab-runtime.log"
   profile="$(cd "${tree}" && bash scripts/prepare-agentrun-runtime.sh --firecracker-install-dir "${fc_dir}" \
-    --kernel-version "${version}" --kernel-tag "${tag}" --kernel-commit "${kernel_commit}" \
+    ${kernel_pins[@]+"${kernel_pins[@]}"} \
     --kernel-install-dir "${kernel_dir}" --runtime-dir "${scratch_dir}/runtime" \
     --tools "${tools}" --rootfs "${rootfs}" --probe-v4 "${probe_v4}" --probe-v6 "${probe_v6}" \
     --dns-resolver "${dns_resolver}" ${kernel_source_dir:+--kernel-source-dir "${kernel_source_dir}"} \
@@ -885,6 +906,15 @@ reg_argv() {
     cell-burst) REG_ARGV+=("${base[@]}" --burst) ;;
     cell-renewals) REG_ARGV+=("${base[@]}" --nodes 2 --tls --renewals 900) ;;
     cell-versions) REG_ARGV+=("${base[@]}" --nodes 2 --disk-versions) ;;
+    android)
+      REG_ARGV+=(--tools "${tools}" --firecracker "${firecracker}" --kernel "${android_kernel}"
+        --oci "android=${android_oci}" "${probes[@]}" "${place[@]}") ;;
+    cell-android)
+      REG_ARGV+=("${base[@]}" --nodes 2 --android-kernel "${android_kernel}" --android-oci "${android_oci}") ;;
+    macos)
+      REG_ARGV+=(--disk "${macos_inputs}/disk.raw" --runtime "${macos_inputs}/runtime.json"
+        --firmware "${macos_inputs}/firmware.fd" --agent-disk "${macos_inputs}/agent-disk.img"
+        --cloud-hypervisor "${cloud_hv}" --kernel "${cloud_hv_kernel}" "${probes[@]}" "${place[@]}") ;;
     cell-versions-cloudhv) REG_ARGV+=("${base[@]}" --nodes 2 --disk-versions "${ch[@]}") ;;
     cell-postgres) REG_ARGV+=("${base[@]}" --nodes 2 --store-postgres "${store_postgres}" --store-replicas) ;;
     cell-store)
@@ -915,6 +945,12 @@ reg_missing() {
     return 0
   fi
   case "${name}" in
+    android | cell-android)
+      [[ -n "${android_kernel}" && -n "${android_oci}" ]] \
+        || { echo "SKIP not run: images missing (--android-kernel and --android-oci were not given)"; return 0; } ;;
+    macos)
+      [[ -n "${macos_inputs}" ]] || { echo "SKIP not run: images missing (--macos-inputs was not given)"; return 0; }
+      [[ -z "${ch_missing}" ]] || { echo "FAIL missing: ${ch_missing}"; return 0; } ;;
     cell-postgres | cell-store)
       [[ -n "${store_postgres}" ]] || { echo "SKIP --store-postgres was not given (a file with the URL of a PostgreSQL)"; return 0; } ;;
   esac
@@ -972,8 +1008,11 @@ reg_verdict() {
   REG_STATUS="$(acc_item_status "${status}")"
   if [[ -f "${run}/terminated" ]] && (( status != 0 )); then
     REG_RESULT="terminated: ${REG_RESULT}"
-  # A baseline measured beside someone else is not silently accepted.
-  elif (( status == 0 )) && [[ "${item}" == linux-kvm* ]] && grep -q 'WARN not alone on this host at end' "${log}"; then
+  # A baseline missed beside someone else is not silently accepted, and one that was met is not
+  # called missed.
+  elif (( status == 0 )) && [[ "${item}" == linux-kvm* ]] \
+    && grep -q 'WARN not alone on this host at end' "${log}" \
+    && grep -qE 'WARN the .* level is past its baseline' "${log}"; then
     other="$(grep -m1 -oE 'WARN not alone on this host at end.*' "${log}" | sed -E 's/^WARN not alone on this host at end[:; ]*//')"
     REG_RESULT="baseline missed beside another node at end (warning): ${other:-unnamed}"
   fi

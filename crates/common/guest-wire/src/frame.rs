@@ -3,6 +3,7 @@
 
 use std::io::Read;
 
+use bytes::{Buf, Bytes, BytesMut};
 use snafu::{ResultExt, ensure};
 
 use crate::error::{Error, FrameLengthSnafu, ReadFrameSnafu};
@@ -63,6 +64,54 @@ pub fn read_frame(reader: &mut impl Read, payload: &mut Vec<u8>) -> Result<(), E
     payload.clear();
     payload.resize(length, 0);
     reader.read_exact(payload).context(ReadFrameSnafu)
+}
+
+/// The bytes of a stream of frames as they arrive. One read brings many small frames, and a large
+/// one is gathered in place; a payload is a slice of the buffer that it was read into.
+#[derive(Debug)]
+pub struct FrameBuffer {
+    bytes: BytesMut,
+    block: usize,
+}
+
+impl FrameBuffer {
+    /// A buffer that takes `block` bytes at once of frames that are smaller.
+    pub fn new(block: usize) -> FrameBuffer {
+        FrameBuffer {
+            bytes: BytesMut::new(),
+            block: block.max(FRAME_HEADER_BYTES),
+        }
+    }
+
+    /// The payload of the next whole frame, or `None` until more bytes are read into
+    /// [`space`](FrameBuffer::space). A bad length is refused as soon as its header is in.
+    pub fn next_frame(&mut self) -> Result<Option<Bytes>, Error> {
+        let Some((payload, taken)) = split_frame(&self.bytes)? else {
+            return Ok(None);
+        };
+        let length = payload.len();
+        self.bytes.advance(taken - length);
+        Ok(Some(self.bytes.split_to(length).freeze()))
+    }
+
+    /// Where the next read goes, with room for the rest of the frame that began.
+    pub fn space(&mut self) -> &mut BytesMut {
+        let held = self.bytes.len();
+        let begun = (self.bytes.first_chunk::<FRAME_HEADER_BYTES>())
+            .and_then(|header| payload_length(*header).ok())
+            .map_or(0, |length| FRAME_HEADER_BYTES + length);
+        let rest = begun.saturating_sub(held);
+        let room = self.bytes.capacity() - held;
+        if room < rest || room < FRAME_HEADER_BYTES {
+            self.bytes.reserve(rest.max(self.block));
+        }
+        &mut self.bytes
+    }
+
+    /// Whether no byte of a further frame is here: a stream that ends now ends between frames.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
 }
 
 #[cfg(test)]

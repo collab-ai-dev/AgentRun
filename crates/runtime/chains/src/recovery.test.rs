@@ -15,7 +15,9 @@ fn the_start_sweep_removes_what_no_one_owns() {
     let orphan = Hold::create(root, "orphan", &orphan_owner).unwrap();
     fs::remove_dir(&orphan_owner).unwrap();
     fs::write(owned.dir().join(".a.index.index.1.1.tmp"), b"").unwrap();
-    Pin::create(root, "pin").unwrap();
+    let pin = Pin::create(root, "pin").unwrap();
+    pin.retain_base(&node.data, &node.base, "drive-0.base")
+        .unwrap();
     let live = root.vm("live").unwrap();
     fs::write(live.file(".i.index.1.1.tmp"), b"").unwrap();
     fs::write(live.file("drive-0.cow"), b"").unwrap();
@@ -30,6 +32,21 @@ fn the_start_sweep_removes_what_no_one_owns() {
     assert_eq!(fs::read_dir(root.merging()).unwrap().count(), 0);
     assert_eq!(report.holds, ["orphan"]);
     assert_eq!(report.pins, ["pin"]);
+    let retained = node.data.retained_bases().unwrap();
+    assert_eq!(fs::read_dir(&retained).unwrap().count(), 0);
+    // A stop after the symlink, and one before the retained directory went.
+    for made in [false, true] {
+        let pin = Pin::create(root, "cut").unwrap();
+        let own = retained.join("cut");
+        std::os::unix::fs::symlink(own.join("drive-0.base"), pin.dir().join("drive-0.base"))
+            .unwrap();
+        if made {
+            fs::create_dir(&own).unwrap();
+        }
+        let again = sweep_at_start(root, |vm| vm == "live");
+        assert_eq!(again.pins, ["cut"]);
+        assert!(again.failed.is_empty() && !own.exists());
+    }
     assert_eq!(report.vms, ["gone"]);
     assert_eq!(report.temporaries.len(), 2);
     assert!(owned.dir().is_dir());

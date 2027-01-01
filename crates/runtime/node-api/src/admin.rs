@@ -14,13 +14,16 @@
 //!   `{template, vcpus, mem_mib, built_at}`; a later build replaces it, a request during a build
 //!   is told to retry, and until one exists a start of the template from it answers
 //!   `snapshot_not_ready`.
-//! - `GET /livez` answers `200` while the engine runs; `GET /readyz` `200` in the serving phase.
-//!   Both carry the phase and the fence reasons; `readyz` also `traffic_degraded`.
+//! - `GET /livez` answers `200` while the engine runs and makes progress; `GET /readyz` `200` in
+//!   the serving phase. Both carry the phase, the fence reasons, the step the recovery is at, the
+//!   sandboxes that wait since the restart, `traffic_degraded` and the age of the last sweep;
+//!   `livez` also what does not move.
 
 use std::sync::Arc;
 
 use agentrun_error::{InternalCode, OperationKind};
-use agentrun_node::{LaneKind, Phase, RegisterOutcome, TemplateRegistration};
+use agentrun_node::progress::{self, Stall};
+use agentrun_node::{GateState, LaneKind, Phase, RegisterOutcome, TemplateRegistration};
 use agentrun_vmm_driver::Driver;
 use axum::Router;
 use axum::body::Bytes;
@@ -61,8 +64,35 @@ struct InfoAnswer {
 struct HealthAnswer {
     phase: &'static str,
     fence_reasons: Vec<&'static str>,
+    /// What the start or the recovery is at, while one runs.
     #[serde(skip_serializing_if = "Option::is_none")]
-    traffic_degraded: Option<bool>,
+    step: Option<String>,
+    /// What has not moved for the process's bound: it is why the process counts as hung.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stalled: Option<Stalled>,
+    sandboxes: Waiting,
+    traffic_degraded: bool,
+    /// The age of the last lifecycle sweep; none before the first. It is stated and not judged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_sweep_secs: Option<u64>,
+}
+
+/// A mark that stands. What it is at is in the log: these routes ask for no credential.
+#[derive(Serialize)]
+struct Stalled {
+    name: &'static str,
+    secs: u64,
+}
+
+/// The sandboxes that wait since the restart.
+#[derive(Serialize)]
+struct Waiting {
+    /// Their recovery told nothing yet.
+    retrying: usize,
+    /// Their guest has not answered yet.
+    unanswered: usize,
+    /// An operation of theirs that the restart interrupted is not finished yet.
+    unfinished: usize,
 }
 
 impl OperatorRoutes {
@@ -118,37 +148,44 @@ fn fence_reasons<D: Driver + 'static>(shared: &Shared<D>) -> Vec<&'static str> {
         .collect()
 }
 
+fn health<D: Driver + 'static>(shared: &Shared<D>, stalled: Option<Stall>) -> HealthAnswer {
+    let engine = &shared.engine;
+    let waiting = |state| engine.gate().count(state);
+    HealthAnswer {
+        phase: engine.phase().as_str(),
+        fence_reasons: fence_reasons(shared),
+        step: (engine.progress().at(progress::START)).or(engine.progress().at(progress::RECOVERY)),
+        stalled: stalled.map(|stall| Stalled {
+            name: stall.name,
+            secs: stall.stands.as_secs(),
+        }),
+        sandboxes: Waiting {
+            retrying: waiting(GateState::Unheld),
+            unanswered: waiting(GateState::Unsettled),
+            unfinished: waiting(GateState::Unfinished),
+        },
+        traffic_degraded: engine.traffic_degraded(),
+        last_sweep_secs: engine.last_sweep().map(|age| age.as_secs()),
+    }
+}
+
 async fn livez<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>) -> Response {
-    let status = if shared.engine.is_alive() {
+    let stalled = shared.engine.stalled();
+    let status = if shared.engine.is_alive() && stalled.is_none() {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    json(
-        status,
-        &HealthAnswer {
-            phase: shared.engine.phase().as_str(),
-            fence_reasons: fence_reasons(&shared),
-            traffic_degraded: None,
-        },
-    )
+    json(status, &health(&shared, stalled))
 }
 
 async fn readyz<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>) -> Response {
-    let phase = shared.engine.phase();
-    let status = if phase == Phase::Serving {
+    let status = if shared.engine.phase() == Phase::Serving {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    json(
-        status,
-        &HealthAnswer {
-            phase: phase.as_str(),
-            fence_reasons: fence_reasons(&shared),
-            traffic_degraded: Some(shared.engine.traffic_degraded()),
-        },
-    )
+    json(status, &health(&shared, None))
 }
 
 async fn drain<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>) -> Response {

@@ -29,8 +29,13 @@ pub(crate) fn check_config(config: &VirtioBlockConfig) -> Result<(), VirtioBlock
     Ok(())
 }
 
-/// The bound of a running cut's wait for the requests a drive holds.
+/// The bound of a running cut's wait for the requests a drive holds: the guest runs meanwhile, and
+/// a drive of one queue holds the VMM's own thread.
 pub const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The bound of a seal's wait for them. A guest is paused before its drives are sealed where they
+/// are, so only the capture waits, and a slow disk does not fail it.
+pub const SEAL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What a drive update asks of a local COW drive's engine.
 #[cfg(feature = "local-cow")]
@@ -77,10 +82,18 @@ pub(crate) fn cow_update(
     ))
 }
 
-/// Applies `update` to the engine of a drive's only queue. The queue's requests run whole on the
-/// thread that serves it, so a drive that answers an update holds no request: its completions are
-/// on the used ring already, and the settle is immediate. New requests wait in the available ring
-/// meanwhile, and the guest runs on.
+/// The refusal of an update while a queue of the drive still holds a request: the drive keeps its
+/// writer, and its requests go on.
+#[cfg(feature = "local-cow")]
+pub(crate) fn still_held(wait: std::time::Duration) -> VirtioBlockError {
+    VirtioBlockError::FileEngine(BlockIoError::LocalCow(LocalCowError::Engine(format!(
+        "the drive still holds a request after {} ms",
+        wait.as_millis()
+    ))))
+}
+
+/// Applies `update` to the engine of a drive's only queue, which holds no request: its queue
+/// settled, and what ended is on the used ring.
 #[cfg(feature = "local-cow")]
 pub(crate) fn apply(
     engine: &mut super::io::local_cow::LocalCowEngine,
@@ -115,11 +128,20 @@ pub(crate) fn update_drive(
         return Ok(false);
     }
     let read_only = block.config.is_read_only;
+    // The drive's own path asks for the seal of its writer.
+    let wait = if path == block.config.path_on_host {
+        SEAL_WAIT
+    } else {
+        SETTLE_WAIT
+    };
     let resources = match &mut block.state {
         BlockRuntimeState::Configuring(resources, _) => resources.as_mut_slice(),
-        BlockRuntimeState::Inline(worker) => std::slice::from_mut(&mut worker.resources),
+        BlockRuntimeState::Inline(worker) => {
+            worker.update_local_cow(path, wait)?;
+            return Ok(true);
+        }
         BlockRuntimeState::Threaded(active) => {
-            update_workers(&active.worker_handles, path, read_only)?;
+            update_workers(&active.worker_handles, path, read_only, wait)?;
             return Ok(true);
         }
         BlockRuntimeState::Placeholder => return Ok(false),
@@ -150,25 +172,33 @@ pub(crate) fn follow_update(disk: &mut super::device::DiskProperties) {
     let _ = disk;
 }
 
-/// The update of a drive whose queues run on workers: every worker pauses (each settles its
-/// queue), each joins the update in turn and the last engine to join applies it, then every worker
-/// resumes. A refusal on any engine refuses the update, and the drive keeps its writer.
+/// The update of a drive whose queues run on workers: every worker settles its queue and pauses,
+/// all of them at once; each joins the update in turn and the last engine to join applies it; then
+/// every worker resumes. A queue that still holds a request, or a refusal of any engine, refuses
+/// the update, and the drive keeps its writer.
 #[cfg(feature = "local-cow")]
 fn update_workers(
     handles: &[super::worker::WorkerHandle],
     path: &str,
     read_only: bool,
+    wait: std::time::Duration,
 ) -> Result<(), VirtioBlockError> {
-    use super::worker::FlushMode;
-
     for handle in handles {
-        handle.pause(FlushMode::Drain);
+        handle.begin_settle(wait);
     }
     let mut result = Ok(());
+    // Every worker answers, also after one that holds a request.
     for handle in handles {
+        if !handle.settled() {
+            result = Err(still_held(wait));
+        }
+    }
+    for handle in handles {
+        if result.is_err() {
+            break;
+        }
         if let Err(err) = handle.update_disk_image(path.to_string(), read_only) {
             result = Err(err);
-            break;
         }
     }
     for handle in handles {
@@ -413,7 +443,10 @@ mod tests {
         engine.engine().leave();
         second.engine().leave();
         let after = open_descriptors(&dir.join("disk.cow"));
-        assert!(after < idle, "{after} descriptors after the leave, {idle} before");
+        assert!(
+            after < idle,
+            "{after} descriptors after the leave, {idle} before"
+        );
         assert_eq!(engine.writer_path(), child.canonicalize().unwrap());
         assert_eq!(second.writer_path(), child.canonicalize().unwrap());
     }
@@ -421,38 +454,47 @@ mod tests {
 
 /// The engine a restored drive runs on: a drive saved on the local COW engine whose path is now a
 /// block device restores on the raw async engine; a writable drive saved raw whose path is a
-/// regular file with a valid writer's delta header restores on the local COW engine; any other
-/// drive restores on its saved engine.
+/// writer of the local COW engine restores on that engine; any other drive restores on its saved
+/// engine. A writable drive whose file cannot be told, or is a sealed delta, is refused: the raw
+/// engine would let the guest write over the delta's own header and map.
 pub(crate) fn restore_engine(
     saved: super::device::FileEngineType,
     path: &str,
     read_only: bool,
-) -> super::device::FileEngineType {
+) -> Result<super::device::FileEngineType, VirtioBlockError> {
     #[cfg(feature = "local-cow")]
     {
-        use std::io::Read;
         use std::os::unix::fs::FileTypeExt;
 
-        let Ok(meta) = std::fs::metadata(path) else {
-            return saved;
-        };
-        if saved == FileEngineType::LocalCow && meta.file_type().is_block_device() {
-            return FileEngineType::Async;
+        let is_local = saved == FileEngineType::LocalCow;
+        if read_only && !is_local {
+            return Ok(saved);
         }
-        if saved != FileEngineType::LocalCow && !read_only && meta.file_type().is_file() {
-            let mut header = vec![0u8; 4096];
-            let is_writer = std::fs::File::open(path)
-                .and_then(|mut file| file.read_exact(&mut header))
-                .ok()
-                .and_then(|()| agentrun_cow::DeltaHeader::decode(&header).ok())
-                .is_some_and(|header| !header.sealed);
-            if is_writer {
-                return FileEngineType::LocalCow;
-            }
+        let unread = |err| VirtioBlockError::BackingFile(err, path.to_string());
+        let file_type = std::fs::metadata(path).map_err(unread)?.file_type();
+        if is_local {
+            return Ok(if file_type.is_block_device() {
+                FileEngineType::Async
+            } else {
+                saved
+            });
+        }
+        if file_type.is_file() {
+            let refuse = |err| VirtioBlockError::FileEngine(BlockIoError::LocalCow(err));
+            let file = std::fs::File::open(path).map_err(unread)?;
+            let header = agentrun_cow::file::delta_header(&file)
+                .map_err(|err| refuse(LocalCowError::Engine(err.to_string())))?;
+            return match header {
+                Some(header) if header.sealed => Err(refuse(LocalCowError::Unsupported(
+                    "sealed delta as a writable drive",
+                ))),
+                Some(_) => Ok(FileEngineType::LocalCow),
+                None => Ok(saved),
+            };
         }
     }
     let _ = (path, read_only);
-    saved
+    Ok(saved)
 }
 
 #[cfg(all(test, feature = "local-cow"))]
@@ -463,29 +505,56 @@ mod restore_tests {
     #[test]
     fn test_restore_engine() {
         let (dir, drive) = delta_drive(1 << 20);
-        let drive = drive.to_str().unwrap();
+        let path = drive.to_str().unwrap();
+        let engine = |saved, path: &str, read_only| restore_engine(saved, path, read_only);
         // A raw drive whose path is now a writer restores on the local COW engine.
+        for saved in [
+            FileEngineType::Async,
+            FileEngineType::Sync,
+            FileEngineType::LocalCow,
+        ] {
+            assert_eq!(
+                engine(saved, path, false).unwrap(),
+                FileEngineType::LocalCow
+            );
+        }
         assert_eq!(
-            restore_engine(FileEngineType::Async, drive, false),
-            FileEngineType::LocalCow
-        );
-        assert_eq!(
-            restore_engine(FileEngineType::Sync, drive, false),
-            FileEngineType::LocalCow
-        );
-        assert_eq!(
-            restore_engine(FileEngineType::Sync, drive, true),
+            engine(FileEngineType::Sync, path, true).unwrap(),
             FileEngineType::Sync
-        );
-        assert_eq!(
-            restore_engine(FileEngineType::LocalCow, drive, false),
-            FileEngineType::LocalCow
         );
         // A raw file stays raw.
         let base = dir.as_path().join("base.raw");
         assert_eq!(
-            restore_engine(FileEngineType::Async, base.to_str().unwrap(), false),
+            engine(FileEngineType::Async, base.to_str().unwrap(), false).unwrap(),
             FileEngineType::Async
         );
+    }
+
+    #[test]
+    fn test_a_drive_that_is_no_writer_and_no_raw_file_restores_on_no_engine() {
+        use std::os::unix::fs::FileExt;
+
+        let (dir, drive) = delta_drive(1 << 20);
+        let refused = |path: &std::path::Path| {
+            restore_engine(FileEngineType::Async, path.to_str().unwrap(), false).unwrap_err()
+        };
+        assert!(matches!(
+            refused(&dir.as_path().join("gone.cow")),
+            VirtioBlockError::BackingFile(..)
+        ));
+        let writer = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(&drive)
+            .unwrap();
+        // A sealed delta, then one whose header is damaged.
+        let mut header = agentrun_cow::file::delta_header(&writer).unwrap().unwrap();
+        header.sealed = true;
+        let header = header.encode().unwrap();
+        writer.write_all_at(&header[..], 0).unwrap();
+        let sealed = refused(&drive).to_string();
+        assert!(sealed.contains("sealed delta"), "{sealed}");
+        writer.write_all_at(&[0xff], 8).unwrap();
+        assert!(matches!(refused(&drive), VirtioBlockError::FileEngine(_)));
     }
 }

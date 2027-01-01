@@ -375,7 +375,7 @@ impl Superblock {
 pub fn superblock_checksum(block: &[u8]) -> u32 {
     let mut copy = block[SUPER_OFFSET as usize..].to_vec();
     copy[4..8].fill(0);
-    !crc32c::crc32c(&copy)
+    !agentrun_artifact_format::crc32c(&copy)
 }
 
 #[cfg(test)]

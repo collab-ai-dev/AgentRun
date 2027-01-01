@@ -124,7 +124,7 @@ fn many_waiters_never_hold_more_than_the_bound() {
     assert_eq!(permits.waiting(), 0);
 }
 
-fn device(bytes: usize) -> Arc<File> {
+fn device(bytes: usize) -> Arc<dyn PrefaultDevice> {
     let mut file = tempfile::tempfile().unwrap();
     file.write_all(&vec![7u8; bytes]).unwrap();
     Arc::new(file)
@@ -141,10 +141,15 @@ fn the_pool_reads_in_the_order_handed_in_and_says_which_failed() {
         .enumerate()
     {
         let (answers, done) = (Arc::clone(&answers), done.clone());
-        pool.submit(Arc::clone(&file), range, move |read| {
-            answers.lock().push((n, read.is_ok()));
-            let _ = done.send(());
-        });
+        pool.submit(
+            Arc::clone(&file),
+            range,
+            &PrefaultStop::default(),
+            move |read| {
+                answers.lock().push((n, read.is_ok()));
+                let _ = done.send(());
+            },
+        );
     }
     for _ in 0..3 {
         all.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -162,12 +167,17 @@ fn the_pool_runs_no_more_threads_than_its_bound_and_they_end_once_idle() {
     // Two reads hold both threads until the test lets them go; six more wait in line.
     for n in 0..8 {
         let (done, gate) = (done.clone(), Arc::clone(&gate));
-        pool.submit(Arc::clone(&file), 0..4096, move |read| {
-            if n < 2 {
-                gate.wait();
-            }
-            let _ = done.send(read.is_ok());
-        });
+        pool.submit(
+            Arc::clone(&file),
+            0..4096,
+            &PrefaultStop::default(),
+            move |read| {
+                if n < 2 {
+                    gate.wait();
+                }
+                let _ = done.send(read.is_ok());
+            },
+        );
     }
     until("both threads run", || pool.threads() == 2);
     assert_eq!(pool.threads(), 2);
@@ -185,9 +195,14 @@ fn reads_queued_past_the_idle_threads_each_get_a_thread() {
     let file = device(1 << 20);
     // One read leaves one thread idle.
     let (done, first) = std::sync::mpsc::channel();
-    pool.submit(Arc::clone(&file), 0..4096, move |read| {
-        let _ = done.send(read.is_ok());
-    });
+    pool.submit(
+        Arc::clone(&file),
+        0..4096,
+        &PrefaultStop::default(),
+        move |read| {
+            let _ = done.send(read.is_ok());
+        },
+    );
     assert!(first.recv_timeout(Duration::from_secs(5)).unwrap());
     until("the thread is idle", || pool.state.lock().idle == 1);
     assert_eq!(pool.threads(), 1);
@@ -199,17 +214,22 @@ fn reads_queued_past_the_idle_threads_each_get_a_thread() {
     let (done, all) = std::sync::mpsc::channel();
     for _ in 0..4 {
         let (gate, done) = (Arc::clone(&gate), done.clone());
-        pool.submit(Arc::clone(&file), 0..4096, move |read| {
-            let (state, opened) = &*gate;
-            let mut state = state.lock();
-            state.0 += 1;
-            opened.notify_all();
-            while !state.1 {
-                opened.wait(&mut state);
-            }
-            drop(state);
-            let _ = done.send(read.is_ok());
-        });
+        pool.submit(
+            Arc::clone(&file),
+            0..4096,
+            &PrefaultStop::default(),
+            move |read| {
+                let (state, opened) = &*gate;
+                let mut state = state.lock();
+                state.0 += 1;
+                opened.notify_all();
+                while !state.1 {
+                    opened.wait(&mut state);
+                }
+                drop(state);
+                let _ = done.send(read.is_ok());
+            },
+        );
     }
     until("four reads are in flight at once", || gate.0.lock().0 == 4);
     assert_eq!(pool.threads(), 4);
@@ -254,7 +274,8 @@ fn the_prefault_takes_its_reads_in_the_order_they_land_and_the_rest_once_the_fet
             Arc::clone(&landed),
             reads.clone(),
         );
-        thread::spawn(move || prefault_device(&file, &reads, 2, &pool, Some(&landed)))
+        let stop = PrefaultStop::default();
+        thread::spawn(move || prefault_device(&file, &reads, 2, &pool, Some(&landed), &stop))
     };
     thread::sleep(Duration::from_millis(20));
     assert!(!prefaulting.is_finished(), "four reads have not landed");
@@ -265,7 +286,89 @@ fn the_prefault_takes_its_reads_in_the_order_they_land_and_the_rest_once_the_fet
     assert_eq!(prefaulted.bytes, 5 * 4096);
     // Without a fetch, in plan order; the first failure ends it.
     let short: Vec<Range<u64>> = vec![0..4096, 1 << 20..(1 << 20) + 4096, 4096..8192];
-    let failed = prefault_device(&file, &short, 1, &pool, None);
+    let failed = prefault_device(&file, &short, 1, &pool, None, &PrefaultStop::default());
     assert!(failed.failed.is_some());
     assert_eq!(failed.reads, 1);
+}
+
+/// A device whose reads wait until the test lets them go, each noted as it begins.
+#[derive(Default)]
+struct Held {
+    begun: std::sync::atomic::AtomicUsize,
+    open: (parking_lot::Mutex<bool>, parking_lot::Condvar),
+}
+
+impl Held {
+    fn begun(&self) -> usize {
+        self.begun.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn let_go(&self) {
+        *self.open.0.lock() = true;
+        self.open.1.notify_all();
+    }
+}
+
+impl PrefaultDevice for Arc<Held> {
+    fn read_range(&self, _buf: &mut [u8], _offset: u64) -> io::Result<()> {
+        self.begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut open = self.open.0.lock();
+        while !*open {
+            self.open.1.wait(&mut open);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn a_stopped_prefault_ends_with_its_reads_in_flight_and_makes_none_that_waits() {
+    let reads: Vec<Range<u64>> = (0..100u64).map(|n| n * 4096..(n + 1) * 4096).collect();
+    // One thread for two devices: the second one's reads are in line when it is stopped.
+    let pool = PrefaultPool::new(1, Duration::from_millis(50));
+    let start = |held: &Arc<Held>, landed: Option<Arc<crate::fetch::Landed>>| {
+        let stop = PrefaultStop::new(landed.clone());
+        let device: Arc<dyn PrefaultDevice> = Arc::new(Arc::clone(held));
+        let (pool, reads, ended) = (Arc::clone(&pool), reads.clone(), stop.clone());
+        let prefaulting = thread::spawn(move || {
+            let done = prefault_device(&device, &reads, 3, &pool, landed.as_deref(), &ended);
+            // Nothing else has the device open: its owner may close it.
+            assert_eq!(Arc::strong_count(&device), 1);
+            done
+        });
+        (prefaulting, stop)
+    };
+    let (first, second) = (Arc::new(Held::default()), Arc::new(Held::default()));
+    let (one, stop_one) = start(&first, None);
+    until("the first device's read runs", || first.begun() == 1);
+    let (two, stop_two) = start(&second, None);
+    until("the second one's reads are in line", || {
+        pool.state.lock().jobs.len() == 5
+    });
+    stop_two.stop();
+    stop_one.stop();
+    thread::sleep(Duration::from_millis(20));
+    assert!(!one.is_finished(), "a read is in flight");
+    first.let_go();
+    let (one, two) = (one.join().unwrap(), two.join().unwrap());
+    assert!(one.stopped && two.stopped);
+    assert!(
+        one.failed.is_none() && two.failed.is_none(),
+        "{one:?} {two:?}"
+    );
+    assert_eq!((one.reads, first.begun()), (1, 1));
+    assert_eq!((two.reads, second.begun()), (0, 0));
+
+    // One that waits for its fetch ends at once.
+    let warm = crate::fetch::Warm {
+        generation: 0,
+        range: 0..4096,
+        reads: (0..100).collect(),
+    };
+    let landed = crate::fetch::Landed::new(100, &[warm]);
+    let (waiting, stop) = start(&first, Some(landed));
+    thread::sleep(Duration::from_millis(20));
+    assert!(!waiting.is_finished(), "nothing landed");
+    stop.stop();
+    let done = waiting.join().unwrap();
+    assert_eq!((done.stopped, done.reads, first.begun()), (true, 0, 1));
 }

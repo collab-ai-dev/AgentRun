@@ -100,6 +100,20 @@ impl<'f> DataExtents<'f> {
     }
 }
 
+/// The first byte at or after `from` and before `end` that `file` holds data at: one seek. None
+/// where only a hole is left; `from` itself on a filesystem that does not tell holes.
+pub fn data_from(file: &impl AsFd, from: u64, end: u64) -> Result<Option<u64>> {
+    if from >= end {
+        return Ok(None);
+    }
+    match seek_data(file.as_fd(), from) {
+        Seek::Found(start) => Ok((start < end).then_some(start)),
+        Seek::End => Ok(None),
+        Seek::Unsupported => Ok(Some(from)),
+        Seek::Failed(errno) => Err(os(errno)).context(IoSnafu { op: "SEEK_DATA" }),
+    }
+}
+
 impl Iterator for DataExtents<'_> {
     type Item = Result<Range<u64>>;
 

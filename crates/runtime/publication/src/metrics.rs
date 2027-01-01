@@ -1,7 +1,50 @@
-//! The publication's metrics. The remote process registers [`METRICS`], the control process
-//! [`ENCODE_METRICS`].
+//! The publication's metrics. The control process, which encodes, and the remote process, which
+//! sends, each serve both collections with their own counts.
 
-use agentrun_metrics::{Collection, Counter};
+use agentrun_metrics::{Collection, Counter, Histogram, LabelSet};
+
+/// A phase of an `encode` or a `send`. The first five are an encode's, the others a send's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "phase")]
+pub enum PublicationPhase {
+    /// The wait for a reclamation of the store.
+    Wait,
+    /// The closure laid out in the store.
+    Layout,
+    /// The disk's chain.
+    Disk,
+    /// The memory's chain.
+    Memory,
+    /// The closure's other files named by their content, and the record.
+    Files,
+    /// The choice of the copies: what the origin holds and what is sent.
+    Plan,
+    /// The objects sent.
+    Objects,
+    /// The root made and stored.
+    Root,
+}
+
+impl PublicationPhase {
+    /// The phase as its label's value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PublicationPhase::Wait => "wait",
+            PublicationPhase::Layout => "layout",
+            PublicationPhase::Disk => "disk",
+            PublicationPhase::Memory => "memory",
+            PublicationPhase::Files => "files",
+            PublicationPhase::Plan => "plan",
+            PublicationPhase::Objects => "objects",
+            PublicationPhase::Root => "root",
+        }
+    }
+}
+
+/// 12 edges from 10 ms to 30 minutes.
+const PHASE_EDGES: [f64; 12] = [
+    0.01, 0.05, 0.25, 1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
+];
 
 /// The publication steps' families.
 #[derive(Collection)]
@@ -15,6 +58,12 @@ pub struct PublicationMetrics {
     pub layers_encoded_total: Counter,
     /// Disk layers reused from the index of encoded deltas.
     pub layers_reused_total: Counter,
+    /// Tails of disk chains at their depth ceiling that were folded into one layer.
+    pub tail_folds_total: Counter,
+    /// Folded tails that a later encode of the same chain, or of one layer more, took again.
+    pub tail_folds_reused_total: Counter,
+    /// Encoded bytes of the folded tails.
+    pub tail_folded_bytes_total: Counter,
     /// Names found at another size in the publication store and moved aside.
     pub torn_objects_total: Counter,
     /// Bytes a send stored as new copies.
@@ -29,6 +78,9 @@ pub struct PublicationMetrics {
     pub steps_failed_total: Counter,
     /// Repeated requests answered from a recorded outcome.
     pub outcomes_replayed_total: Counter,
+    /// The phases of encodes and sends, each as it ended.
+    #[metric(buckets = PHASE_EDGES)]
+    pub phase_seconds: Histogram<12, PublicationPhase, { PublicationPhase::CARDINALITY }>,
 }
 
 impl std::fmt::Debug for PublicationMetrics {

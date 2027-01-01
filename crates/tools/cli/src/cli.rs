@@ -358,11 +358,24 @@ pub struct CreateArgs {
     pub root_from_version: Option<String>,
     #[command(flatten)]
     pub rules: RulesArgs,
+    /// The guest gives back what its kernel caches once its workload rested for this many
+    /// seconds; 0 never.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(0..=86_400))]
+    pub idle_reclaim_after_secs: Option<u32>,
+    /// What the caches must have grown by first, in MiB.
+    #[arg(long, requires = "idle_reclaim_after_secs",
+        value_parser = clap::value_parser!(u32).range(1..=1_048_576))]
+    pub idle_reclaim_min_growth_mib: Option<u32>,
+    /// The CPU, in thousandths of one, that a resting workload uses at most.
+    #[arg(long, requires = "idle_reclaim_after_secs",
+        value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+    pub idle_reclaim_max_cpu_millicores: Option<u32>,
     /// The whole create request as a JSON file, in place of every other option.
     #[arg(long, conflicts_with_all = ["template", "snapshot", "startup", "vcpus", "mem_mib",
         "warm", "labels", "env", "ttl_secs", "on_expiry", "class", "ready_timeout_secs",
-        "data_disk", "data_disk_gib", "from_version", "keep_last_count", "keep_last_secs",
-        "versions_max_bytes"])]
+        "data_disk", "data_disk_gib", "from_version", "root_versions", "root_from_version",
+        "keep_last_count", "keep_last_secs", "versions_max_bytes", "idle_reclaim_after_secs",
+        "idle_reclaim_min_growth_mib", "idle_reclaim_max_cpu_millicores"])]
     pub request: Option<PathBuf>,
 }
 
@@ -459,6 +472,12 @@ impl CreateArgs {
             Class::BestEffort => models::SandboxClass::BestEffort,
         });
         request.timeout_secs = self.ready_timeout_secs;
+        request.idle_reclaim =
+            (self.idle_reclaim_after_secs).map(|after_secs| models::SandboxIdleReclaimRequest {
+                after_secs,
+                min_growth_mib: self.idle_reclaim_min_growth_mib,
+                max_cpu_millicores: self.idle_reclaim_max_cpu_millicores,
+            });
         let roots = self.root_versions || self.root_from_version.is_some();
         match (&self.data_disk, self.data_disk_gib) {
             (Some(path), Some(size_gib)) => {
@@ -568,6 +587,30 @@ pub struct ExecArgs {
     /// The user to run as: a name or a uid the guest lists.
     #[arg(long)]
     pub user: Option<String>,
+    /// Runs the command in the Android of an Android sandbox, not beside it: with the environment
+    /// that Android gives its services.
+    #[arg(long, conflicts_with_all = ["cwd", "env", "user", "name"])]
+    pub android: bool,
+    /// Makes the command the sandbox's one running command of this name: while it runs, another
+    /// exec of the name starts nothing and joins it.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// When the guest starts the command again after it ended: this exec answers its first end.
+    #[arg(long, value_enum, requires = "name")]
+    pub restart: Option<Restart>,
+    /// What the guest asks the command to see whether it is well, `tcp:PORT` or `http:PORT/PATH` of
+    /// its loopback address; a command that fails it is ended.
+    #[arg(long, value_parser = parse_liveness, requires = "name")]
+    pub liveness: Option<agentrun_sdk::data_plane::LivenessProbe>,
+    /// The time between two liveness checks.
+    #[arg(long, value_name = "MS", default_value_t = 10_000, value_parser = clap::value_parser!(u32).range(100..), requires = "liveness")]
+    pub liveness_period_ms: u32,
+    /// The time that one liveness check has.
+    #[arg(long, value_name = "MS", default_value_t = 1_000, value_parser = clap::value_parser!(u32).range(10..), requires = "liveness")]
+    pub liveness_timeout_ms: u32,
+    /// The liveness checks that fail one after the other before the command is ended.
+    #[arg(long, value_name = "COUNT", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..), requires = "liveness")]
+    pub liveness_failures: u32,
     /// Sends this process's standard input to the command.
     #[arg(long, short)]
     pub interactive: bool,
@@ -578,6 +621,9 @@ pub struct ExecArgs {
 
 impl ExecArgs {
     pub fn request(&self) -> agentrun_sdk::data_plane::ExecRequest {
+        if self.android {
+            return agentrun_sdk::data_plane::ExecRequest::in_android(&self.argv);
+        }
         agentrun_sdk::data_plane::ExecRequest {
             argv: self.argv.clone(),
             cwd: self.cwd.clone(),
@@ -586,7 +632,50 @@ impl ExecArgs {
                 .user
                 .clone()
                 .map(|name| agentrun_sdk::data_plane::RunAs::User { name }),
+            name: self.name.clone(),
+            supervision: self.supervision(),
             ..agentrun_sdk::data_plane::ExecRequest::default()
+        }
+    }
+
+    /// How the guest is to look after the command; none where the caller asked for nothing of it.
+    fn supervision(&self) -> Option<agentrun_sdk::data_plane::Supervision> {
+        if self.restart.is_none() && self.liveness.is_none() {
+            return None;
+        }
+        let liveness = self
+            .liveness
+            .clone()
+            .map(|probe| agentrun_sdk::data_plane::Liveness {
+                probe,
+                period_ms: self.liveness_period_ms,
+                timeout_ms: self.liveness_timeout_ms,
+                failure_threshold: self.liveness_failures,
+                initial_delay_ms: None,
+            });
+        Some(agentrun_sdk::data_plane::Supervision {
+            liveness,
+            restart: self.restart.map(Restart::policy),
+        })
+    }
+}
+
+/// When a guest starts a command again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Restart {
+    Never,
+    /// After an end by a signal, a failed liveness check or an exit code other than 0.
+    OnFailure,
+    Always,
+}
+
+impl Restart {
+    fn policy(self) -> agentrun_sdk::data_plane::RestartPolicy {
+        use agentrun_sdk::data_plane::RestartPolicy;
+        match self {
+            Restart::Never => RestartPolicy::Never,
+            Restart::OnFailure => RestartPolicy::OnFailure,
+            Restart::Always => RestartPolicy::Always,
         }
     }
 }
@@ -605,9 +694,31 @@ pub struct PtyArgs {
     /// The user to run as.
     #[arg(long)]
     pub user: Option<String>,
-    /// The program; `/bin/sh` by default.
+    /// Runs the program in the Android of an Android sandbox, not beside it.
+    #[arg(long, conflicts_with = "user")]
+    pub android: bool,
+    /// The program; a shell by default.
     #[arg(last = true)]
     pub argv: Vec<String>,
+}
+
+impl PtyArgs {
+    /// The program that the terminal runs.
+    pub fn program(&self) -> Vec<String> {
+        let shell = if self.android {
+            "/system/bin/sh"
+        } else {
+            "/bin/sh"
+        };
+        let argv = match self.argv.is_empty() {
+            true => vec![shell.to_owned()],
+            false => self.argv.clone(),
+        };
+        match self.android {
+            true => agentrun_sdk::data_plane::ExecRequest::in_android(argv).argv,
+            false => argv,
+        }
+    }
 }
 
 /// How a sandbox pauses.
@@ -988,6 +1099,44 @@ pub enum DesktopCommand {
         #[arg(long, default_value_t = 28_800, value_parser = clap::value_parser!(u32).range(60..=86_400))]
         ttl_secs: u32,
     },
+    /// Writes a PNG of the screen to a new file. It needs no service in the guest, and wakes no
+    /// paused sandbox.
+    Screen {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// The file to write; there is none yet.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Moves, taps, drags and turns the wheel at pixels of the screen, in order.
+    Pointer {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// A JSON file such as `{"actions":[{"kind":"tap","at":{"x":10,"y":10}}]}`; the kinds are
+        /// `move`, `tap`, `drag` and `wheel`, 1 to 32 of them.
+        #[arg(long)]
+        actions: PathBuf,
+    },
+    /// Asks a macOS desktop one thing of its accessibility tree and prints the answer. It wakes a
+    /// paused sandbox.
+    Accessibility {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// A JSON file such as `{"operation":"tree","application":null,"depth":8,"elements":500}`;
+        /// the operations are `tree`, `element_at`, `press`, `set_value`, `focus`, `keys` and
+        /// `scroll`.
+        #[arg(long)]
+        request: PathBuf,
+    },
+    /// Collects a Windows guest's services, sessions, network, devices and last events into a new
+    /// file. It holds the tenant's data, so only its owner can read the file.
+    Diagnose {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// The file to write; there is none yet.
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Serves the desktop on a loopback port for a native RDP client, until interrupted.
     Connect {
         /// The file `open` wrote.
@@ -1033,6 +1182,30 @@ pub fn parse_template(text: &str) -> Result<TemplateName, String> {
 /// Parses an idempotency key.
 pub fn parse_key(text: &str) -> Result<IdempotencyKey, String> {
     IdempotencyKey::parse(text).map_err(|error| error.to_string())
+}
+
+/// Parses a liveness check: `tcp:PORT`, or `http:PORT/PATH` with its path from the slash on.
+pub fn parse_liveness(text: &str) -> Result<agentrun_sdk::data_plane::LivenessProbe, String> {
+    use agentrun_sdk::data_plane::{HttpLivenessProbe, LivenessProbe, TcpLivenessProbe};
+    let port_of = |port: &str| {
+        let port = port.parse::<u16>().ok().filter(|port| *port > 0);
+        port.map(u32::from)
+            .ok_or_else(|| format!("{text:?} names no port of 1 to 65535"))
+    };
+    match text.split_once(':') {
+        Some(("tcp", port)) => Ok(LivenessProbe::Tcp(TcpLivenessProbe {
+            port: port_of(port)?,
+        })),
+        Some(("http", rest)) => {
+            let slash = rest.find('/').unwrap_or(rest.len());
+            let (port, path) = rest.split_at(slash);
+            Ok(LivenessProbe::Http(HttpLivenessProbe {
+                port: port_of(port)?,
+                path: if path.is_empty() { "/" } else { path }.to_owned(),
+            }))
+        }
+        _ => Err(format!("{text:?} is neither tcp:PORT nor http:PORT/PATH")),
+    }
 }
 
 /// Parses `key=value`: a nonempty key without `=`, then any value.

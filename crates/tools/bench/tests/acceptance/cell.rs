@@ -1678,8 +1678,14 @@ fn upload_kit_kernel(objects: &Path) -> Result<serde_json::Value, String> {
         .ctx("the guest kernel")?
         .len();
     let mut uploaded = upload_object(&kit.kernel, &digest, objects)?;
+    // The kit's kernel is the one this host's guests boot.
+    let virt = match Path::new("/sys/module/kvm_pvm").exists() {
+        true => "pvm",
+        false => "hardware",
+    };
     Ok(json!({
         "backend": crate::real::backend().node_file_name(),
+        "virt": virt,
         "digest": digest,
         "size_bytes": size,
         "release": field("kernel_release")?,

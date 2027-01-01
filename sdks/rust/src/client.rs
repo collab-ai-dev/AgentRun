@@ -18,6 +18,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use snafu::{IntoError, ResultExt};
 
+use crate::data_plane::ConnectPolicy;
 use crate::endpoint::Endpoint;
 use crate::error::{
     ApiSnafu, DecodeSnafu, EncodeSnafu, Error, InvalidArgumentSnafu, ReadBodySnafu, Result,
@@ -54,6 +55,8 @@ pub struct ClientBuilder {
     retry: RetryPolicy,
     request_timeout: Duration,
     connect_timeout: Duration,
+    connect: ConnectPolicy,
+    agent_timeout: Duration,
     helper_timeout: Duration,
     roots: Roots,
     identity: Option<ClientIdentity>,
@@ -99,6 +102,21 @@ impl ClientBuilder {
     /// The bound of one connection's TCP connect.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
+        self
+    }
+
+    /// How long an agent that a stream reached may take to answer it, and how often it is asked
+    /// over a new one.
+    pub fn connect_policy(mut self, policy: ConnectPolicy) -> Self {
+        self.connect = policy;
+        self
+    }
+
+    /// How long a guest's agent may take to answer a request, 60 s by default: the start of a
+    /// process, a file's metadata, the open of a transfer. What a process or a transfer takes
+    /// itself has no bound.
+    pub fn agent_request_timeout(mut self, timeout: Duration) -> Self {
+        self.agent_timeout = timeout;
         self
     }
 
@@ -169,6 +187,20 @@ impl ClientBuilder {
             }
             .fail();
         }
+        let connect = [
+            self.connect.answer,
+            self.connect.pause,
+            self.connect.total,
+            self.agent_timeout,
+        ];
+        if connect.contains(&Duration::ZERO) {
+            return InvalidArgumentSnafu {
+                what: "connect policy",
+                reason: "each of its times and an agent's request timeout is above zero"
+                    .to_string(),
+            }
+            .fail();
+        }
         let transport = Transport::new(&self.roots, self.identity.as_ref(), self.connect_timeout)?;
         Ok(Client {
             inner: Arc::new(Inner {
@@ -177,6 +209,8 @@ impl ClientBuilder {
                 transport,
                 retry: self.retry,
                 request_timeout: self.request_timeout,
+                connect: self.connect,
+                agent_timeout: self.agent_timeout,
                 helper_timeout: self.helper_timeout,
                 user_agent,
                 ambiguous_create: self.ambiguous_create,
@@ -202,6 +236,8 @@ pub(crate) struct Inner {
     pub(crate) transport: Transport,
     pub(crate) retry: RetryPolicy,
     pub(crate) request_timeout: Duration,
+    pub(crate) connect: ConnectPolicy,
+    pub(crate) agent_timeout: Duration,
     pub(crate) helper_timeout: Duration,
     pub(crate) user_agent: HeaderValue,
     pub(crate) ambiguous_create: AmbiguousCreate,
@@ -318,6 +354,8 @@ impl Client {
             retry: RetryPolicy::default(),
             request_timeout: Duration::from_secs(90),
             connect_timeout: Duration::from_secs(10),
+            connect: ConnectPolicy::default(),
+            agent_timeout: crate::data_plane::REQUEST_TIMEOUT,
             helper_timeout: crate::HELPER_TIMEOUT,
             roots: Roots::Native,
             identity: None,

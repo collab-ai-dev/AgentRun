@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use agentrun_api::models as public;
 use agentrun_domain::{
-    FlowLimits, MemResize, SandboxClass, SandboxLimits, Size, TokenRate, VcpusResize,
+    FlowLimits, IdleReclaimAsk, MemResize, SandboxClass, SandboxLimits, Size, TokenRate,
+    VcpusResize,
 };
 use agentrun_error::{ErrorExt as _, InternalCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, TenantId, canon};
@@ -35,9 +36,6 @@ use snafu::ResultExt;
 
 use crate::error::{DomainSnafu, EncodeSnafu, IdentitySnafu, NodeApiError, Result};
 use crate::record::same_shape;
-
-/// The default and the ceiling of a create's wait.
-pub(crate) const CREATE_WAIT: Duration = Duration::from_secs(60);
 
 /// The semantic digest of a request body: its canonical JSON.
 pub(crate) fn digest_of<T: serde::Serialize>(
@@ -128,6 +126,32 @@ pub(crate) fn diagnostics_of(
             d.watermark_percent,
             d.include_cmdline,
         ),
+        None => Ok(None),
+    }
+}
+
+/// When the guest gives back its idle caches, as a request asks it, checked; none is never.
+pub(crate) fn idle_reclaim_of(
+    asked: Option<&internal::SandboxIdleReclaimRequest>,
+) -> Result<Option<IdleReclaimAsk>> {
+    match asked {
+        Some(ask) => {
+            IdleReclaimAsk::checked(ask.after_secs, ask.min_growth_mib, ask.max_cpu_millicores)
+                .context(DomainSnafu)
+        }
+        None => Ok(None),
+    }
+}
+
+/// [`idle_reclaim_of`] of a public request.
+fn public_idle_reclaim(
+    asked: Option<&public::SandboxIdleReclaimRequest>,
+) -> Result<Option<IdleReclaimAsk>> {
+    match asked {
+        Some(ask) => {
+            IdleReclaimAsk::checked(ask.after_secs, ask.min_growth_mib, ask.max_cpu_millicores)
+                .context(DomainSnafu)
+        }
         None => Ok(None),
     }
 }
@@ -1185,6 +1209,7 @@ pub(crate) fn workload_start(
             archive_target: Some(workload.archive_target.to_string()),
             archive_after_secs: workload.archive_after_secs,
             early_kill: workload.memory_guard.as_ref().map(|guard| guard.early_kill),
+            idle_reclaim: idle_reclaim_of(workload.idle_reclaim.as_ref())?,
             restart_application: workload.restart_application == Some(true),
             diagnostics,
             replica_period_secs: workload.replica_period_secs,
@@ -1583,6 +1608,7 @@ pub(crate) fn public_start(
             network,
             environment,
             early_kill: request.memory_guard.as_ref().map(|guard| guard.early_kill),
+            idle_reclaim: public_idle_reclaim(request.idle_reclaim.as_ref())?,
             restart_application,
             diagnostics,
             disk_versions,

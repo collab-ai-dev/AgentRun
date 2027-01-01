@@ -29,7 +29,7 @@ pub struct Owner {
 
 impl Owner {
     /// A new artifact ID for one image: a random UUIDv7, as a standalone node mints one.
-    fn artifact(&self) -> ArtifactId {
+    pub(crate) fn artifact(&self) -> ArtifactId {
         ArtifactId::new_v7(self.published, self.tenant)
     }
 }
@@ -87,7 +87,7 @@ pub struct EncodeReport {
     pub out: PathBuf,
 }
 
-fn entry(role: &str, image: &Path, encoded: &EncodedImage) -> ImageEntry {
+pub(crate) fn entry(role: &str, image: &Path, encoded: &EncodedImage) -> ImageEntry {
     ImageEntry {
         role: role.to_owned(),
         image: image.display().to_string(),
@@ -101,7 +101,7 @@ fn entry(role: &str, image: &Path, encoded: &EncodedImage) -> ImageEntry {
 }
 
 /// Stores a manifest in the output under its content digest.
-fn store_manifest(out: &Path, encoded: &EncodedImage) -> Result<()> {
+pub(crate) fn store_manifest(out: &Path, encoded: &EncodedImage) -> Result<()> {
     let path = out.join(encoded.manifest.digest().to_string());
     let bytes = encoded.manifest.bytes();
     if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) {
@@ -118,14 +118,14 @@ fn store_manifest(out: &Path, encoded: &EncodedImage) -> Result<()> {
     })
 }
 
-fn prepare_out(out: &Path) -> Result<()> {
+pub(crate) fn prepare_out(out: &Path) -> Result<()> {
     fs::create_dir_all(out).context(IoSnafu {
         action: "create the output",
         path: out,
     })
 }
 
-fn options(compression: ObjectCompression) -> EncodeOptions {
+pub(crate) fn options(compression: ObjectCompression) -> EncodeOptions {
     EncodeOptions {
         compression,
         ..EncodeOptions::default()
@@ -338,9 +338,32 @@ struct RuntimeText {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PlatformText {
+pub(crate) struct PlatformText {
     os: String,
     architecture: String,
+}
+
+impl PlatformText {
+    fn architecture(&self) -> Result<Architecture> {
+        match self.architecture.as_str() {
+            "x86_64" => Ok(Architecture::X86_64),
+            "aarch64" => Ok(Architecture::Aarch64),
+            other => invalid("a runtime", format!("architecture `{other}`")),
+        }
+    }
+
+    /// The platform of a guest whose root is a whole disk.
+    pub(crate) fn whole_disk(&self) -> Result<Platform> {
+        let os = match self.os.as_str() {
+            "windows" => Os::Windows,
+            "macos" => Os::Macos,
+            other => return invalid("a runtime", format!("a whole disk of system `{other}`")),
+        };
+        Ok(Platform {
+            os,
+            architecture: self.architecture()?,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -359,18 +382,16 @@ pub fn parse_runtime(text: &str) -> Result<Runtime> {
         "android" => Os::Android,
         other => return invalid("a runtime", format!("an overlay root of system `{other}`")),
     };
-    let architecture = match parsed.platform.architecture.as_str() {
-        "x86_64" => Architecture::X86_64,
-        "aarch64" => Architecture::Aarch64,
-        other => return invalid("a runtime", format!("architecture `{other}`")),
-    };
+    let architecture = parsed.platform.architecture()?;
     if parsed.boot.kind != "linux_kernel" {
         return invalid("a runtime", "an overlay root boots the node's Linux kernel");
     }
-    Ok(Runtime {
+    let runtime = Runtime {
         platform: Platform { os, architecture },
         boot: Boot::LinuxKernel,
-    })
+    };
+    runtime.validate().context(FormatSnafu)?;
+    Ok(runtime)
 }
 
 #[cfg(test)]

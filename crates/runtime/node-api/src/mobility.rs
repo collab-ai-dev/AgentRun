@@ -84,7 +84,7 @@ pub(crate) async fn handoff_pause<D: Driver + 'static>(
     let record = handoff_record(plan)?;
     let owner = shared.owner.clone();
     let view = shared
-        .run(LaneKind::Mutations, move |engine| {
+        .run_capture(&sandbox, move |engine| {
             let view = engine.handoff_pause(sandbox, mutation, record)?;
             node_record(&view, &owner, beside(engine, &view))
         })
@@ -245,6 +245,10 @@ pub(crate) async fn artifact_hold<D: Driver + 'static>(
             ),
         ));
     }
+    crate::facts::inventory::check_format(
+        &crate::facts::inventory::restore_format(&shared.engine),
+        &request.held.restore_format,
+    )?;
     let now = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -402,6 +406,15 @@ fn prefetch_of(
     };
     let memory_chain = chain(&request.memory_chain)?;
     let rootfs_chain = request.rootfs_chain.as_deref().map(chain).transpose()?;
+    let rootfs_base = (request.rootfs_base.as_ref())
+        .map(|base| {
+            Ok::<_, NodeApiError>(agentrun_node::ChainBase {
+                layers: base.layers,
+                image: agentrun_identity::ObjectDigest::from_bytes(*chain(&base.image)?.as_bytes()),
+                size: base.image_size,
+            })
+        })
+        .transpose()?;
     let holders: Vec<_> = request.holders.iter().filter_map(named_peer).collect();
     if holders.is_empty() {
         return Err(NodeApiError::refused(
@@ -419,6 +432,8 @@ fn prefetch_of(
         artifact,
         memory_chain,
         rootfs_chain,
+        rootfs_base,
+        rootfs_drive: request.rootfs_drive,
         holders,
         deadline_unix_millis: request.deadline_at.min(now_ms + PREFETCH_MOST_MS),
     })

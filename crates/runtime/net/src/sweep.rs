@@ -51,8 +51,10 @@ pub struct Refusal {
 /// What the purge at start did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Purged {
-    /// The entries deleted.
+    /// The conntrack entries deleted.
     pub deleted: usize,
+    /// The sockets destroyed.
+    pub sockets: usize,
     /// The deletes the kernel refused.
     pub refused: Vec<Refusal>,
 }
@@ -153,15 +155,18 @@ impl SweepPass {
     /// Whether a hub TCP socket belongs to the pass: bound on a listener address at one of its
     /// ports, in any state (a `TIME_WAIT` would meet a later generation's first connection).
     pub fn owns_socket(&self, socket: &SockEntry) -> bool {
-        let listener =
-            socket.local == IpAddr::V4(LISTENER4) || socket.local == IpAddr::V6(LISTENER6);
-        listener && self.ports.contains(&socket.local_port)
+        at_a_listener(socket) && self.ports.contains(&socket.local_port)
     }
 
     /// The zone of the pass a hub conntrack entry is in, where it is in one.
     pub fn zone_of(&self, entry: &CtEntry) -> Option<u16> {
         entry.zones.find(|zone| self.zones.contains(&zone))
     }
+}
+
+/// Whether `socket` is bound on an address the listeners of the hub have.
+fn at_a_listener(socket: &SockEntry) -> bool {
+    socket.local == IpAddr::V4(LISTENER4) || socket.local == IpAddr::V6(LISTENER6)
 }
 
 /// The purge at start: what no held generation accounts for.
@@ -182,6 +187,12 @@ impl Purge {
     /// zone is no guest's and stays.
     pub fn stale_zone(&self, entry: &CtEntry) -> Option<u16> {
         entry.zones.find(|zone| !self.held_zones.contains(&zone))
+    }
+
+    /// Whether a hub TCP socket goes: a listener of a generation that is not held, or a connection
+    /// of one in any state.
+    pub fn is_stale_socket(&self, socket: &SockEntry) -> bool {
+        at_a_listener(socket) && !self.held_zones.contains(&socket.local_port)
     }
 }
 

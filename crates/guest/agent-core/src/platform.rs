@@ -9,7 +9,7 @@ use std::pin::Pin;
 use agentrun_agent_state::SeedPlan;
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, BootMarks, Confinement, FileStatRequest, FileStatResponse,
-    HookPoints, OutputStream, RootfsState, RunAs, TransferCommit,
+    HookPoints, IdleReclaim, OutputStream, RootfsState, RunAs, TransferCommit,
 };
 use agentrun_guest_wire::{AgentError, IdempotencyKey};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -98,18 +98,39 @@ pub enum Signal {
     Kill,
 }
 
-/// How a process's leader ended.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// How a process's leader ended. It has no default: 0 says that it did well, which nobody may make
+/// up.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExitInfo {
-    /// Its exit status, or 128 plus the signal that ended it; -1 when it never ran.
+    /// Its exit status, or 128 plus the signal that ended it; -1 when it never ran, or when how it
+    /// ended is not known.
     pub code: i64,
-    /// Why it never ran.
+    /// Why it never ran, or why its end is not known.
     pub setup_error: Option<String>,
+}
+
+impl ExitInfo {
+    /// The end by `code`.
+    pub fn ended(code: i64) -> ExitInfo {
+        ExitInfo {
+            code,
+            setup_error: None,
+        }
+    }
+
+    /// An end that nobody saw, or a process that never ran.
+    pub fn unknown(why: impl Into<String>) -> ExitInfo {
+        ExitInfo {
+            code: -1,
+            setup_error: Some(why.into()),
+        }
+    }
 }
 
 /// The handle of a started process.
 pub trait ProcessControl: Send + Sync + 'static {
-    /// Signals the process's group or session.
+    /// Signals the process's group, and the whole session of one that leads a session. A leader
+    /// that was reaped names nobody any more: nothing is signalled.
     fn signal(&self, signal: Signal) -> io::Result<()>;
 
     /// Sets a PTY's size.
@@ -122,9 +143,18 @@ pub trait ProcessControl: Send + Sync + 'static {
     /// Releases the leader once its output drained.
     fn reap(&self);
 
-    /// Whether the platform saw its own OOM end of the leader, which the kernel's log does not
-    /// name: a process the sentry ended for memory. Asked once the leader ended.
-    fn oom_killed(&self) -> bool {
+    /// Ends what the process left running, after its leader was reaped: what is still of its
+    /// group, and of the session of one that led a session. Answers whether it ended anything.
+    /// A platform that cannot tell them from another's processes ends nothing.
+    fn end_left(&self) -> bool {
+        false
+    }
+
+    /// Whether the leader ended for memory as `ended`: by the kernel, whose log may tell it after
+    /// the end is seen, or by the platform itself (a process the sentry ended for memory). Asked
+    /// once the leader ended, before its end is told and before it is reaped.
+    fn oom_killed(&self, ended: &ExitInfo) -> bool {
+        let _ = ended;
         false
     }
 }
@@ -196,7 +226,8 @@ pub struct UploadOpen {
 }
 
 /// An upload's file. Its calls block; the core makes them on the blocking pool, one job of an
-/// upload at a time, and never calls `fsync`.
+/// upload at a time, and never calls `fsync`. One that is dropped without a commit leaves no more
+/// behind than one that was aborted.
 pub trait UploadSink: Send + 'static {
     /// Writes `data` at `offset`.
     fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()>;
@@ -225,8 +256,29 @@ pub trait GuestPlatform: Send + Sync + 'static {
     /// Microseconds since the guest booted.
     fn uptime_us(&self) -> u64;
 
-    /// Takes a restore seed: system calls that wait on no device, made by the reader itself.
+    /// Takes a restore seed: system calls that wait on no device, made by the reader itself. A
+    /// guest whose node binds it by another way refuses every seed.
     fn take_seed(&self, plan: &SeedPlan) -> Result<(), AgentError>;
+
+    /// The restore the guest is bound to where the node bound it by another way than a seed: a
+    /// service is bound on the management port. `Ready` names it.
+    fn bound_restore_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Has the resting guest give back what its CPUs' free lists hold every `secs` seconds; 0 is
+    /// never. The node says it to every guest and no sandbox asks for it, so a guest that keeps no
+    /// such lists has nothing to do and starts as well. The reader calls it, so it waits for nothing.
+    fn trim_free_lists_every(&self, _secs: u32) {}
+
+    /// Says when the resting guest gives back what its kernel caches; `after_secs` 0 is never.
+    /// The reader calls it, so it waits for nothing.
+    fn reclaim_idle_caches(&self, when: IdleReclaim) -> Result<(), AgentError> {
+        if when.after_secs == 0 {
+            return Ok(());
+        }
+        Err(unsupported("this guest gives back no caches"))
+    }
 
     /// Starts a process.
     fn spawn(&self, spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>>;
@@ -257,15 +309,16 @@ pub trait GuestPlatform: Send + Sync + 'static {
         )))
     }
 
-    /// The sandbox environment a hook's process takes under the hooks' own.
+    /// The sandbox environment that every process takes under its request's own, and a hook's
+    /// under the hooks'.
     fn sandbox_environment(&self) -> Vec<(String, String)> {
         Vec::new()
     }
 
-    /// Whether the guest's own state holds every supervised liveness check now: its
-    /// filesystems are frozen.
-    fn checks_held(&self) -> bool {
-        false
+    /// What the guest's own state holds of every supervised liveness check: its filesystems are
+    /// frozen, or its workload is stopped. It waits for nothing.
+    fn check_holds(&self) -> crate::CheckHolds {
+        crate::CheckHolds::default()
     }
 
     /// The group that holds the SDK daemon, where the guest can stop one. Asked once.

@@ -34,8 +34,10 @@ nftables 1.0.9 sends for that text, with the dependencies it adds: a port match 
 (unless the rule matched it already), an address match by a match of its family, and a source-MAC match by a match of the
 interface's link type. A set of one port or address becomes a comparison; a network compares the bytes its prefix covers, or
 the masked address where the prefix ends inside a byte; a set of networks or port ranges is an interval set, merged and
-closed as `nft` closes it. A batch is wrapped in `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END`, every message asks for an
-acknowledgement, and the kernel applies or refuses it whole. Removals use `NFT_MSG_DESTROYSETELEM` and destroy-chain
+closed as `nft` closes it. A batch is wrapped in `NFNL_MSG_BATCH_BEGIN` and `NFNL_MSG_BATCH_END`, and the kernel applies or
+refuses it whole. **Its last message alone asks for an acknowledgement**: the kernel answers after the commit, in the messages'
+order, and names a message that it refuses whether it was asked or not, so one datagram stands for a batch of a thousand
+messages. Removals use `NFT_MSG_DESTROYSETELEM` and destroy-chain
 (Linux 6.3), for which an absent object is no error. The encoder writes and reads nothing but acknowledgements and a one-key
 lookup. **The conformance test**, privileged, builds the same plans once with this encoder and once with `ip`, `sysctl`,
 `nsenter` and `nft -f` of the rendered text, and compares `nft list` of both results.
@@ -45,16 +47,18 @@ hub. **No transaction adds a key an earlier one removed** (such an element waits
 under the hub's nf_tables lock, which every slot's change takes); a TAP's mark and zone move within one
 transaction instead. The kept socket is never closed after a removal on the caller's path, because that
 close waits for the removal's grace period. Its receive buffer is 4 MiB (`SO_RCVBUFFORCE`, else `SO_RCVBUF`): the kernel
-queues every acknowledgement of a batch before the process reads one, counts each at buffer size and refuses the batch
-with `ENOBUFS` past the buffer, which a batch of 320 element messages met at the host's default (observed, not measured).
+queues every answer to a batch before the process reads one, and counts each at buffer size (a batch of 320 element messages,
+each acknowledged, met `ENOBUFS` at the host's default; observed, not measured).
 A gate batch holds 1 to 16 elements; a purge holds 16 generations, at most 160 messages a transaction.
 The kernel also refuses, with `EMSGSIZE`, a batch past the socket's send buffer (212,992 bytes at the host's
 default), and a batch cannot go in parts: the buffer grows to that batch (`SO_SNDBUFFORCE`, else `SO_SNDBUF`),
 which goes once more.
 
-**Joined transactions.** The control process keeps one netfilter socket each for the root namespace's
-gates and evidence, the hub's gates and the ruleset of each namespace it changes. The transactions that wait
-for one socket go to the kernel as one batch:
+**Joined transactions.** The control process keeps three netfilter sockets: one for the root namespace's
+gates and evidence, one for what a start and an end wait for in the hub (bindings, gates, live updates), and one for the
+slots' own work there (builds, recycles, destructions, sweeps). The kernel applies one batch of a namespace at a time, so a
+gate waits for at most one batch of the slots' work, which is bounded to 256 messages for that, and never for its queue. The
+transactions that wait for one socket go to the kernel as one batch:
 
 1. A caller appends its transaction to the socket's queue, in arrival order, and tries the socket.
 
@@ -70,7 +74,11 @@ goes back to step 2.
 only, as before.
 
 5. A batch the kernel refuses applied nothing: the leader sends each of its transactions alone, and only
-the refused one fails.
+the refused one fails. An error the kernel names for the batch itself (`EPERM`, a stale generation) is the refusal of every
+transaction in it.
+
+6. A leader lets the socket go before it wakes those it answers, and hands on the lead whatever ended it: one that panics
+answers its batch as unknown, makes the socket anew and tells the next to lead.
 
 A caller's own batch keeps its bounds (a gate change holds 1 to 16 elements). A socket the kernel
 answered with an error is closed on a reaper thread, since a close waits for the namespace's nf_tables
@@ -192,7 +200,7 @@ generation mark and drops it unless the generation is in `guest_open`. The hub's
 drops a listener's packet whose admission mark is not in `open`, and limits each generation's ICMP errors.
 `slot` admits an IPv6 source that is the guest's address, the EUI-64 link-local address of the guest MAC or `::`. A guest may solicit a router only
 from `::` to `ff02::2` at hop limit 255 (`input` accepts one per second per TAP after a burst of 4; it drops every other solicitation); an IPv6-only
-guest's agent sends its one solicitation from `::`. Where the node's resolver is IPv6, the slot's egress worker answers with one advertisement from the
+Android guest's agent sends its one solicitation from `::`. On a node of such guests, whose resolver is IPv6, the slot's egress worker answers with one advertisement from the
 EUI-64 link-local address of the gateway MAC (bound transparently, so the hub needs no address of its own) to `ff02::1` out of the TAP at hop limit 255
 (router lifetime 0, no prefix, an RDNSS option of infinite lifetime naming the resolver), at most once a second per TAP; `output` lets only a router
 advertisement leave by a TAP. The hub itself sets `accept_ra=0` and `router_solicitations=0`.
@@ -395,11 +403,11 @@ listener ports differ.
 
 - **Gates:**
 
-   - the hub's open: `open[admission mark]` + `guest_open[generation]` (one batch), and before them, for a sandbox with a rate of its own, `own_tcp[generation]` and `own_datagrams[generation]`; the close destroys all four;
+   - the hub's open, one batch: the bind of a run that is not bound yet, then `open[admission mark]` + `guest_open[generation]`, and before them, for a sandbox with a rate of its own, `own_tcp[generation]` and `own_datagrams[generation]`; the close destroys all four;
 
    - the hub's transfer: destroy the old `open[mark]` and add the new one;
 
-   - the host gate: root `open[mark]`.
+   - the host gate: root `open[mark]`. An open writes it first and the hub's last, so that the guest's first packet finds its worker's way out open; a close cuts the hub's first.
 
    - Keys are the u32 in native byte order. An `ifname` key is 16 bytes, zero-padded.
 
@@ -407,12 +415,13 @@ listener ports differ.
 
 - **Seal at start,** in one batch:
 
-   - flush the maps `slot_mark`, `slot_zone`, `snat4`, `snat6`, `listen_port`, the sets `intercept_dns`, `intercept_inspected`, `own_tcp`, `own_datagrams`, and the steer table's `steer`;
+   - flush the maps `slot_mark`, `slot_zone`, `snat4`, `snat6`, `listen_port`, the sets `intercept_dns`, `intercept_inspected`, `own_tcp`, `own_datagrams`, `guest_open` and `open`, and the steer table's `steer`;
 
-   - add `build` of every live and stocked slot, and `bind` of every bound one with the rate of its own, one set's elements joined, 256
-     a message (4,096 slots are some 100 messages, not 25,000, and as many acknowledgements);
+   - add `build` of every live and stocked slot, and `bind` of every bound one with its gates and the rate of its own, one set's elements joined, 256
+     a message (4,096 slots are some 100 messages, not 25,000);
 
-   - `guest_open` and `open` are left alone.
+   - a second transaction leaves in the claim table's `open` set the marks of the same runs alone. A run that ended while no control
+     process ran left its gates open, and a worker that serves it still would go on sending for it.
 
 ## The policy table
 
@@ -663,7 +672,10 @@ a packet carrying a mark of the node's range not in `open`, and a `role` output 
 original-direction packet from the network account with no mark of the range.
 
 3. The allocator reserves marks 1,024 at a time in the node database's `native_marks` row before it hands
-them out; a successor burns the reserved block. A ledger from another host boot starts a fresh epoch.
+them out; a successor burns the reserved block. The start that takes the middle of a block records the next one, without
+the lock every start takes its mark under, so no other waits for the write. A ledger from another host boot starts a fresh
+epoch. **A record that does not read, or that is gone while admissions are recorded, hands out no mark**: each networked
+start is refused with that reason, since an epoch begun anew would give a guest a mark that another still holds open.
 Exhaustion refuses a create as `unavailable`; nothing wraps. The last 1,024 marks of an epoch, or the last sixteenth of
 a range where that is less, are for runs that start or go on: a live policy update and the repair of a closed binding
 are refused one, retryably, and leave the network that stood.
@@ -704,13 +716,10 @@ are refused one, retryably, and leave the network that stood.
 
 ### Open and close
 
-1. Allocate a mark and record the admission `open` in `native_admissions`. A start into a slot that
-stands, pooled or stocked, writes this record in the same transaction as its network's `prepared`
-journal, before it arms the slot ([topology.md](topology.md#build-adopt-and-release)); a start that
-builds its slot writes it alone once the slot is armed. A record replaces only a retired admission.
-The record names the run's slot, its TAP, generation and plan digest, which a control process that was
-killed leaves nowhere else ([topology.md](topology.md#restart)); it costs a start no write of its own.
-"Recorded `open`" means the gates may be open. A failure before step 3 releases the network, which
+1. Allocate a mark and record the admission `open` in `native_admissions`. A record replaces only a retired admission.
+It names the run's slot, its TAP, generation and plan digest, which a control process that was
+killed leaves nowhere else ([topology.md](topology.md#restart)).
+"Recorded `open`" means the gates may be open. A failure before step 4 releases the network, which
 closes this admission; a close whose elements are absent cuts nothing and still queues the `Retire`. A close cuts the
 host's gate whatever the hub answered, since either alone stops the guest's traffic to the outside, and it is done
 when both are cut.
@@ -721,12 +730,18 @@ counters as the control process reads them while it writes the message
 admission's place, and a start whose guest mounts through the worker's listeners waits for it before it asks the
 guest ([node/mounts.md](../mounts.md#live-mounts)).
 
-3. Add the admission's mark to the hub's `open` set and the generation's mark to `guest_open`.
+3. Add the mark to the root `open` set. Nothing comes through this gate yet, and the worker's first connection for the
+guest finds it open: a SYN that the gate dropped would be sent again only after a second.
 
-4. Add the mark to the root `open` set.
+4. In one transaction of the hub: bind the slot, where the run is not bound yet; add the admission's mark to the hub's
+`open` set and the generation's mark to `guest_open`. With its commit the guest has its network, everything behind it ready.
 
 5. A close records `closing`, removes the hub's elements, then the root's, records `retired`, and queues a
-`Retire`.
+`Retire`. A kill and a pause write neither: their row already says `killing` or `pausing`, under which no
+run goes on, so a restart closes an admission still recorded `open` there as one recorded `closing`. The
+commit that ends the run removes the record, and the commit that seals the pause records it `retired`.
+Only a cut the kernel refuses is written at once, as `closing`. So a network costs a kill and a pause no
+commit of its own.
 
 6. A `retired` record is kept only while another admission may replace it. The write that commits its
 sandbox's row `ended` removes it in the same transaction; the close of a start that left no run removes
@@ -754,6 +769,11 @@ live mounts and the exports it could not be asked for without a network ([node/m
 `native_runs_without_network` counts it. A restart finds such runs by their records. An admission that is recorded open
 and that the network plane did not take back is stated again as it is, so what its worker serves goes on. A binding that a failed policy update
 closed is not opened this way: an update or a resume repairs it.
+
+A run whose slot is gone, because the hub's namespace or the slot's TAP was removed under it, cannot have its network back: its VMM took
+the slot's queue as it was spawned. The node pauses such a sandbox and resumes it at once: its memory stays, its open connections end as
+at every pause, and its new run has a slot of its own. One whose guest cannot be captured now is asked again as above;
+`agentrun_network_slots_lost_total` counts each try.
 
 ### A policy that is revoked under a sandbox
 
@@ -829,7 +849,8 @@ would end in a closed network.
 
 3. **Commit, under the sandbox's gate.** Transfer the hub gate of the slot's generation; then, in one transaction
 of the root namespace's marks table, `destroy` the old mark and `add` the new mark in the `open` set, and write the evidence
-`committed`; then move the slot between the interception sets where the new policy has the other profile.
+`committed`; then move the slot between the interception sets where the new policy has the other profile (its element stays
+where it is else).
 
 4. **Publish.** Record the update `transferring`, send `PolicyTransfer` with phase `PUBLISH`, and report `applied` once the
 worker acknowledges: it has cut the flows that the new policy denies, whose mark passed no gate since the commit, and judges by

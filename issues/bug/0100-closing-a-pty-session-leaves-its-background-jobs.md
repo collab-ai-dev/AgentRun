@@ -3,9 +3,11 @@ id: 100
 title: "Closing a PTY session leaves its background jobs running: the kill reaches only the leader's process group"
 type: bug
 labels: [type/bug, area/guest, priority/p2]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2026-12-31
 milestone: M8
+resolution: "fixed in ba8c3716: the kill of a PTY ends every process of its session"
 ---
 
 ## Summary
@@ -41,11 +43,16 @@ Inferred from code reading; marked as a hypothesis until a run confirms it. Not 
 - Build or fix what the summary names, in the crate it points to.
 - Remove the fault string that names this issue from the scenario once it holds.
 
+## Resolution
+
+A process on a PTY leads a session. Its kill signals the leader's group and then every process whose session is the leader's, and looks again for those born meanwhile, before the leader is reaped. The test starts an interactive shell with a job in the background, kills the session and waits for the job's end; without the change the job goes on.
+
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References
 
 - Found during the acceptance harness work (scenario runner, kill points, levels, isolation).
+- `crates/guest/linux-agent/src/session.rs`, `crates/guest/linux-agent/src/spawn.test.rs`

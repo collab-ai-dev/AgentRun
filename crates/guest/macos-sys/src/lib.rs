@@ -8,6 +8,7 @@
 //!   whether this process holds the Accessibility grant.
 //! - [`core_graphics`]: keyboard events posted at the HID event tap, their flags, and whether
 //!   this process holds the PostEvent grant.
+//! - [`io_kit`]: a property of the I/O registry's root, which holds the login sessions.
 //!
 //! Every name keeps its C spelling. The crate states no ownership rule: a binding answers what
 //! the framework answers, and the caller follows the framework's Create and Get rules.
@@ -21,6 +22,8 @@ pub mod accessibility;
 pub mod core_foundation;
 #[cfg(target_os = "macos")]
 pub mod core_graphics;
+#[cfg(target_os = "macos")]
+pub mod io_kit;
 
 #[cfg(all(test, target_os = "macos"))]
 #[path = "lib.test.rs"]

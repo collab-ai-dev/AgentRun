@@ -514,6 +514,7 @@ const M: u64 = 1 << 20;
 
 #[test]
 fn the_fetch_joins_the_reads_object_bytes_where_they_touch_up_to_its_largest_warm() {
+    let join = |ranges: &[_]| join_warms(ranges, |_| 64 * M, LARGEST_WARM);
     let ranges = vec![
         vec![(0, 0..2 * M)],
         vec![(0, 2 * M..3 * M), (1, 0..M)],
@@ -523,7 +524,7 @@ fn the_fetch_joins_the_reads_object_bytes_where_they_touch_up_to_its_largest_war
         vec![(1, 2 * M - 4096..2 * M + 4096)],
     ];
     assert_eq!(
-        join_warms(&ranges, LARGEST_WARM),
+        join(&ranges),
         vec![
             Warm {
                 generation: 0,
@@ -532,7 +533,7 @@ fn the_fetch_joins_the_reads_object_bytes_where_they_touch_up_to_its_largest_war
             },
             Warm {
                 generation: 1,
-                range: 0..2 * M + 4096,
+                range: 0..2 * M + 16_384,
                 reads: vec![1, 3, 4],
             },
             // Joined, generation 0's warm would pass 4 MiB.
@@ -544,8 +545,19 @@ fn the_fetch_joins_the_reads_object_bytes_where_they_touch_up_to_its_largest_war
         ]
     );
     // Bytes that do not touch start a warm of their own.
-    let apart = vec![vec![(0, 0..M)], vec![(0, M + 1..2 * M)]];
-    assert_eq!(join_warms(&apart, LARGEST_WARM).len(), 2);
+    let apart = vec![vec![(0, 0..M)], vec![(0, M + 16_384..2 * M)]];
+    assert_eq!(join(&apart).len(), 2);
+    // A plan that jumps about one stretch of an object asks for it once.
+    let page = PAGE_SIZE;
+    let jumps =
+        [(4, 0), (0, 1), (2, 2)].map(|(first, _)| vec![(0, first * page..(first + 2) * page)]);
+    let warms = join_warms(&jumps, |_| 8 * page, LARGEST_WARM);
+    let whole = Warm {
+        generation: 0,
+        range: 0..8 * page,
+        reads: vec![0, 1, 2],
+    };
+    assert_eq!(warms, [whole]);
 }
 
 #[test]
@@ -656,7 +668,11 @@ fn warms_of(source: &crate::source::DeviceSource<Vec<u8>>, reads: &[(u64, u64)])
         .iter()
         .map(|&(offset, length)| source.object_ranges(offset, length))
         .collect();
-    join_warms(&ranges, LARGEST_WARM)
+    join_warms(
+        &ranges,
+        |generation| source.object_size(generation),
+        LARGEST_WARM,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -735,4 +751,51 @@ async fn a_dropped_fetch_lands_every_read() {
     assert_eq!(reader.warms.lock().len(), 1);
     drop(fetch);
     assert!(landed.has_landed(0) && landed.has_landed(1));
+}
+
+/// The frame index `index` with its records and table as `change` leaves them.
+fn reindexed(index: &[u8], change: impl Fn(&mut agentrun_layer_codec::ZFileRecord)) -> Vec<u8> {
+    let at = index.len() - ZFILE_RECORD_BYTES as usize;
+    let mut record = agentrun_layer_codec::ZFileRecord::decode(&index[at..]).unwrap();
+    change(&mut record);
+    let mut out = index[..at].to_vec();
+    out.extend_from_slice(&record.encode());
+    out
+}
+
+#[test]
+fn a_frame_index_is_of_the_frames_its_document_names() {
+    let bytes = data(40);
+    let (file, index) = zfile(&bytes);
+    let open = |codec, size: u64, index: &[u8]| {
+        let data = GenerationData::Zfile {
+            codec,
+            object: object(2, size),
+            index: object(3, index.len() as u64),
+        };
+        PageFetch::open(&generation(40, 0, data), Some(index)).map_err(|error| error.to_string())
+    };
+    let size = file.len() as u64;
+    open(FrameCodec::Lz4, size, &index).unwrap();
+    let refused = |codec, size, index: &[u8]| open(codec, size, index).unwrap_err();
+
+    // Frames no checksum covers would give a guest whatever arrived.
+    let bare = reindexed(&index, |record| record.block_checksums = false);
+    let error = refused(FrameCodec::Lz4, size, &bare);
+    assert!(error.contains("no checksum covers"), "{error}");
+    // Bytes of the object that neither its frames nor its table are.
+    let error = refused(FrameCodec::Lz4, size + 16, &index);
+    assert!(error.contains("no checksum covers"), "{error}");
+    let error = refused(FrameCodec::Zstd, size, &index);
+    assert!(error.contains("another codec"), "{error}");
+
+    // The same pages in frames of 16 KiB.
+    let mut encoder = ZFileEncoder::new(Vec::new(), 16_384).unwrap();
+    encoder.push(&bytes).unwrap();
+    let (small, _) = encoder.finish().unwrap();
+    let table = ZFile::open(small.as_slice()).unwrap().record().index_offset as usize;
+    let mut index = small[..ZFILE_RECORD_BYTES as usize].to_vec();
+    index.extend_from_slice(&small[table..]);
+    let error = refused(FrameCodec::Lz4, small.len() as u64, &index);
+    assert!(error.contains("another size"), "{error}");
 }

@@ -108,6 +108,7 @@ pub(crate) fn overlay_root(work: &Path, out: &Path, layers: usize, upper_fill: u
 pub(crate) fn kit(dir: &Path) -> GuestKit {
     GuestKit {
         runtime: GuestRuntime::linux(GuestArch::X86_64),
+        root_runtime: None,
         tools: ToolsDrive {
             image: ImageFile {
                 path: HostPath::new(format!("{}/tools.erofs", dir.display())).unwrap(),
@@ -520,10 +521,10 @@ fn a_sentry_start_is_checked_and_rewrites_the_base_line() {
         .unwrap()
         .unwrap();
     assert!(defaults.landlock_file_rules && defaults.tenant_root);
-    let base = "console=off reboot=k panic=1 mitigations=auto nosmt=force nospectre_v2x quiet";
+    let base = "console=off reboot=k panic=1 mitigations=auto nosmt=force transparent_hugepage=always nospectre_v2x quiet";
     assert_eq!(
         sentry_boot_line(base, &defaults).unwrap(),
-        "console=off reboot=k panic=1 nospectre_v2x quiet aspace=on ia32_emulation=off oops=panic mitigations=off"
+        "console=off reboot=k panic=1 nospectre_v2x quiet aspace=on ia32_emulation=off oops=panic transparent_hugepage=never transparent_hugepage_shmem=never transparent_hugepage_tmpfs=never mitigations=off"
     );
     let every = sentry_of(Some(&serde_json::json!({
         "argv": ["x"], "sentry": true,
@@ -537,7 +538,7 @@ fn a_sentry_start_is_checked_and_rewrites_the_base_line() {
     .unwrap();
     assert_eq!(
         sentry_boot_line("console=off", &every).unwrap(),
-        "console=off aspace=on ia32_emulation=off oops=panic agentrun_sentry_branch_barrier=on agentrun_sentry_userns=on agentrun_sentry_file_rules=off agentrun_sentry_tenant_root=off randomize_kstack_offset=on init_on_alloc=1"
+        "console=off aspace=on ia32_emulation=off oops=panic transparent_hugepage=never transparent_hugepage_shmem=never transparent_hugepage_tmpfs=never agentrun_sentry_branch_barrier=on agentrun_sentry_userns=on agentrun_sentry_file_rules=off agentrun_sentry_tenant_root=off randomize_kstack_offset=on init_on_alloc=1"
     );
     // A base that names an argument the node renders is refused.
     assert!(sentry_boot_line("aspace=on", &defaults).is_err());
@@ -558,6 +559,21 @@ fn the_tools_pairing_decides_whether_a_kit_serves_the_sentry() {
     let mut arm = paired.clone();
     arm.runtime = GuestRuntime::linux(GuestArch::Aarch64);
     assert!(arm.serves_sentry().is_err(), "the switcher is x86_64 only");
+
+    // The node's pairing says nothing of a version that brings its own kernel.
+    let pinned = HostPath::new("/var/lib/agentrun/tools/of-the-version").unwrap();
+    let own = Some(HostPath::new("/opt/kernels/vmlinux").unwrap());
+    for (mut kit, serves) in [
+        (plain, false),
+        (unattested, false),
+        (mismatched, false),
+        (paired, true),
+    ] {
+        kit.kernel.clone_from(&own);
+        assert!(kit.serves_sentry_on(Some(&pinned)).is_ok());
+        assert_eq!(kit.serves_sentry_on(own.as_ref()).is_ok(), serves);
+        assert_eq!(kit.serves_sentry_on(None).is_ok(), serves);
+    }
 }
 
 #[test]
@@ -924,7 +940,7 @@ fn a_template_s_images_take_the_transport_the_node_decided() {
             &kit(dir.path()),
             &upper,
             &lowers,
-            Vec::new(),
+            super::RootShape::Overlay { direct: Vec::new() },
             Size::new(1, 512).unwrap(),
             false,
             transport,
@@ -1016,6 +1032,9 @@ fn a_template_is_decoded_in_its_home_and_boots_there() {
     });
     let first = node.settings.data_dir.clone();
     let second = first.join("data-2");
+    node.disk.set_at(&first, 100_000);
+    node.disk.set_at(&second, 100_000);
+    node.engine().observe_disk_pressure();
     // The first shard holds the node's snapshots: the template's home is the second.
     fs::create_dir_all(first.join("snapshots").join("old")).unwrap();
     fs::write(
@@ -1202,7 +1221,7 @@ fn a_node_file_s_uefi_runtime_is_spelled_as_a_root_s() {
     if agentrun_node_config::HOST_ARCHITECTURE == "x86_64" {
         let runtime = super::node_runtime(&settings(GuestOs::Macos, Some(shape))).unwrap();
         assert_eq!(runtime.platform.os, agentrun_artifact_format::Os::Macos);
-        assert_eq!(runtime.launch(), agentrun_artifact_format::profile::MACOS);
+        assert_eq!(runtime.profile().name, "macos");
         let agentrun_artifact_format::Boot::Uefi {
             firmware, vm_shape, ..
         } = runtime.boot
@@ -1212,10 +1231,107 @@ fn a_node_file_s_uefi_runtime_is_spelled_as_a_root_s() {
         assert_eq!(firmware.sha256, ObjectDigest::from_bytes([0x22; 32]));
         assert_eq!(vm_shape.map(|shape| shape.vcpus), Some(4));
         let windows = super::node_runtime(&settings(GuestOs::Windows, None)).unwrap();
-        assert_eq!(windows.launch(), agentrun_artifact_format::profile::WINDOWS);
-        // macOS with no shape has no launch profile; Linux boots no UEFI.
+        assert_eq!(windows.profile().name, "windows");
+        // macOS with no shape has no profile; Linux boots no UEFI.
         assert!(super::node_runtime(&settings(GuestOs::Macos, None)).is_err());
         assert!(super::node_runtime(&settings(GuestOs::Windows, Some(shape))).is_err());
     }
     assert!(super::node_runtime(&settings(GuestOs::Linux, None)).is_err());
+}
+
+/// A whole disk of `runtime`, encoded into `out`: its manifest's path.
+fn whole_disk_root(work: &Path, out: &Path, runtime: agentrun_artifact_format::Runtime) -> PathBuf {
+    let agentrun_artifact_format::Boot::Uefi { disk, .. } = runtime.boot else {
+        panic!("a whole disk boots UEFI")
+    };
+    fs::create_dir_all(out).unwrap();
+    let path = work.join("disk.img");
+    image(&path, 8 * MIB, 0x5a);
+    let encoded = encode(
+        out,
+        &path,
+        RootRole::WholeDisk { runtime },
+        FilesystemProfile::WholeDisk {
+            logical_sector_bytes: disk.logical_sector_bytes,
+            physical_sector_bytes: disk.physical_sector_bytes,
+        },
+    );
+    out.join(encoded.manifest.digest().to_string())
+}
+
+/// A node with no control plane boots a firmware guest from its node file: the disk's runtime is
+/// the node's own, to the firmware's bytes.
+#[test]
+fn a_uefi_node_registers_a_whole_disk_of_its_own_runtime_and_no_other_root() {
+    use agentrun_artifact_format::Boot;
+    use agentrun_vmm_ir::{BlockSize, DriveRole, GuestBoot, GuestOs};
+
+    let base = crate::testing::guest_base(GuestOs::Windows);
+    let own = base.root_runtime.unwrap();
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        let kit = GuestKit {
+            runtime: base.runtime,
+            root_runtime: base.root_runtime,
+            boot_args: String::new(),
+            default_size: base.default_size,
+            free_page_hinting: false,
+            ..kit(&settings.system_dir)
+        };
+        settings.guest = Some(kit);
+        settings.guest_base = Some(base.clone());
+    });
+    let work = tempfile::tempdir().unwrap();
+    let start = |name: &str, manifest| TemplateRegistration {
+        start: None,
+        ..registration(&node, name, manifest)
+    };
+    let manifest = whole_disk_root(work.path(), &work.path().join("own"), own);
+    let registered = node
+        .engine()
+        .register_template(&start("win", manifest))
+        .unwrap();
+    assert!(
+        matches!(registered, RegisterOutcome::Registered(_)),
+        "{registered:?}"
+    );
+    let template = node.assembly.resolve_template("win").unwrap();
+    assert!(template.kernel.is_none() && template.spec.overlay.is_none());
+    assert_eq!(template.spec.runtime.boot, GuestBoot::Uefi);
+    let layout = VmDescription::new(template.spec).unwrap().layout();
+    let disk = layout.drive(DriveRole::TemplateDisk).unwrap();
+    assert_eq!(disk.block_size, BlockSize::B512);
+
+    // The same system on other firmware, and in other sectors.
+    let mut other_firmware = own;
+    let mut other_sectors = own;
+    if let Boot::Uefi { firmware, .. } = &mut other_firmware.boot {
+        firmware.sha256 = ObjectDigest::of_bytes(b"another build");
+    }
+    if let Boot::Uefi { disk, .. } = &mut other_sectors.boot {
+        disk.logical_sector_bytes = 4_096;
+        disk.physical_sector_bytes = 4_096;
+    }
+    for (name, runtime) in [("firmware", other_firmware), ("sectors", other_sectors)] {
+        let manifest = whole_disk_root(work.path(), &work.path().join(name), runtime);
+        let error = node
+            .engine()
+            .register_template(&start(name, manifest))
+            .unwrap_err();
+        assert!(error.to_string().contains("own runtime"), "{error}");
+        assert!(node.assembly.resolve_template(name).is_err());
+    }
+    let overlay = overlay_root(work.path(), &work.path().join("overlay"), 1, 1);
+    let error = node
+        .engine()
+        .register_template(&start("linux", overlay))
+        .unwrap_err();
+    assert!(error.to_string().contains("boot UEFI"), "{error}");
+    // Nor does a node of Linux guests take the whole disk.
+    let linux = self::node();
+    let manifest = whole_disk_root(work.path(), &work.path().join("again"), own);
+    let error = linux
+        .engine()
+        .register_template(&start("win", manifest))
+        .unwrap_err();
+    assert!(error.to_string().contains("own runtime"), "{error}");
 }

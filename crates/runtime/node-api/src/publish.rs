@@ -11,9 +11,11 @@
 //! 3. Where the order asks for a startup checkpoint of the version, a build sandbox of the
 //!    template's owner boots the version (the node pulls it from the origin as any registered
 //!    start does, holding it and decoding its new images), launches the version's application and
-//!    waits for it to be ready, and is captured as the checkpoint the order names, then ended. No freeze: the build sandbox ends at its capture. Where the order
-//!    asks for a checkpoint of its source (`snapshot_of: source`), the sandbox itself is captured
-//!    instead, its memory and its disks in one pause, and runs on; no build sandbox boots.
+//!    waits for it to be ready. It then goes through the steps of every startup build
+//!    ([`agentrun_node::Engine::capture_startup`]) and becomes the checkpoint the order names, whose
+//!    first reads are recorded. Where the order asks for a checkpoint of its source
+//!    (`snapshot_of: source`), the sandbox itself is captured instead, its memory and its disks in
+//!    one pause, and runs on; no build sandbox boots.
 //! 4. The outcome is journaled as the source sandbox's `template_publish` operation.
 //!
 //! A node that restarts forgets a publication in flight: its operation has no disposition, and
@@ -301,15 +303,19 @@ fn publish<D: Driver + 'static>(
     };
     let mut published = engine.publish_template(&order, tools)?;
     if source_memory {
-        // The version's one startup checkpoint: the source, captured with its disks.
-        engine.snapshot_named(
+        // The version's one startup checkpoint: the source, captured once with its disks. The
+        // version is of the images that the source runs over, as the checkpoint is.
+        let (_, swept) = engine.snapshot_source(
             sandbox,
             SnapshotRequest {
                 mutation: derived(mutation.operation_id, "publish-capture"),
                 hook_timeout_ms: None,
             },
             checkpoint,
+            version,
+            deadline,
         )?;
+        published.source_disk_swept = Some(swept);
         published.startup = Some(staged_under(
             crate::cell::sealed_descriptor(engine, owner, &checkpoint)?,
             &mutation,
@@ -335,6 +341,9 @@ fn publish<D: Driver + 'static>(
         startup.start.as_ref(),
         deadline.saturating_duration_since(Instant::now()),
     );
+    let options = build_options(startup.start.as_ref())?;
+    let prime = crate::prepare::prime_of(options.start.as_ref())?;
+    let work = agentrun_node::build_work(options.start.as_ref(), prime.as_ref());
     let create = CreateRequest {
         sandbox_id: build,
         placement_operation_id: None,
@@ -352,7 +361,7 @@ fn publish<D: Driver + 'static>(
         mem_resize: None,
         class: SandboxClass::LatencySensitive,
         limits: SandboxLimits::UNLIMITED,
-        lifecycle: agentrun_node::build_lifecycle(budget),
+        lifecycle: agentrun_node::build_lifecycle(budget + work),
         labels: std::collections::BTreeMap::new(),
         metadata: std::collections::BTreeMap::new(),
         disk_mib: None,
@@ -362,32 +371,21 @@ fn publish<D: Driver + 'static>(
         Some(resolver),
         WorkloadStart {
             create,
-            options: build_options(startup.start.as_ref())?,
+            options,
             registered: Some(Registered::Template(Box::new(reference))),
             warm: None,
             closure: None,
             unbound: None,
         },
     )?;
-    let captured = engine.snapshot_named(
+    // As a prepare's build: its commands and hook, the settle, the trim and the shed, the capture,
+    // the end of the sandbox and the record of what a first restore reads.
+    engine.capture_startup(
         build,
-        SnapshotRequest {
-            mutation: derived(mutation.operation_id, "publish-capture"),
-            hook_timeout_ms: None,
-        },
-        checkpoint,
-    );
-    // The build sandbox ends whatever the capture did; a kill that fails leaves the row to the
-    // sweep.
-    match engine.kill(build, derived(mutation.operation_id, "publish-end")) {
-        Ok(_) => {
-            if let Err(error) = engine.delete_row(build, None) {
-                tracing::debug!(%build, %error, "a publication's build row stays until the sweep");
-            }
-        }
-        Err(error) => tracing::warn!(%build, %error, "a publication's build sandbox did not end"),
-    }
-    captured?;
+        mutation.operation_id,
+        Some(checkpoint),
+        prime.as_ref(),
+    )?;
     let descriptor = crate::cell::sealed_descriptor(engine, owner, &checkpoint)?;
     published.startup = Some(staged_under(descriptor, &mutation));
     Ok(published)
@@ -403,7 +401,7 @@ fn own_parts(
     reference.start_vm = agentrun_internal_api::start_vm::start_vm(startup.start.as_ref());
     if let Some(tools) = &startup.tools {
         reference.tools = Some(tools.image.clone());
-        reference.kernel = tools.kernel.clone();
+        reference.kernels = tools.kernels.clone();
     }
 }
 

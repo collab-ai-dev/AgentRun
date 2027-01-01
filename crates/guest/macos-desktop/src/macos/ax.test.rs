@@ -44,3 +44,13 @@ fn the_frontmost_application_reads_as_a_bounded_tree() {
     assert_eq!(elements[0].path.role, "AXApplication");
     assert!(elements[0].path.indexes.is_empty());
 }
+
+#[test]
+fn the_windows_on_the_screen_are_read_without_a_grant() {
+    let ax = MacAccessibility::new().unwrap();
+    // A machine with no session has no window server to ask.
+    let Ok(windows) = ax.windows() else {
+        return;
+    };
+    assert!(windows.iter().all(|window| window.pid > 0));
+}

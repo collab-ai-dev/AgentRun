@@ -18,8 +18,9 @@ use tokio::time::{Instant, Sleep};
 use crate::stall::StallWatch;
 
 /// The most one read takes. A frame of HTTP/2 data and a TLS record carry 16 KiB, so a tunnel
-/// over TLS sends whole frames; a cleartext one saves half of the calls.
-pub const PIECE_BYTES: usize = 32 * 1024;
+/// over TLS sends whole frames; a cleartext one saves half of the calls. A guest agent sends output
+/// in pieces of 32 KiB with some 40 bytes of frame around each, which go in one step too.
+pub const PIECE_BYTES: usize = 32 * 1024 + 64;
 
 thread_local! {
     static PIECE: RefCell<Box<[u8]>> = RefCell::new(vec![0; PIECE_BYTES].into_boxed_slice());
@@ -28,11 +29,32 @@ thread_local! {
 /// Which silence ends a tunnel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Silence {
-    /// Either end says nothing for this long: for a protocol whose ends both speak at a fixed
-    /// interval, so that a dead one is found while the other still talks to it.
-    EitherEnd(Duration),
+    /// For a protocol whose ends both speak at a fixed interval, so that a dead one is found while
+    /// the other still talks to it.
+    EitherEnd {
+        /// Either end says nothing for this long, while it could be heard: an end that closed its
+        /// side speaks no more, and nothing is read from one whose bytes the other does not take.
+        heard: Duration,
+        /// Either end takes nothing of what waits for it for this long.
+        taken: Duration,
+    },
     /// No byte moves either way for this long.
     Both(Duration),
+}
+
+/// Whose silence ended a tunnel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Quiet {
+    /// The client said nothing.
+    Client,
+    /// The other end said nothing.
+    Other,
+    /// The client took nothing of what waited for it.
+    ClientTook,
+    /// The other end took nothing of what waited for it.
+    OtherTook,
+    /// Nobody said anything.
+    Both,
 }
 
 /// Why a copy ended; `S` is what its stop answers.
@@ -41,7 +63,7 @@ pub enum CopyEnd<S> {
     /// Both directions reached their end.
     Closed,
     /// The silence lasted for its bound.
-    Silent,
+    Silent(Quiet),
     /// The stop came.
     Stopped(S),
     /// A read or a write failed.
@@ -152,6 +174,8 @@ impl Pump {
         }
         self.kept = Vec::new();
         self.position = 0;
+        // The reader is heard again from here on.
+        self.last_read = Instant::now();
         if let Some(stall) = &mut self.stall {
             stall.free();
         }
@@ -225,28 +249,48 @@ impl Pump {
     }
 }
 
-/// When the silence so far reaches its bound. It never moves back.
-fn silent_at(silence: Silence, up: &Pump, down: &Pump) -> Instant {
-    match silence {
-        Silence::EitherEnd(bound) => up.last_read.min(down.last_read) + bound,
-        Silence::Both(bound) => up.last_moved.max(down.last_moved) + bound,
-    }
+/// When the silence so far reaches its bound, and whose it is then.
+fn silent_at(silence: Silence, up: &Pump, down: &Pump) -> (Instant, Quiet) {
+    let (heard, taken) = match silence {
+        Silence::EitherEnd { heard, taken } => (heard, taken),
+        Silence::Both(bound) => {
+            return (up.last_moved.max(down.last_moved) + bound, Quiet::Both);
+        }
+    };
+    // What the direction waits for: its writer where bytes or its end wait for it, else its reader.
+    let of = |pump: &Pump, says: Quiet, takes: Quiet| match pump {
+        pump if pump.done => None,
+        pump if pump.read_done || !pump.kept.is_empty() => Some((pump.last_moved + taken, takes)),
+        pump => Some((pump.last_read + heard, says)),
+    };
+    [
+        of(up, Quiet::Client, Quiet::OtherTook),
+        of(down, Quiet::Other, Quiet::ClientTook),
+    ]
+    .into_iter()
+    .flatten()
+    .min_by_key(|(at, _)| *at)
+    // Both ended: the copy ends with them.
+    .unwrap_or((up.last_moved.max(down.last_moved) + heard, Quiet::Both))
 }
 
-/// Whether the silence lasted for its bound. The timer is set again only when it fires, not at
-/// each byte: a busy tunnel costs it one wake in a bound.
+/// Whose silence lasted for its bound. The timer is set again when it fires, not at each byte: a
+/// busy tunnel costs it one wake in a bound. It is moved only where the bound itself comes nearer.
 fn poll_silence(
     cx: &mut Context<'_>,
     mut timer: Pin<&mut Sleep>,
     silence: Silence,
     up: &Pump,
     down: &Pump,
-) -> Poll<()> {
+) -> Poll<Quiet> {
     loop {
+        let (at, quiet) = silent_at(silence, up, down);
+        if at < timer.deadline() {
+            timer.as_mut().reset(at);
+        }
         ready!(timer.as_mut().poll(cx));
-        let at = silent_at(silence, up, down);
         if at <= Instant::now() {
-            return Poll::Ready(());
+            return Poll::Ready(quiet);
         }
         timer.as_mut().reset(at);
     }
@@ -277,7 +321,8 @@ where
     };
     let (mut up, mut down) = (Pump::new(now, up_stall), Pump::new(now, down_stall));
     let mut stop = pin!(stop);
-    let mut timer = pin!(tokio::time::sleep_until(silent_at(silence, &up, &down)));
+    let (first, _) = silent_at(silence, &up, &down);
+    let mut timer = pin!(tokio::time::sleep_until(first));
     let end = poll_fn(|cx| {
         if let Poll::Ready(stopped) = stop.as_mut().poll(cx) {
             return Poll::Ready(CopyEnd::Stopped(stopped));
@@ -293,7 +338,7 @@ where
         if up.done && down.done {
             return Poll::Ready(CopyEnd::Closed);
         }
-        poll_silence(cx, timer.as_mut(), silence, &up, &down).map(|()| CopyEnd::Silent)
+        poll_silence(cx, timer.as_mut(), silence, &up, &down).map(CopyEnd::Silent)
     })
     .await;
     Copied {

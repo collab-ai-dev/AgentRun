@@ -1,6 +1,11 @@
 //! Each process's start order as data: every step in order, and whether this build composes it.
 //! A process walks its order with [`Progress`], which logs each step and tells the service
-//! manager the step it is at (`STATUS=`), so a start that hangs names where.
+//! manager the step it is at (`STATUS=`), so a start that hangs names where. A process whose
+//! verdict judges its progress has each step move its mark too.
+
+use std::sync::Arc;
+
+use agentrun_node::progress::{self, Progress as Marks};
 
 use crate::systemd::Manager;
 
@@ -68,6 +73,7 @@ pub struct Progress<'a> {
     order: &'static [Step],
     manager: &'a Manager,
     at: usize,
+    marks: Option<Arc<Marks>>,
 }
 
 impl<'a> Progress<'a> {
@@ -78,6 +84,20 @@ impl<'a> Progress<'a> {
             order,
             manager,
             at: 0,
+            marks: None,
+        }
+    }
+
+    /// Has each step from here on move the start's mark in `marks`.
+    pub fn mark(&mut self, marks: Arc<Marks>) {
+        marks.moved(progress::START, self.current());
+        self.marks = Some(marks);
+    }
+
+    /// The walk is at its end: no step has to move any more.
+    pub fn finish(self) {
+        if let Some(marks) = &self.marks {
+            marks.ended(progress::START);
         }
     }
 
@@ -102,6 +122,9 @@ impl<'a> Progress<'a> {
             }
         }
         self.at = index;
+        if let Some(marks) = &self.marks {
+            marks.moved(progress::START, self.current());
+        }
         let total = self.order.len();
         tracing::info!(process = self.process, step = index + 1, total, "{does}");
         self.manager

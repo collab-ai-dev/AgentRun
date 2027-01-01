@@ -234,6 +234,8 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
         archive_after_secs: draw.chance(30).then(|| 600 + draw.below(3_600)),
         replica_period_secs: draw.chance(10).then_some(60),
         diagnostics: None,
+        early_kill: None,
+        idle_reclaim: None,
         network: section(json!({
             "policy_digest": format!("sha256:{:064x}", u128::from(draw.next())),
             "slot": draw.below(4_096),
@@ -256,6 +258,8 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
         hooks: draw.chance(20).then(|| json!({"before_checkpoint": "/hooks/pre.sh"})).and_then(section),
         application: draw.chance(30).then(|| json!({"argv": ["python3", "-m", "server"], "port": 8080})).and_then(section),
         environment: section(json!({"epoch": draw.below(4), "revision": draw.below(20), "acknowledged": draw.below(20)})),
+        runs_again: false,
+        display: false,
         backend_id: (!ended && !paused).then(|| {
             BackendId::parse(&format!("fc-{:016x}-{}", draw.next(), 1 + draw.below(10_000)))
                 .ok()

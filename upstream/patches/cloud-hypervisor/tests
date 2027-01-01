@@ -31,8 +31,7 @@ vmm vm::local_cow --features kvm,local-cow
 vmm device_manager::bar_window --features kvm
 virtio-devices pci_device::restore_window --features kvm
 virtio-devices pci_common_config::queue_order --features kvm
-virtio-devices vsock::device::guest_cid --features kvm
-virtio-devices vsock::packet::rx_chain --features kvm
+virtio-devices vsock:: --features kvm
 vmm config::display --features kvm
 vmm vm_config::display --features kvm
 vmm device_manager::display --features kvm
@@ -43,5 +42,7 @@ vmm vm_config::input --features kvm
 vmm memory_manager::capture::zero_pages --features kvm
 virtio-devices worker_pause --features kvm
 virtio-devices failed_worker --features kvm
+virtio-devices balloon::given_back --features kvm
 virtio-devices block::local_cow --features kvm,local-cow
 virtio-devices block::guest_flush --features kvm
+rate_limiter exact_rate::

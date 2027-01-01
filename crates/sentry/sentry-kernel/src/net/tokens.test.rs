@@ -6,7 +6,7 @@ use crate::fs::fd::{FileKind, OpenFileInit};
 use crate::fs::types::FileId;
 use crate::net::create::Kind;
 use crate::net::netns::NetNamespace;
-use crate::platform::Host;
+use crate::platform::{Errno, Host};
 use crate::testhost::World;
 
 fn unix_file() -> Arc<OpenFile> {
@@ -144,4 +144,46 @@ fn the_oldest_credential_token_names_its_sender_for_a_while_after_the_bound() {
         t.token(&host, id(p)).unwrap();
     }
     assert_eq!(t.sender(key), None);
+}
+
+#[test]
+fn a_namespace_that_only_messages_hold_gives_its_place_to_the_next() {
+    let world = World::new();
+    let host = Arc::clone(world.kernel.host());
+    let make = || crate::net::new_namespace(&world.kernel, Some(1000));
+    let mut live: Vec<_> = (0..crate::net::netns::USER_PLACES)
+        .map(|_| make().unwrap())
+        .collect();
+    // A message in the queue of a socket that a message of its peer alone holds, and so round:
+    // no process receives either, nor the socket of the namespace beside them.
+    let (a, b) = (unix_file(), unix_file());
+    let kind = Kind {
+        family: 2,
+        ty: 1,
+        protocol: 0,
+        uevent: false,
+    };
+    let inside = OpenFile::new(OpenFileInit {
+        kind: FileKind::Socket,
+        status: 2,
+        real: None,
+        path: None,
+        mount: 0,
+        id: FileId::default(),
+        object: Some(Arc::new(Socket::new(kind, live.pop().unwrap(), None, true))),
+    });
+    let mut n = 0;
+    {
+        let mut flight = world.kernel.net.flight.lock();
+        flight.add((1, 1), token(&host, Arc::clone(&b), &a, &mut n));
+        flight.add((1, 2), token(&host, Arc::clone(&a), &b, &mut n));
+        flight.add((1, 3), token(&host, inside, &a, &mut n));
+    }
+    // While a process holds one of them, the place is taken.
+    assert_eq!(make().err(), Some(Errno::ENOSPC));
+    assert_eq!(world.kernel.net.flight.lock().len(), 3);
+    drop((a, b));
+    live.push(make().unwrap());
+    assert!(world.kernel.net.flight.lock().is_empty());
+    assert_eq!(make().err(), Some(Errno::ENOSPC));
 }

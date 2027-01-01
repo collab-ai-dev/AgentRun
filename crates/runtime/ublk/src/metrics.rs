@@ -15,6 +15,10 @@ const SHARDS: usize = 64;
 /// and 20 ms.
 const POOL_WAIT_EDGES: [f64; 5] = [0.000_05, 0.000_2, 0.001, 0.005, 0.02];
 
+/// The waits of an answer for its ring's entry a bucket closes at: 20 µs, 100 µs, 500 µs, 1 ms and
+/// 5 ms.
+const COMMIT_WAIT_EDGES: [f64; 5] = [0.000_02, 0.000_1, 0.000_5, 0.001, 0.005];
+
 /// Where a device read was answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 #[label(name = "path")]
@@ -56,6 +60,44 @@ pub enum ThreadKind {
     Pool,
 }
 
+/// Why a ring thread enters its ring again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "errno")]
+pub enum EnterRetry {
+    /// `EAGAIN`: no memory for a request.
+    Again,
+    /// `EBUSY`: no room for a completion.
+    Busy,
+    /// `ENOMEM`.
+    NoMemory,
+}
+
+/// Why a device serves no more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "reason")]
+pub enum DeviceFailure {
+    /// Its ring thread ended, or its ring broke.
+    Ring,
+    /// The driver refused a command of one of its queues.
+    Driver,
+    /// The driver ended one of its queues, and no stop asked it to.
+    Unasked,
+    /// Serving one of its requests panicked.
+    Panic,
+}
+
+/// What a switch to no elevator did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
+pub enum ElevatorOutcome {
+    /// The device had none.
+    Already,
+    /// Its elevator was removed.
+    Removed,
+    /// The write was refused; the device keeps its elevator.
+    Unchanged,
+}
+
 /// The kind of device a stocked shape serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
 #[label(name = "shape")]
@@ -90,6 +132,8 @@ pub struct UblkMetrics {
     ublk_host_device_limit: Gauge,
     /// The devices this process holds.
     ublk_devices_held: Gauge,
+    /// Stops that had no turn in time and went ahead without one.
+    ublk_late_stops_total: Counter,
     /// Device reads, by where each was answered.
     ublk_reads_total: ShardedCounter<SHARDS, ReadPath, { ReadPath::CARDINALITY }>,
     /// Each pooled read's wait for a place in the device I/O pool.
@@ -99,12 +143,33 @@ pub struct UblkMetrics {
     ublk_read_step_seconds_total: ShardedCounter<SHARDS, ReadStep, { ReadStep::CARDINALITY }>,
     /// The reads that took each step.
     ublk_read_steps_total: ShardedCounter<SHARDS, ReadStep, { ReadStep::CARDINALITY }>,
+    /// For each entry of a ring that hands answers to the driver, how long the first of them had
+    /// waited for it.
+    #[metric(buckets = COMMIT_WAIT_EDGES)]
+    ublk_commit_wait_seconds: ShardedHistogram<SHARDS, 5>,
+    /// Queues that the driver ended though no stop asked it to: each of their devices failed.
+    ublk_queues_ended_unasked_total: Counter,
+    /// Devices that failed, each once, by what failed first.
+    ublk_device_failures_total: Counter<DeviceFailure, { DeviceFailure::CARDINALITY }>,
+    /// Devices of one queue asked for no elevator, by what became of it.
+    ublk_elevator_switches_total: Counter<ElevatorOutcome, { ElevatorOutcome::CARDINALITY }>,
     /// The threads of each kind this process runs.
     ublk_threads: Gauge<ThreadKind, { ThreadKind::CARDINALITY }>,
     /// The time those threads spent serving.
     ublk_busy_seconds_total: ShardedCounter<SHARDS, ThreadKind, { ThreadKind::CARDINALITY }>,
     /// Reads handed to the device I/O pool and not yet taken.
     ublk_pool_queued_tasks: Gauge,
+    /// The reserved descriptors that block devices are open on.
+    ublk_block_slots_in_use: Gauge,
+    /// Block devices that were opened with no reserved descriptor free.
+    ublk_block_slot_misses_total: Counter,
+    /// Entries of a ring that were tried again.
+    ublk_ring_enter_retries_total: Counter<EnterRetry, { EnterRetry::CARDINALITY }>,
+    /// Ring threads that ended with queues or a broken ring: each of their devices failed.
+    ublk_ring_threads_ended_total: Counter,
+    /// Entries of a ring thread's ring at which completions waited in the kernel, for want of room
+    /// in the ring.
+    ublk_ring_overflows_total: Counter,
 }
 
 impl std::fmt::Debug for UblkMetrics {
@@ -158,9 +223,24 @@ impl UblkMetrics {
         self.ublk_host_device_limit.set(i64::from(limit));
     }
 
-    /// Records the devices this process holds.
-    pub fn held(&self, devices: u32) {
-        self.ublk_devices_held.set(i64::from(devices));
+    /// This process holds one device more.
+    pub fn device_taken(&self) {
+        self.ublk_devices_held.inc();
+    }
+
+    /// This process holds one device less.
+    pub fn device_left(&self) {
+        self.ublk_devices_held.dec();
+    }
+
+    /// Counts a stop that went ahead without its turn.
+    pub fn late_stop(&self) {
+        self.ublk_late_stops_total.inc();
+    }
+
+    /// The stops that went ahead without their turn.
+    pub fn late_stops(&self) -> u64 {
+        self.ublk_late_stops_total.value()
     }
 
     /// Takes that found a stocked device, since the process started.
@@ -211,6 +291,79 @@ impl UblkMetrics {
     pub fn pool_queued(&self, tasks: u64) {
         self.ublk_pool_queued_tasks
             .set(i64::try_from(tasks).unwrap_or(i64::MAX));
+    }
+
+    /// Moves the reserved descriptors in use by `change`.
+    pub fn block_slots_in_use(&self, change: i64) {
+        self.ublk_block_slots_in_use.add(change);
+    }
+
+    /// Counts a block device that got no reserved descriptor.
+    pub fn block_slot_missing(&self) {
+        self.ublk_block_slot_misses_total.inc();
+    }
+
+    /// The reserved descriptors in use, and the block devices that got none.
+    pub fn block_slots(&self) -> (i64, u64) {
+        (
+            self.ublk_block_slots_in_use.value(),
+            self.ublk_block_slot_misses_total.value(),
+        )
+    }
+
+    /// Counts an entry of a ring that is tried again.
+    pub fn enter_retried(&self, why: EnterRetry) {
+        self.ublk_ring_enter_retries_total.with(why).inc();
+    }
+
+    /// The entries of a ring tried again for `why`.
+    pub fn enter_retries_of(&self, why: EnterRetry) -> u64 {
+        self.ublk_ring_enter_retries_total.get(why)
+    }
+
+    /// Records how long the first of the answers that a ring's entry hands over waited for it.
+    pub fn commit_wait(&self, waited: Duration) {
+        self.ublk_commit_wait_seconds.observe_duration(waited);
+    }
+
+    /// Counts a queue that the driver ended though its device was not being stopped.
+    pub fn queue_ended_unasked(&self) {
+        self.ublk_queues_ended_unasked_total.inc();
+    }
+
+    /// The queues that ended with no stop.
+    pub fn queues_ended_unasked(&self) -> u64 {
+        self.ublk_queues_ended_unasked_total.value()
+    }
+
+    /// Counts a device that failed for `reason`.
+    pub fn device_failed(&self, reason: DeviceFailure) {
+        self.ublk_device_failures_total.with(reason).inc();
+    }
+
+    /// The devices that failed for `reason`.
+    pub fn devices_failed(&self, reason: DeviceFailure) -> u64 {
+        self.ublk_device_failures_total.get(reason)
+    }
+
+    /// Counts a device that was asked for no elevator.
+    pub fn elevator_switched(&self, outcome: ElevatorOutcome) {
+        self.ublk_elevator_switches_total.with(outcome).inc();
+    }
+
+    /// Counts a ring thread that ended with its ring.
+    pub fn ring_thread_ended(&self) {
+        self.ublk_ring_threads_ended_total.inc();
+    }
+
+    /// Counts an entry of a ring that had no room for all its completions.
+    pub fn ring_overflowed(&self) {
+        self.ublk_ring_overflows_total.inc();
+    }
+
+    /// The ring threads that ended with their ring.
+    pub fn ring_threads_ended(&self) -> u64 {
+        self.ublk_ring_threads_ended_total.value()
     }
 
     /// Reads answered by `path`, since the process started.

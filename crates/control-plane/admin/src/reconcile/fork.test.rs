@@ -6,7 +6,8 @@ use agentrun_internal_api::models::{
     NetworkPolicyPin, NetworkPolicyReference, NodeCancelCreateOutcome, NodeForkSourceRequest,
     NodeForkSourceSealed, NodeNetworkRequirement, NodePublicationPhase, NodePublicationStatus,
     NodeSandboxRecord, NodeToolkitBuild, NodeToolkitBuildState, OperationKind,
-    OperationUpdateRequest, RestoreFormat, TenantVirt,
+    OperationUpdateRequest, RestoreFormat, SandboxIdleReclaimRequest, SandboxMemoryGuardRequest,
+    TenantVirt,
 };
 
 use super::*;
@@ -183,6 +184,7 @@ fn the_code_of_a_refusal_says_what_follows_whatever_its_retryable_flag() {
         (C::OperationSuperseded, EndChild),
         (C::AnchorSuperseded, EndChild),
         (C::NotCapturable, EndChild),
+        (C::SandboxNotReady, EndChild),
         (C::ExplicitResumeRequired, EndChild),
     ];
     for (code, follows) in table {
@@ -508,7 +510,14 @@ async fn a_fork_captures_its_parent_once_then_sends_its_children() {
     );
     assert!(rig.nodes.state.lock().materialized.is_empty());
 
-    sealed_source(&rig);
+    let guard = SandboxMemoryGuardRequest { early_kill: false };
+    let idle = SandboxIdleReclaimRequest::new(60);
+    let mut sealed = capture(true);
+    let parent = sealed.sandbox.as_mut().unwrap();
+    parent.memory_guard = Some(guard.clone());
+    parent.idle_reclaim = Some(idle.clone());
+    let source = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(500));
+    rig.nodes.state.lock().dispositions.insert(source, sealed);
     rig.nodes.state.lock().materialize.insert(
         ("n1".to_owned(), 1),
         vec![refusal(InternalErrorCode::CapacityUnavailable)],
@@ -524,6 +533,11 @@ async fn a_fork_captures_its_parent_once_then_sends_its_children() {
         .map(|(_, r)| r.sandbox_id.clone())
         .collect();
     assert_ne!(ids[0], ids[1], "each slot has its own child ID");
+    // The children are guarded and rest as their parent does.
+    for (_, sent) in &nodes.materialized {
+        assert_eq!(sent.memory_guard.as_ref(), Some(&guard));
+        assert_eq!(sent.idle_reclaim.as_ref(), Some(&idle));
+    }
     assert!(nodes.materialized.iter().all(|(_, r)| {
         r.network.policy.mandatory_epoch == 4 && r.network.policy.ceiling == Some(pin("ceiling", 2))
     }));
@@ -1427,6 +1441,67 @@ async fn one_child_that_hangs_holds_up_no_other() {
     assert_eq!(ready(&rig.store.operation_view(id11())), 39, "recorded too");
     let (view, after) = ended(&rig).await;
     assert_eq!((ready(&view), after), (40, 90));
+}
+
+/// The hook of a parent may run as long as all of a child's time: the children have theirs from
+/// the seal on.
+#[tokio::test(start_paused = true)]
+async fn the_time_of_the_children_counts_from_the_seal() {
+    let rig = capturing(2, Some(Duration::from_secs(590)));
+    for slot in 0..2 {
+        let takes = Duration::from_secs(60);
+        rig.nodes.state.lock().materialize_takes.insert(slot, takes);
+    }
+    let _worker = Passes::start(&rig, "w/1");
+    let (view, after) = ended(&rig).await;
+    assert_eq!(ready(&view), 2, "{view:?}");
+    assert!((700..730).contains(&after), "{after} s");
+    let sealed_at = view.artifact_progress.unwrap().sealed_at.unwrap();
+    assert!(
+        (T0 + 590_000..T0 + 600_000).contains(&sealed_at),
+        "{sealed_at}"
+    );
+    assert_eq!(rig.nodes.state.lock().fork_sources.len(), 1, "asked once");
+}
+
+/// A capture that comes to no end ends its fork, and not only at the operation's last resort: so
+/// it is with a node that says nothing.
+#[tokio::test(start_paused = true)]
+async fn a_parent_that_is_never_captured_ends_its_fork_in_time() {
+    for silent in [false, true] {
+        let rig = capturing(2, Some(Duration::from_secs(86_400)));
+        if silent {
+            rig.nodes.state.lock().silent.insert("n1".to_owned());
+        }
+        let _worker = Passes::start(&rig, "w/1");
+        let (view, after) = ended(&rig).await;
+        assert!((790..=800).contains(&after), "{after} s, silent: {silent}");
+        assert_eq!(view.status, OperationStatus::Failed);
+        for child in &view.children {
+            assert_eq!(child.state, OperationChildState::Rejected);
+            let error = child.error.as_ref().unwrap();
+            assert_eq!(error.code, InternalErrorCode::AttemptExpired);
+            assert!(error.message.contains("not captured"), "{}", error.message);
+        }
+        assert!(rig.nodes.state.lock().materialized.is_empty());
+    }
+}
+
+/// A fork of `children` at `n1` that sends one child at a time, whose capture takes `takes` and is
+/// waited for 790 s.
+fn capturing(children: u32, takes: Option<Duration>) -> Rig {
+    let rig = one_by_one(children);
+    let mut store = rig.store.state.lock();
+    let view = store.operations.get_mut(&id11()).unwrap();
+    let plan = view.coordinator_plan.as_mut().unwrap();
+    let source = plan.fork_source_request.as_mut().unwrap();
+    source.not_after_ms = Some(T0 + 790_000);
+    drop(store);
+    let mut nodes = rig.nodes.state.lock();
+    nodes.dispositions.clear();
+    nodes.captures_take = takes;
+    drop(nodes);
+    rig
 }
 
 #[tokio::test(start_paused = true)]

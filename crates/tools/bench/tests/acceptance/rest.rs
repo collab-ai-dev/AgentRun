@@ -78,10 +78,16 @@ fn r3() -> Vec<Scenario> {
         )
         .within(crate::protection::bound()),
         Scenario::after(
-            "r3.cloud-hypervisor-pvm",
+            "r3.cloud-hypervisor",
             "R3",
-            "The R1 scenarios each backend admits on Cloud Hypervisor and PVM",
-            cloud_hypervisor_pvm,
+            "The R1 scenarios that Cloud Hypervisor admits",
+            cloud_hypervisor,
+        ),
+        Scenario::after(
+            "r3.pvm",
+            "R3",
+            "The R1 scenarios on a PVM host, and the drills that only such a host runs",
+            pvm,
         ),
     ]
 }
@@ -92,7 +98,7 @@ fn r4() -> Vec<Scenario> {
             "r4.windows-macos-android",
             "R4",
             "Each profile's admitted operations, and a refusal for each refused one",
-            "Windows and macOS guests run on Cloud Hypervisor under KVM (macOS on Apple hardware) and Android on Firecracker, with their own agents in real guest images",
+            "Windows and macOS guests run on Cloud Hypervisor under KVM with their own agents in real guest images; Android on Firecracker is judged by the drills android and cell-android of scripts/regression.sh, which need an Android kernel and image",
         ),
         Scenario::linux(
             "r4.desktops",
@@ -415,6 +421,13 @@ fn further() -> Vec<Scenario> {
         )
         .within(Duration::from_secs(900)),
         Scenario::run(
+            "further.22-writes-through-a-remote-outage",
+            "R2",
+            "Guests write and read with direct I/O while the remote process is killed, then stopped",
+            crate::outage::writes_through_an_outage,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
             "further.09-startup-hinting",
             "R2",
             "Startup hinting run",
@@ -486,6 +499,18 @@ fn further() -> Vec<Scenario> {
             "R2",
             "A pause ends an open port stream at its client, and the next stream wakes the sandbox and reaches the same program",
             crate::ports::a_port_stream_after_a_pause_finds_the_same_program,
+        ),
+        Scenario::run(
+            "further.23-hooks-that-abort",
+            "R1",
+            "A pause that the guest's hook refuses or outlasts leaves the sandbox running, and a resume that it refuses leaves it paused",
+            crate::hooks::hooks_that_abort,
+        ),
+        Scenario::run(
+            "further.24-streams-over-checkpoints",
+            "R1",
+            "Open port and command streams live through two snapshots and a fork, and the child takes new ones",
+            crate::ports::open_streams_live_through_checkpoints,
         ),
     ]
 }
@@ -1230,13 +1255,69 @@ async fn replica_of(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<serde_j
 
 /// The R3 roll-up over a Cloud Hypervisor run: every R1 scenario of the catalog ran in it and
 /// passed or was not admitted. Its PVM part needs PVM's guest kernel, which no run has.
-fn cloud_hypervisor_pvm(run: &crate::runner::Run<'_>) -> crate::runner::Summary {
+fn cloud_hypervisor(run: &crate::runner::Run<'_>) -> crate::runner::Summary {
     if crate::real::backend() != crate::real::Backend::CloudHypervisor {
         return Err(format!(
             "{}a Cloud Hypervisor run's R1 verdicts",
             crate::real::OTHER_BACKEND
         ));
     }
+    r1_verdicts(run, "Cloud Hypervisor")
+}
+
+/// The report of the drills on a PVM host: a JSON object a line, `{"drill", "status", "detail"}`,
+/// as `scripts/pvm-acceptance.py` writes it.
+const PVM_DRILLS: &str = "AGENTRUN_ACCEPTANCE_PVM_DRILLS";
+
+fn pvm(run: &crate::runner::Run<'_>) -> crate::runner::Summary {
+    if !std::path::Path::new("/sys/module/kvm_pvm").exists() {
+        return Err(format!(
+            "{}a host whose KVM is kvm_pvm",
+            crate::real::NEEDS_HOST
+        ));
+    }
+    if crate::real::backend() != crate::real::Backend::Firecracker {
+        return Err(format!(
+            "{}a Firecracker run's R1 verdicts",
+            crate::real::OTHER_BACKEND
+        ));
+    }
+    let verdicts = r1_verdicts(run, "PVM")?;
+    let path = std::env::var_os(PVM_DRILLS)
+        .ok_or_else(|| format!("{verdicts}, and {PVM_DRILLS} names no report of the drills"))?;
+    let report = std::fs::read_to_string(&path)
+        .map_err(|error| format!("{}: {error}", path.to_string_lossy()))?;
+    Ok(format!("{verdicts}; {}", drills_passed(&report)?))
+}
+
+/// Whether every drill of a report passed. A drill that was not run is no pass.
+fn drills_passed(report: &str) -> Result<String, String> {
+    let mut passed = 0;
+    let mut open = Vec::new();
+    for line in report.lines().filter(|line| !line.trim().is_empty()) {
+        let line: serde_json::Value =
+            serde_json::from_str(line).map_err(|error| format!("a drill's line: {error}"))?;
+        let text = |key: &str| line[key].as_str().unwrap_or_default().to_owned();
+        if text("status") == "pass" {
+            passed += 1;
+        } else {
+            open.push(format!(
+                "{} {}: {}",
+                text("drill"),
+                text("status"),
+                text("detail")
+            ));
+        }
+    }
+    if passed > 0 && open.is_empty() {
+        Ok(format!("{passed} drills pass"))
+    } else {
+        Err(format!("{passed} drills pass; not passed: {open:?}"))
+    }
+}
+
+/// The verdicts of this run on every R1 scenario.
+fn r1_verdicts(run: &crate::runner::Run<'_>, on: &str) -> crate::runner::Summary {
     let mut failed = Vec::new();
     let mut unbuilt = Vec::new();
     let mut unselected = Vec::new();
@@ -1251,12 +1332,10 @@ fn cloud_hypervisor_pvm(run: &crate::runner::Run<'_>) -> crate::runner::Summary 
         }
     }
     if failed.is_empty() && unbuilt.is_empty() && unselected.is_empty() {
-        Ok(format!(
-            "{admitted} R1 scenarios pass on Cloud Hypervisor; the PVM part is not run"
-        ))
+        Ok(format!("{admitted} R1 scenarios pass on {on}"))
     } else {
         Err(format!(
-            "R1 on Cloud Hypervisor: failed {failed:?}; no real body {unbuilt:?}; not selected {unselected:?}"
+            "R1 on {on}: failed {failed:?}; no real body {unbuilt:?}; not selected {unselected:?}"
         ))
     }
 }
@@ -2576,7 +2655,9 @@ fn v07() -> Outcome {
     crate::real::needs_sim(
         "the scenario writes flat images under the node and reads its flat memory catalog in process; a real node's catalog is in its control process",
     )?;
-    let mut node = Node::new(crate::node::NodeSetup::standalone("node-a"))?;
+    // The node's first start claims the directory for this boot of the host: one that names no
+    // boot is emptied. The images appear then, and the next process finds them.
+    let mut node = Node::standalone("node-a")?;
     let root = flat_root(&node);
     let (i1, i2, i3) = (vector_image(1), vector_image(2), vector_image(3));
     let x = agentrun_identity::ChainIdentity::of_bytes(b"X");
@@ -2602,7 +2683,7 @@ fn v07() -> Outcome {
         vector_generations("x", 2),
         1,
     )?;
-    node.start()?;
+    node.restart()?;
     let catalog = std::sync::Arc::clone(node.control()?.engine().flat_memory());
     let first = catalog.view();
     let offered: Vec<_> = first
@@ -2615,7 +2696,13 @@ fn v07() -> Outcome {
         "the first reconcile kept {first:?}"
     );
     let on_disk = names_under(&root)?;
-    let expected = vec![i1.to_string(), i3.to_string(), "staging".to_owned()];
+    // The mark of this boot of the host stays beside the images.
+    let expected = vec![
+        ".boot".to_owned(),
+        i1.to_string(),
+        i3.to_string(),
+        "staging".to_owned(),
+    ];
     ensure!(
         on_disk == expected,
         "after the first reconcile the directory holds {on_disk:?}"
@@ -2735,7 +2822,7 @@ fn v07_held() -> Outcome {
     );
     let left = names_beside_empty_bases(&root, &catalog)?;
     ensure!(
-        left == [i2.to_string(), "staging".to_owned()],
+        left == [".boot".to_owned(), i2.to_string(), "staging".to_owned()],
         "after I1's last lease the directory holds {left:?}"
     );
     let after: Vec<_> = without_empty_bases(catalog.view())
@@ -2858,11 +2945,11 @@ fn resume_aside(
     std::thread::spawn(move || resume_once(api, &id, key))
 }
 
-/// V04: a resume of checkpoint C whose plan chose its flat memory image F. Between the plan and
-/// the lease, a filler fills the filesystem past `capacity.disk.evict_above` and the disk guard
-/// evicts F: the start fails retryable `artifact_unavailable` and restores nothing else in that
-/// attempt. In the other order, the lease first, the guard leaves the leased image; it evicts F
-/// only once the VMM that mapped it is gone. The lease and the eviction never both succeed.
+/// V04: the source of a resume and the disk guard, which evicts idle flat memory images once a
+/// filler fills the filesystem past `capacity.disk.evict_above`. An image that the guard took is
+/// not offered: the checkpoint's own memory serves the resume. An image that a resume planned is
+/// held from its plan on: the guard leaves it wherever the start stands, and evicts it only once
+/// the VMM that mapped it is gone. The lease and the eviction never both succeed.
 fn v04() -> Outcome {
     use agentrun_vmm_simulated::SIM_DISK_BYTES;
     crate::real::needs_sim(
@@ -2875,85 +2962,62 @@ fn v04() -> Outcome {
     let root = flat_root(&node);
     let filler = Some(SIM_DISK_BYTES / 100 * 90);
 
-    // The guard between the plan and the lease.
+    // The guard before the plan.
     let (id, chain, generations) = paused_with_chain(&node, &client, 0xa)?;
     let f = install_flat(&node, chain, generations)?;
     let before = restores(&node)?;
-    let between = host.break_at("describe_snapshot", Edge::Return, None);
-    let resume = resume_aside(&node, &id, "v04-plan-then-guard");
-    ensure!(
-        between.wait_held(Duration::from_secs(30)),
-        "the resume never came between its plan and its lease"
-    );
     host.fill_disk(filler);
     let before_guard = engine.flat_memory().view();
     let guarded = engine.guard_disk();
+    host.fill_disk(None);
     let evicted = evicted_beside_empty_bases(&before_guard, &engine.flat_memory().view());
     ensure!(
         evicted == [f] && !root.join(f.to_string()).exists(),
         "the disk guard did not evict F alone: {guarded:?}, took {evicted:?}"
     );
-    between.release();
-    let answer = resume
-        .join()
-        .map_err(|_| "the resume's thread panicked".to_owned())??;
-    ensure!(
-        answer.status == 503
-            && answer.code() == "artifact_unavailable"
-            && answer.body["retryable"] == json!(true),
-        "the resume whose image went answered {} {}",
-        answer.status,
-        answer.body
-    );
-    ensure!(
-        restores(&node)? == before,
-        "the attempt restored from another source"
-    );
-    let view = engine.flat_memory().view();
-    ensure!(
-        view.iter().all(|image| image.leases == 0) && without_empty_bases(view.clone()).is_empty(),
-        "a lease outlived the failed start: {view:?}"
-    );
-    node.block_on(async {
-        let read = client.get_sandbox(&id).await.ctx("get")?;
-        ensure!(
-            state(&read) == "paused",
-            "the failed resume left `{}`",
-            state(&read)
-        );
-        Ok(())
-    })?;
-    // The next attempt plans again: with F gone, the checkpoint's own memory serves it.
-    host.fill_disk(None);
-    let answer = resume_once(node.api, &id, "v04-next-attempt")?;
+    let answer = resume_once(node.api, &id, "v04-guard-then-plan")?;
     ensure!(
         answer.status == 200 && answer.body["state"] == json!("running"),
-        "the next attempt answered {} {}",
+        "the resume without its image answered {} {}",
         answer.status,
         answer.body
     );
     ensure!(
         restores(&node)? == before + 1,
-        "the next attempt did not restore once"
+        "the resume without its image did not restore once"
+    );
+    let view = engine.flat_memory().view();
+    ensure!(
+        view.iter().all(|image| image.leases == 0) && without_empty_bases(view.clone()).is_empty(),
+        "a lease of an image that is gone: {view:?}"
     );
 
-    // The lease before the guard: the guard leaves the leased image.
+    // The plan before the guard: the guard leaves the image, at the start's first look at the
+    // checkpoint and at its restore.
     let (id, chain, generations) = paused_with_chain(&node, &client, 0xb)?;
     let f = install_flat(&node, chain, generations)?;
+    let planned = host.break_at("describe_snapshot", Edge::Return, None);
     let leased = host.break_at("restore", Edge::Entry, None);
-    let resume = resume_aside(&node, &id, "v04-lease-then-guard");
-    ensure!(
-        leased.wait_held(Duration::from_secs(30)),
-        "the resume never reached its restore"
-    );
-    host.fill_disk(filler);
-    let before_guard = engine.flat_memory().view();
-    let guarded = engine.guard_disk();
-    let evicted = evicted_beside_empty_bases(&before_guard, &engine.flat_memory().view());
-    ensure!(
-        evicted.is_empty() && root.join(f.to_string()).exists(),
-        "the disk guard evicted a leased image: {guarded:?}, took {evicted:?}"
-    );
+    let resume = resume_aside(&node, &id, "v04-plan-then-guard");
+    for (point, held) in [("plan", &planned), ("restore", &leased)] {
+        ensure!(
+            held.wait_held(Duration::from_secs(30)),
+            "the resume never reached its {point}"
+        );
+        host.fill_disk(filler);
+        let before_guard = engine.flat_memory().view();
+        let guarded = engine.guard_disk();
+        let evicted = evicted_beside_empty_bases(&before_guard, &engine.flat_memory().view());
+        ensure!(
+            evicted.is_empty() && root.join(f.to_string()).exists(),
+            "the disk guard evicted the image of a resume at its {point}: {guarded:?}, took {evicted:?}"
+        );
+        if point == "plan" {
+            // A start is refused on a full disk; what is asked here is the guard.
+            host.fill_disk(None);
+            planned.release();
+        }
+    }
     leased.release();
     let answer = resume
         .join()
@@ -2998,8 +3062,8 @@ fn v04() -> Outcome {
 }
 
 /// V10 (c): a seal whose preparation fails after the capture: the node database refuses the
-/// checkpoint's record. The snapshot's sandbox runs on and its operation fails; the pause's run
-/// ends, its VMM gone.
+/// checkpoint's record. The sandbox runs on and its operation fails, for a snapshot and for a
+/// pause alike: a pause ends its VMM only once its checkpoint is recorded.
 fn v10c() -> Outcome {
     crate::real::needs_sim(
         "the scenario holds a snapshot's capture at its return while the node database refuses writes; a real node's write lock is a BEGIN IMMEDIATE transaction on its WAL-mode database, which a test can take, but no hold of a real capture at its return exists",
@@ -3051,7 +3115,8 @@ fn v10c() -> Outcome {
         "the snapshot's sandbox left {} VMMs",
         node.live_vmms()
     );
-    // The same for a pause: the seal fails after the VMM was checkpointed, so the run ends.
+    // The same for a pause: the seal fails after the VMM was checkpointed, and the guest is given
+    // back.
     let captured = node.host.hold_at("checkpoint", Edge::Return, None)?;
     let pause = {
         let client = client.clone();
@@ -3076,16 +3141,29 @@ fn v10c() -> Outcome {
         answer.is_err(),
         "a pause whose seal preparation failed answered {answer:?}"
     );
-    crate::node::until("the pause's VMM is gone", SETTLE, || node.live_vmms() == 0)?;
+    ensure!(
+        node.live_vmms() == 1,
+        "the pause's sandbox left {} VMMs",
+        node.live_vmms()
+    );
     node.block_on(async {
-        let ended = until_state(&client, &id, &["ended", "gone"], SETTLE).await?;
-        if let Some(record) = ended {
-            ensure!(
-                state(&record) == "ended",
-                "the pause's sandbox answers `{}`",
-                state(&record)
-            );
-        }
+        let read = client.get_sandbox(&id).await.ctx("get after the pause")?;
+        ensure!(
+            state(&read) == "running",
+            "the pause's sandbox answers `{}`",
+            state(&read)
+        );
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(
+            code == 0,
+            "the sandbox's exec after its pause answered {code}"
+        );
+        // The store takes writes again, and so does the pause.
+        client
+            .pause_sandbox(&id, &PauseRequest::default())
+            .await
+            .ctx("pause again")?;
+        until_state(&client, &id, &["paused"], SETTLE).await?;
         Ok(())
     })
 }
@@ -3446,8 +3524,10 @@ fn v12() -> Outcome {
         memory: Some(MemoryPlan::Sealed {
             file: agentrun_vmm_simulated::MEMORY_FILE.to_owned(),
             chain: agentrun_identity::ChainIdentity::of_bytes(b"another chain"),
+            referenced: Vec::new(),
         }),
         disk: None,
+        written_drives: Vec::new(),
         tools: None,
         class: StepClass::Background,
     }));
@@ -3587,19 +3667,17 @@ fn v12() -> Outcome {
         !on_target,
         "(d) the target runs the sandbox of a refused capture"
     );
-    // A seal that fails ends the run, its VMM gone; nothing moved.
-    match cell.block_on(client.get_sandbox(&moved)) {
-        Ok(read) => ensure!(
-            state(&read) == "ended",
-            "(d) after the refused seal the sandbox is `{}`",
-            state(&read)
-        ),
-        Err(error) => ensure!(
-            crate::steps::code_of(&error) == "gone",
-            "(d) after the refused seal a get answers {error}"
-        ),
-    }
-    Ok(())
+    // A seal that fails gives the guest back to its source; nothing moved.
+    cell.block_on(async {
+        let read = until_state(&client, &moved, &["running"], SETTLE).await?;
+        ensure!(
+            read.is_some(),
+            "(d) after the refused seal the sandbox is gone"
+        );
+        let (code, _) = exec(&client, &moved, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(code == 0, "(d) the guest's exec answered {code}");
+        Ok(())
+    })
 }
 
 /// A placement channel of a scheduler of the harness to a cell node: the frames it sends, and

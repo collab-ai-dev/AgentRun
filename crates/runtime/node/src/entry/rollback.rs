@@ -7,7 +7,6 @@
 //! commit with a new execution decides the step.
 
 use std::path::PathBuf;
-use std::time::Instant;
 
 use agentrun_error::Disposition;
 use agentrun_identity::{ExecutionId, SandboxId};
@@ -17,12 +16,13 @@ use agentrun_vmm_driver::Driver;
 
 use crate::engine::{
     Access, Engine, ErrorRecord, OperationRequest, StartGuard, advance, begin, failed,
-    next_generation, replay,
+    next_generation, replay, timing,
 };
 use crate::entry::create::load_checkpoint;
-use crate::entry::resume::{OwnRestore, restore_own};
+use crate::entry::resume::{OwnRestore, enter_own, restore_own};
 use crate::entry::{Command, RollbackRequest, SandboxView, check_accepts, check_run, live_row};
 use crate::error::{EngineError, Result};
+use crate::metrics::{OperationLabel, PhaseLabel, Timeline};
 use crate::restore::describe;
 
 impl<D: Driver + 'static> Engine<D> {
@@ -30,7 +30,24 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn rollback(&self, sandbox: SandboxId, request: RollbackRequest) -> Result<SandboxView> {
         let core = &self.core;
         core.check_alive()?;
+        core.admit_operation(agentrun_artifact_format::GuestOperation::Rollback)?;
+        let mut timeline = timing::timeline(OperationLabel::Rollback);
+        let from = request.artifact_id.to_string();
+        let rolled = self.rollback_timed(sandbox, request, &mut timeline);
+        let begun = PhaseLabel::CreatingCommit;
+        timing::ended(core, timeline, Some(sandbox), &from, begun, &rolled);
+        rolled
+    }
+
+    fn rollback_timed(
+        &self,
+        sandbox: SandboxId,
+        request: RollbackRequest,
+        timeline: &mut Timeline<'_>,
+    ) -> Result<SandboxView> {
+        let core = &self.core;
         let _lock = core.lock(sandbox, Access::Mutate)?;
+        timeline.lap(PhaseLabel::LockWait);
         let mutation = request.mutation;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
             if entry.record.digest != Some(mutation.digest) {
@@ -43,8 +60,10 @@ impl<D: Driver + 'static> Engine<D> {
             return Ok(self.view(live_row(core, sandbox)?));
         }
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Rollback)?;
+        check_accepts(core, &entry, Command::Rollback)?;
         check_run(&entry, mutation.run)?;
+        // A kill ends the rollback from here on, before it waits for the lock.
+        let attempt = enter_own(core, &entry, false);
         let checkpoint = load_checkpoint(core, &request.artifact_id)?;
         if checkpoint.sandbox_id != sandbox || checkpoint.boot_shape != entry.record.boot_shape {
             return Err(EngineError::InvalidRequest {
@@ -102,8 +121,10 @@ impl<D: Driver + 'static> Engine<D> {
             keeps_scratch: false,
         });
         let restoring = advance(&operation, OperationPhase::Restoring);
+        timeline.lap(PhaseLabel::Preflight);
         core.journal(WriterUse::Step, &restoring, Some(rolling))?;
         let rolling = live_row(core, sandbox)?;
+        timeline.lap(PhaseLabel::CreatingCommit);
 
         // The refills make way for a rollback.
         let _hot = crate::entry::HotWork::begin(core);
@@ -113,7 +134,7 @@ impl<D: Driver + 'static> Engine<D> {
             && let Err((handle, error)) = core.end_vm(mutation.operation_id, live)
         {
             if let Some(live) = handle {
-                core.live.file(sandbox, live);
+                core.file(sandbox, live);
             }
             let _ = core.network.open_egress(sandbox);
             let mut running = entry.to_draft();
@@ -135,17 +156,20 @@ impl<D: Driver + 'static> Engine<D> {
             )?;
             return Err(error);
         }
+        timeline.lap(PhaseLabel::KillVmm);
         if let Err(error) = core.network.release(sandbox) {
             tracing::warn!(%sandbox, %error, "a rolled back run's network was not released");
         }
+        timeline.lap(PhaseLabel::NetworkRelease);
         let restore = OwnRestore {
             row: &rolling,
             operation: &restoring,
             directory,
             execution: ExecutionId::of_local_resume(mutation.operation_id),
-            deadline: Instant::now() + core.settings.max_create_budget,
+            restarts: false,
+            attempt: &attempt,
         };
-        let running = restore_own(&self.core, &restore, guard)?;
+        let running = restore_own(&self.core, &restore, guard, timeline)?;
         Ok(self.view(running))
     }
 }

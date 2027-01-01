@@ -31,14 +31,68 @@ An `encode` order carries one plan for the memory and one for the disk, each nam
 the chain stands for, so an order cannot name a chain and no file. The step checks the plan against
 the artifact's row and refuses a plan that disagrees.
 
+**A disk's writes go with its publication, or nothing goes.** The closure's file of a drive is the base
+the disk stands on; what the guest wrote is only in the sealed deltas of the checkpoint's hold. Sent as
+a blob, a written disk would be the template's image under the memory of a guest that knows other
+files. The control process therefore opens each held chain when it takes the order. A drive of which a
+sealed delta owns a block, as data or as zeros, is **written**, and so is each drive that stands on a
+served disk, whose file is a hole. The order names the written drives, and the `encode` step refuses an
+order whose written drive has no plan.
+
+| The checkpoint's disks | What is sent |
+|---|---|
+| No drive is written | The first drive that can be a chain as one, every other as its file |
+| One drive is written, over a registered template's image: a chain the node was told, with the copy its origin holds of every layer | The template's own layers by name and the deltas as layers above them. Nothing of the image is read, encoded or sent. The rest is as in the next row |
+| One drive is written, over an image whose chain the node was told, and it cannot name those copies | The image as one layer and the deltas as a chain. It keeps the filesystem, the role and the block size of the told document: nothing is probed, so a guest that owns its whole disk (Windows, Android, macOS) and one that made another filesystem are published too |
+| The drive stands on a served disk | The layers of the served chain by name, where the closure's grants give a copy of each, and the deltas above them. The rest is as in the row above |
+| One drive is written, over any other image | The same chain, its filesystem read from the ext4 superblock through the deltas; refused as unsupported where there is none |
+| Two or more drives are written | Refused as unsupported: a publication carries one disk |
+| The checkpoint keeps its scratch disks | Refused as unsupported: the guest's memory has them mounted, and they restore on this node alone |
+| A held chain or its record does not read, or its size is not its file's | Refused: the node no longer holds the artifact whole |
+
+**A template's layers are named, not sent again.** Beside a told chain document the node keeps, for each origin it was told the
+chain from, the copy of each of its layers (`chain-documents/<assembly>.copies`). A publication to that origin references the
+layers at those copies; the document it writes begins with exactly the template's layers. The template is in the origin once, no
+node encodes it again, and a node that holds it finds that the disk stands on it
+([node/disks/roots.md](../node/disks/roots.md#laying-out-a-published-disk)). The image is encoded instead where the disk has another
+size than the template, where its origin is not the node's, where no copies are known, and where its chain is within two layers of
+its depth ceiling, since a fold would then take in template layers that the node does not have.
+`agentrun_publication_bases_total` counts each by its reason.
+
+**What a served guest lies over is named too.** A guest over served chains runs without their bytes, and its publication does not
+fetch them. The node writes each chain's document from the closure's record, encodes the guest's layers over it, and references the
+disk's layers and the data of the memory's generations. It fetches only the memory's bitmaps and frame indexes, some hundred KiB for
+each generation of a guest of 4 GiB, which the root bundles for the next restore. A chain at its deepest is held whole, since the new
+generation takes in its newest ones.
+A handoff is the other case: its target imports everything from this node, so every object the chains name is held here before the
+stop. A hold waits 10 s and as long as its bytes take at 100 MB/s (a design goal, not measured), at most 20 s while a handoff's guest
+still runs. What arrived before a hold failed is kept, so the next one fetches the rest alone
+(tests `what_the_origin_holds_is_named_and_only_what_a_root_bundles_is_fetched`,
+`what_arrived_before_a_fetch_failed_is_kept_for_the_next`).
+
+A refusal is a job that is `failed` from its first row, with the drive and the reason, and with no step
+run: its owner ends what the job was for, as with any `terminal` failure, instead of asking again. A
+handoff rolls back at once and the guest runs on. A fresh attempt of an archive is planned anew. The
+checkpoint stays as it was, so the sandbox resumes on its node. The refusal is logged, and
+`agentrun_publication_disks_refused_total` counts it. A chain that could not be read this time (an I/O
+error other than a missing file) is no refusal: the ask fails, and the next one opens it again.
+
 Each step runs under the job's **fence**: a request for the step already running attaches to it; a
 request below the fence is refused; a request above it stops the running step first. The remote
 process records each outcome under its state directory before it answers, and answers that outcome to
 the next request for the same step, so an outcome reached while the control process was down is not
-lost. A failure the remote process calls permanent blocks the job for an operator, who is asked
+lost. **The node acknowledges only an outcome that it heard**: the acknowledgement of a send that ended drops the send's plan, and
+a send without its plan stores every object a second time under other names
+(test `a_lost_answer_and_a_restart_leave_one_whole_publication`). Its records (an outcome, a send's plan, what an encode laid out) are renamed into place and not synced: one that a power
+loss left empty or cut short is taken for none, and what it said is made again. A send that finds nothing laid out so has the
+checkpoint encoded once more; a second such send, or an encode that finds the checkpoint gone, ends the job.
+
+A failure the remote process calls permanent blocks the job for an operator, who is asked
 again every `publication.reprobe_after_secs` (300) and at once on a daemon restart; every other
 failure retries after `publication.retry_after_secs` (15), jittered so the nodes of a cell that lost
-one origin do not come back to it at once (design goals, not measured).
+one origin do not come back to it at once (design goals, not measured). A failure of the node's own files is judged by its
+cause, wherever in an encoder it shows: a full disk, a failed read or no free descriptor retries, and a file or a filesystem
+that may not be written blocks.
 
 A closure that changed since its seal (a file gone, added or of another length), or a sealed artifact the node no longer
 holds, fails the `encode` step with the class `terminal`, which no wait and no operator can change. A `terminal` failure ends
@@ -60,11 +114,14 @@ The `Encode` step lays the closure out under `published/` by copying it, so a co
 its source:
 
 1. It copies the checkpoint directory into `published/.<artifact>.<operation>.staging/`, each file's data extents only (holes
-stay holes; a filesystem that names no extents gets a full copy and a warning). A symlink or special file in the closure
+stay holes; a filesystem that names no extents gets a full copy and a warning). A file that a chain stands for (the base of a
+written disk, a memory whose layers the capture made) is not copied: the encode reads its layers where they lie, and nobody
+reads the file. A symlink or special file in the closure
 refuses the step. A stale staging directory of the same step is removed first.
 
 2. One rename makes it `published/<artifact>/`. A retried step that finds that directory answers from it and never asks for
-the source again, so a step retried after the checkpoint was reclaimed still has every file.
+the source again, so a step retried after the checkpoint was reclaimed still has every file it reads. One whose plan reads a
+file that the plan before it left to a chain lays the closure out again, from the checkpoint.
 
 3. The encode reads the laid-out files in place. Each object it names goes into `published/objects/<digest>` by a hard link;
 a link that fails for any reason other than an existing name (another filesystem, a missing feature, a permission) falls
@@ -72,8 +129,8 @@ back to a copy that is checked at its size. A name found at another size **befor
 `.staging/<name>.<uuidv7>.torn` (with a warning) and the object published again; only a name that appears at another size
 while this node links refuses the step. The store holds an object where a regular file of its size stands under its name.
 
-The layout costs the closure's data extents once. Memory is encoded as layers where the capture made layers, so the copy is
-the cost of the captured layers, not of the whole image.
+The layout so costs the VMM's state and the small files, and a memory or a disk only where it goes as a file or is encoded
+from its image.
 
 ## Object keys and copies
 
@@ -88,6 +145,23 @@ credential: every node configures the origin under the same ID with its own endp
 Before `send`, the node asks which of its object names have a `present` copy on its origin: the node-to-cell call
 `POST /internal/v1/origins/{origin_id}/copies:present` (at most 4,096 names a call; the API server reads the store's copy rows and answers each
 name's present copy or none) ([contracts/node-control.md](../contracts/node-control.md#node-to-cell-calls)). It uploads each name that has none as a new copy, and reuses the present copies of the rest.
+A lookup that is not answered costs an upload, not the publication.
+
+A layer that the closure references and the node does not hold has no such way out. A root that named it without a copy would be
+accepted, and no other node could read the disk. So its copy is the store's answer and nothing else:
+
+| The store says of a referenced layer | The `send` |
+|---|---|
+| A `present` copy | Binds it, whatever copy the node was told |
+| None, and the node holds the object whole after all | Stores it as a new copy |
+| None, or only a copy that a commit was refused for | Ends as `unreferenced`. Over a registered template's image the job goes back to `encoding`, and from then on carries the image. Over a served chain the node fetches the objects by the closure's grants and sends the same closure again, which stores them as new copies (test `a_publication_over_a_served_closure_names_what_the_origin_holds`) |
+| Nothing: the lookup failed | Is tried again later |
+
+(tests `a_registered_layer_is_bound_at_the_copy_the_cell_names_and_never_read_or_sent`,
+`a_send_over_a_registered_layer_waits_for_the_cells_answer`,
+`a_registered_layer_that_no_origin_holds_has_the_closure_encoded_with_its_base`).
+A handoff's closure goes to no origin and asks nobody: it binds the copies the node was told.
+The commit's list of copies names the referenced layers with the rest, so the artifact keeps them from the collector.
 Copies from two concurrent publications of one name are both valid; the ready transition binds one,
 and the other, unreferenced, is collected ([artifacts/collection.md](collection.md#physical-copies)).
 An answered copy is neither uploaded nor looked at, so a row whose bytes are gone would give every later artifact the same hole: what the origin
@@ -111,7 +185,7 @@ two kinds. Unknown fields refuse the configuration.
 
 **Conditional create.** `conditional_create` is `{header, value, on_multipart}`: the header the store honors to refuse an
 overwrite (`if-none-match: *` on S3; `x-oss-forbid-overwrite` or `x-tos-forbid-overwrite` on stores that spell it so), and
-whether the store honors it when it completes a multipart upload. When it is unset no header is sent: names are content
+whether the store honors it when it completes a multipart upload. The configuration accepts these three names alone. When it is unset no header is sent: names are content
 names or assigned UUIDv7 names, so an overwrite writes the same bytes, and the header is only an optimization. A store whose
 header overwrites anyway (an S3 gateway that ignores all three) leaves it unset.
 
@@ -126,8 +200,18 @@ header overwrites anyway (an S3 gateway that ignores all three) leaves it unset.
 
 A refresh is due at `fetched + max(lifetime / 4, min(lifetime / 2, lifetime − 15 min))`, where `lifetime` is the expiry minus
 the fetch time. A failing source is tried again after 1 s, doubling to 60 s, with jitter, and never more than once a second.
-A request that finds no usable credential is refused at once as retryable (`credentials pending`); a `401` or `403` asks for a
-refresh, as [Uploads](#uploads) states. A tool that uploads once and ends (a template's or a tools release's publication) has no
+A request that finds no usable credential is refused at once as retryable (`credentials pending`).
+
+What a `401` or `403` refuses is told by its error code, because only a refused credential is repaired by a fresh one:
+
+| Refused | Codes | What follows |
+|---|---|---|
+| The credential | `ExpiredToken`, `TokenRefreshRequired`, `InvalidAccessKeyId`, `InvalidToken`, `SignatureDoesNotMatch`; any `401` | It is withheld and fetched again; a read waits for the fresh one within its deadline and spends no attempt. While the source fails it is handed out again. A source that gives the refused one again is asked at most every 10 s |
+| The object | `AccessDenied` | The origin leaves this read; the credential serves every other one |
+| The clock | `RequestTimeTooSkewed` | The origin leaves this read; the log names both clocks, once a minute |
+| Unknown | No code, or another one | One fetch in 60 s, during which the credential serves on; then it is taken for the object |
+
+A static or environment credential is read once, so nothing is awaited. A tool that uploads once and ends (a template's or a tools release's publication) has no
 later attempt to be answered: it waits for its first credential before its first upload, at most 60 s, and ends with the source's
 own error at the first failed fetch.
 
@@ -145,19 +229,29 @@ changes the protocol.
 | Attempts of a transient failure | 4 | Per request |
 | Objects in flight | 4 | Per publication |
 
-- A put of an object above one part uses a multipart upload. A resumable put returns its upload ID
-when it stops; the job's row keeps it, and the next attempt sends only the missing parts.
-`AbortUploads` aborts the uploads a cancelled job left.
+- A put of an object above one part uses a multipart upload. A resumable put returns its upload
+when it stops: its ID and its part size (`<part bytes>/<upload ID>`). The job's row keeps it, and the next attempt sends only the
+missing parts, cut as the upload cut them, also where the setting has changed since. The plan of a send that failed or did not
+answer stays on disk for the next one, so what is stored under a copy is never sent under another; it goes with the outcome that ends the sends,
+or with the job's cancel.
+- A stop of a send ends the objects on their way at once, and the send answers the uploads they leave open. A send that takes its
+place goes on with them, also where the job never heard of them. A cancel waits up to 20 s for the step, and aborts what it left
+and what the job's row names once it has ended, never beside a step that still sends: the origin would keep a part that comes after
+the abort. A job that failed for good and a job that starts again abort what they left too (`AbortUploads`).
+- What nobody could abort (a step that did not stop in time, a process that was killed) is left to the bucket. Give the bucket one
+lifecycle rule: abort incomplete multipart uploads after 7 days. Their parts are billed and no listing of objects shows them.
 
 - **Integrity and resume.** A content name's SHA-256 is computed while the object is read for upload, and a mismatch is
-refused; an assigned name is held to its size. A stat first: an equal size answers already present. With a
+refused; an assigned name is held to its size, and its bytes are not hashed. No caller hashes an object before it hands it over. A stat first: an equal size answers
+already present; an object under a copy ID that this publication made itself, which nothing can hold yet, is sent without one. With a
 conditional-create header configured, a `412` answers already present. A resume lists the open upload's parts and reuses a part only if both
-its number and its length match (every part is still read to hash it); a vanished upload ID opens a new upload. The part
+its number and its length match (such a part is read only to hash an object with a content name); a vanished upload ID opens a new upload. The part
 size is raised to ceil(size / 10,000). A completion whose `200` carries `<Error>` is retried; an object already present at
 completion aborts the upload. Every part takes a Publish-class place in the remote scheduler.
 
-- **Retries and timeouts.** Transport errors and `408`, `425`, `429`, `5xx` are retried up to 4 attempts at 100, 200 and
-400 ms (no jitter); a `401` or `403` refreshes the credential and retries once without spending an attempt. The 60 s
+- **Retries and timeouts.** Transport errors and `408`, `425`, `429`, `5xx` are retried up to 4 attempts, after up to 100, 200 and
+400 ms, the upper half of each drawn; a refused credential is fetched again and the request sent once more, after at most 10 s, without
+spending an attempt. The 60 s
 timeout bounds the response head and **each body frame**, not the request end to end.
 
 - Every request is signed (SigV4); a body is signed over plain HTTP and sent unsigned over TLS (`UNSIGNED-PAYLOAD`).
@@ -181,7 +275,7 @@ copy whose row is not `present`), records the content digest, and moves the arti
 
 - A copy that a collector took between the lookup and the ready transition undoes the transaction, and the answer is `stale_copies` with
 the objects concerned: a decision of the store, not an error, so the same request is never sent again. The node uploads a new copy of
-each and asks again. For a publication the admin worker drives, the worker starts the node's publication again with those names.
+each and asks again; a referenced layer it does not hold is bound at another present copy, or carried by a new encode. For a publication the admin worker drives, the worker starts the node's publication again with those names.
 - A reused copy of an object that only artifacts of other tenants hold is answered the same way, whether it is there or not. The copy
 the node then stores of its own proves that it has the bytes, and nobody learns who else does. A name that comes without any copy is
 refused with `403`.
@@ -221,7 +315,8 @@ not hold is not detected there. A restore that then finds an object missing fail
 
 ## Peer exports
 
-A handoff publishes to no origin. Its job lays out the closure that a send would store in the node's
+A handoff publishes to no origin, and a node that has none hands its guests over all the same: only a send to the origin is refused
+there, until its configuration names one. Its job lays out the closure that a send would store in the node's
 publication store, and keeps the canonical root where the node's range provider looks for roots
 ([lifecycle/migration.md](../lifecycle/migration.md#5-the-stop-and-hold-before-commit)). Of the disk
 chain it carries the layers the node holds whole and references the template's registered layers; of

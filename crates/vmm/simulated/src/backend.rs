@@ -20,11 +20,11 @@ use agentrun_vmm_driver::timeouts::KILL_EXIT_BOUND;
 use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::warn_tail;
 use agentrun_vmm_driver::{
-    Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed, CreateRequest, CutBase,
-    DiskCut, DiskCutRequest, Driver, DriverError, Ended, ExitStatus, ExitWatch, FileIdentity,
-    HandleBack, MemoryForm, MemoryImageLayout, MemorySource, ProbeLine, ProbeReport, ResizeRequest,
-    Resized, RestoreRequest, Result, RootCut, Round, RoundRequest, ShedRequest,
-    SnapshotDescription, StartRequest, UsageRead, Vm, VmShape, VmUsage,
+    Capture, CaptureForm, CaptureRequest, CapturedDisk, CreateRequest, CutBase, DiskCut,
+    DiskCutRequest, Driver, DriverError, Ended, ExitStatus, ExitWatch, FileIdentity, HandleBack,
+    MemoryForm, MemoryImageLayout, MemorySource, ProbeLine, ProbeReport, ResizeRequest, Resized,
+    RestoreRequest, Result, RootCut, Round, RoundRequest, ShedRequest, SnapshotDescription,
+    StartRequest, UsageRead, Vm, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     Adoption, CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerKey, OwnerManifest,
@@ -39,6 +39,13 @@ use crate::rounds;
 
 /// The writer of a guest's next memory layer, in its chain directory.
 pub const MEMORY_WRITER: &str = "memory.cow";
+
+/// Seals the writer of each chain drive of `vm` where it is.
+fn seal_drives(vm: &SimVm) -> agentrun_chains::Result<()> {
+    rounds::chain_drives(&vm.process.description())
+        .iter()
+        .try_for_each(rounds::seal)
+}
 
 /// The chain directory of a VM's writable disks: the directory of the first writable drive's
 /// file.
@@ -406,6 +413,42 @@ impl SimBackend {
         Ok(state)
     }
 
+    /// Stops the guest and seals each writable disk where it is; `dir` names the capture it is
+    /// for.
+    fn stop_disks(&self, vm: &SimVm, dir: &Path) -> Result<()> {
+        let operation = "checkpoint_disks";
+        let before = self.expect_state(vm, operation, &[VmState::Running, VmState::Suspended])?;
+        if let Some(Fault::CaptureFails(disposition)) =
+            self.host.take_fault(Call::Capture, Some(vm.backend_id))
+        {
+            match disposition {
+                Disposition::Gone => vm.process.exit(ExitStatus::Signaled(9)),
+                Disposition::Applied | Disposition::Indeterminate => {
+                    vm.process.set_state(VmState::Held);
+                }
+                Disposition::NotApplied | Disposition::StillRunning => {}
+            }
+            return Err(DriverError::failed(
+                operation,
+                disposition,
+                "the stop for the disks failed",
+            ));
+        }
+        vm.process.set_state(VmState::Held);
+        if let Err(error) = seal_drives(vm) {
+            let failed =
+                |disposition| DriverError::failed(operation, disposition, error.to_string());
+            if self.move_drives_on(vm, dir, operation).is_err() {
+                return Err(failed(Disposition::Indeterminate));
+            }
+            vm.process.set_state(before);
+            return Err(failed(Disposition::StillRunning));
+        }
+        let mut state = vm.process.state.lock();
+        state.captured_before = state.captured;
+        Ok(())
+    }
+
     fn capture(
         &self,
         vm: &SimVm,
@@ -493,6 +536,18 @@ impl SimBackend {
                 return Err(io_failed(error));
             }
         };
+        if form != CaptureForm::Resumes
+            && let Err(error) = seal_drives(vm)
+        {
+            let failed =
+                |disposition| DriverError::failed(operation, disposition, error.to_string());
+            if self.move_drives_on(vm, request.dir, operation).is_err() {
+                return Err(failed(Disposition::Indeterminate));
+            }
+            let _ = checkpoint::delete(request.dir);
+            vm.process.set_state(before);
+            return Err(failed(Disposition::StillRunning));
+        }
         vm.process.set_state(after);
         self.captured(vm, request, form)?;
         let layout = description.layout();
@@ -569,7 +624,7 @@ impl SimBackend {
     fn captured(&self, vm: &SimVm, request: &CaptureRequest<'_>, form: CaptureForm) -> Result<()> {
         let first_image = {
             let mut state = vm.process.state.lock();
-            state.captured = true;
+            state.captured_before = std::mem::replace(&mut state.captured, true);
             request.memory == MemoryForm::Image && state.manifest.memory == MemoryState::BOOTED
         };
         if first_image && form.guest_runs_after() {
@@ -667,6 +722,33 @@ impl SimBackend {
         rounds::give_back(&mut state.rounds.journal)
             .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
         state.rounds.taken = 0;
+        Ok(())
+    }
+
+    /// Moves each drive that the capture into `dir`, or the node, sealed to a new writer.
+    fn move_drives_on(&self, vm: &SimVm, dir: &Path, operation: &'static str) -> Result<()> {
+        let hold =
+            agentrun_chains::names::hold_of_checkpoint(dir).unwrap_or_else(|| "capture".into());
+        for drive in rounds::chain_drives(&vm.process.description()) {
+            rounds::move_on(&drive, &hold).map_err(|error| {
+                DriverError::failed(operation, Disposition::NotApplied, error.to_string())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Takes the capture into `dir` back and runs the VM: the rounds go back, each drive that the
+    /// capture or the node sealed moves to a new writer, and the checkpoint's files go.
+    fn take_back(&self, vm: &SimVm, dir: &Path, operation: &'static str) -> Result<()> {
+        self.give_back_journal(vm, operation)?;
+        self.move_drives_on(vm, dir, operation)?;
+        checkpoint::delete(dir)
+            .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+        {
+            let mut state = vm.process.state.lock();
+            state.captured = state.captured_before;
+        }
+        vm.process.set_state(VmState::Running);
         Ok(())
     }
 
@@ -777,6 +859,7 @@ impl SimBackend {
                 .map_err(|error| DriverError::unsupported(operation, error.to_string()))
         };
         Ok(RootCut {
+            drive: drive.index(),
             sealed: path(&sealed)?,
             writer: path(&writer)?,
         })
@@ -1134,6 +1217,14 @@ impl Driver for SimBackend {
 
     fn end(&self, op: OperationId, vm: &SimVm) -> Result<()> {
         self.host.reach("end", Edge::Entry, Some(vm.backend_id));
+        if self.host.take_fault(Call::Signal, Some(vm.backend_id)) == Some(Fault::SignalFails) {
+            let failed = DriverError::failed(
+                "end",
+                Disposition::Indeterminate,
+                "SIGKILL could not be sent",
+            );
+            return self.outcome("end", op, Some(vm.backend_id), Err(failed));
+        }
         if !vm.process.exited()
             && self.host.take_fault(Call::Kill, Some(vm.backend_id)) != Some(Fault::KillSurvives)
         {
@@ -1156,7 +1247,7 @@ impl Driver for SimBackend {
         if let Some(status) = vm.process.watch().status() {
             warn_tail(
                 &id.to_string(),
-                "a kill found the VMM exited",
+                &format!("a kill found that the VMM {status}"),
                 &vm.process.run_dir.vmm_log(),
             );
             self.release(&vm.process);
@@ -1207,50 +1298,13 @@ impl Driver for SimBackend {
     fn checkpoint(
         &self,
         op: OperationId,
-        vm: SimVm,
+        vm: &SimVm,
         request: CaptureRequest<'_>,
-    ) -> std::result::Result<Checkpointed, HandleBack<SimVm>> {
-        let id = vm.backend_id;
-        self.host.reach("checkpoint", Edge::Entry, Some(id));
-        let capture = match self.capture(&vm, &request, CaptureForm::Ends) {
-            Ok(capture) => capture,
-            Err(error) => {
-                self.record("checkpoint", Some(op), Some(id), Some(error.disposition()));
-                if error.disposition() == Disposition::Gone {
-                    self.release(&vm.process);
-                    return Err(HandleBack::lost(error));
-                }
-                return Err(HandleBack::keep(vm, error));
-            }
-        };
-        if self.host.take_fault(Call::Checkpoint, Some(id)) == Some(Fault::CheckpointSigkillFails) {
-            self.record(
-                "checkpoint",
-                Some(op),
-                Some(id),
-                Some(Disposition::Indeterminate),
-            );
-            return Err(HandleBack::keep(
-                vm,
-                DriverError::failed(
-                    "checkpoint",
-                    Disposition::Indeterminate,
-                    "SIGKILL could not be sent; nothing runs the guest again",
-                ),
-            ));
-        }
-        if self.host.take_fault(Call::Kill, Some(id)) == Some(Fault::KillSurvives) {
-            // The checkpoint stands; the VM's launch stays reserved until the exit fires.
-            tracing::error!(backend_id = %id, "the VMM is alive after its checkpoint's SIGKILL");
-        } else {
-            vm.process.exit(ExitStatus::KILLED);
-            self.release(&vm.process);
-        }
-        self.record("checkpoint", Some(op), Some(id), None);
-        Ok(Checkpointed {
-            capture,
-            exit: vm.process.watch(),
-        })
+    ) -> Result<Capture> {
+        self.host
+            .reach("checkpoint", Edge::Entry, Some(vm.backend_id));
+        let result = self.capture(vm, &request, CaptureForm::Ends);
+        self.outcome("checkpoint", op, Some(vm.backend_id), result)
     }
 
     fn checkpoint_held(
@@ -1280,25 +1334,50 @@ impl Driver for SimBackend {
                         "the VM cannot take its pages back",
                     ));
                 }
-                self.give_back_journal(vm, "resume_held")?;
-                checkpoint::delete(&capture.dir).map_err(|error| {
-                    DriverError::io("resume_held", Disposition::NotApplied, error)
-                })?;
-                vm.process.set_state(VmState::Running);
-                Ok(())
+                self.take_back(vm, &capture.dir, "resume_held")
             });
         self.outcome("resume_held", op, Some(vm.backend_id), result)
     }
 
-    fn end_keeping_disks(
-        &self,
-        op: OperationId,
-        vm: SimVm,
-    ) -> std::result::Result<Ended, HandleBack<SimVm>> {
-        // The simulated VMM holds no file of its disks: the node's chain directory keeps them.
+    fn resume_stopped(&self, op: OperationId, vm: &SimVm, dir: &Path) -> Result<()> {
         self.host
-            .reach("end_keeping_disks", Edge::Entry, Some(vm.backend_id));
-        self.kill(op, vm)
+            .reach("resume_stopped", Edge::Entry, Some(vm.backend_id));
+        let result = self
+            .expect_state(
+                vm,
+                "resume_stopped",
+                &[VmState::Held, VmState::Suspended, VmState::Running],
+            )
+            .and_then(|_| {
+                if self.host.take_fault(Call::ResumeHeld, Some(vm.backend_id))
+                    == Some(Fault::ResumeHeldFails)
+                {
+                    return Err(DriverError::failed(
+                        "resume_stopped",
+                        Disposition::NotApplied,
+                        "the VM cannot take its pages back",
+                    ));
+                }
+                // A first capture may have recorded its image as what the memory stands on.
+                let own = match &vm.process.state.lock().manifest.memory {
+                    MemoryState::Booted {
+                        base: Some(base), ..
+                    } => base.as_path().parent() == Some(dir),
+                    _ => false,
+                };
+                if own {
+                    self.update_manifest(vm, |manifest| manifest.memory = MemoryState::BOOTED)?;
+                }
+                self.take_back(vm, dir, "resume_stopped")
+            });
+        self.outcome("resume_stopped", op, Some(vm.backend_id), result)
+    }
+
+    fn checkpoint_disks(&self, op: OperationId, vm: &SimVm, dir: &Path) -> Result<()> {
+        self.host
+            .reach("checkpoint_disks", Edge::Entry, Some(vm.backend_id));
+        let result = self.stop_disks(vm, dir);
+        self.outcome("checkpoint_disks", op, Some(vm.backend_id), result)
     }
 
     fn cut_root(&self, op: OperationId, vm: &SimVm) -> Result<RootCut> {
@@ -1513,9 +1592,18 @@ impl Driver for SimBackend {
     }
 
     fn discover(&self) -> Result<Discovery> {
-        let entries = scan_run_dirs(&self.config.system_dir.join(VMS_DIR), API_SOCKET)
-            .map_err(|error| DriverError::io("discover", Disposition::NotApplied, error))?;
-        let found = classify(entries, &self.config.owner_key, &self.host.view());
+        let entries = scan_run_dirs(&self.config.system_dir.join(VMS_DIR), API_SOCKET, &|id| {
+            self.host.in_leaf(id)
+        })
+        .map_err(|error| DriverError::io("discover", Disposition::NotApplied, error))?;
+        let found = match self.host.take_fault(Call::Discover, None) {
+            Some(_) => Err(DriverError::failed(
+                "discover",
+                Disposition::NotApplied,
+                "the run directories do not list",
+            )),
+            None => classify(entries, &self.config.owner_key, &self.host.view()),
+        };
         self.record(
             "discover",
             None,
@@ -1530,6 +1618,18 @@ impl Driver for SimBackend {
             .reach("adopt", Edge::Entry, Some(found.backend_id));
         let result = check_adoption(found, &self.config.owner_key, expect, &self.host.view())
             .and_then(|()| {
+                if !expect.to_end
+                    && self
+                        .host
+                        .take_fault(Call::Adopt, Some(found.backend_id))
+                        .is_some()
+                {
+                    return Err(DriverError::failed(
+                        "adopt",
+                        Disposition::NotApplied,
+                        "the VMM does not answer its API",
+                    ));
+                }
                 let process = self
                     .host
                     .process(found.manifest.pid)
@@ -1540,8 +1640,12 @@ impl Driver for SimBackend {
                         location: snafu::location!(),
                     })?;
                 // The journal is the one on disk: a set a dead control process journaled stays.
-                let journal = rounds::read_journal(process.run_dir.path())
-                    .map_err(|error| DriverError::io("adopt", Disposition::NotApplied, error))?;
+                let journal = match rounds::read_journal(process.run_dir.path()) {
+                    Err(error) if !expect.to_end => {
+                        return Err(DriverError::io("adopt", Disposition::NotApplied, error));
+                    }
+                    journal => journal.unwrap_or_default(),
+                };
                 process.state.lock().rounds.journal = journal;
                 Ok(SimVm {
                     backend_id: found.backend_id,
@@ -1552,6 +1656,20 @@ impl Driver for SimBackend {
             "adopt",
             None,
             Some(found.backend_id),
+            result.as_ref().err().map(DriverError::disposition),
+        );
+        result
+    }
+
+    fn end_nameless(&self, backend_id: BackendId) -> Result<()> {
+        self.host.end_leaf(backend_id);
+        let run_dir = self.config.system_dir.join(VMS_DIR);
+        let result = remove_run_dir(&run_dir.join(backend_id.to_string()))
+            .map_err(|error| DriverError::io("end_nameless", Disposition::NotApplied, error));
+        self.record(
+            "end_nameless",
+            None,
+            Some(backend_id),
             result.as_ref().err().map(DriverError::disposition),
         );
         result

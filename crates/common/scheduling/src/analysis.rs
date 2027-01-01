@@ -124,6 +124,36 @@ pub struct HostMemory {
     pub used_mib: u64,
 }
 
+/// The busy share from which the CPUs of a host count as full, in sixty-fourths of its logical
+/// CPUs, where two threads share a core: from about a third on, a running thread more and more
+/// often finds the other thread of its core busy, and every guest slows, long before one waits
+/// for a CPU. Every scheduler of a cell must agree on it, so it is no setting.
+pub const CPU_LIMIT_SHARED: u32 = 22;
+
+/// [`CPU_LIMIT_SHARED`] where a core runs one thread: two thirds.
+pub const CPU_LIMIT_WHOLE: u32 = 43;
+
+/// How busy a node's CPUs are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HostCpu {
+    /// The share that ran something lately, in sixty-fourths.
+    pub busy_64ths: u32,
+    /// The threads of a core.
+    pub threads_per_core: u32,
+}
+
+impl HostCpu {
+    /// Whether one more guest slows those that run.
+    pub fn is_past_limit(&self) -> bool {
+        let limit = if self.threads_per_core > 1 {
+            CPU_LIMIT_SHARED
+        } else {
+            CPU_LIMIT_WHOLE
+        };
+        self.busy_64ths >= limit
+    }
+}
+
 /// What a node states of itself that has nothing to do with its room, its name or what it holds.
 /// Nodes of one kind state the same, so a cell keeps one copy for all of them, and what one node
 /// of them can serve all of them can. Lists are sorted.
@@ -204,6 +234,8 @@ pub struct NodeSnapshot {
     pub capacity_revision: u64,
     /// Its measured host memory.
     pub host_memory: Option<HostMemory>,
+    /// How busy its CPUs are; `None` where it does not tell.
+    pub host_cpu: Option<HostCpu>,
     /// Its warm stock, by tenant and key.
     pub warm_stock: SharedMap<StockKey, WarmStock>,
     /// What this replica remembers of its refusals.
@@ -239,6 +271,7 @@ impl NodeSnapshot {
             images: Arc::default(),
             capacity_revision: 0,
             host_memory: None,
+            host_cpu: None,
             warm_stock: SharedMap::new(),
             refusals: Arc::default(),
         }
@@ -647,6 +680,13 @@ pub fn fill_rank(use_ppm: u64, settings: &PlacementSettings) -> u32 {
     }
 }
 
+/// The fill rank of a node with room whose CPUs are past their limit: in the tier of the nodes above
+/// the high level, whatever it sold, the less busy one first.
+pub fn cpu_full_rank(cpu: &HostCpu) -> u32 {
+    let tier = FILL_BUCKETS as u32 + 1;
+    2 * tier + cpu.busy_64ths.min(FILL_BUCKETS as u32)
+}
+
 /// The fill rank of a node that lacks room now for `lacking_ppm` of what a create asks: past
 /// every node with room, and the one that lacks least first, since that much has to end there
 /// before the create can start.
@@ -722,7 +762,10 @@ pub fn assess(
         Standing::Feasible
     };
     let use_ppm = node.use_after_ppm(context.claims, demand.request);
-    let far = use_ppm.saturating_mul(64) / u64::from(PPM) > LOCALITY_BUCKET_LIMIT;
+    // A node past its CPU limit is full like one that sold nearly all, and what it holds draws no
+    // more creates to it than to such a one.
+    let busy = node.host_cpu.filter(HostCpu::is_past_limit);
+    let far = busy.is_some() || use_ppm.saturating_mul(64) / u64::from(PPM) > LOCALITY_BUCKET_LIMIT;
     let template = if far {
         TemplateDistance::NotHeld
     } else {
@@ -758,10 +801,10 @@ pub fn assess(
             stock_of_key,
             template,
             memory,
-            fill: if room_now {
-                fill_rank(use_ppm, settings)
-            } else {
-                no_room_rank(node.lacking_ppm(context.claims, demand.request))
+            fill: match busy {
+                _ if !room_now => no_room_rank(node.lacking_ppm(context.claims, demand.request)),
+                Some(cpu) => cpu_full_rank(&cpu),
+                None => fill_rank(use_ppm, settings),
             },
         },
     )

@@ -333,12 +333,14 @@ fn redeem(offer: &wire::ReadyOffer, not_after: UnixMs) -> wire::CreateWithOfferR
 #[test]
 fn a_ticket_gets_an_offer_that_a_redeem_turns_into_a_sandbox() {
     let mut n = node(slow());
+    let before = n.capacity_revision();
     let out = n.enqueue_ticket(ticket(&n, op(1), 512, NOW.plus(5_000)), NOW);
     let offer = offer_of(&out).expect("room is free: an offer");
     let parsed = agentrun_placement_wire::convert::offer(&offer).unwrap();
     assert_eq!(parsed.operation, op(1));
-    // The offer holds its room.
+    // The offer holds its room. It took room, so nobody the node refused has reason to ask again.
     assert_eq!(n.report(NOW).offered.get(SANDBOX), 1);
+    assert_eq!(n.capacity_revision(), before);
     let created = n.create_with_offer(4, &redeem(&offer, NOW.plus(5_000)), NOW.plus(10));
     let answers: Vec<_> = created
         .iter()
@@ -372,7 +374,9 @@ fn an_expired_or_declined_offer_frees_its_room_for_the_next_ticket() {
     let offer = offer_of(&first).unwrap();
     let second = n.enqueue_ticket(ticket(&n, op(2), 512, NOW.plus(60_000)), NOW);
     assert!(offer_of(&second).is_none(), "the last slot is offered");
+    let before = n.capacity_revision();
     let declined = n.decline_offer(op(1), OfferId::parse(&offer.offer_id).unwrap(), NOW.plus(5));
+    assert_eq!(n.capacity_revision(), before + 1, "its room came back");
     let next = offer_of(&declined).expect("the declined room goes to the next ticket");
     assert_eq!(next.operation_id, op(2).to_string());
     // The offer nobody redeemed ends with its ticket.

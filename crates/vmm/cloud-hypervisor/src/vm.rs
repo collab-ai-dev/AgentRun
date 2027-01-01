@@ -14,6 +14,7 @@ use agentrun_vmm_driver::jail::run_dir::RunDir;
 use agentrun_vmm_ir::{OwnerManifest, VmDescription};
 use parking_lot::Mutex;
 
+use crate::advice::BurstSlot;
 use crate::api::ApiClient;
 use crate::host::{LeafControl, VmmProcess};
 use crate::rounds::MemoryRounds;
@@ -37,8 +38,10 @@ pub(crate) struct VmRecord {
     pub(crate) manifest: OwnerManifest,
     pub(crate) rounds: MemoryRounds,
     pub(crate) phase: VmPhase,
-    /// The VMM was advised `random` before its restore.
+    /// The VMM was advised `random` before its restore, and its guest has not answered since.
     pub(crate) advised_random: bool,
+    /// Its place among the restores whose guests have not answered.
+    pub(crate) unanswered: Option<BurstSlot>,
 }
 
 /// A Cloud Hypervisor VM's handle. It cannot be copied.

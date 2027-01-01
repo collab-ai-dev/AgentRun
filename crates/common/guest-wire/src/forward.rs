@@ -24,8 +24,15 @@ pub const MAX_WAIT_MS: u32 = 60_000;
 /// of them. Both dials together stay under the 5 s that the network process gives the forward.
 pub const DIAL_TIMEOUT: Duration = Duration::from_millis(2_200);
 
-/// How often a waiting forward dials a port that refuses.
-pub const RETRY_EVERY: Duration = Duration::from_millis(2);
+/// The shortest and the longest pause of a waiting forward between two dials.
+const RETRY_PAUSES: [Duration; 2] = [Duration::from_millis(2), Duration::from_millis(50)];
+
+/// The pause of a forward that waited `waited` for a port that refuses, before it dials again: a
+/// sixteenth of the wait so far, from 2 ms to 50 ms. A port that comes up is found late by a few
+/// per cent of the time it took; one that never does costs twenty dials a second, not hundreds.
+pub fn retry_pause(waited: Duration) -> Duration {
+    (waited / 16).clamp(RETRY_PAUSES[0], RETRY_PAUSES[1])
+}
 
 /// How long the agent waits for a prelude at its connection bound before it answers
 /// `forward_exhausted`.
@@ -190,13 +197,17 @@ impl ForwardReply {
             _ => {
                 let code = line
                     .strip_prefix(b"ERR ")
-                    .and_then(|rest| rest.strip_suffix(b"\n"));
-                match ForwardRefusal::ALL
-                    .into_iter()
-                    .find(|refusal| Some(refusal.as_str().as_bytes()) == code)
-                {
-                    Some(refusal) => Ok(ForwardReply::Refused(refusal)),
-                    None => refuse_line(line, "a forward's answer is OK or ERR with a known code"),
+                    .and_then(|rest| rest.strip_suffix(b"\n"))
+                    .filter(|code| !code.is_empty());
+                match code {
+                    // A code this build does not know says as much: the port got nothing.
+                    Some(code) => Ok(ForwardReply::Refused(
+                        ForwardRefusal::ALL
+                            .into_iter()
+                            .find(|refusal| refusal.as_str().as_bytes() == code)
+                            .unwrap_or(ForwardRefusal::GuestPortUnavailable),
+                    )),
+                    None => refuse_line(line, "a forward's answer is OK or ERR with a code"),
                 }
             }
         }

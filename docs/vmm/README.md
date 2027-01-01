@@ -46,8 +46,8 @@ Which failure yields which disposition, on both backends:
 | A pause request fails | The driver reads the VM's state: `still_running` when it reports running, else `indeterminate`. On Cloud Hypervisor a failed `vm.pause` counts as done only if `vm.info` reports `Paused` |
 | A snapshot fails after the pause | The VM is resumed: `still_running`; `indeterminate` if the resume fails |
 | A `kill` whose process survives `SIGKILL` for 2 s | `still_running`; the instance stays registered |
-| `SIGKILL` cannot be sent on a checkpoint | The checkpoint fails and the instance stays registered. Firecracker moves the VMM off each writer the snapshot sealed; Cloud Hypervisor answers `indeterminate`, so nothing runs the guest again |
-| The process is still alive 30 s after a checkpoint's `SIGKILL` | The checkpoint stands; the driver logs an error every 30 s and the VM's launch stays reserved |
+| A checkpoint fails after the pause | The driver takes it back: each sealed drive moves to a new writer over its seal, the guest gets its captured pages back, the capture's files are removed and the guest runs: `still_running`. Where a drive or the pages cannot be given back the guest is not run: `indeterminate`, and the VM stays paused with its files |
+| `SIGKILL` cannot be sent, or the process outlives it, after a checkpoint was recorded | The checkpoint stands and the pause answers; the node keeps the VM's handle and its launch until the process is gone |
 | A resize refused before the cap moves | `not_applied`; a failure after the cap moved is `indeterminate` |
 | A guest does not plug a grow's memory by the deadline | `indeterminate`: the leaf's limit stays raised and the same resize asked again waits again |
 | A vCPU cgroup proof or a memory proof fails at start | The node starts, logs why, and refuses each VM that needs the feature with `not_applied` (`unsupported`) |
@@ -57,13 +57,13 @@ Which failure yields which disposition, on both backends:
 | Group | Operations |
 |---|---|
 | Lifecycle | `create`, `restore`, `reconnect_io`, `resume_restored`, `guest_answered`, `suspend`, `unsuspend`, `kill`, `end`, `wait_ended`, `when_ended` |
-| Capture | `snapshot`, `snapshot_observed`, `checkpoint`, `checkpoint_held`, `resume_held`, `end_keeping_disks`, `cut_disks` (cut a list of a running VM's disks, each under a name the caller gives; `cut_root` is the case of the root alone, under a name of the operation), `index_disks` (build each writer's parent index again where it no longer names the files its names give; the guest runs on; the node calls it before a cut it orders itself) |
+| Capture | `snapshot`, `snapshot_observed`, `checkpoint`, `checkpoint_held`, `checkpoint_disks` (stop the guest and seal its writers, with no memory written), `resume_held`, `resume_stopped` (the same for a guest that a node which died left stopped in a capture: the driver finds what was sealed and captured by the files), `cut_disks` (cut a list of a running VM's disks, each under a name the caller gives; `cut_root` is the case of the root alone, under a name of the operation), `index_disks` (build each writer's parent index again where it no longer names the files its names give; the guest runs on; the node calls it before a cut it orders itself) |
 | Snapshot artifacts | `describe_snapshot`, `validate_snapshot`, `recover_snapshot`, `delete_snapshot`, `rebind_snapshot_template`, `derive_flat_snapshot` |
 | Devices | `attach_fs`, `detach_fs`, `balloon` |
 | Size | `resize`, `vm_shape` |
 | Rounds | `takes_rounds`, `take_round`, `give_back_rounds` |
 | Inventory | `discover`, `adopt`, `tap_queues`, `reclaim_pool_leftovers`, `claim_jail`, `start_pool_refill` |
-| Facts | `guest_runtime`, `capabilities`, `probe`, `restore_format_key`, `cpu_templates`, `exit_fd`, `vm_usage`, `vm_oom_kills`, `collect_metrics` |
+| Facts | `guest_runtime`, `capabilities`, `probe`, `restore_format_key`, `cpu_templates`, `exit_fd`, `vm_usage`, `vm_oom_kills` |
 
 An optional operation has a default: one with an effect refuses `unsupported`, `not_applied`; one
 that answers a fact answers "not done" (none, an empty list, false). `restore_format_key`,
@@ -72,12 +72,12 @@ that answers a fact answers "not done" (none, an empty list, false). `restore_fo
 | Capture form | Operation | The VM after | Writable disks |
 |---|---|---|---|
 | Resumes | `snapshot` | Runs on | Each delta cut |
-| Ends | `checkpoint` | Ends: the answer comes once the VMM has `SIGKILL` | Each delta sealed where it is |
+| Ends | `checkpoint`, `checkpoint_disks` | Stays paused: the node ends it once the checkpoint is recorded, or runs it again (`resume_held`) | Each delta sealed where it is |
 | Held | `checkpoint_held` | Stays paused until the caller ends it or runs it again (`resume_held`) | Each delta sealed where it is |
 
-`resume_held` runs a held VM again: with the guest still stopped it gives back the rounds and the
-capture's pages, then unpauses, renames the memory file back, unseals each writer the capture sealed
-where no other chain links it, and removes the checkpoint and its holds. The guest's memory stands
+`resume_held` runs a paused VM again: with the guest still stopped it moves each drive to a new writer over
+the one the capture sealed ([node/disks/chains.md](../node/disks/chains.md#off-a-seal)), gives back the rounds and the
+capture's pages, renames the memory file back, then unpauses, and removes the checkpoint and its holds. The guest's memory stands
 again on what it stood on before the capture, in the driver's record too: a booted guest whose first
 capture was held and given back is captured as an image again. A VM that cannot take its
 pages back answers `not_applied` and does not run; the node ends it and restores its checkpoint.
@@ -187,6 +187,9 @@ family. A key projects to a family that must match and a revision the reader mus
 and the driver use the same projection. The layout tag a Firecracker node advertises includes its I/O
 engine, because Firecracker restores each drive under the engine its state saved.
 
+A saved guest also holds its network link. The restore format carries its name beside the key (`guest_link`), and no node class
+has one ([node/network/topology.md](../node/network/topology.md#the-guest-link-of-a-snapshot)).
+
 A **node class** is a restore format key and a CPU template: a startup checkpoint is built per node
 class ([control-plane/templates.md](../control-plane/templates.md#startup-checkpoints)). Its wire form is
 `{restore_format: {family, revision, virt?}, cpu_template}`. `family` is the layout tag, the KVM ABI class and the state family
@@ -203,7 +206,7 @@ containment (a patch release once made every memory checkpoint unrestorable, and
 |---|---|
 | Firecracker `manifest.json` (schema 4) | `schema_version`, `backend`, `format_key`, `snapshot_format`, `snapshot_mode`, `architecture`, `page_size`, `template`, `agent_version`, `network_adapter_profile_version`, `io_engine` (`sync`, `async`), `track_dirty_pages`, `state_path`, `state_size`, `memory_path`, `memory_size`, `memory_form` (`image`: every page; `diff`: the pages written since the guest was paged in, restored only paged, through its encoded chain; `layered`: `memory_path` is the base), `node_local?` (the newest sealed memory layer in the hold), `remote_base` (omitted when false: the base was a device, `memory_path` is a hole of the guest's size and a restore names the base), `discarded` (the `[start, end)` image byte ranges a device-mapped guest gave back since it was mapped), `rounds` (omitted when 0), `writable_rootfs` (`file` {`path`, `size`, `node_local?`} or `device` {`size`, `node_local?`}), `writable_disks` [{`index`, `path`, `size`, `node_local?`}], `scratch` [{`index`, `fate`}] (a dropped disk is not among the writable disks), `spec` (the VM specification; a device root's path is the sentinel `__agentrun_device_base__`) |
 | Firecracker disks-only manifest | `schema_version`, `backend`, `kind: disks`, `template`, `agent_version`, `writable_rootfs`, `writable_disks`, `spec` |
-| Cloud Hypervisor `sandbox-manifest.json` (schema 12) | `schema_version`, `backend`, `cloud_hypervisor_major` (55), `cloud_hypervisor_build` (for an operator only), `format_key`, `template`, `agent_version`, `snapshot_dir`, `shape` (a compatibility shape with no paths: `runtime`, `cpu_template`, `boot`, `rootfs`, `lower`, `disks`, `metadata_service`, `nics`, `filesystems`, `tools`, `disk_atime`), `rootfs_backing` (`block` {`path`, `size_bytes`, `node_local?`} or `device` {content digest, `size_bytes`, `node_local?`}), `writable_disks`, `scratch`, `rounds`, `memory_form` (`image`, `diff`, `layered`), `node_local?`, `remote_base`, `network_adapter_profile_version` |
+| Cloud Hypervisor `sandbox-manifest.json` (schema 12) | `schema_version`, `backend`, `cloud_hypervisor_major` (55), `cloud_hypervisor_build` (for an operator only), `format_key`, `template`, `agent_version`, `snapshot_dir`, `shape` (a compatibility shape with no paths: `runtime`, `cpu_template`, `boot`, `rootfs`, `lower`, `disks`, `metadata_service`, `nics`, `filesystems`, `tools`, `disk_atime`, `desktop?` {`inputs`: the pointers in the order of their slots}), `rootfs_backing` (`block` {`path`, `size_bytes`, `node_local?`} or `device` {content digest, `size_bytes`, `node_local?`}), `writable_disks`, `scratch`, `rounds`, `memory_form` (`image`, `diff`, `layered`), `node_local?`, `remote_base`, `network_adapter_profile_version` |
 | Cloud Hypervisor disks-only manifest | As Firecracker's, with `snapshot_dir` |
 
 Every `node_local` field names what only this node can read; it is removed from any manifest that leaves the node, and a
@@ -223,10 +226,11 @@ oldest ready VMMs past the floor ended. `pool.refill_concurrency` workers build 
 socket (`vmm.cloud_hv.api_ready_timeout_ms`, 15,000), creates its KVM VM ahead and starts the threads every guest has ahead
 ([vmm/cloud-hypervisor.md](cloud-hypervisor.md#vm-ahead)); a failed step ends the VMM, and the pool backs off. A stocked VMM's
 build shares no lock with a start, only the CPUs: while creates and restores run, the refill builds on the CPUs they leave (the
-host's CPUs less the hot operations, at least one, at most the parallel builds). The build copies the VM made ahead's descriptor
+host's CPUs less the hot operations, at least one, at most the parallel builds), and at full width where the partition is all but
+empty. The build copies the VM made ahead's descriptor
 through the VMM's pidfd, so the VMM's exit does not wait for the kernel's end of its VM; the release closes the copy on one of 32
-closer threads ([decisions](../decisions/open-questions-vmm-guest.md#who-ends-a-stocked-cloud-hypervisor-vmms-kvm-vm)). A stocked VMM keeps
-the kernel's default OOM score until a VM takes it. A resizable VM's VMM, and a take that finds none, start a VMM on the
+closer threads ([decisions](../decisions/open-questions-vmm-guest.md#who-ends-a-stocked-cloud-hypervisor-vmms-kvm-vm)). A stocked VMM of
+either backend runs at the default class's OOM score (500) from its build on, so that a claim of that class writes none. A resizable VM's VMM, and a take that finds none, start a VMM on the
 request's path with neither preparation. The node refuses a configuration that names a separate Cloud Hypervisor pool size.
 Cost: an empty VMM with neither holds 2,419 KiB of proportional memory, 4 threads and 25 descriptors (M-316); the VM made ahead
 adds 24 KiB, 68 KiB of kernel memory and one descriptor, and the 8 threads made ahead about 0.41 MiB, making 12 threads: about
@@ -239,9 +243,12 @@ watermarks: no stock 35.0 to 44.8 ms p50 for a burst of 32 creates from a snapsh
 |---|---|
 | Partitions | Up to four, because a pooled process serves only the jail shape it was spawned into: isolated (in the node's empty namespace), isolated resizable, jailed (where native networking keeps a jail stock) and jailed resizable. `high_watermark` is the node's total depth; `low_watermark` is the floor each non-resizable partition is guaranteed. A resizable partition's floor is `pool.process.resizable_percent` (10) of `low_watermark`, rounded up (103), and all resizable partitions together hold at most that share of `high_watermark`, rounded up (205). A partition's ceiling is `high_watermark` less the sum, over every other partition, of the larger of its target and its floor, never below its own floor: a partition under claim pressure grows into what its siblings' floors leave, and never takes a sibling's floor. Refill workers are split across the partitions |
 | Stock target | `pool.process.low_watermark` (1024), one more for each claim that finds no live slot, up to `high_watermark` (2048) node-wide; back to the floor after 300 s with no claim |
-| Refill | `pool.refill_concurrency` (16) workers (from 8 to 16, restores a second rose from 975 to 1,057 on Firecracker and 845 to 860 on Cloud Hypervisor, M-44); a refill that shares a host-wide lock with a hot path runs one build at a time while that hot work runs and for 100 ms after it; a build four times slower than the fast ones halves the parallel builds; a failed build backs off 100 ms to 5 s |
+| Large guests | On a node of UEFI or Android guests both watermarks and `ready_leaves` are at most the guests of `machine.default_mem_mib` that the node's memory admits, its overcommit included, and the node logs what it took. 512 GiB hold about 64 guests of 8 GiB, where 1,024 stocked VMMs would hold 2.9 GiB. A setting below that bound stands. A node of plain Linux guests is not bounded: many of its guests are far below the default size |
+| Refill | `pool.refill_concurrency` (16) workers (from 8 to 16, restores a second rose from 975 to 1,057 on Firecracker and 845 to 860 on Cloud Hypervisor, M-44); while starts run and for 100 ms after them the refill builds with the CPUs that they leave, two builds at once at least: a start that finds nothing ready builds its own on the same CPUs and waits for it. A partition with fewer ready processes than a sixteenth of its floor (1 to 64) keeps no such pace: a start that finds none builds its own beside the same work, and waits for it. A build four times slower than the fast ones, and slower than 20 ms, halves the parallel builds, to two at least. The wait for the VMM's socket does not count: it grows with the load of the CPUs, and the rule is for the kernel's locks; a failed build backs off 100 ms to 5 s, and a jailed build that finds no ready network slot 50 ms to 400 ms, until one comes back. A worker sleeps until there is something to build: a take, a miss, a settled build, a stocked process that ended and the end of hot work wake one, and where only time changes the plan one worker waits for that instant |
 | Slot | An unconfigured process with a listening socket and a `pool.json` marker (pid, start ticks, jail). The process holds its KVM VM, created with no capability modifier and, on x86_64, with the in-kernel interrupt controllers; the first vCPU's thread and one block worker's thread, each waiting under the seccomp filter of its kind; and the worker's epoll ([vmm/firecracker.md](firecracker.md#vm-created-ahead)). The control process holds the slot's pidfd and a write descriptor of the leaf's `memory.max`, opened when the process was made |
 | Spawn wait | Up to 2 s (a driver constant; Firecracker listens about 1 ms after `exec`) from the spawn to a connect that works; the process's pidfd and an inotify watch of its socket's directory wake the wait (where the socket exists but refuses connections, or no inotify watch is available, the wait polls at 50 µs, doubling to 2 ms), so an exit fails it at once with its status, and a bind is seen at once. The watch uses an inotify instance that an earlier wait left idle; the control process keeps at most 16 idle instances, because closing an instance waits for a grace period of the kernel's marks while removing a watch does not (M-310). A failed wait records the process's `stat`, `wchan`, `schedstat` and `status`, the states and stacks of up to 8 threads, the leaf's `cpu.stat` and `memory.events`, host pressure and the last 2 KiB of the VMM's log (each read at most 512 bytes), and answers `not_applied`, retryable after the time waited. |
+| A slot that dies | Its process's exit takes it out of the stock and wakes a worker, which clears its directories and leaf and builds another; a take passes over one whose exit was not seen yet and goes on to the next live slot. Counted by jail (`process_pool_died_total`) |
+| A build that panics | A failed build: its reservation is settled, a network slot it took goes back, and its worker goes on (`process_pool_build_panics_total`) |
 | Miss | A take with no live slot spawns inline; a resizable VM takes only a resizable slot |
 | Idle cost | About 2.5 MB charged (2.46 to 2.64 MB), 1.5 to 1.6 MiB of proportional resident memory, 4 threads and about 850 KB of kernel memory per pooled process with its KVM VM and its two threads made ahead: about 2.5 GiB for each 1,024 processes, beside the slot's kernel memory (M-306). A node with all four partitions idles at 1,024 + 1,024 + 103 + 103 = 2,254 processes, about 5.6 GB (inferred from the per-process figures). The VM made ahead adds about 69 KB of kernel memory and the two threads about 97 KB. The depths are measured: at an earlier floor of 8 and a ceiling of 256, only 41 of 1,000 restores found a pooled process and the other 959 spawned at about 1 s each (M-46) |
 | Backend ID | `fc-<16 hex of the process epoch>-<sequence>`, at most 40 bytes |
@@ -249,18 +256,44 @@ watermarks: no stock 35.0 to 44.8 ms p50 for a burst of 32 creates from a snapsh
 Every pool follows one core: a take never waits (except a create's take from the jail stock); refill
 is bounded background work; a pool that no take reaches for 300 s falls back to its floor; a unit is
 reserved before it is built and settled once; shutdown drains the pool. No pool clones a disk ahead. A pool that ends
-several units at once, at shutdown or at its fall to the floor, starts the end of every unit before it waits for any: a
-process with a KVM VM exits only once the kernel has torn the VM down, and processes killed together share that wait.
+several units at once, at shutdown or at its fall to the floor, starts the end of every unit before it waits for any, and one
+bound holds all the waits: a process with a KVM VM exits only once the kernel has torn the VM down, and processes killed
+together share that wait. What a crash left in stock ends at the next start in the same way (`reclaim_pool_leftovers`). At
+shutdown Cloud Hypervisor's backend first closes the node's copies of the stocked VMs' descriptors: the control process exits
+next, and the kernel would close the copies it still holds one after another, each with a wait of its own. Both ends are told
+with their count and the time they took.
+
+**A spawn owns what it has made.** From before its run directory exists, a guard holds the spawn's run directory, its leaf,
+the directories of its own and, once there is one, its process. A step that fails drops the guard, which ends and reaps the
+process (within 2 s), removes the directories and retires the leaf: no failure leaves a process or a leaf that nobody knows of.
+A process whose exit cannot be watched is ended there and then.
+
+**One thread sees every exit.** Each backend's host watches the pidfds of all its VMMs, stocked and running, with one epoll
+set on a thread of its own (`fc-exits`, `ch-exits`). It reaps a child, records its status and runs what waits for the exit;
+that only queues work, and a wait over 20 ms is told of. The thread is no task of the runtime, so what a deleted sandbox held
+never waits behind the node's requests. It stops with the host and reaps nothing then: the VMMs run on and are adopted.
 
 ## Discovery and adoption
 
 `discover` lists the backend's run directories under `vms/`, skips pool stock (a `pool.json` with no
 `owner.json`), and reports each VM whose owner claim matches its process (pid, start ticks, network
-namespace inode) and each live API socket with no valid claim, for quarantine. `adopt` checks the
+namespace inode) and each live VMM with no valid claim, with the reason: its claim does not verify, it
+has no manifest at all, or something could not be read and it stays in doubt. A directory that cannot
+be read puts only its own VMM in doubt. `adopt` checks the
 claim, the I/O engine and the tracking mode again, and opens a pidfd. It then asks the VMM where its
 VM stands, within one control request (Firecracker's instance state, Cloud Hypervisor's `vm.info`):
-a running VM is adopted running, a paused one suspended; a VMM that does not answer, or a VM in any
-other state, is refused. A restarted node takes a copy of
+a running VM is adopted running, a paused one suspended. An adoption has three results:
+
+| Result | When | What it says |
+|---|---|---|
+| Adopted | The claim holds and the VMM says that its VM runs or is paused | The node holds the VM |
+| Refused | Another claim, generation, process start time, namespace or mode, a process that is gone, a VM in any other state | Proof that this is not the VM of the row |
+| Failed | The VMM does not answer, or a file or a system call failed | Nothing; the node asks again ([node/restart-and-adoption.md](../node/restart-and-adoption.md#sandboxes-that-wait)) |
+
+An adoption for a kill (`to_end`) binds the process by its claim and its pidfd alone, whatever the
+API answers: a VMM that hangs can be ended. `end_nameless` ends a VMM that has no manifest, by its
+cgroup leaf: the leaf's processes are killed, and the call answers once none is left. It refuses one
+that has a manifest and one that this process started itself. A restarted node takes a copy of
 each TAP queue back from the running VMM with `pidfd_getfd`. A node's start removes the run directory
 of each VM whose VMM is gone and retires its empty cgroup leaf.
 
@@ -278,8 +311,8 @@ of each VM whose VMM is gone and retires its empty cgroup leaf.
 
 None of these was compared with another value.
 
-**Slow restore steps.** The Firecracker driver watches two steps of a restore: the lending of a layered memory (the open
-of its run table and layers, and the request that lends them) and the snapshot load. Each step registers a watch and drops
+**Slow restore steps.** Both drivers watch the steps of a restore: the snapshot load and, on Firecracker, the lending of a layered memory (the open
+of its run table and layers, and the request that lends them). Each step registers a watch and drops
 it when it answers or fails. One thread, started with the first step, sleeps until the earliest deadline, 500 ms after a
 step began. A step still present then is read once, where the last 60 s held fewer than 16 reads: each VMM thread's state,
 system call, wait channel and kernel stack, the node thread's same, the leaf's `cpu.stat` and `memory.events`, the host's

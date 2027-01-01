@@ -184,7 +184,10 @@ for, is settled by a read of the sandbox:
 | `paused`, archived, or a pending restore | The native `409` |
 | `pausing` or `archiving` (another pause) | Waited for within the pause's 50 s, then read again; `503` at the end |
 | `killing`, `quarantined`, ended | `404` |
-| in any other state: it runs on | `503` whose message says so and why the pause was refused. `Should-Retry` is the native answer's `retryable`: `false` where the guest's own hook refused, `true` for a handoff under way |
+| in any other state: it runs on | `503` whose message says so and why the pause was refused. `Should-Retry` is the native answer's `retryable`: `false` where a process holds a mount that the pause leaves out, `true` for a handoff under way |
+
+A pause that the guest's own hook aborts is no `409`: it is the native `400` with `Should-Retry: false`, whose message names the hook, and the
+sandbox runs on.
 
 ### Connect
 

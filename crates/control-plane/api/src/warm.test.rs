@@ -896,6 +896,7 @@ mod restore {
                     family: "fc".to_owned(),
                     revision: 1,
                     virt: None,
+                    guest_link: None,
                 });
                 node
             })
@@ -1000,6 +1001,7 @@ mod restore {
                 family: "fc".to_owned(),
                 revision: 1,
                 virt: None,
+                guest_link: None,
             },
             cpu_template: cpu_template.to_owned(),
         }
@@ -2237,6 +2239,8 @@ mod restore {
         let mut request = startup_restore();
         request["env"] = json!({"A": "1"});
         request["restart_application"] = json!(true);
+        request["memory_guard"] = json!({"early_kill": false});
+        request["idle_reclaim"] = json!({"after_secs": 60});
         let sandbox = fixture
             .boundary
             .create(&fixture.caller, create(request))
@@ -2255,6 +2259,9 @@ mod restore {
         assert_eq!(take.operation_id, placed.operation.uuid());
         assert_eq!(take.tenant_id, TENANT);
         assert!(take.env.is_some());
+        // What the guest does is no part of the key that names the stock.
+        assert_eq!(take.memory_guard.map(|guard| guard.early_kill), Some(false));
+        assert_eq!(take.idle_reclaim.map(|idle| idle.after_secs), Some(60));
         assert_eq!(take.expected_instance, None);
         assert_eq!(take.budget_ms, None);
 
@@ -3098,6 +3105,40 @@ mod restore {
         assert_eq!(mount["source"]["subpath"], "a/b");
         assert_eq!(mount["source"]["access"], "read_only");
         assert_eq!(take["live_fs"]["capture"], "detach_on_pause");
+    }
+
+    /// Stock that was built before the tenant's policy named a kind stands on nodes of both.
+    #[tokio::test]
+    async fn a_take_passes_the_nodes_of_another_kind_than_the_policy_names() {
+        use agentrun_scheduling::NodeKind;
+        for (virt, asked) in [
+            (internal::TenantVirt::Hardware, [3, 0, 0]),
+            (internal::TenantVirt::Pvm, [0, 3, 0]),
+            (internal::TenantVirt::Any, [1, 1, 1]),
+        ] {
+            let mut fixture = stocked_cell(3, 9);
+            Arc::make_mut(&mut fixture.caller.policy).virt = virt;
+            let kinds = [Some(NodeKind::Hardware), Some(NodeKind::Pvm), None];
+            let facts = kinds.into_iter().enumerate().map(|(n, kind)| {
+                let mut node = Arc::unwrap_or_clone(serving(n, &[], 0));
+                Arc::make_mut(&mut node.traits).kind = kind;
+                Arc::new(node)
+            });
+            *fixture.placer.facts.lock() = facts.collect();
+            for n in 0..3 {
+                fixture.hands_over(n);
+            }
+            for _ in 0..3 {
+                let served = fixture.create().await.unwrap();
+                assert_eq!(served.served_from, Some(public::ServedFrom::Warm));
+            }
+            let mut found = fixture.asked(3);
+            if virt == internal::TenantVirt::Any {
+                // Which of them a take asks first is the placer's to say.
+                found = vec![found.iter().sum::<usize>() / 3; 3];
+            }
+            assert_eq!(found, asked, "{virt:?}");
+        }
     }
 
     /// The checkpoint a create restores, the one its take asks for and the one stock is built of

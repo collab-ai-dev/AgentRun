@@ -685,6 +685,8 @@ pub trait SocketHost: Send + Sync {
         control: usize,
         flags: i32,
     ) -> SysResult<(usize, crate::net::InMsg)>;
+    /// Whether number `fd` is a stream socket.
+    fn is_stream(&self, fd: i32) -> bool;
 }
 
 impl SocketHost for TestHost {
@@ -700,6 +702,10 @@ impl SocketHost for TestHost {
         flags: i32,
     ) -> SysResult<(usize, crate::net::InMsg)> {
         crate::net::HostNet::net_recvmsg(self, fd, len, control, flags)
+    }
+
+    fn is_stream(&self, fd: i32) -> bool {
+        self.socket_type(fd) == Some(1)
     }
 }
 

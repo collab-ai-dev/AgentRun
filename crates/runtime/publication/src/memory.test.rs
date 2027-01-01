@@ -98,6 +98,46 @@ fn a_seed_reads_back_as_its_image() {
 }
 
 #[test]
+fn an_object_named_while_it_was_written_has_the_name_of_its_bytes() {
+    for compression in [
+        Compression::MEMORY_DEFAULT,
+        Compression::Lz4,
+        Compression::None,
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(root.path());
+        let store = PublicationStore::open(&root.path().join("published")).unwrap();
+        let memory = seed(&checkpoint, &store, compression).unwrap();
+        assert!(!data_objects(memory.document.document()).is_empty());
+        for object in document_objects(memory.document.document()) {
+            let path = store.object_path(&object.name);
+            assert_eq!(fs::metadata(&path).unwrap().len(), object.size);
+            assert_eq!(object.name.content(), Some(hash_file(&path).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn a_generation_of_other_pages_than_it_was_given_is_refused() {
+    let page = vec![7u8; PAGE_SIZE as usize];
+    let crc = agentrun_artifact_format::crc32c(&page.repeat(3));
+    let mut reads = |_: u64, out: &mut [u8]| {
+        out.fill(7);
+        Ok(())
+    };
+    verify_packed(3, crc, &mut reads).unwrap();
+    assert!(verify_packed(2, crc, &mut reads).is_err());
+    let mut other = |at: u64, out: &mut [u8]| {
+        out.fill(7);
+        if at == 0 {
+            out[5] = 8;
+        }
+        Ok(())
+    };
+    assert!(verify_packed(3, crc, &mut other).is_err());
+}
+
+#[test]
 fn a_seed_encoded_again_names_the_same_chain() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
@@ -188,6 +228,42 @@ fn a_sealed_chain_is_checked_against_its_identity_subject_and_objects() {
     );
 }
 
+/// A chain that references its data at the origin is sealed without it, and without nothing else:
+/// what a restore reads before its guest runs is held.
+#[test]
+fn a_chain_over_the_origin_s_data_is_sealed_without_that_data() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let memory = seed(&checkpoint, &store, Compression::Lz4).unwrap();
+    let chain = memory.identity();
+    let data = data_objects(&memory.document);
+    assert_eq!(data.len(), 1);
+    let named: Vec<GrantedCopy> = (memory.objects.iter())
+        .map(|object| GrantedCopy {
+            name: object.name,
+            copy: agentrun_identity::CopyId::new_v7(),
+        })
+        .collect();
+    let sealed = || extended_chain(&store, chain, checkpoint.artifact, &named);
+    // The store's own copy makes no difference to what the chain references.
+    let whole = sealed().unwrap();
+    fs::remove_file(store.object_path(&data[0].name)).unwrap();
+    let encoded = sealed().unwrap();
+    assert_eq!(encoded.referenced, data);
+    assert_eq!(encoded.referenced, whole.referenced);
+    assert_eq!(encoded.objects, whole.objects);
+    assert_eq!(encoded.objects.len(), memory.objects.len() - 1);
+    assert!(sealed_chain(&store, chain, checkpoint.artifact).is_err());
+    let index = memory.bitmaps_and_indexes().pop().unwrap();
+    fs::remove_file(store.object_path(&index.name)).unwrap();
+    let error = sealed().unwrap_err();
+    assert!(
+        matches!(error, crate::PublicationError::Gone { .. }),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_recorded_order_is_a_document_of_its_own_over_the_same_objects() {
     let root = tempfile::tempdir().unwrap();
@@ -251,76 +327,143 @@ fn a_memory_image_names_zstd_level_1_unless_it_names_another() {
     }
 }
 
-fn lineage(
+/// The checkpoint's base image encoded as a guest's memory of that size.
+fn chain_of_base(
     checkpoint: &Checkpoint,
     store: &PublicationStore,
-    len: u64,
     compression: Compression,
 ) -> Result<EncodedMemory> {
-    let regions = [Region { guest_base: 0, len }];
-    encode_lineage(
+    let regions = [Region {
+        guest_base: 0,
+        len: crate::testkit::DISK,
+    }];
+    encode_seed(
         store,
-        &LineageInput {
-            seed: SeedInput {
-                image: &checkpoint.base,
-                state: &checkpoint.dir.join("vmstate.bin"),
-                regions: &regions,
-                vmm: VmmIdentity {
-                    backend: "firecracker".to_owned(),
-                    snapshot_format: "firecracker-14".to_owned(),
-                    cpu_template: "T2S".to_owned(),
-                },
-                compression,
-                subject: checkpoint.artifact,
-                producer: "agentrun-test 1",
+        &SeedInput {
+            image: &checkpoint.base,
+            state: &checkpoint.dir.join("vmstate.bin"),
+            regions: &regions,
+            vmm: VmmIdentity {
+                backend: "firecracker".to_owned(),
+                snapshot_format: "firecracker-14".to_owned(),
+                cpu_template: "T2S".to_owned(),
             },
-            dir: &checkpoint.hold,
-            head: "d1.cow",
+            compression,
+            subject: checkpoint.artifact,
+            producer: "agentrun-test 1",
         },
         &Stop::new(),
     )
 }
 
 #[test]
-fn a_lineage_reads_back_as_its_layers_over_their_base() {
+fn layers_over_the_image_of_a_chain_read_back_as_the_guest_s_memory() {
     for compression in [Compression::MEMORY_DEFAULT, Compression::None] {
         let root = tempfile::tempdir().unwrap();
         let checkpoint = Checkpoint::new(root.path());
         let store = PublicationStore::open(&root.path().join("published")).unwrap();
-        let disk = crate::testkit::DISK;
-        let memory = lineage(&checkpoint, &store, disk, compression).unwrap();
+        let parent = chain_of_base(&checkpoint, &store, compression).unwrap();
+        let regions = [Region {
+            guest_base: 0,
+            len: crate::testkit::DISK,
+        }];
+        let encode = || {
+            encode_layers_over(
+                &store,
+                &LayersOver {
+                    parent: parent.identity(),
+                    dir: &checkpoint.hold,
+                    head: "d1.cow",
+                    base: &checkpoint.base,
+                    beneath: Some(&checkpoint.base),
+                    regions: &regions,
+                    vmm: parent.document.document().vmm.clone(),
+                    state: &checkpoint.dir.join("vmstate.bin"),
+                    compression,
+                    subject: checkpoint.artifact,
+                    producer: "agentrun-test 1",
+                },
+                &Stop::new(),
+            )
+            .unwrap()
+        };
+        let memory = encode();
         let document = memory.document.document();
-        // The empty generation, then one owning what each page the base holds data in or a
-        // layer owns reads as through the layers.
-        assert_eq!(document.generations.len(), 2);
-        assert!(document.generations[0].is_empty_of(disk / PAGE));
-        assert!(document.generations[1].owned_pages <= disk / PAGE);
+        // The base's generations as they are, then one of the pages that the layers own alone:
+        // 12, 20 and 40 of the older, 10, 11, 30 and 31 of the newer.
+        let of_base = &parent.document.document().generations;
+        assert_eq!(document.generations[..of_base.len()], of_base[..]);
+        assert_eq!(document.generations.len(), of_base.len() + 1);
+        assert_eq!(document.generations[of_base.len()].owned_pages, 7);
         assert_eq!(
             read_memory(document, &from_store(&store)),
             checkpoint.disk_bytes()
         );
         assert!(memory.objects.iter().all(|o| store.holds(&o.name, o.size)));
         // Encoded again, it names the same chain.
-        let again = lineage(&checkpoint, &store, disk, compression).unwrap();
-        assert_eq!(again.identity(), memory.identity());
+        assert_eq!(encode().identity(), memory.identity());
     }
 }
 
 #[test]
-fn a_lineage_whose_regions_disagree_with_its_size_is_refused() {
+fn a_run_kept_whole_leaves_out_only_what_lies_before_its_first_page_that_stays_and_after_its_last()
+{
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
-    let error = lineage(
-        &checkpoint,
-        &store,
-        crate::testkit::DISK / 2,
-        Compression::Lz4,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error, crate::PublicationError::Refused { .. }),
-        "{error:?}"
+    let parent = chain_of_base(&checkpoint, &store, Compression::MEMORY_DEFAULT).unwrap();
+    // The base holds 0x02 in page 2, 0x10 in 10, 0x11 in 11, 0x40 in 40, and zeros beside them.
+    crate::testkit::sealed_delta(
+        &checkpoint.hold,
+        "e0.cow",
+        agentrun_cow::delta::ParentKind::RawFile,
+        "base.img",
+        crate::testkit::DISK,
+        &[
+            // A run whose first page is the base's, and whose zero page is given back.
+            (2, Some(0x02)),
+            (3, Some(0xC3)),
+            (4, None),
+            // A run with the base's pages between two of its own.
+            (9, Some(0xC9)),
+            (10, Some(0x10)),
+            (11, Some(0x11)),
+            (12, Some(0xCC)),
+            // A run that is the base's.
+            (40, Some(0x40)),
+        ],
+    );
+    let regions = [Region {
+        guest_base: 0,
+        len: crate::testkit::DISK,
+    }];
+    let encode = |beneath: Option<&std::path::Path>| {
+        let over = LayersOver {
+            parent: parent.identity(),
+            dir: &checkpoint.hold,
+            head: "e0.cow",
+            base: &checkpoint.base,
+            beneath,
+            regions: &regions,
+            vmm: parent.document.document().vmm.clone(),
+            state: &checkpoint.dir.join("vmstate.bin"),
+            compression: Compression::MEMORY_DEFAULT,
+            subject: checkpoint.artifact,
+            producer: "agentrun-test 1",
+        };
+        encode_layers_over(&store, &over, &Stop::new()).unwrap()
+    };
+    let (compared, whole) = (encode(Some(&checkpoint.base)), encode(None));
+    let owned = |memory: &EncodedMemory| {
+        let newest = memory.document.document().generations.last().unwrap();
+        (newest.owned_pages, newest.zero_pages)
+    };
+    assert_eq!(owned(&whole), (8, 1));
+    // Without 2 and 40.
+    assert_eq!(owned(&compared), (6, 1));
+    assert_eq!(
+        read_memory(compared.document.document(), &from_store(&store)),
+        read_memory(whole.document.document(), &from_store(&store))
     );
 }
 
@@ -386,6 +529,7 @@ fn encode_hold(
             dir: hold,
             head: "m1.cow",
             base: &base,
+            beneath: None,
             regions: &regions,
             vmm: VmmIdentity {
                 backend: "firecracker".to_owned(),
@@ -407,7 +551,7 @@ fn layers_over_a_served_chain_are_one_generation_over_it() {
     let checkpoint = Checkpoint::new(root.path());
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
     let disk = crate::testkit::DISK;
-    let parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let parent = chain_of_base(&checkpoint, &store, Compression::Lz4).unwrap();
     let before = read_memory(parent.document.document(), &from_store(&store));
     let subject = artifact();
     let memory = layers_over(root.path(), &store, parent.identity(), disk, subject).unwrap();
@@ -468,13 +612,50 @@ fn lay_over_a_part(hold: &std::path::Path, part: ChainIdentity) {
     );
 }
 
+/// A layer over a filled copy of `part`'s generation 1 in `hold`: the copy `p.cow`, holding pages
+/// 1, 2 and 3, and `m1.cow` over it, owning pages 7 and 100.
+fn lay_over_a_filled_copy(hold: &std::path::Path, part: ChainIdentity) {
+    use agentrun_cow::delta::{ParentKind, RemotePart};
+    let disk = crate::testkit::DISK;
+    let copy = crate::testkit::sealed_delta(
+        hold,
+        "p.cow",
+        ParentKind::RawFile,
+        "memory.base",
+        disk,
+        &[1, 2, 3].map(|page| (page, Some(0x11))),
+    );
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(copy)
+        .unwrap();
+    let io = agentrun_cow::PositionalIo::new(file.try_clone().unwrap());
+    let mut header = agentrun_cow::file::read_header(&io).unwrap();
+    header.remote = Some(RemotePart {
+        digest: *part.as_bytes(),
+        first: 1,
+        last: 1,
+    });
+    let bytes = header.encode().unwrap();
+    file.write_all_at(&bytes[..], 0).unwrap();
+    crate::testkit::sealed_delta(
+        hold,
+        "m1.cow",
+        ParentKind::SealedDelta,
+        "p.cow",
+        disk,
+        &[(7, Some(0xD7)), (100, Some(0xE4))],
+    );
+}
+
 #[test]
 fn layers_over_a_part_of_the_parent_s_newest_generations_stop_at_the_part() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
     let disk = crate::testkit::DISK;
-    let parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let parent = chain_of_base(&checkpoint, &store, Compression::Lz4).unwrap();
     let before = read_memory(parent.document.document(), &from_store(&store));
     let hold = root.path().join("part-hold");
     fs::create_dir_all(&hold).unwrap();
@@ -518,13 +699,48 @@ fn layers_over_a_part_of_the_parent_s_newest_generations_stop_at_the_part() {
     );
 }
 
+/// A restore that filled the part it was served from holds the part's pages in a layer of its own.
+/// They are the parent's all the same.
+#[test]
+fn layers_over_a_filled_copy_of_the_parent_s_part_stop_at_the_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let parent = chain_of_base(&checkpoint, &store, Compression::Lz4).unwrap();
+    let of_parent = parent.document.document().generations.len();
+    let encoded = |hold: &str, part: ChainIdentity| {
+        let hold = root.path().join(hold);
+        fs::create_dir_all(&hold).unwrap();
+        lay_over_a_filled_copy(&hold, part);
+        let disk = crate::testkit::DISK;
+        encode_hold(
+            root.path(),
+            &store,
+            parent.identity(),
+            &hold,
+            disk,
+            artifact(),
+        )
+        .unwrap()
+    };
+    let memory = encoded("filled", parent.identity());
+    let generations = &memory.document.document().generations;
+    assert_eq!(generations.len(), of_parent + 1);
+    assert_eq!(generations[of_parent].owned_pages, 2);
+
+    // A copy of another chain's part holds pages that the parent does not.
+    let memory = encoded("others", ChainIdentity::of_bytes(b"another chain"));
+    let generations = &memory.document.document().generations;
+    assert_eq!(generations[of_parent].owned_pages, 5);
+}
+
 #[test]
 fn layers_over_a_chain_the_store_lacks_or_of_another_size_are_refused() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
     let disk = crate::testkit::DISK;
-    let parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let parent = chain_of_base(&checkpoint, &store, Compression::Lz4).unwrap();
     let missing = ChainIdentity::of_bytes(b"a chain no store holds");
     let error = layers_over(root.path(), &store, missing, disk, artifact()).unwrap_err();
     assert!(
@@ -560,7 +776,6 @@ fn over<'a>(
         parent,
         regions: None,
         vmm: None,
-        state: None,
         compression: Compression::Lz4,
         subject,
         producer: "agentrun-test 1",
@@ -582,7 +797,7 @@ fn rounds_are_generations_over_the_round_before_and_the_stop_names_the_vmm() {
     let one = encode_over(&store, &over(&first, None, subject), &Stop::new()).unwrap();
     let document = one.document.document();
     assert_eq!(document.generations.len(), 1);
-    assert_eq!(document.vmm.backend, ROUNDS_VMM);
+    assert!(document.vmm.is_rounds());
     assert_eq!(document.state.size, 0);
     let mut expected = vec![0u8; (PAGES * PAGE) as usize];
     for (page, byte) in [(1u64, 0x11u8), (2, 0x12), (3, 0x13)] {
@@ -635,12 +850,14 @@ fn rounds_are_generations_over_the_round_before_and_the_stop_names_the_vmm() {
         &store,
         &GenerationOver {
             regions: Some(&regions),
-            vmm: Some(VmmIdentity {
-                backend: "firecracker".to_owned(),
-                snapshot_format: "firecracker-14".to_owned(),
-                cpu_template: "T2S".to_owned(),
-            }),
-            state: Some(&checkpoint.dir.join("vmstate.bin")),
+            vmm: Some((
+                VmmIdentity {
+                    backend: "firecracker".to_owned(),
+                    snapshot_format: "firecracker-14".to_owned(),
+                    cpu_template: "T2S".to_owned(),
+                },
+                &checkpoint.dir.join("vmstate.bin"),
+            )),
             reserve: 0,
             owned: (!holes).then_some(&named[..]),
             ..over(&stop, Some(two.identity()), subject)
@@ -691,7 +908,7 @@ fn a_generation_past_the_deepest_or_of_another_checkpoint_is_refused() {
 }
 
 #[test]
-fn a_first_round_lies_over_the_chain_of_another_checkpoint_of_its_tenant() {
+fn a_first_round_lies_over_the_chain_of_another_checkpoint_whoever_owns_it() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
@@ -736,31 +953,36 @@ fn a_first_round_lies_over_the_chain_of_another_checkpoint_of_its_tenant() {
     let document = one.document.document();
     assert_eq!(document.subject, subject);
     assert_eq!(document.generations.len(), 3);
-    assert_eq!(
-        document.vmm.backend, "firecracker",
-        "the parent's VMM stands"
+    assert!(
+        document.vmm.is_rounds(),
+        "the parent's saved registers are not those of these pages"
     );
-    assert_eq!(document.state.size, 8192);
+    assert_eq!(document.state.size, 0);
     expected[PAGE as usize..(2 * PAGE) as usize].fill(0x11);
     expected[(6 * PAGE) as usize..(7 * PAGE) as usize].fill(0x66);
     assert_eq!(read_memory(document, &from_store(&store)), expected);
 
-    // Another tenant's chain is no lineage.
+    // A guest restored from a template of another tenant is one of its own: the generations of
+    // the template keep their names, and the new one belongs to the guest's checkpoint.
     let elsewhere = ArtifactId::new_v7(
         false,
         agentrun_identity::TenantId::parse("t9z8y7x6").unwrap(),
     );
-    assert!(matches!(
-        encode_over(
-            &store,
-            &GenerationOver {
-                lineage: true,
-                ..over(&file, Some(parent), elsewhere)
-            },
-            &Stop::new()
-        ),
-        Err(crate::PublicationError::Refused { .. })
-    ));
+    let other = encode_over(
+        &store,
+        &GenerationOver {
+            lineage: true,
+            subject: elsewhere,
+            ..first
+        },
+        &Stop::new(),
+    )
+    .unwrap();
+    let theirs = other.document.document();
+    assert_eq!(theirs.subject, elsewhere);
+    let inherited = &restored.document.document().generations;
+    assert_eq!(theirs.generations[..inherited.len()], inherited[..]);
+    assert_eq!(read_memory(theirs, &from_store(&store)), expected);
 }
 
 #[test]
@@ -857,7 +1079,7 @@ fn layers_over_carry_the_recorded_order_of_the_chain_they_extend() {
     let checkpoint = Checkpoint::new(root.path());
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
     let disk = crate::testkit::DISK;
-    let parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let parent = chain_of_base(&checkpoint, &store, Compression::Lz4).unwrap();
     let order = vec![
         PageRun {
             first_page: 2,
@@ -956,7 +1178,7 @@ fn layers_over_a_served_chain_at_its_deepest_fold_its_newest_generations() {
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
     let disk = crate::testkit::DISK;
     let pages = disk / PAGE;
-    let mut parent = lineage(&checkpoint, &store, disk, Compression::Lz4).unwrap();
+    let mut parent = chain_of_base(&checkpoint, &store, Compression::Lz4).unwrap();
     let file = root.path().join("round.memory");
     while parent.document.document().generations.len() < usize::from(MAX_GENERATION_DEPTH) {
         let number = parent.document.document().generations.len() as u64;

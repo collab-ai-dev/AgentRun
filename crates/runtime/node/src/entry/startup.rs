@@ -16,11 +16,11 @@
 //!    block bitmaps the trim read.
 //! 4. **Shed and stop.** One reclaim request carries the configured steps and, last,
 //!    `stop_reclaim`, each within the step budget. A step or a stop that does not answer `ran`
-//!    fails the build; a stop answered `unsupported` (a guest that runs no reclaim) does not.
+//!    fails the build; a stop answered `unsupported` (a guest that runs no reclaim) is counted.
 //! 5. **The backend's shed.** Where the plan names steps, the backend then sheds the guest's
 //!    free pages within the shed bound (Firecracker's free page hinting run, Cloud Hypervisor's
 //!    wait for its anonymous memory to hold). A shed that ends short of its goal (`not_applied`:
-//!    refused, or stopped at its bound) costs the checkpoint only its size, so it is logged and
+//!    refused, or stopped at its bound) costs the checkpoint only its size, so it is counted and
 //!    the build goes on; one whose end the driver cannot see fails the build, since the guest
 //!    could still hold the pages it hinted.
 //!
@@ -57,8 +57,9 @@ use snafu::ResultExt;
 
 use crate::engine::Engine;
 use crate::entry::registered::image_transport;
-use crate::entry::{CreateRequest, StartOptions, StartSource, live_row};
+use crate::entry::{CreateRequest, StartOptions, StartSource, StartupPrime, live_row};
 use crate::error::{EngineError, Result, StoreSnafu};
+use crate::metrics::StartupShort;
 use crate::restore::guest_failure;
 use crate::subsystems::{CommandEnd, GuestError};
 
@@ -156,21 +157,10 @@ impl StartupBuildSettings {
         template: &agentrun_node_config::TemplateSettings,
         reclaim: &agentrun_node_config::ReclaimSettings,
     ) -> Result<Self> {
-        let reclaim_steps = template
-            .startup_reclaim
-            .steps
-            .iter()
-            .map(|step| {
-                serde_json::from_value::<ReclaimStep>(serde_json::Value::String(step.clone()))
-                    .ok()
-                    .filter(|step| !matches!(step, ReclaimStep::Fstrim | ReclaimStep::StopReclaim))
-                    .ok_or_else(|| {
-                        EngineError::invalid(format!(
-                            "template.startup_reclaim.steps: `{step}` is no shed step"
-                        ))
-                    })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let reclaim_steps = shed_steps(
+            "template.startup_reclaim.steps",
+            &template.startup_reclaim.steps,
+        )?;
         Ok(StartupBuildSettings {
             settle_commands: template.startup_settle.commands.clone(),
             settle_command_budget: Duration::from_millis(
@@ -185,6 +175,21 @@ impl StartupBuildSettings {
             shed_bound: Duration::from_millis(template.startup_reclaim.hinting_bound_ms.max(1)),
         })
     }
+}
+
+/// The part of the settle's wait over which a startup guest's CPU time is read.
+const REST_READ: Duration = Duration::from_secs(1);
+
+/// The shed steps that `key` of the node file names. One the agent wire does not name, and one that
+/// a build sends on its own, is refused.
+pub(crate) fn shed_steps(key: &str, names: &[String]) -> Result<Vec<ReclaimStep>> {
+    let step = |name: &String| {
+        serde_json::from_value::<ReclaimStep>(serde_json::Value::String(name.clone()))
+            .ok()
+            .filter(|step| !matches!(step, ReclaimStep::Fstrim | ReclaimStep::StopReclaim))
+            .ok_or_else(|| EngineError::invalid(format!("{key}: `{name}` is no shed step")))
+    };
+    names.iter().map(step).collect()
 }
 
 /// A step budget as the agent wire carries it: 1 ms to 60 s.
@@ -307,8 +312,27 @@ impl<D: Driver + 'static> Engine<D> {
             })
     }
 
+    /// Waits `wait` for the guest of `sandbox` to come to rest. Answers what its VMM used of the CPUs
+    /// over the last second of it, in thousandths of one; none where the wait is shorter than
+    /// that, or the backend reads no CPU time.
+    fn come_to_rest(&self, sandbox: &SandboxId, wait: Duration) -> Option<u64> {
+        let Some(rest) = wait.checked_sub(REST_READ) else {
+            std::thread::sleep(wait);
+            return None;
+        };
+        std::thread::sleep(rest);
+        let used = || Some(self.vm_usage(sandbox)??.cpu_usec);
+        let (before, began) = (used(), std::time::Instant::now());
+        std::thread::sleep(REST_READ);
+        let passed = u64::try_from(began.elapsed().as_micros()).ok()?;
+        let used = used()?.saturating_sub(before?);
+        Some(used.saturating_mul(1_000) / passed.max(1))
+    }
+
     /// The steps of a startup build between its ready guest `sandbox` and its capture: the SDK's
-    /// command, the settle, the trim, and the shed with the stop of the guest's reclaim, keyed by `operation`.
+    /// command, the settle, the look at an Android's services, the trim, and the shed with the stop of the guest's reclaim, keyed by
+    /// `operation`. A guest whose profile has no reclaim is asked for none of it: a refusal of a
+    /// guest whose profile has one means another agent than its template's, and fails the build.
     pub(crate) fn startup_steps(&self, sandbox: SandboxId, operation: OperationId) -> Result<()> {
         let core = &self.core;
         let plan = &core.settings.startup_build;
@@ -324,18 +348,24 @@ impl<D: Driver + 'static> Engine<D> {
         let failed = |reason: String| EngineError::StartFailed {
             sandbox,
             reason,
+            output: None,
             location: snafu::location!(),
         };
         let key = format!("{operation}:sdk-programs");
         crate::envd::check_command(core, &target, &entry.record, &key)?;
-        for (index, argv) in plan.settle_commands.iter().enumerate() {
+        let profile = core.guest_profile();
+        let commands: &[Vec<String>] = match profile.settle_commands {
+            true => &plan.settle_commands,
+            false => &[],
+        };
+        for (index, argv) in commands.iter().enumerate() {
             let key = format!("{operation}:settle:{index}");
             match core
                 .guest
                 .run_command(&target, &key, argv, plan.settle_command_budget)
             {
-                Ok(CommandEnd::Exited { exit_code: 0 }) => {}
-                Ok(CommandEnd::Exited { exit_code }) => {
+                Ok(CommandEnd::Exited { exit_code: 0, .. }) => {}
+                Ok(CommandEnd::Exited { exit_code, .. }) => {
                     tracing::info!(%sandbox, ?argv, exit_code, "a settle command failed");
                 }
                 Ok(CommandEnd::Refused { reason }) | Err(GuestError::Unanswered { reason }) => {
@@ -352,7 +382,18 @@ impl<D: Driver + 'static> Engine<D> {
                 Err(error) => return Err(guest_failure(sandbox, error)),
             }
         }
-        std::thread::sleep(plan.settle_wait);
+        if let Some(millicores) = self.come_to_rest(&sandbox, plan.settle_wait) {
+            tracing::info!(%sandbox, millicores, "what a startup guest still does at rest, every sandbox of its version does");
+        }
+        if core.settings.boots_android() {
+            core.android_serves(&target, &format!("{operation}:android-serving"))?;
+        }
+        if !profile.reclaim {
+            let short = StartupShort::NoReclaim;
+            crate::METRICS.startup_builds_short_total.with(short).inc();
+            tracing::info!(%sandbox, guest = profile.name, "a startup guest whose agent gives no memory back is captured as it is: every page it touched");
+            return Ok(());
+        }
         let trim = trim_request(generation.0, plan);
         match core.guest.reclaim(
             &target,
@@ -384,8 +425,12 @@ impl<D: Driver + 'static> Engine<D> {
                 .find(|outcome| outcome.step == *step)
                 .map(|outcome| outcome.outcome);
             match (step, outcome) {
-                (_, Some(ReclaimResult::Ran))
-                | (ReclaimStep::StopReclaim, Some(ReclaimResult::Unsupported)) => {}
+                (_, Some(ReclaimResult::Ran)) => {}
+                (ReclaimStep::StopReclaim, Some(ReclaimResult::Unsupported)) => {
+                    let short = StartupShort::NoReclaim;
+                    crate::METRICS.startup_builds_short_total.with(short).inc();
+                    tracing::warn!(%sandbox, "a startup guest runs no reclaim: no sandbox of its version gives back a file page it no longer reads");
+                }
                 (step, Some(outcome)) => {
                     return Err(failed(format!("the shed's step {step} answered {outcome}")));
                 }
@@ -416,14 +461,16 @@ impl<D: Driver + 'static> Engine<D> {
                 deadline: started + core.settings.startup_build.shed_bound,
             },
         );
-        core.live.file(sandbox, live);
+        core.file(sandbox, live);
         match shed {
             Ok(()) => {
                 tracing::info!(%sandbox, took_ms = started.elapsed().as_millis(), "the backend shed the build's free pages");
                 Ok(())
             }
             Err(error) if error.disposition() == Disposition::NotApplied => {
-                tracing::info!(%sandbox, %error, "the backend did not shed the build's free pages");
+                let short = StartupShort::PagesKept;
+                crate::METRICS.startup_builds_short_total.with(short).inc();
+                tracing::warn!(%sandbox, %error, "the backend did not shed the build's free pages: the checkpoint is larger");
                 Ok(())
             }
             Err(source) => Err(EngineError::Driver {
@@ -435,8 +482,8 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Builds the startup checkpoint of the held template `template` at `size`: a boot, ready,
-    /// settled, trimmed and shed, captured with its `before_checkpoint` hook run, then ended. A build during another build
-    /// of the template is refused, retryable; an aborting hook fails the build.
+    /// its `before_checkpoint` hook run, settled, trimmed and shed, captured, then ended. A build
+    /// during another build of the template is refused, retryable; an aborting hook fails the build.
     pub fn build_startup(&self, template: &str, size: Size) -> Result<StartupCheckpoint> {
         self.build_startup_under(template, size, None)
     }
@@ -475,6 +522,10 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let sandbox = SandboxId::standalone_create(node_tenant()?, core.identity.node_tag());
         let operation = OperationId::from_uuid(Uuid::now_v7());
+        let start = self.template_start(template);
+        let prime = start.as_ref().map(StartupPrime::of).transpose()?.flatten();
+        let lives = crate::entry::prepare::build_work(start.as_ref(), prime.as_ref())
+            + core.settings.max_create_budget;
         let request = CreateRequest {
             sandbox_id: sandbox,
             placement_operation_id: None,
@@ -490,7 +541,7 @@ impl<D: Driver + 'static> Engine<D> {
             mem_resize: None,
             class: SandboxClass::LatencySensitive,
             limits: SandboxLimits::UNLIMITED,
-            lifecycle: crate::entry::prepare::build_lifecycle(core.settings.max_create_budget),
+            lifecycle: crate::entry::prepare::build_lifecycle(lives),
             labels: std::collections::BTreeMap::new(),
             metadata: std::collections::BTreeMap::new(),
             disk_mib: None,
@@ -503,7 +554,7 @@ impl<D: Driver + 'static> Engine<D> {
                 ..StartOptions::default()
             },
         )?;
-        let captured = self.capture_startup(sandbox, operation, None, true)?;
+        let captured = self.capture_startup(sandbox, operation, None, prime.as_ref())?;
         let startup = StartupCheckpoint {
             template: template.to_owned(),
             artifact_id: captured,

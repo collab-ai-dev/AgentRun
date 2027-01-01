@@ -1,5 +1,5 @@
 //! The memory of a publication: a full image encoded as a seed, a layered checkpoint's memory
-//! encoded as one generation over its lineage, or a chain the control process encoded, checked.
+//! encoded as one generation over the chain of its base, or a chain the control process encoded, checked.
 //!
 //! A seed starts with the **empty generation** of its length: every page owned as zero, one
 //! bitmap object serving as both its bitmaps (the same for every chain of that length), and no
@@ -18,15 +18,14 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 use agentrun_artifact_format::{
-    CHAIN_MAJOR, ChainObject, FRAME_BYTES, FrameCodec, Frozen, Generation, GenerationBitmap,
-    GenerationData, MAX_FRAMES, MemoryChainDocument, ObjectName, PAGE_SIZE, PageRun, Region,
-    VmmIdentity,
+    CHAIN_MAJOR, ChainObject, Compression, FRAME_BYTES, FrameCodec, Frozen, Generation,
+    GenerationBitmap, GenerationData, MAX_FRAMES, MemoryChainDocument, ObjectName, PAGE_SIZE,
+    PageRun, Region, VmmIdentity, is_zero,
 };
-use agentrun_block_sys::DataExtents;
+use agentrun_block_sys::{DataExtents, FileMapping};
 use agentrun_chains::{ChainReader, DiskChain};
 use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest};
-use agentrun_layer_codec::{ReadScratch, ZFILE_RECORD_BYTES, ZFile, ZFileEncoder};
-use sha2::{Digest, Sha256};
+use agentrun_layer_codec::{ByteSource as _, ReadScratch, ZFILE_RECORD_BYTES, ZFile, ZFileEncoder};
 use snafu::ResultExt;
 
 use crate::disk::hash_file;
@@ -35,9 +34,9 @@ use crate::error::{
     Result, TooLargeSnafu, VerifySnafu, refused,
 };
 use crate::fold::{FOLDED, Tail};
-use crate::record::{AnyCompressor, Compression};
+use crate::record::{AnyCompressor, GrantedCopy, compressor_of};
 use crate::stop::Stop;
-use crate::store::{PublicationStore, StoredObject};
+use crate::store::{FileSource, Hashed, PublicationStore, StoredObject};
 
 /// The media type of a generation bitmap.
 pub const BITMAP_MEDIA_TYPE: &str = "application/vnd.agentrun.bitmap.v1";
@@ -59,8 +58,11 @@ pub struct EncodedMemory {
     pub document: Frozen<MemoryChainDocument>,
     /// The document as an object, named by the chain's identity.
     pub document_object: StoredObject,
-    /// Every object the document names: bitmaps, data, frame indexes and the VMM state.
+    /// Every object the document names and the store holds: bitmaps, data, frame indexes and the
+    /// VMM state.
     pub objects: Vec<StoredObject>,
+    /// The data objects it names that only the durable origin is asked for.
+    pub referenced: Vec<StoredObject>,
 }
 
 impl EncodedMemory {
@@ -72,22 +74,50 @@ impl EncodedMemory {
     /// Every bitmap and frame index of the chain, newest generation last: what a restore reads
     /// before its guest runs.
     pub fn bitmaps_and_indexes(&self) -> Vec<StoredObject> {
-        let mut out: Vec<StoredObject> = Vec::new();
-        // Each once: the empty generation's one bitmap serves as both of its bitmaps.
-        let mut push = |object: &ChainObject| {
-            if !out.iter().any(|o| o.name == object.name) {
-                out.push(stored(object));
-            }
-        };
-        for generation in &self.document.generations {
-            push(&generation.owned);
-            push(&generation.zero);
-            if let GenerationData::Zfile { index, .. } = &generation.data {
-                push(index);
-            }
-        }
-        out
+        bitmaps_and_indexes(&self.document)
     }
+}
+
+/// Every bitmap and frame index `document` names, each once, newest generation last.
+pub fn bitmaps_and_indexes(document: &MemoryChainDocument) -> Vec<StoredObject> {
+    let mut out: Vec<StoredObject> = Vec::new();
+    // Each once: the empty generation's one bitmap serves as both of its bitmaps.
+    let mut push = |object: &ChainObject| {
+        if !out.iter().any(|o| o.name == object.name) {
+            out.push(stored(object));
+        }
+    };
+    for generation in &document.generations {
+        push(&generation.owned);
+        push(&generation.zero);
+        if let GenerationData::Zfile { index, .. } = &generation.data {
+            push(index);
+        }
+    }
+    out
+}
+
+/// The data objects of `document`'s generations, each once.
+pub fn data_objects(document: &MemoryChainDocument) -> Vec<StoredObject> {
+    let mut out: Vec<StoredObject> = Vec::new();
+    for generation in &document.generations {
+        let (GenerationData::Raw { object } | GenerationData::Zfile { object, .. }) =
+            &generation.data
+        else {
+            continue;
+        };
+        if !out.iter().any(|o| o.name == object.name) {
+            out.push(stored(object));
+        }
+    }
+    out
+}
+
+/// Whether one more generation over the chain of `document` leaves it as it is, and so reads none
+/// of its data: a chain at its deepest has its newest generation taken in.
+pub fn stays_whole_below(document: &MemoryChainDocument) -> bool {
+    let depth = document.generations.len();
+    kept_beneath(depth, 0).is_ok_and(|kept| kept == depth)
 }
 
 fn stored(object: &ChainObject) -> StoredObject {
@@ -141,18 +171,6 @@ pub struct SeedInput<'a> {
     pub producer: &'a str,
 }
 
-/// What a layered checkpoint's memory is encoded from: the layers a hold keeps over the base
-/// the checkpoint keeps.
-#[derive(Clone, Debug)]
-pub struct LineageInput<'a> {
-    /// The seed's input, its `image` the base the oldest layer stands on.
-    pub seed: SeedInput<'a>,
-    /// The directory of the layers.
-    pub dir: &'a Path,
-    /// The newest layer's name in it.
-    pub head: &'a str,
-}
-
 /// Where an encode reads the guest's pages.
 enum Pages<'a> {
     /// A full image: its holes read as zero and are not read.
@@ -189,9 +207,13 @@ impl Pages<'_> {
     /// The runs worth reading of an image of `size` bytes; `path` names the source in an error.
     fn runs<'b>(&'b self, size: u64, path: &'b Path) -> Runs<'b> {
         match self {
-            Pages::Image(image) | Pages::File(image) => Box::new(
-                DataExtents::new(image, 0..size).map(move |run| run.context(ExtentsSnafu { path })),
-            ),
+            // A guest writes its pages at random: tens of thousands of runs of one page.
+            Pages::Image(image) | Pages::File(image) => {
+                match FileMapping::data(image, 0..size).context(ExtentsSnafu { path }) {
+                    Ok(runs) => Box::new(runs.into_iter().map(Ok)),
+                    Err(error) => Box::new(std::iter::once(Err(error))),
+                }
+            }
             Pages::Named { runs, .. } => Box::new(runs.iter().cloned().map(Ok)),
             Pages::Chain { runs, .. } | Pages::Over { runs, .. } => {
                 Box::new(runs.iter().cloned().map(Ok))
@@ -292,8 +314,8 @@ fn is_set(words: &[u64], page: u64) -> bool {
 
 /// The data of a generation in the making.
 enum DataSink {
-    Raw(BufWriter<File>),
-    Frames(ZFileEncoder<BufWriter<File>, AnyCompressor>),
+    Raw(BufWriter<Hashed<File>>),
+    Frames(ZFileEncoder<BufWriter<Hashed<File>>, AnyCompressor>),
 }
 
 impl DataSink {
@@ -360,76 +382,6 @@ pub fn encode_seed(
     outcome
 }
 
-/// Encodes a layered checkpoint's memory as a seed of its lineage's view: the empty generation,
-/// then one generation owning the pages the base holds data in or a layer owns, each read from
-/// the layer that holds it and each a layer owns as zero stored as zero. A chain that stands on
-/// a remote part, whose pages only its device serves, is refused.
-pub fn encode_lineage(
-    store: &PublicationStore,
-    input: &LineageInput<'_>,
-    stop: &Stop,
-) -> Result<EncodedMemory> {
-    let seed = &input.seed;
-    let pages = seed
-        .regions
-        .iter()
-        .map(|r| r.len / PAGE_SIZE)
-        .fold(0u64, u64::saturating_add);
-    let chain = DiskChain::from_head(input.dir, input.head).context(ChainSnafu)?;
-    if pages == 0 || chain.size() != pages * PAGE_SIZE {
-        return refused(format!(
-            "a memory chain of {} bytes for regions of {pages} pages",
-            chain.size()
-        ));
-    }
-    if seed.compression != Compression::None
-        && (pages * PAGE_SIZE).div_ceil(FRAME_BYTES) > MAX_FRAMES
-    {
-        return TooLargeSnafu {
-            reason: "compressed memory above 1 TiB",
-        }
-        .fail();
-    }
-    let reader = ChainReader::open(&chain, seed.image).context(ChainSnafu)?;
-    let base = File::open(seed.image).context(IoSnafu {
-        op: "open",
-        path: seed.image,
-    })?;
-    // The pages worth reading: the base's data and every page a layer owns.
-    let mut read = vec![0u64; pages.div_ceil(64) as usize];
-    let mut mark = |page: u64| set(&mut read, page);
-    for run in DataExtents::new(&base, 0..pages * PAGE_SIZE) {
-        let run = run.context(ExtentsSnafu { path: seed.image })?;
-        (run.start / PAGE_SIZE..run.end.div_ceil(PAGE_SIZE).min(pages)).for_each(&mut mark);
-    }
-    let mut position = 0;
-    while let Some(map) = reader.map(position) {
-        stop.check()?;
-        map.owned().for_each(|(block, _)| mark(block));
-        position += 1;
-    }
-    let runs = page_runs(&read, pages);
-    let (staged, file) = store.create_staged("generation")?;
-    let outcome = encode_pages(
-        store,
-        seed,
-        &Pages::Chain {
-            reader: &reader,
-            runs,
-        },
-        pages,
-        &staged,
-        file,
-        stop,
-    );
-    let _ = std::fs::remove_file(&staged);
-    outcome
-}
-
-/// What the chains of a running handoff's rounds name of the VMM until the stop's capture names
-/// its own.
-pub const ROUNDS_VMM: &str = "rounds";
-
 /// One more generation of a running handoff's chain: a round's pages, or the stop's.
 #[derive(Clone, Debug)]
 pub struct GenerationOver<'a> {
@@ -443,10 +395,9 @@ pub struct GenerationOver<'a> {
     /// The guest's regions; none keeps the parent's, or makes a first round's one region of
     /// the file's length.
     pub regions: Option<&'a [Region]>,
-    /// The VMM; none keeps the parent's, or names [`ROUNDS_VMM`].
-    pub vmm: Option<VmmIdentity>,
-    /// The VMM state file; none keeps the parent's, or names an empty state.
-    pub state: Option<&'a Path>,
+    /// The VMM and its state file; none for a round, whose chain names no VMM
+    /// ([`VmmIdentity::rounds`]) and an empty state, whatever its parent names.
+    pub vmm: Option<(VmmIdentity, &'a Path)>,
     /// How the data is stored.
     pub compression: Compression,
     /// The artifact the chain realizes.
@@ -458,8 +409,10 @@ pub struct GenerationOver<'a> {
     /// The byte runs of the pages it owns, where the caller names them; none takes the file's
     /// data runs, on a filesystem that shows holes page by page.
     pub owned: Option<&'a [std::ops::Range<u64>]>,
-    /// The parent is the chain the guest's memory stood on before its first round: another
-    /// checkpoint's of the subject's tenant, whose subject the parent's need not be.
+    /// The parent is the chain the guest's memory stood on before its first round, another
+    /// checkpoint's: whose subject the parent's need not be, nor of its tenant. The guest was
+    /// restored from it, so its tenant may read it, and the origin's store judges by the same rule
+    /// what an artifact may name.
     pub lineage: bool,
 }
 
@@ -488,7 +441,7 @@ pub fn encode_over(
         .transpose()?;
     if let Some(parent) = &parent
         && parent.subject != input.subject
-        && !(input.lineage && parent.subject.tenant() == input.subject.tenant())
+        && !input.lineage
     {
         return refused(format!(
             "a parent chain whose subject is {}",
@@ -572,27 +525,19 @@ pub fn encode_over(
     };
     let _ = std::fs::remove_file(&staged);
     let generation = generation?;
-    let state = match (input.state, &parent) {
-        (Some(path), _) => link_state(store, path)?,
-        (None, Some(parent)) => parent.state.clone(),
-        (None, None) => put_content(store, &[], DATA_MEDIA_TYPE)?.chain_object(),
-    };
-    let rounds = || VmmIdentity {
-        backend: ROUNDS_VMM.to_owned(),
-        snapshot_format: ROUNDS_VMM.to_owned(),
-        cpu_template: ROUNDS_VMM.to_owned(),
-    };
-    let vmm = match (&input.vmm, &parent) {
-        (Some(vmm), _) => vmm.clone(),
-        (None, Some(parent)) => parent.vmm.clone(),
-        (None, None) => rounds(),
+    let (vmm, state) = match &input.vmm {
+        Some((vmm, state)) => (vmm.clone(), link_state(store, state)?),
+        None => {
+            let none = put_content(store, &[], DATA_MEDIA_TYPE)?;
+            (VmmIdentity::rounds(), none.chain_object())
+        }
     };
     let mut generations = parent
         .as_ref()
         .map(|parent| parent.generations.clone())
         .unwrap_or_default();
     generations.truncate(kept);
-    generations.push(generation);
+    push_generation(&mut generations, generation);
     // A round carries the recorded order of the chain it extends: its restore reads first what
     // the parent's did.
     let prefetch = parent
@@ -617,19 +562,23 @@ pub fn encode_over(
     finish(store, document)
 }
 
-/// A layered checkpoint's memory over a served chain: the layers its hold keeps over the
-/// memory device, encoded as one generation over the chain the device served.
+/// A layered checkpoint's memory over a chain: the layers its hold keeps over the memory device
+/// that served the chain, or over the image of it, encoded as one generation over the chain.
 #[derive(Clone, Debug)]
 pub struct LayersOver<'a> {
-    /// The chain the device served; the store holds its document.
+    /// The chain the layers lie over; the store holds its document.
     pub parent: ChainIdentity,
     /// The directory of the layers.
     pub dir: &'a Path,
     /// The newest layer's name.
     pub head: &'a str,
-    /// A file of the chain's size in place of the device the layers stood on: only the pages a
-    /// layer owns are read, never this.
+    /// The chain's image, or a file of its size in place of the device the layers stood on: only
+    /// the pages a layer owns are read, never this.
     pub base: &'a Path,
+    /// The chain's image, where `base` is it: a page at an end of a run of the layers that this
+    /// file holds alike is left out. None compares nothing: what a device serves would have to be
+    /// fetched for it.
+    pub beneath: Option<&'a Path>,
     /// The guest's regions, whose pages the parent's must number.
     pub regions: &'a [Region],
     /// The VMM.
@@ -638,29 +587,25 @@ pub struct LayersOver<'a> {
     pub state: &'a Path,
     /// How the data is stored.
     pub compression: Compression,
-    /// The artifact the chain realizes, of the parent's tenant.
+    /// The artifact the chain realizes. The parent's may be another tenant's: a guest often starts
+    /// from a template that its tenant may read and does not own.
     pub subject: ArtifactId,
     /// The producer build the document names.
     pub producer: &'a str,
 }
 
-/// Encodes the layers `input` names as one more generation of the chain the guest's memory
-/// device served: the generation owns each page a layer owns, read from the newest layer that
-/// holds it, a page a layer owns as zero stored as zero. Nothing of the parent is read. Layers
-/// over a remote part of the parent stop at the part: the part is the parent's newest
-/// generations, and only the layers above it are encoded.
+/// Encodes the layers `input` names as one more generation of the chain they lie over: the
+/// generation owns each page a layer owns, read from the newest layer that
+/// holds it, a page a layer owns as zero stored as zero. A page of data that the image beneath
+/// holds alike is left out at the ends of a run and kept inside it: a restore maps each run as one
+/// piece, which a page left out would split. Layers over a part of the parent stop at the part, which a device serves or this node holds a filled
+/// copy of: the part is the parent's newest generations, and only the layers above it are encoded.
 pub fn encode_layers_over(
     store: &PublicationStore,
     input: &LayersOver<'_>,
     stop: &Stop,
 ) -> Result<EncodedMemory> {
     let parent = stored_document(store, input.parent)?;
-    if parent.subject.tenant() != input.subject.tenant() {
-        return refused(format!(
-            "a parent chain whose subject is {}",
-            parent.subject
-        ));
-    }
     let pages = input
         .regions
         .iter()
@@ -683,25 +628,26 @@ pub fn encode_layers_over(
         }
         .fail();
     }
-    // The layers above a remote part, which must be the parent's newest generations.
-    let part = chain.sealed().iter().position(|sealed| {
-        sealed.header.part_kind == agentrun_cow::delta::PartKind::RemoteDescriptor
-    });
-    if let Some(at) = part {
-        let names_parent = chain.sealed()[at]
-            .header
-            .remote
-            .as_ref()
-            .is_some_and(|remote| {
-                remote.digest == *input.parent.as_bytes()
-                    && usize::try_from(remote.last).ok() == parent.generations.len().checked_sub(1)
-            });
-        if !names_parent {
-            return refused(format!(
-                "layers over a remote part that is not the newest of {}",
-                input.parent
-            ));
-        }
+    // The layers above a part, which must be the parent's newest generations. A filled copy of
+    // another chain's holds its pages here, and is a layer like the others.
+    let is_parents = |header: &agentrun_cow::DeltaHeader| {
+        header.remote.as_ref().is_some_and(|remote| {
+            remote.digest == *input.parent.as_bytes()
+                && usize::try_from(remote.last).ok() == parent.generations.len().checked_sub(1)
+        })
+    };
+    let served = |header: &agentrun_cow::DeltaHeader| {
+        header.part_kind == agentrun_cow::delta::PartKind::RemoteDescriptor
+    };
+    let part = chain
+        .sealed()
+        .iter()
+        .position(|sealed| served(&sealed.header) || is_parents(&sealed.header));
+    if part.is_some_and(|at| !is_parents(&chain.sealed()[at].header)) {
+        return refused(format!(
+            "layers over a remote part that is not the newest of {}",
+            input.parent
+        ));
     }
     let above = part.map_or(usize::MAX, |at| at + usize::from(chain.writer().is_some()));
     let reader = ChainReader::open(&chain, input.base).context(ChainSnafu)?;
@@ -718,6 +664,14 @@ pub fn encode_layers_over(
         reader: &reader,
         runs: page_runs(&owned, pages),
     };
+    // Over a part, the image does not hold what lies beneath the layers.
+    if let Some(beneath) = input.beneath.filter(|_| part.is_none()) {
+        let runs = without_equal_ends(&source, beneath, pages, stop)?;
+        source = Pages::Chain {
+            reader: &reader,
+            runs,
+        };
+    }
     let layers;
     if kept < parent.generations.len() {
         layers = source;
@@ -741,7 +695,7 @@ pub fn encode_layers_over(
     let generation = generation?;
     let mut generations = parent.generations.clone();
     generations.truncate(kept);
-    generations.push(generation);
+    push_generation(&mut generations, generation);
     let document = MemoryChainDocument {
         minimum_reader_major: CHAIN_MAJOR,
         subject: input.subject,
@@ -760,6 +714,53 @@ pub fn encode_layers_over(
         what: "a memory chain document",
     })?;
     finish(store, document)
+}
+
+/// Puts `generation` over `generations`. One that owns no page changes none beneath it: it would
+/// cost each restore two bitmaps and a step of every lookup, so the chain goes without it.
+fn push_generation(generations: &mut Vec<Generation>, generation: Generation) {
+    if generation.owned_pages > 0 || generations.is_empty() {
+        generations.push(generation);
+    }
+}
+
+/// The runs of `layers`, each without the pages of data at its two ends that the image `beneath`
+/// holds alike. A page of zeros stays: a run owns it as given back.
+fn without_equal_ends(
+    layers: &Pages<'_>,
+    beneath: &Path,
+    pages: u64,
+    stop: &Stop,
+) -> Result<Vec<std::ops::Range<u64>>> {
+    let image = opened(beneath)?;
+    let mut page = vec![0u8; PAGE_SIZE as usize];
+    let mut under = vec![0u8; PAGE_SIZE as usize];
+    let mut is_equal = |at: u64| -> Result<bool> {
+        layers.read(at / PAGE_SIZE, &mut page, beneath)?;
+        if page.iter().all(|&byte| byte == 0) {
+            return Ok(false);
+        }
+        read_full(&image, &mut under, at).context(IoSnafu {
+            op: "read",
+            path: beneath,
+        })?;
+        Ok(page == under)
+    };
+    let mut kept = Vec::new();
+    for run in layers.runs(pages * PAGE_SIZE, beneath) {
+        stop.check()?;
+        let mut run = run?;
+        while !run.is_empty() && is_equal(run.start)? {
+            run.start += PAGE_SIZE;
+        }
+        while !run.is_empty() && is_equal(run.end - PAGE_SIZE)? {
+            run.end -= PAGE_SIZE;
+        }
+        if !run.is_empty() {
+            kept.push(run);
+        }
+    }
+    Ok(kept)
 }
 
 /// Whether the store holds `chain` whole: its document and every object it names, each at its
@@ -925,21 +926,18 @@ fn encode_generation(
         Compression::Zstd(_) => FrameCodec::Zstd,
         Compression::Lz4 | Compression::None => FrameCodec::Lz4,
     };
-    let mut sink = match input.compression.compressor()? {
-        None => DataSink::Raw(BufWriter::with_capacity(1 << 20, file)),
-        Some(compressor) => DataSink::Frames(
-            ZFileEncoder::with_compressor(
-                BufWriter::with_capacity(1 << 20, file),
-                FRAME_BYTES as u32,
-                compressor,
-                u64::MAX,
-            )
-            .context(LayerSnafu {
-                what: "a generation's frames",
-            })?,
-        ),
+    let file = BufWriter::with_capacity(1 << 20, Hashed::new(file));
+    let mut sink = match compressor_of(input.compression)? {
+        None => DataSink::Raw(file),
+        Some(compressor) => {
+            DataSink::Frames(store.zfile(file, FRAME_BYTES as u32, compressor).context(
+                LayerSnafu {
+                    what: "a generation's frames",
+                },
+            )?)
+        }
     };
-    let mut packed = Sha256::new();
+    let mut packed = 0u32;
     let mut data_pages = 0u64;
     let mut owned_pages = 0u64;
     let mut buf = vec![0u8; (PIECE_PAGES * PAGE_SIZE) as usize];
@@ -963,11 +961,11 @@ fn encode_generation(
                 let at = page + i as u64;
                 set(&mut owned_words, at);
                 owned_pages += 1;
-                if bytes.iter().all(|&b| b == 0) {
+                if is_zero(bytes) {
                     set(&mut zero_words, at);
                 } else {
                     sink.push(bytes, staged)?;
-                    packed.update(bytes);
+                    packed = agentrun_artifact_format::crc32c_append(packed, bytes);
                     data_pages += 1;
                 }
             }
@@ -987,7 +985,6 @@ fn encode_generation(
         }
         owned_pages = pages;
     }
-    let packed: [u8; 32] = packed.finalize().into();
     let owned = put_bitmap(store, &owned_words, pages)?;
     let zero = put_bitmap(store, &zero_words, pages)?;
     let zero_pages = owned_pages - data_pages;
@@ -995,19 +992,15 @@ fn encode_generation(
     let data = match sink {
         _ if data_pages == 0 => GenerationData::Empty,
         DataSink::Raw(sink) => {
-            sink.into_inner()
-                .map_err(|e| e.into_error())
-                .context(IoSnafu {
-                    op: "write the generation's data",
+            let (digest, size) = written(sink, staged)?;
+            let file = opened(staged)?;
+            verify_packed(data_pages, packed, &mut |at, out| {
+                file.read_exact_at(out, at).context(IoSnafu {
+                    op: "read back",
                     path: staged,
-                })?;
-            let object = commit_content(store, staged, DATA_MEDIA_TYPE)?;
-            if object.name.content().map(|d| *d.as_bytes()) != Some(packed) {
-                return VerifySnafu {
-                    what: "the generation's raw data",
-                }
-                .fail();
-            }
+                })
+            })?;
+            let object = commit_content(store, staged, digest, size, DATA_MEDIA_TYPE)?;
             GenerationData::Raw {
                 object: object.chain_object(),
             }
@@ -1016,15 +1009,10 @@ fn encode_generation(
             let (sink, summary) = sink.finish().context(LayerSnafu {
                 what: "a generation's frames",
             })?;
-            sink.into_inner()
-                .map_err(|e| e.into_error())
-                .context(IoSnafu {
-                    op: "write the generation's data",
-                    path: staged,
-                })?;
+            let (digest, size) = written(sink, staged)?;
             let index = frame_index(staged)?;
-            verify_frames(staged, &index, summary.encoded_len, data_pages, &packed)?;
-            let object = commit_content(store, staged, DATA_MEDIA_TYPE)?;
+            verify_frames(staged, &index, summary.encoded_len, data_pages, packed)?;
+            let object = commit_content(store, staged, digest, size, DATA_MEDIA_TYPE)?;
             let index = put_content(store, &index, FRAME_INDEX_MEDIA_TYPE)?;
             GenerationData::Zfile {
                 codec,
@@ -1076,6 +1064,7 @@ fn finish(
         document,
         document_object,
         objects,
+        referenced: Vec::new(),
     })
 }
 
@@ -1085,7 +1074,7 @@ fn put_bitmap(store: &PublicationStore, words: &[u64], pages: u64) -> Result<Sto
     for word in words {
         bytes.extend_from_slice(&word.to_le_bytes());
     }
-    let crc = crc32c::crc32c(&bytes);
+    let crc = agentrun_artifact_format::crc32c(&bytes);
     bytes.extend_from_slice(&crc.to_le_bytes());
     GenerationBitmap::decode(&bytes, pages).context(FormatSnafu {
         what: "a generation bitmap",
@@ -1103,18 +1092,30 @@ fn put_content(store: &PublicationStore, bytes: &[u8], media_type: &str) -> Resu
     })
 }
 
+fn opened(path: &Path) -> Result<File> {
+    File::open(path).context(IoSnafu { op: "open", path })
+}
+
+/// Ends what was written into the staged file; answers its SHA-256 and its size.
+fn written(sink: BufWriter<Hashed<File>>, staged: &Path) -> Result<(ObjectDigest, u64)> {
+    let hashed = (sink.into_inner())
+        .map_err(|error| error.into_error())
+        .context(IoSnafu {
+            op: "write the generation's data",
+            path: staged,
+        })?;
+    Ok(hashed.finish())
+}
+
+/// Stores the staged file, `size` bytes that hash to `digest`, by its content.
 fn commit_content(
     store: &PublicationStore,
     staged: &Path,
+    digest: ObjectDigest,
+    size: u64,
     media_type: &str,
 ) -> Result<StoredObject> {
-    let name = ObjectName::Content(hash_file(staged)?);
-    let size = std::fs::metadata(staged)
-        .context(IoSnafu {
-            op: "stat",
-            path: staged,
-        })?
-        .len();
+    let name = ObjectName::Content(digest);
     // The staged file stays for the caller to remove; the store holds a link of it.
     let copy = staged.with_extension("named");
     std::fs::hard_link(staged, &copy).context(IoSnafu {
@@ -1131,14 +1132,21 @@ fn commit_content(
 
 /// A ZFile's frame index: its header, jump table and trailer back to back.
 fn frame_index(path: &Path) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(path).context(IoSnafu { op: "read", path })?;
-    let zfile = ZFile::open(bytes.as_slice()).context(LayerSnafu {
+    let source = FileSource::open(path)?;
+    let zfile = ZFile::open(&source).context(LayerSnafu {
         what: "a generation's frames",
     })?;
-    let table = zfile.record().index_offset as usize;
-    let mut index = Vec::with_capacity(ZFILE_RECORD_BYTES as usize + bytes.len() - table);
-    index.extend_from_slice(bytes.get(..ZFILE_RECORD_BYTES as usize).unwrap_or_default());
-    index.extend_from_slice(bytes.get(table..).unwrap_or_default());
+    let table = zfile.record().index_offset;
+    let header = ZFILE_RECORD_BYTES as usize;
+    let mut index = vec![0u8; header + source.len().saturating_sub(table) as usize];
+    let (first, rest) = index.split_at_mut(header);
+    let file = opened(path)?;
+    (file.read_exact_at(first, 0))
+        .and_then(|()| file.read_exact_at(rest, table))
+        .context(IoSnafu {
+            op: "read the frame index of",
+            path,
+        })?;
     Ok(index)
 }
 
@@ -1148,7 +1156,7 @@ fn verify_frames(
     index: &[u8],
     encoded: u64,
     data_pages: u64,
-    packed: &[u8; 32],
+    packed: u32,
 ) -> Result<()> {
     let what = "a generation's frames read back";
     let zfile = ZFile::from_frame_index(index, encoded).context(LayerSnafu { what })?;
@@ -1158,23 +1166,33 @@ fn verify_frames(
         }
         .fail();
     }
-    let source = crate::store::FileSource::open(path)?;
+    let source = FileSource::open(path)?;
     let mut scratch = ReadScratch::new();
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; (PIECE_PAGES * PAGE_SIZE) as usize];
-    let mut at = 0u64;
-    while at < zfile.original_size() {
-        let n = (zfile.original_size() - at).min(buf.len() as u64) as usize;
+    verify_packed(data_pages, packed, &mut |at, out| {
         zfile
-            .read_at(&source, at, &mut buf[..n], &mut scratch)
-            .context(LayerSnafu { what })?;
-        hasher.update(&buf[..n]);
+            .read_at(&source, at, out, &mut scratch)
+            .context(LayerSnafu { what })
+    })
+}
+
+/// Reads the packed pages back by `read`: their CRC32C must be `packed`, that of the pages given.
+fn verify_packed(
+    data_pages: u64,
+    packed: u32,
+    read: &mut dyn FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let size = data_pages * PAGE_SIZE;
+    let mut buf = vec![0u8; (PIECE_PAGES * PAGE_SIZE) as usize];
+    let (mut at, mut back) = (0u64, 0u32);
+    while at < size {
+        let n = (size - at).min(buf.len() as u64) as usize;
+        read(at, &mut buf[..n])?;
+        back = agentrun_artifact_format::crc32c_append(back, &buf[..n]);
         at += n as u64;
     }
-    let back: [u8; 32] = hasher.finalize().into();
-    if &back != packed {
+    if back != packed {
         return VerifySnafu {
-            what: "the generation's frames",
+            what: "the generation's data",
         }
         .fail();
     }
@@ -1238,6 +1256,17 @@ pub fn sealed_chain(
     chain: ChainIdentity,
     subject: ArtifactId,
 ) -> Result<EncodedMemory> {
+    extended_chain(store, chain, subject, &[])
+}
+
+/// [`sealed_chain`] of a chain that references the data objects of `referenced`, which the store
+/// need not hold. What a restore reads before its guest runs is held whatever the list says.
+pub fn extended_chain(
+    store: &PublicationStore,
+    chain: ChainIdentity,
+    subject: ArtifactId,
+    referenced: &[GrantedCopy],
+) -> Result<EncodedMemory> {
     let document = stored_document(store, chain)?;
     if document.subject != subject {
         return refused(format!(
@@ -1245,7 +1274,12 @@ pub fn sealed_chain(
             document.subject
         ));
     }
-    let encoded = finish(store, document)?;
+    let mut encoded = finish(store, document)?;
+    let mut data = data_objects(&encoded.document);
+    data.retain(|object| referenced.iter().any(|copy| copy.name == object.name));
+    let is_data = |object: &StoredObject| data.iter().any(|of| of.name == object.name);
+    encoded.objects.retain(|object| !is_data(object));
+    encoded.referenced = data;
     if let Some(missing) = encoded
         .objects
         .iter()

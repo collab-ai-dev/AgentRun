@@ -77,29 +77,23 @@ pub struct Memory {
     pub image: Option<ArtifactId>,
     /// The checkpoint its memory is based on.
     pub base: Option<ArtifactId>,
+    /// The name of the network link its guest holds, where it holds one.
+    pub guest_link: Option<String>,
 }
 
 impl Memory {
-    /// The memory of the sandbox that runs on `node` under `cpu_template`: a checkpoint of it is
-    /// saved as that node saves.
-    pub fn of_guest(cpu_template: &str, node: Option<&NodeEntry>) -> Self {
-        Memory {
-            cpu_template: cpu_template.to_owned(),
-            restore_format: node
-                .and_then(|node| node.restore_format.clone())
-                .map(|(family, revision)| RestoreFormat { family, revision }),
-            kind: node.and_then(|node| node.kind),
-            ..Memory::default()
-        }
-    }
-
-    /// The memory of the sandbox `record`, which runs on `node`. A node that holds the checkpoint
-    /// it is based on reads only what differs.
+    /// The memory of the sandbox `record`, which runs on `node`: a checkpoint of it is saved as
+    /// that node saves. A node that holds the checkpoint it is based on reads only what differs.
     pub fn of_running(record: &internal::NodeSandboxRecord, node: &NodeEntry) -> Self {
+        let format = node.restore_format.clone();
         let base = record.memory_base.as_deref();
         Memory {
+            cpu_template: record.cpu_template.clone(),
+            restore_format: format.map(|(family, revision)| RestoreFormat { family, revision }),
+            kind: node.kind,
             base: base.and_then(|base| ArtifactId::parse(base).ok()),
-            ..Memory::of_guest(&record.cpu_template, Some(node))
+            guest_link: node.guest_link.clone(),
+            ..Memory::default()
         }
     }
 
@@ -108,6 +102,7 @@ impl Memory {
     pub(crate) fn asks(self, virt: VirtRequirement) -> PlacementConstraints {
         PlacementConstraints {
             virt,
+            required_capabilities: self.link_capability().into_iter().collect(),
             cpu_template: Some(self.cpu_template).filter(|template| !template.is_empty()),
             restore_format: self.restore_format,
             agent_wire_major: self.agent_wire_major,
@@ -115,21 +110,36 @@ impl Memory {
         }
     }
 
+    /// The capability of the nodes that give the link its guest holds.
+    fn link_capability(&self) -> Option<String> {
+        let link = self.guest_link.as_deref()?;
+        Some(NodeCapability::GuestLink(link).to_string())
+    }
+
+    /// The memory saved as `format`, of a guest under `cpu_template`.
+    pub fn of_format(cpu_template: &str, format: &internal::RestoreFormat) -> Self {
+        Memory {
+            cpu_template: cpu_template.to_owned(),
+            restore_format: Some(RestoreFormat {
+                family: format.family.clone(),
+                revision: format.revision,
+            }),
+            kind: kind_of(format.virt),
+            guest_link: format.guest_link.clone(),
+            ..Memory::default()
+        }
+    }
+
     /// The memory of the ready checkpoint `ready`.
     pub fn of_ready(ready: &internal::ReadyArtifactDescriptor) -> Self {
         Memory {
-            cpu_template: ready.cpu_template.clone(),
-            restore_format: Some(RestoreFormat {
-                family: ready.restore_format.family.clone(),
-                revision: ready.restore_format.revision,
-            }),
-            kind: kind_of(ready.restore_format.virt),
             agent_wire_major: wire_major(&ready.agent_wire),
             image: ArtifactId::parse(&ready.artifact_id).ok(),
             base: ready
                 .memory_base
                 .as_deref()
                 .and_then(|base| ArtifactId::parse(base).ok()),
+            ..Memory::of_format(&ready.cpu_template, &ready.restore_format)
         }
     }
 
@@ -143,6 +153,7 @@ impl Memory {
                 revision: format.revision,
             }),
             kind: format.and_then(|format| kind_of(format.virt)),
+            guest_link: format.and_then(|format| format.guest_link.clone()),
             agent_wire_major: record.agent_wire.as_deref().and_then(wire_major),
             image: ArtifactId::parse(&record.artifact_id).ok(),
             base: record
@@ -196,7 +207,10 @@ pub struct Needs {
     pub backend: Option<internal::NodeBackend>,
     /// The guest it boots, by the capability of a node that boots it; none for a restore, whose
     /// guest is its memory's.
-    pub guest: Option<String>,
+    pub guest: Vec<String>,
+    /// The kinds of node whose kernel the version it boots pins; any where it pins none. A
+    /// restore boots no kernel.
+    pub kernels: Option<Vec<NodeKind>>,
     /// What its mounts ask of each live-mount provider.
     pub mounts: Vec<MountDemand>,
     /// What its network needs of a node.
@@ -226,7 +240,8 @@ pub struct Allowed<'a> {
 
 impl Needs {
     /// What the placement step filters and ranks the nodes by. A checkpoint whose memory only
-    /// the other kind of node reads than the tenant asks for is refused with both named.
+    /// the other kind of node reads than the tenant asks for is refused with both named, and so
+    /// is a boot of a version with no kernel for the kind the tenant asks for.
     ///
     /// Every constraint is named here, so one that is added is decided on for every start.
     pub fn constraints(self, allowed: Allowed<'_>) -> Result<PlacementConstraints> {
@@ -238,12 +253,17 @@ impl Needs {
             Some(NodeKind::Pvm) => VirtRequirement::Pvm,
             None => allowed.virt,
         };
+        let virt = match &self.kernels {
+            Some(kinds) => with_a_kernel(virt, kinds)?,
+            None => virt,
+        };
         Ok(PlacementConstraints {
             // All else that a node may lack has a constraint of its own below.
             required_capabilities: (self.backend.map(backend_capability).into_iter())
                 .chain(self.guest)
                 .chain(self.network)
                 .chain((self.versions).then(|| NodeCapability::DiskVersions.to_string()))
+                .chain(memory.link_capability())
                 .collect(),
             pinned_node: self.node,
             cpu_template: Some(memory.cpu_template).filter(|template| !template.is_empty()),
@@ -299,7 +319,8 @@ impl Restore<'_> {
             origin: None,
             agent_wire_major: None,
             backend: None,
-            guest: None,
+            guest: Vec::new(),
+            kernels: None,
             mounts: mount_demands(self.mounts),
             network: named(self.network),
             versions: false,
@@ -355,9 +376,26 @@ fn backend_capability(backend: internal::NodeBackend) -> String {
     NodeCapability::Backend(vmm).to_string()
 }
 
-/// The capability of a node that boots the guests of a template of `runtime`. A template that
-/// names none has Linux guests, and does not say of which architecture.
-pub fn guest_capability(runtime: Option<&internal::TemplateRuntime>) -> String {
+/// The capabilities of a node that boots the guests of a template of `runtime`. A template that
+/// names none has Linux guests, and does not say of which architecture. One whose guests boot
+/// firmware runs on the nodes of that very firmware, sectors and shape: they are named by what
+/// they are first, so that a refusal says it in words.
+pub fn guest_capabilities(runtime: Option<&internal::TemplateRuntime>) -> Vec<String> {
+    let exact = runtime
+        .filter(|runtime| {
+            matches!(
+                runtime.boot,
+                internal::TemplateRuntimeBoot::TemplateFirmwareBoot(_)
+            )
+        })
+        .and_then(crate::guests::runtime_of)
+        .map(|runtime| runtime.capability());
+    std::iter::once(guest_capability(runtime))
+        .chain(exact)
+        .collect()
+}
+
+fn guest_capability(runtime: Option<&internal::TemplateRuntime>) -> String {
     match runtime {
         None => NodeCapability::GuestSystem("linux").to_string(),
         Some(runtime) => {
@@ -374,6 +412,32 @@ pub fn guest_capability(runtime: Option<&internal::TemplateRuntime>) -> String {
             NodeCapability::Guest(system, architecture).to_string()
         }
     }
+}
+
+/// The nodes that `virt` admits and whose kernel is among those of `kinds`.
+fn with_a_kernel(virt: VirtRequirement, kinds: &[NodeKind]) -> Result<VirtRequirement> {
+    let mut admitted = kinds.iter().copied().filter(|kind| virt.admits(*kind));
+    match (admitted.next(), admitted.next()) {
+        (None, _) => Err(ApiError::refused(
+            PublicCode::UnsupportedCombination,
+            format!(
+                "the tenant's sandboxes run on {} nodes, and the template's version pins no kernel for them",
+                virt.as_str()
+            ),
+        )),
+        (Some(kind), None) => Ok(kind.into()),
+        (Some(_), Some(_)) => Ok(virt),
+    }
+}
+
+/// The kinds of node a boot of the version `record` finds a kernel for; none where it pins no
+/// kernel.
+pub(crate) fn kernels_of(record: &internal::StoreTemplateRecord) -> Option<Vec<NodeKind>> {
+    let kernels = record.tools.as_ref()?.kernels.as_ref()?;
+    let kinds = kernels
+        .iter()
+        .filter_map(|kernel| kind_of(Some(kernel.virt)));
+    Some(kinds.collect())
 }
 
 fn other_kind(virt: VirtRequirement, kind: NodeKind) -> ApiError {
@@ -430,11 +494,18 @@ pub fn is_of_kind(node: &NodeEntry, facts: &NodeList, virt: VirtRequirement) -> 
 }
 
 /// Whether `node` can take `start` whatever room it has, as far as its facts say. Of a node with
-/// no facts only the kind `virt` asks for is known.
+/// no facts only the kind `virt` asks for is known, and the restore format it registered with.
 pub fn can_take(node: &NodeEntry, facts: &NodeList, virt: VirtRequirement, start: &Start) -> bool {
+    let reads = |saved: &RestoreFormat| {
+        let own = node.restore_format.as_ref();
+        own.is_some_and(|(family, revision)| *family == saved.family && *revision >= saved.revision)
+    };
     match fact_of(facts, node) {
         Some(fact) => start.is_met_by(fact),
-        None => is_of_kind(node, facts, virt),
+        None => {
+            is_of_kind(node, facts, virt)
+                && (start.constraints().restore_format.as_ref()).is_none_or(reads)
+        }
     }
 }
 
@@ -496,6 +567,10 @@ pub(crate) fn check_nodes(
         ..PlacementConstraints::default()
     };
     let restores = PlacementConstraints {
+        required_capabilities: (constraints.required_capabilities.iter())
+            .filter(|name| NodeCapability::is_guest_link(name))
+            .cloned()
+            .collect(),
         cpu_template: constraints.cpu_template.clone(),
         restore_format: constraints.restore_format.clone(),
         // A boot's agent is refused by the nodes that do not speak its wire, with the wire named.

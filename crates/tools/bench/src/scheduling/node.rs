@@ -210,9 +210,16 @@ pub(crate) struct Room {
 }
 
 impl Room {
-    /// The room moved: the next standing is another revision's, and it still adds up.
+    /// The room moved so that a create refused before could succeed: the next standing is another
+    /// revision's.
     fn changed(&self, book: &mut Book) -> u64 {
         book.revision += 1;
+        self.moved(book);
+        book.revision
+    }
+
+    /// The room moved, and it still adds up.
+    fn moved(&self, book: &mut Book) {
         book.changes += 1;
         let view = book.ledger.view();
         let used = view.used().unwrap_or(Charge::ZERO);
@@ -224,7 +231,6 @@ impl Room {
             self.check_tenants(book);
         }
         self.moves.send_modify(|moves| *moves += 1);
-        book.revision
     }
 
     /// What the tenants hold is what the node holds.
@@ -377,7 +383,7 @@ impl PlacementRoom for ActorRoom {
         let mut book = self.0.book.lock();
         book.ledger
             .reserve_offer(operation, room, OfferKind::Ready, AdmitConditions::OPEN)?;
-        self.0.changed(&mut book);
+        self.0.moved(&mut book);
         Ok(())
     }
 

@@ -543,7 +543,7 @@ def check_tree(git, tree):
     patches = series(tree)
     commit, split = import_of(git, tree)
     base = SeriesLines(lambda path: lines_of(git.blob(f"{commit}:{path}")))
-    bad = patch_problems(tree, patches, base)
+    bad = patch_problems(tree, patches, base) + lock_problems(tree)
     expected = expected_tree(git, tree, commit, patches)
     actual = working_tree(git, tree, expected)
     if expected != actual:
@@ -607,6 +607,25 @@ def check_kernel():
             bad.append(f"AGENTRUN_KERNEL_SRC={source} is not a directory")
     if not bad:
         say(f"ok   upstream/patches/{KERNEL}: {len(patches)} patches against {KERNEL_TAG} ({applied})")
+    return bad
+
+
+def lock_problems(tree):
+    """A staged crate whose dependencies are not those of its entry in the tree's Cargo.lock: the
+    tree's build takes the lock as it is and refuses such a crate."""
+    with open(os.path.join(ROOT, "upstream", tree, "Cargo.lock"), "rb") as handle:
+        entries = {entry["name"]: entry for entry in tomllib.load(handle)["package"]}
+    packages = cargo_metadata()
+    bad = []
+    for name in closure(staged_roots(tree), packages):
+        declared = [d for d in packages[name]["dependencies"] if d["kind"] != "dev"]
+        needed = {d["name"] for d in declared if not d["optional"]}
+        known = {d["name"] for d in declared}
+        # An entry names a version after the name where the lock holds several.
+        locked = {line.split()[0] for line in entries.get(name, {}).get("dependencies", [])}
+        for what, names in (("lacks", needed - locked), ("still names", locked - known)):
+            if names:
+                bad.append(f"upstream/{tree}/Cargo.lock: the entry of {name} {what} {', '.join(sorted(names))}")
     return bad
 
 

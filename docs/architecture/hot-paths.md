@@ -112,7 +112,7 @@ and lost, so that nobody tries it again without new evidence.
 | Written pages from the dirty log, not pagemap | [node/memory/capture.md](../node/memory/capture.md) | M-57 |
 | The dirty log after the first capture of a guest that runs on | [node/memory/capture.md](../node/memory/capture.md#start-the-dirty-log-after-the-first-capture) | M-98 |
 | Captures written with `O_DIRECT`, no page cache charged | [node/memory/capture.md](../node/memory/capture.md#the-paused-capture) | M-30, M-56 |
-| A page equal to the page beneath left out of an extension; generations beneath opened only when a page reaches them | [artifacts/encode.md](../artifacts/encode.md) | M-61 |
+| A page equal to the image beneath left out at the two ends of a run that a layered checkpoint publishes | [artifacts/encode.md](../artifacts/encode.md) | M-61, M-273 |
 
 ### Pause, capture and handoff
 
@@ -151,7 +151,7 @@ and lost, so that nobody tries it again without new evidence.
 | A background read of a complete local object takes no scheduler place | [artifacts/remote-reads.md](../artifacts/remote-reads.md#local-reads) | M-75 |
 | Miss widening, doubling windows, read-ahead, hedging at p95, a stalled body given up | [artifacts/remote-reads.md](../artifacts/remote-reads.md) | M-71, M-72, M-73, M-74, M-105 |
 | A guest read takes a joined run's chunks as they arrive | [artifacts/remote-reads.md](../artifacts/remote-reads.md#a-chunk-crosses-once) | M-343 |
-| Response pieces of 2 MiB; the decoded block cache; cold decodes coalesced | [artifacts/remote-reads.md](../artifacts/remote-reads.md) | M-78, M-97 |
+| The decoded block cache, asked once more right before a decode; no reader waits for another's decode | [artifacts/remote-reads.md](../artifacts/remote-reads.md) | M-97, M-393 |
 | One object filled by several streams | [node/remote-process.md](../node/remote-process.md#fills-and-hydration) | M-34 |
 | A warm fetches only the chunks a sparse entry lacks | [node/remote-process.md](../node/remote-process.md#hot-data) | M-302 |
 | Devices kept stocked and started ahead; 64 ring threads; inline polls (100 µs, a design goal) | [node/ublk-devices.md](../node/ublk-devices.md), [node/remote-process.md](../node/remote-process.md#threads) | M-77, M-297, M-298, M-301 |
@@ -237,6 +237,13 @@ and lost, so that nobody tries it again without new evidence.
 | A byte budget for a playback's fetch | Let 5 or 6 of 16 streams run; replaced by a bound on reads at once | M-345 |
 | Parts of a joined run handed to background work too | Read-back twice as slow | M-343 |
 | A census of a shape reused across placement passes | More passes, no gain in admission | M-350 |
+| An address of its own for each guest's TAP, instead of a generation | A recycle then changes a link's address, neighbour and route, which takes the kernel's one lock for links: 0.25 ms beside 256 slots and 1.77 ms beside 4,096, against one transaction of set elements | M-397 |
+| A stock sized by the rate of arrivals, instead of by its misses | Sandboxes arrive in bursts with silence between, and an average forgets that: 1,040 misses against 104 for 200 starts every 2 minutes, replayed over 1,200 s; better in one pattern of four | M-397 |
+| A smaller slot stock: 512 kept of at most 2,048, or 1,024 of 1,024 | A burst of 1,000 builds about half on its path, or nothing that a mass end frees can be kept | M-397 |
+| Link requests of several builds sent as one | The kernel takes and drops its lock for each message: 5.5 against 9.7 ms for a build with one worker, and no gain with 16. Transactions of nf_tables are joined, where one commit serves many | M-397 |
+| Pool threads and connections kept warm for a burst of creates | All of a burst reached the node at one moment and was answered later: 440 to 639 ms at the median against 204 to 228. A bound on the starts that work at once helped | M-397 |
+| A packet queue or a TUN device for each egress worker | The queue needs a right in the worker with which it could open its own gate; the device needs a routing rule each, which every packet of the hub walks | design |
+| A cgroup leaf used again | The page cache the last VMM read stays charged to it: the next tenant would start with it | design |
 | Mapping a template's recorded runs in bulk at restore | Withholding a vCPU while the runs map cost more than the faults it saved ([decisions/open-questions.md](../decisions/open-questions.md)) | goal |
 
 Every figure is in [provenance.md](../provenance.md#measurements); every value without one is a design goal, not measured, and [implementation/benchmarks.md](../implementation/benchmarks.md) names the run that decides it.

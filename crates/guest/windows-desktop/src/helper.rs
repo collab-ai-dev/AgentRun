@@ -12,7 +12,7 @@ use snafu::ResultExt;
 
 use crate::error::{Error, RequestDeadlineSnafu, RequestSnafu, refused, system};
 use crate::setup;
-use crate::store::RecordStore;
+use crate::store::{LOCK_WAIT, RecordStore};
 use crate::system::DesktopSystem;
 
 /// How long the helper waits for its request.
@@ -53,7 +53,7 @@ pub fn serve(
     let HelperRequest::Windows(desktop) = &request else {
         return Err(refused("the Windows helper takes only a desktop request"));
     };
-    let lock = store.lock()?;
+    let lock = store.lock(LOCK_WAIT)?;
     let descriptor = setup::handle(desktop, &lock, system)?;
     let answer = HelperAnswer::Descriptor(descriptor)
         .encode()

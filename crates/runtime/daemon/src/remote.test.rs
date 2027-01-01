@@ -2,11 +2,16 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::time::Duration;
 
 use agentrun_node_config::NodeConfiguration;
+use agentrun_remote::service::Phase;
 use tokio_util::sync::CancellationToken;
 
-use super::{hydration_dirs, run, settings, sparse_cache_dir, start_time_of};
+use super::{
+    Progressing, REOPENING_STALL, SERVING_STALL, hydration_dirs, run, settings, sparse_cache_dir,
+    start_time_of,
+};
 use crate::start::RunMode;
 use crate::testkit::{node_file, notified, short_dir, wait_for};
 
@@ -122,7 +127,6 @@ async fn the_remote_process_asks_its_cell_with_the_node_token_and_reads_a_rotate
         std::fs::write(&token_file, token).unwrap();
         std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     };
-    write_token("old-node-token");
     let seen: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> = Arc::default();
     let router = axum::Router::new().route(
         "/internal/v1/origins/{origin}/copies:present",
@@ -156,9 +160,12 @@ async fn the_remote_process_asks_its_cell_with_the_node_token_and_reads_a_rotate
     configuration.node.managed = true;
     configuration.node.control_plane_url = Some(format!("http://{address}"));
     configuration.node.node_token_file = Some(token_file.clone());
+    // A token that is not there yet keeps the process from no start: the call that needs it fails.
     let cell = super::RemoteCell::of(&configuration).unwrap().unwrap();
     let path = present_path("drill");
     let body = serde_json::json!({"names": ["sha256:00"]});
+    assert!(cell.post(&path, &body).await.is_err());
+    write_token("old-node-token");
     // The cell refuses the token the process started with, and the file holds no other.
     let (status, _) = cell.post(&path, &body).await.unwrap();
     assert_eq!(status, 401);
@@ -182,4 +189,26 @@ async fn the_remote_process_asks_its_cell_with_the_node_token_and_reads_a_rotate
             "Bearer new-node-token"
         ]
     );
+}
+
+/// The service manager counts from `READY=1`: a process that is not judged until it serves is
+/// killed while it reopens its backings, and again after each restart.
+#[tokio::test(start_paused = true)]
+async fn a_process_that_reopens_backings_makes_progress_while_their_count_moves() {
+    let judge = Progressing::new();
+    let almost = REOPENING_STALL - Duration::from_secs(1);
+    for reopened in 0..4 {
+        assert!(judge.judge(Phase::Recovering, 0, reopened));
+        tokio::time::advance(almost).await;
+        assert!(judge.judge(Phase::Recovering, 0, reopened), "{reopened}");
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(!judge.judge(Phase::Recovering, 0, 3), "it stands still");
+    assert!(judge.judge(Phase::Recovering, 0, 4), "it moved again");
+
+    // One that serves is judged by its probe, however long the reopening took.
+    tokio::time::advance(REOPENING_STALL).await;
+    let stall = u64::try_from(SERVING_STALL.as_millis()).unwrap();
+    assert!(judge.judge(Phase::Serving, stall - 1, 4));
+    assert!(!judge.judge(Phase::Serving, stall, 4));
 }

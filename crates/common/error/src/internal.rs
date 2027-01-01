@@ -102,6 +102,7 @@ internal_codes! {
     BudgetExhausted => "budget_exhausted";
     StartFailed => "start_failed";
     GuestNotReady => "guest_not_ready";
+    BuildSpoiled => "build_spoiled";
     Cancelled => "cancelled";
     Conflict => "conflict";
     IdempotencyConflict => "idempotency_conflict";
@@ -151,6 +152,8 @@ impl InternalCode {
             I::ArtifactUnavailable => P::ArtifactUnavailable.answer(),
             // A host fault with a known outcome: a create is retried on another node, then
             // answers capacity_unavailable; another operation answers the same at once.
+            // The next build boots another guest.
+            I::BuildSpoiled => P::CapacityUnavailable.answer(),
             I::RemoteUnavailable
             | I::NetworkUnavailable
             | I::BackingFailed

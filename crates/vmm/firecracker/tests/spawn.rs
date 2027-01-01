@@ -231,6 +231,7 @@ mod linux {
             tap_queues: taps,
             vcpu_cgroup: false,
             direct_io: false,
+            given_back_huge_pages: false,
         }
         .plan()
         .unwrap();

@@ -9,6 +9,8 @@ use std::sync::{Arc, Weak};
 use super::socket::{Identity, UnixHalf};
 use crate::lock::{Guard, Lock};
 use crate::map::{FastMap, fast_map};
+use crate::platform::Host;
+use crate::task::Thread;
 
 /// What names a listener.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -24,6 +26,8 @@ pub struct Listener {
     pub owner: Lock<Identity>,
     pub half: Weak<UnixHalf>,
     queue: Lock<VecDeque<(Identity, Arc<UnixHalf>)>>,
+    /// The threads whose connect waits for room in the guest's queue, the next first.
+    line: Lock<VecDeque<Arc<Thread>>>,
 }
 
 impl Listener {
@@ -32,7 +36,54 @@ impl Listener {
             owner: Lock::new(owner),
             half: Arc::downgrade(half),
             queue: Lock::with_class(VecDeque::new(), "net::unix::listener_queue"),
+            line: Lock::with_class(VecDeque::new(), "net::unix::listener_line"),
         })
+    }
+
+    /// Puts a thread in the line: at its head where it was told of room it did not get.
+    pub fn stand(&self, thread: &Arc<Thread>, again: bool) {
+        let mut line = self.line.lock();
+        if line.iter().any(|t| Arc::ptr_eq(t, thread)) {
+            return;
+        }
+        match again {
+            true => line.push_front(Arc::clone(thread)),
+            false => line.push_back(Arc::clone(thread)),
+        }
+    }
+
+    /// Whether the thread was taken from the line: there may be room for it.
+    pub fn told(&self, thread: &Arc<Thread>) -> bool {
+        !self.line.lock().iter().any(|t| Arc::ptr_eq(t, thread))
+    }
+
+    /// The thread's wait ended. What it was told and has no use for is the next one's.
+    pub fn leave(&self, thread: &Arc<Thread>, host: &dyn Host) {
+        let told = {
+            let mut line = self.line.lock();
+            let before = line.len();
+            line.retain(|t| !Arc::ptr_eq(t, thread));
+            line.len() == before
+        };
+        if told {
+            self.tell_next(host);
+        }
+    }
+
+    /// Tells the first thread of the line that a connection left the guest's queue.
+    pub fn tell_next(&self, host: &dyn Host) {
+        let next = self.line.lock().pop_front();
+        if let Some(t) = next {
+            t.wake(host);
+        }
+    }
+
+    /// Tells them all: the queue grew, or takes no more connections.
+    pub fn tell_all(&self, host: &dyn Host) {
+        let all = std::mem::take(&mut *self.line.lock());
+        for t in all {
+            t.wake(host);
+        }
     }
 
     pub fn owner(&self) -> Identity {

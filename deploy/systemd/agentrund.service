@@ -13,11 +13,15 @@ ExecStart=/usr/bin/agentrund --config /etc/agentrun/config.toml
 # A clean exit is an operator's stop.
 Restart=on-failure
 RestartSec=1s
+# A start that recovers a dense host takes as long as it takes: the process watches its own steps
+# and ends itself where one stands.
+TimeoutStartSec=infinity
 TimeoutStopSec=60s
 WatchdogSec=60s
 KillMode=process
-# The control listener.
+# The control listener, kept across a stop too: a dial waits in its backlog for the next start.
 FileDescriptorStoreMax=1
+FileDescriptorStorePreserve=yes
 LimitNOFILE=1048576
 # Equal to capacity.components.control.memory_mib: the start refuses another protection.
 MemoryLow=256M

@@ -67,7 +67,7 @@ record and a connect ticket ([contracts/tickets.md](../contracts/tickets.md)).
 | A refusal before admission (typed, `not_applied`) | Places the operation again; spends no retry |
 | A host fault that the node unwound | Retries on another node, spending one of `create_retries` (1) |
 | A guest that did not become ready while the attempt had budget left | Never retries; the create fails (`guest_fault`) |
-| A VMM that exited before the guest's agent answered | Ends the attempt at once, whatever budget is left. An exit with 0 is a guest that ended itself (its kernel panicked or powered off): `guest_not_ready`, never retried. Another code or a signal is a host fault (`vmm_failed`): retries on another node |
+| A VMM that exited before the guest was ready | Ends the attempt at once, whatever budget is left. An exit with 0 is a guest that ended itself (its kernel panicked or powered off): `guest_not_ready`, never retried. Another code or a signal is a host fault (`vmm_failed`): retries on another node |
 | An attempt whose budget ran out, at any stage, the readiness wait included | A host fault (`budget_exhausted`, answered `capacity_unavailable`, 503, retryable): a budget is the caller's choice, and a guest given longer may well have answered |
 | No answer, and the node is judged lost ([control-plane/scheduling.md](../control-plane/scheduling.md#attempts-and-retries)) | Passes the attempt over once the node is lost (silent for `node_silent_beats` beats and a `QueryOperation` unanswered), sends `CancelCreate`, and retries on another node. `clock_skew_allowance_ms` (1000) bounds only an unknown attempt on a node that is not judged lost |
 | A node already tried | Never tried again for this operation |
@@ -238,23 +238,33 @@ launch, hold the decoded image, resolve the memory source and admit in the launc
 
 9. Start the memory source and the root backing the checkpoint needs ([node/memory/layers.md](../node/memory/layers.md)).
 
-10. Call the VMM driver's restore, reconnect I/O, give the SDK daemon its credential, and resume the
-guest.
+10. Set up the network slot and open its admission (step 11 of a boot), with the forwards of the live mounts, whose servers run
+by then. **A restored guest runs on from its first instruction**, with the connections it had open or was about to make, so its
+gates are open before its VM exists: a packet that a closed gate drops is sent again a second later at the earliest. A refusal
+ends the restore before a VM is paid for. Then call the VMM driver's restore, reconnect I/O, give the SDK daemon its
+credential, and resume the guest. A guest that boots over a checkpoint's disks is admitted once its agent answers, before
+anything of its own runs.
 
 11. Wait for the guest; its hello carries the restore's seed (new randomness for the guest's RNG).
 
-12. Once the network is admitted and the guest has its mounts (steps 15 and 17 of a boot), run the guest's `after_restore` hook where
+12. Once the egress worker serves the admission and the guest has its mounts (step 17 of a boot), run the guest's `after_restore` hook where
 the checkpoint names one ([guest/linux-agent.md](../guest/linux-agent.md#hooks)), so the hook finds what the application uses. A warm
 build restored from a checkpoint, and every restore of a warm row (a frozen thaw included), does not run it: it records the
 hook **owed** (`after_restore_owed`), and the take that hands the sandbox out runs it (step 6 of a take). A cold-booted
 build owes nothing.
 
+A restore starts neither the application nor the hooks: both live in the memory. The checkpoint names them beside its files
+(`start.json`: the template's declared start and hooks, and no variable of the sandbox's environment), and it is published with them. The new
+row keeps them, so that a later pause of its disks alone, on whatever node it runs, is resumed by a boot that starts the same
+application under the same hooks. A sandbox booted from its template has them from the template. A `start.json` that does not read refuses
+the restore before a VM starts.
+
 The failure rows of the boot's steps 11 to 20 apply. The guest's memory pages are fetched in none of these steps: the memory
 source the launch starts serves them.
 
-The answer carries `served_from: snapshot`. A restore plan leaves out the remote memory device while
-the remote process reports the host's ublk devices nearly all taken; a start that needs remote
-memory is then refused `infeasible`, to be placed on another node.
+The answer carries `served_from: snapshot`. While the remote process reports the host's ublk devices
+nearly all taken, a restore that would open one of its backings is refused as retryable (`node_fault`), to be
+placed on another node; one that stands on what the node holds, or may lay out, runs.
 
 ## Warm stock build
 
@@ -281,7 +291,7 @@ stock's node:
 | 3 | Validate tenant, key, shape, policy, effective network, DNS servers and live mounts with each provider's room | `no_warm`, costs nothing |
 | 4 | Move one sandbox from idle to taken by compare-and-swap in the warm index; pick again if it ended, at most 3 picks | `no_warm` |
 | 5 | Under the sandbox lock: acquire the live mounts' servers; keep the stock's open admission where the take's network digest equals the stock's and it forwards no live mount and serves no toolkit, otherwise close it, bind the request's policy and open a new admission; hold toolkit images; have the guest mount; bind labels, lifecycle and a TTL counted from the take | Room or toolkit failure: give the stock back (unpick). Any other failure: destroy the taken sandbox |
-| 6 | Run the owed `after_restore` hook, on **every** take of stock that owes it, running or frozen, with or without a restart (key `<op>:after_restore`, reason `restored`; after the mounts, the admission, the memory guard and the restart intent; 60 s for a take of running stock without a restart, else the lesser of 60 s and the budget left); clear the flag before the commit. Where the take names an environment or asks for an application restart: record the configuration intent in the row, deliver the environment, and where it asks, restart the application with its readiness check | An aborting hook or a failed restart: destroy the taken sandbox; the caller goes on with a create |
+| 6 | Tell the guest its memory guard and its rest, where the take names them. Then, for a take that owes a hook, names an environment or asks for an application restart, in this order: record the configuration intent in the row; deliver the environment (with a restart and no hook it goes with the restart alone); run the owed `after_restore` hook, on **every** take of stock that owes it, running or frozen, with or without a restart (key `<op>:after_restore`, reason `restored`; 60 s for a take of running stock without a restart, else the lesser of 60 s and the budget left), which so sees the caller's variables; restart the application with its readiness check where the take asks. The commit clears the flag and the intent | An aborting hook or a failed restart: destroy the taken sandbox; the caller goes on with a create |
 | 7 | Check the take's budget once more: a take ready after it is destroyed and answers `budget_exhausted`. **Commit `running` and the take's operation in one write**. The commit changes the stock's `creating` route to `running`, which wakes a request that followed the take's answer | — |
 
 A take of running stock needs no VM admission and works at any host pressure. A take of frozen
@@ -295,7 +305,8 @@ create placed on a node, under an operation of its own where the take was sent a
 
 `cancel-create` reaches an attempt by its sandbox ID:
 
-1. Cancel the running attempt and any fork child of that ID.
+1. Cancel the running attempt and any fork child of that ID. A resume or a rollback of a sandbox that became ready is no
+attempt of its create: a cancel that comes late ends neither.
 
 2. **Record the cancel** before waiting for the lock. The record lives until
 `create_operation_lifetime_secs` plus `max_create_budget_secs` have passed.

@@ -1,7 +1,8 @@
 //! The root's evidence: the writable APFS volume at `/System/Volumes/Data` of the whole disk (the
-//! system volume is a sealed read-only snapshot). `statfs` gives its source, its filesystem and
-//! whether it is mounted read-only; a volume that cannot be read is reported read-only with an
-//! empty source, so readiness refuses it.
+//! system volume is a sealed read-only snapshot). The evidence names the place as the device and
+//! the mounted disk as the source: the disk's number changes from one start to the next. `statfs`
+//! gives the source, the filesystem and whether it is mounted read-only; a volume that cannot be
+//! read is reported read-only with an empty source, so readiness refuses it.
 
 use agentrun_guest_wire::operations::{RootfsState, RootfsTransport};
 
@@ -28,7 +29,7 @@ pub fn evidence(view: Option<VolumeView>) -> RootfsState {
     });
     RootfsState {
         transport: RootfsTransport::WholeDisk,
-        device: view.source.clone(),
+        device: DATA_VOLUME.to_string(),
         source: view.source,
         filesystem: view.filesystem,
         read_only: view.read_only,

@@ -32,6 +32,7 @@ agentrun-domain = { path = "crates/common/domain" }
 agentrun-error = { path = "crates/common/error" }
 agentrun-error-macro = { path = "crates/common/error-macro" }
 agentrun-fact-wire = { path = "crates/common/fact-wire" }
+agentrun-guest-client = { path = "crates/common/guest-client" }
 agentrun-guest-wire = { path = "crates/common/guest-wire" }
 agentrun-http-server = { path = "crates/common/http-server" }
 agentrun-identity = { path = "crates/common/identity" }
@@ -97,6 +98,7 @@ agentrun-bench-guest = { path = "crates/tools/bench-guest" }
 agentrun-rtnl = { path = "crates/common/rtnl" }
 agentrun-agent-state = { path = "crates/guest/agent-state" }
 agentrun-agent-core = { path = "crates/guest/agent-core" }
+agentrun-wire-scenarios = { path = "crates/guest/wire-scenarios" }
 agentrun-linux-agent = { path = "crates/guest/linux-agent" }
 agentrun-sentry-memory = { path = "crates/sentry/sentry-memory" }
 agentrun-aspace-sys = { path = "crates/sentry/aspace-sys" }
@@ -121,7 +123,8 @@ agentrun-macos-sys = { path = "crates/guest/macos-sys" }
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "time", "sync"] }
 tokio-util = "0.7"
 tokio-stream = "0.1"
-# The desktop gateway splits a browser's WebSocket into its two directions (StreamExt::split).
+# The desktop gateway splits a browser's WebSocket into its two directions (StreamExt::split); the
+# pager reads the runs of one request together.
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 
 # ---- HTTP: the node control API, the public API, the facade
@@ -165,8 +168,10 @@ ring = "0.17"
 
 # ---- compression and checksums: the portable formats
 lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
+# The bench's comparison, and the engine that both VMMs link; everything else computes CRC32C with crc-fast.
 crc32c = "0.6"
-crc-fast = "1.10"
+# CRC32C folded with carry-less multiplication. No default features: they export a C interface and a panic handler.
+crc-fast = { version = "1.10", default-features = false, features = ["std"] }
 # The node store's shard bodies: zstd at level 1 against a dictionary shipped with the binary.
 # No default features: a test adds `zdict_builder` to train the dictionary.
 zstd = { version = "0.14", default-features = false }

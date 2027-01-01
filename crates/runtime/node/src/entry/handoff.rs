@@ -30,7 +30,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_domain::ProviderName;
-use agentrun_error::Disposition;
 use agentrun_identity::{OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_launch::{ChargedState, Refusal, RefusalCode, SandboxDemand};
 use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, SealingStep, WriterUse};
@@ -41,19 +40,28 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::{Core, Engine, HandoffRecord, LiveVm};
-use crate::entry::capture::{Captured, place};
+use crate::entry::capture::Captured;
 use crate::entry::create::mount_refusal;
-use crate::entry::pause::{PauseRun, capture_failed, seal_failed, seal_pause};
+use crate::entry::going_back::WentBack;
+use crate::entry::pause::{
+    PauseRun, Room, capture_failed, commit_pause, place_and_record, take_back,
+};
 use crate::entry::{Mutation, SandboxView, ToolkitImageRef, live_row};
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::kp;
+use crate::metrics::{HandoffUnstopped, METRICS};
 
 /// A VM held paused at a running handoff's stop, with the capture it holds.
 pub(crate) struct HeldVm<V> {
     pub live: LiveVm<V>,
     pub capture: Capture,
+    /// When its VMM was asked to stop the guest.
+    pub stopped: Instant,
     /// The deadline the row had running, Unix milliseconds.
     pub running_deadline_ms: i64,
+    /// Its move did not commit and the store refused a step of its way back: the guest runs again
+    /// once the store takes it.
+    pub goes_back: bool,
 }
 
 /// What a sandbox that is to move here needs of the node.
@@ -120,6 +128,30 @@ impl<V> Mobility<V> {
         self.held.lock().contains_key(sandbox)
     }
 
+    /// For how long the guest of a held VM stands stopped.
+    pub(crate) fn stopped_for(&self, sandbox: &SandboxId) -> Option<Duration> {
+        self.held.lock().get(sandbox).map(|vm| vm.stopped.elapsed())
+    }
+
+    /// The sandboxes whose held VM is to run again and does not yet.
+    pub(crate) fn going_back(&self) -> Vec<SandboxId> {
+        let held = self.held.lock();
+        let waiting = held.iter().filter(|(_, vm)| vm.goes_back);
+        waiting.map(|(sandbox, _)| *sandbox).collect()
+    }
+
+    /// Whether the held VM of `sandbox` is to run again and does not yet.
+    pub(crate) fn goes_back(&self, sandbox: &SandboxId) -> bool {
+        let held = self.held.lock();
+        held.get(sandbox).is_some_and(|vm| vm.goes_back)
+    }
+
+    /// Keeps the VM for the next try to run its guest again.
+    pub(crate) fn keep_going_back(&self, sandbox: SandboxId, mut vm: HeldVm<V>) {
+        vm.goes_back = true;
+        self.hold(sandbox, vm);
+    }
+
     /// `sandbox` is on the move until the answer is dropped.
     pub(crate) fn leave(&self, sandbox: SandboxId) -> Leaving<'_, V> {
         self.leaving.lock().insert(sandbox);
@@ -174,10 +206,12 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
     checkpointing: &OperationDraft,
     run: &PauseRun,
     live: LiveVm<D::Vm>,
+    room: &mut Room<'_>,
 ) -> Result<Arc<SandboxEntry>> {
     let sandbox = pausing.sandbox_id;
     let operation = run.operation.operation_id;
     let backend = live.backend_id;
+    let stopped = Instant::now();
     let held = core.driver.checkpoint_held(
         operation,
         &live.vm,
@@ -220,48 +254,50 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
     let owed = crate::entry::rounds::owe_stop(core, run, sandbox, &sealing);
     kp::after_commit(&operation);
     crate::entry::rounds::remove_rounds(&run.directory);
-    if let Err(error) = owed {
-        // Nothing names the capture yet: the VM ends, and the seal's failure ends the run.
-        if let Err((handle, _)) = core.end_vm(operation, live)
-            && let Some(live) = handle
-        {
-            core.live.outlive(live);
-        }
-        return Err(seal_failed(core, pausing, checkpointing, error)?);
-    }
     capture.dir = run.directory.clone();
     let captured = Captured {
         capture: capture.clone(),
         directory: run.directory.clone(),
+        format: core.driver.restore_format_key(),
+        stopped: Some(stopped),
     };
-    if let Err(error) = place(&run.staging, &run.directory) {
-        // Nothing names the capture yet: the VM ends, and the seal's failure ends the run.
-        if let Err((handle, _)) = core.end_vm(operation, live)
-            && let Some(live) = handle
-        {
-            core.live.outlive(live);
+    let recorded = match owed.and_then(|()| place_and_record(core, pausing, run, &captured, room)) {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            // Nothing names the capture: the guest runs on, and what the step owed goes.
+            drop(sealing);
+            return Err(take_back(
+                core,
+                pausing,
+                checkpointing,
+                run,
+                live,
+                &captured.capture,
+                error,
+            )?);
         }
-        return Err(seal_failed(core, pausing, checkpointing, error)?);
-    }
+    };
     let running_deadline_ms = pausing.record.deadline_ms;
     // The seal pauses the row, and a paused row's network goes back to the node: the held run
     // keeps its own, which its guest runs on with where the move does not commit.
     core.network.hold_run(sandbox);
-    match seal_pause(core, pausing, run, &captured, Some(backend)) {
+    match commit_pause(core, pausing, run, &captured, recorded, Some(backend)) {
         Ok(paused) => {
             core.mobility.hold(
                 sandbox,
                 HeldVm {
                     live,
                     capture,
+                    stopped,
                     running_deadline_ms,
+                    goes_back: false,
                 },
             );
             kp::kp_h3(&operation);
             Ok(paused)
         }
         Err(error) => {
-            // The seal ended the run: the held VM ends with it.
+            // The checkpoint is recorded and the row is not: no roll back finds the held VM.
             if let Err((handle, _)) = core.end_vm(operation, live)
                 && let Some(live) = handle
             {
@@ -279,10 +315,16 @@ pub(crate) fn tell_rounds_failure<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
     run: &PauseRun,
-    reason: &'static str,
+    unstopped: HandoffUnstopped,
 ) {
     let Some(handoff) = run.handoff.as_deref() else {
         return;
+    };
+    METRICS.handoffs_unstopped_total.with(unstopped).inc();
+    let reason = match unstopped {
+        HandoffUnstopped::NotConverging => "not_converging",
+        HandoffUnstopped::TargetFailed => "target_failed",
+        HandoffUnstopped::SourceFailed | HandoffUnstopped::HookAborted => "source_failed",
     };
     let failure = HandoffFailure {
         reason,
@@ -310,6 +352,7 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             });
         }
+        core.admit_operation(agentrun_artifact_format::GuestOperation::Archive)?;
         let plan = crate::entry::archive::ArchivePlan {
             owner: crate::entry::archive::ArchiveOwner::Handoff,
             delay_secs: 0,
@@ -386,6 +429,8 @@ impl<D: Driver + 'static> Engine<D> {
         handoff: Box<HandoffRecord>,
     ) -> Result<SandboxView> {
         let core = &self.core;
+        // The first round and all that follow it send none of what the guest deleted before.
+        crate::entry::trim::trim_before_capture(core, sandbox, mutation.operation_id);
         let _lock = core.lock(sandbox, crate::engine::Access::Mutate)?;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
             if entry.record.digest != Some(mutation.digest) {
@@ -399,7 +444,7 @@ impl<D: Driver + 'static> Engine<D> {
             return Ok(self.view(row));
         }
         let entry = live_row(core, sandbox)?;
-        crate::entry::check_accepts(&entry, crate::entry::Command::Pause)?;
+        crate::entry::check_accepts(core, &entry, crate::entry::Command::Pause)?;
         let run = crate::entry::pause::prepare_pause(
             core,
             &entry,
@@ -439,6 +484,12 @@ impl<D: Driver + 'static> Engine<D> {
         self.core.mobility.holds(sandbox)
     }
 
+    /// For how long the guest of `sandbox` stands stopped for its move, on the monotonic clock from
+    /// before its VMM was asked to stop it; none where the node holds no VM of it.
+    pub fn stopped_for(&self, sandbox: &SandboxId) -> Option<Duration> {
+        self.core.mobility.stopped_for(sandbox)
+    }
+
     /// The committed handoff's end on the source: the held VM ends (its exit gives back what
     /// it kept charged).
     pub(crate) fn end_held(&self, sandbox: &SandboxId, operation: OperationId) {
@@ -448,11 +499,8 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
-    /// Runs a held VM again after a handoff that did not commit, in the order that keeps a
-    /// stopped guest from running where it must not: a passed deadline or a row that cannot
-    /// run ends it; the VMM takes its pages back; egress, mounts and admission reopen; the row
-    /// is `running` again with its deadline, and the charge the seal kept settles. Where no VM
-    /// is held, a running handoff restores the checkpoint after the lock is let go.
+    /// Runs a held VM again after a handoff that did not commit ([`Engine::run_held_on`]). Where no
+    /// VM is held, a running handoff restores the checkpoint after the lock is let go.
     pub(crate) fn roll_back(
         &self,
         entry: &Arc<SandboxEntry>,
@@ -461,7 +509,6 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<(Owed, HandoffFailure)> {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
-        let operation = OperationId::new_create();
         let paused = HandoffFailure {
             reason,
             outcome: HandoffOutcome::PausedOnSource,
@@ -472,113 +519,20 @@ impl<D: Driver + 'static> Engine<D> {
         let Some(held) = core.mobility.take(&sandbox) else {
             return Ok((Owed::Restore { reason }, paused));
         };
-        let now = core.now_ms();
-        if held.running_deadline_ms > 0 && held.running_deadline_ms <= now {
-            self.end_held_vm(sandbox, held, operation);
-            return Ok((Owed::Nothing, paused));
-        }
-        let current = core.row_any(&sandbox)?;
-        let Some(current) = current.filter(|row| row.state == NodeState::Paused) else {
-            self.end_held_vm(sandbox, held, operation);
-            return Ok((
-                Owed::Nothing,
-                HandoffFailure {
-                    reason,
-                    outcome: HandoffOutcome::Ended,
-                },
-            ));
-        };
-        if let Err(error) = core
-            .driver
-            .resume_held(operation, &held.live.vm, &held.capture)
-        {
-            let disposition = error.disposition();
-            tracing::warn!(%sandbox, %error, "a held VM did not run again");
-            self.end_held_vm(sandbox, held, operation);
-            if disposition == Disposition::Indeterminate {
-                // The guest may have written the disks its checkpoint shares.
-                let mut draft = current.to_draft();
-                draft.state = NodeState::Quarantined;
-                draft.updated_at_ms = core.now_ms();
-                core.commit(&operation, WriterUse::Step, sandbox, Some(draft), &[], None)?;
-                return Ok((
-                    Owed::Nothing,
-                    HandoffFailure {
-                        reason,
-                        outcome: HandoffOutcome::Ended,
-                    },
-                ));
-            }
-            return Ok((Owed::Nothing, paused));
-        }
-        let backend = held.live.backend_id;
-        let generation = held.live.generation;
-        if let Err(error) = core.assembly.ran_again(sandbox, generation) {
-            // The guest runs; its next capture finds no open writer and is refused.
-            tracing::warn!(%sandbox, %error, "no memory writer stands for the next capture");
-        }
-        let _ = core.network.open_egress(sandbox);
-        // The run goes on: another admission forwarding its live mounts' servers, which the
-        // guest mounts again with the scratch disks it parked.
-        let target = core.target(&current, backend, generation);
-        crate::entry::capture_mounts::mount_again(
-            core,
-            &current,
-            target.as_ref(),
-            &held.live.vm,
-            &operation,
-            true,
-        );
-        if let Some(target) = &target {
-            crate::entry::capture_mounts::release(core, target, &operation);
-        }
-        let artifact = current.record.snapshot.as_ref().map(|s| s.artifact_id);
-        let mut running = current.to_draft();
-        running.state = NodeState::Running;
-        running.updated_at_ms = core.now_ms();
-        running.record.backend_id = Some(backend);
-        running.record.deadline_ms = held.running_deadline_ms;
-        running.record.snapshot = None;
-        // The room the seal kept charged to the held VMM is the run's again, with no check a
-        // new run would meet (the fence of a draining node refuses those, not this one) and no
-        // moment at which another start could take it.
-        let settles = core.with_book(|book| book.runs_again(sandbox, backend, &running.record));
-        let committed = core.commit(
-            &operation,
-            WriterUse::Step,
-            sandbox,
-            Some(running),
-            &[],
-            settles,
-        )?;
-        core.live.file(sandbox, held.live);
-        core.network.held_runs_on(sandbox);
-        // The SDK daemon is watched again: a watch the hold outlasted was forgotten while the row
-        // was paused, and a new one stands over any that held on.
-        if let Some(committed) = &committed {
-            crate::envd::after_running(core, committed, None);
-        }
-        // Only then the checkpoint's record goes; a failure is left to the sweep.
-        if let Some(artifact) = artifact
-            && let Err(error) = core
-                .store
-                .node()
-                .write(WriterUse::StepRecords, |txn| txn.delete_artifact(&artifact))
-        {
-            tracing::debug!(%sandbox, %error, "a rolled-back checkpoint's record stays for the sweep");
-        }
-        Ok((
-            Owed::Nothing,
-            HandoffFailure {
-                reason,
-                outcome: HandoffOutcome::RunningOnSource,
-            },
-        ))
+        Ok(match self.run_held_on(sandbox, held)? {
+            WentBack::At(outcome) => (Owed::Nothing, HandoffFailure { reason, outcome }),
+            WentBack::Restores => (Owed::Restore { reason }, paused),
+        })
     }
 
     /// Ends a held VM and gives back the network its run kept. A VM that did not end is ended
     /// again when it exits, and what it was lent goes back after it.
-    fn end_held_vm(&self, sandbox: SandboxId, held: HeldVm<D::Vm>, operation: OperationId) {
+    pub(crate) fn end_held_vm(
+        &self,
+        sandbox: SandboxId,
+        held: HeldVm<D::Vm>,
+        operation: OperationId,
+    ) {
         let core = &self.core;
         if let Err((handle, error)) = core.end_vm(operation, held.live) {
             tracing::warn!(%sandbox, %error, "a held VM did not end");
@@ -730,4 +684,4 @@ impl<D: Driver + 'static> Engine<D> {
 
 #[cfg(test)]
 #[path = "handoff.test.rs"]
-mod tests;
+pub(crate) mod tests;

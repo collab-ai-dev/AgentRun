@@ -5,10 +5,12 @@
 //! and its serde goes through that check, so a description read from an owner manifest is as
 //! valid as one the node built.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-use agentrun_artifact_format::{AgentVersion, MAX_OVERLAY_LAYERS, check_direct};
+use agentrun_artifact_format::{
+    AgentVersion, GuestProfile, MAX_OVERLAY_LAYERS, check_direct, profile,
+};
 use agentrun_domain::{BootShape, SandboxClass, SandboxLimits, Size};
 use agentrun_identity::ObjectDigest;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -16,6 +18,7 @@ use snafu::ResultExt;
 
 use crate::error::{DomainSnafu, FormatSnafu, Result, VmmIrError, invalid, unsupported};
 use crate::layout::DeviceLayout;
+use crate::nic::NicLink;
 use crate::path::HostPath;
 
 /// The most images an overlay stack attaches: the mounted image and its layers.
@@ -200,6 +203,20 @@ pub struct OverlayStack {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub direct: Vec<String>,
     pub transport: OverlayTransport,
+    /// Where this run opens an image that a device serves, by the image's place in `images`: a
+    /// name in the run's own directory, which goes with the run. The image keeps the path that
+    /// the node's store holds it under, which a later run looks for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub served: BTreeMap<usize, HostPath>,
+}
+
+impl OverlayStack {
+    /// Where this run opens the image at `place`: the device that serves it, else its file.
+    pub fn opened(&self, place: usize) -> Option<&HostPath> {
+        self.served
+            .get(&place)
+            .or_else(|| self.images.get(place).map(|image| &image.path))
+    }
 }
 
 /// A data disk, attached after the overlay images in spec order.
@@ -235,6 +252,10 @@ pub struct FsAttachment {
 pub struct Nic {
     pub mac: MacAddress,
     pub queue_pairs: u16,
+    /// What the guest configured the NIC with at its boot, which stays in its memory. None for a
+    /// guest that its node tells the link at every start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<NicLink>,
 }
 
 /// A unicast MAC address, written as six pairs of lower-case hex digits joined by `:`.
@@ -419,6 +440,17 @@ impl GuestRuntime {
         }
     }
 
+    /// What the node does for a guest of this runtime and may ask of it.
+    pub const fn profile(&self) -> &'static GuestProfile {
+        match (self.os, self.boot) {
+            (GuestOs::Linux, GuestBoot::LinuxKernel) => &profile::LINUX,
+            (GuestOs::Android, GuestBoot::LinuxKernel) => &profile::ANDROID,
+            (GuestOs::Windows, GuestBoot::Uefi) => &profile::WINDOWS,
+            (GuestOs::Macos, GuestBoot::Uefi) => &profile::MACOS,
+            _ => &profile::UNIMPLEMENTED,
+        }
+    }
+
     /// Whether the guest boots a kernel (and so its tools drive is the first drive).
     pub const fn boots_kernel(&self) -> bool {
         matches!(self.boot, GuestBoot::LinuxKernel)
@@ -494,6 +526,16 @@ impl VmDescription {
         Ok(VmDescription(spec))
     }
 
+    /// The VM as a later run takes it: no image is opened where this run opened it, for that
+    /// name ends with this run.
+    #[must_use]
+    pub fn for_next_run(mut self) -> Self {
+        if let Some(overlay) = self.0.overlay.as_mut() {
+            overlay.served.clear();
+        }
+        self
+    }
+
     /// The device layout every reader of the drives follows.
     pub fn layout(&self) -> DeviceLayout {
         DeviceLayout::of(self)
@@ -562,6 +604,16 @@ fn check_runtime(spec: &VmSpec) -> Result<()> {
             );
         }
     }
+    if runtime.os != GuestOs::Linux && runtime.architecture != GuestArch::X86_64 {
+        return unsupported(
+            "the guest runtime",
+            format!(
+                "no {} guest boots on {}",
+                runtime.os.as_str(),
+                runtime.architecture.as_str()
+            ),
+        );
+    }
     if spec.sentry && runtime.os != GuestOs::Linux {
         return unsupported("sentry mode", "only a Linux guest runs the sentry");
     }
@@ -627,6 +679,12 @@ fn check_overlay(overlay: &OverlayStack) -> Result<()> {
     for image in &overlay.images {
         check_image("an overlay image", image, 4096)?;
     }
+    if let Some(place) = (overlay.served.keys()).find(|place| **place >= overlay.images.len()) {
+        return invalid(
+            "the overlay stack",
+            format!("a device serves image {place}, which the stack does not have"),
+        );
+    }
     check_direct(&overlay.direct).context(FormatSnafu {
         what: "the direct subtrees",
     })
@@ -665,6 +723,7 @@ fn check_paths(spec: &VmSpec) -> Result<()> {
     }
     if let Some(overlay) = &spec.overlay {
         paths.extend(overlay.images.iter().map(|image| &image.path));
+        paths.extend(overlay.served.values());
     }
     paths.extend(
         (spec.data_disks.iter())

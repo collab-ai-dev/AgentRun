@@ -57,6 +57,8 @@ use log::error;
 use thiserror::Error;
 use vmm_sys_util::timerfd::TimerFd;
 
+#[cfg(test)]
+mod exact_rate;
 /// Module for group rate limiting.
 pub mod group;
 mod retune;
@@ -465,8 +467,8 @@ impl TokenBucket {
         }
 
         // Compute time passed since last refill/update.
-        let time_delta = self.last_update.elapsed().as_nanos() as u64;
-        self.last_update = Instant::now();
+        let now = Instant::now();
+        let time_delta = now.duration_since(self.last_update).as_nanos() as u64;
 
         // At each 'time_delta' nanoseconds the bucket should refill with:
         // refill_amount = (time_delta * size) / (complete_refill_time_ms * 1_000_000)
@@ -474,7 +476,19 @@ impl TokenBucket {
         // fraction formula with their greatest-common-factor.
         let refill = u128::from(time_delta) * u128::from(self.processed_capacity)
             / self.processed_refill_time;
-        self.budget = (u128::from(self.budget) + refill).min(u128::from(self.size)) as u64;
+        let filled = u128::from(self.budget) + refill;
+        if filled >= u128::from(self.size) {
+            // Time that passes over a full bucket is no credit for later.
+            self.budget = self.size;
+            self.last_update = now;
+        } else {
+            self.budget = filled as u64;
+            // The time of the whole tokens only: calls closer together than a
+            // token would otherwise each lose the fraction they came with.
+            let used =
+                (refill * self.processed_refill_time).div_ceil(u128::from(self.processed_capacity));
+            self.last_update += Duration::from_nanos(used as u64);
+        }
 
         if tokens > self.budget {
             // This operation requests a bandwidth higher than the bucket size

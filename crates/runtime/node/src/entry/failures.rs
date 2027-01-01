@@ -141,7 +141,11 @@ fn left_at<D: Driver + 'static>(
     let Some(entry) = core.row_any(sandbox)? else {
         return Ok(Some(HandoffOutcome::Ended));
     };
+    if core.mobility.goes_back(sandbox) {
+        return Ok(None);
+    }
     Ok(match entry.state {
+        NodeState::Running if entry.record.runs_again => None,
         NodeState::Running => Some(HandoffOutcome::RunningOnSource),
         NodeState::Paused | NodeState::Archiving => Some(HandoffOutcome::PausedOnSource),
         NodeState::Ended | NodeState::Quarantined => Some(HandoffOutcome::Ended),

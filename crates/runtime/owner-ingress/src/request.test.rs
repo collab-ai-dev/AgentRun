@@ -162,3 +162,22 @@ fn the_ticket_comes_from_its_carrier() {
         Some(DataPlaneCode::InvalidIngressRequest)
     );
 }
+
+#[test]
+fn what_two_servers_could_read_differently_goes_no_further_than_the_owner() {
+    let at = |path: &str| {
+        let uri = format!("/internal/v1/ingress/{}/8080/{path}", sandbox(1));
+        Request::builder().uri(uri)
+    };
+    let read = |request: http::request::Builder| parse(&request.body(()).unwrap());
+    for path in ["", "a/b?x=1&capability=2", "a%2Fb?q=cap", "..a/b"] {
+        assert!(read(at(path)).is_ok(), "{path}");
+    }
+    for path in ["../9090/", "a/%2e%2E/b", ".", "a?cap=x", "a?b=1&cap"] {
+        assert!(read(at(path)).is_err(), "{path}");
+    }
+    let twice = at("").header("content-length", "1");
+    assert!(read(twice.header("content-length", "1")).is_err());
+    let both = at("").header("content-length", "1");
+    assert!(read(both.header("transfer-encoding", "chunked")).is_err());
+}

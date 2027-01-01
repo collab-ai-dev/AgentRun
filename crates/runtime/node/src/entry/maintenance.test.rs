@@ -19,32 +19,32 @@ use crate::testing::{FakeNode, mutation, sandbox};
 const PULLED: &str = "t0a1b2c3/pulled:1";
 
 /// An origin in a directory.
-struct Origin {
-    dir: PathBuf,
-    keys: Mutex<Vec<String>>,
+pub(crate) struct Origin {
+    pub(crate) dir: PathBuf,
+    /// The key of each upload that ended, in their order.
+    pub(crate) keys: Mutex<Vec<String>>,
+    /// The uploads that it takes before it goes down; none where it stays up.
+    pub(crate) takes: Mutex<Option<usize>>,
 }
 
 impl Origin {
-    fn new(dir: &Path) -> Self {
+    pub(crate) fn new(dir: &Path) -> Self {
         fs::create_dir_all(dir.join("objects")).unwrap();
         Origin {
             dir: dir.to_path_buf(),
             keys: Mutex::new(Vec::new()),
+            takes: Mutex::new(None),
         }
     }
 }
 
 impl HeadStore for Origin {
-    fn store(
-        &self,
-        key: &str,
-        path: &Path,
-        size: u64,
-        digest: &str,
-        _bound: Duration,
-    ) -> Result<(), BoxError> {
+    fn store(&self, key: &str, path: &Path, size: u64, _bound: Duration) -> Result<(), BoxError> {
         assert_eq!(fs::metadata(path).unwrap().len(), size);
-        assert!(digest.starts_with("sha256:"));
+        if let Some(takes) = self.takes.lock().as_mut() {
+            *takes = (takes.checked_sub(1))
+                .ok_or_else(|| BoxError::new(crate::EngineError::invalid("the origin is down")))?;
+        }
         fs::copy(path, self.dir.join(key)).unwrap();
         self.keys.lock().push(key.to_owned());
         Ok(())
@@ -53,7 +53,7 @@ impl HeadStore for Origin {
 
 /// Lays the sandbox's root base out as an ext4 image of 1 GiB with a little data, before its
 /// first cut.
-fn ext4_base(node: &FakeNode, sandbox: SandboxId) {
+pub(crate) fn ext4_base(node: &FakeNode, sandbox: SandboxId) {
     let (backend, _) = node.engine().core.live.filed(&sandbox).unwrap();
     let dir = node
         .settings
@@ -72,7 +72,7 @@ fn ext4_base(node: &FakeNode, sandbox: SandboxId) {
 
 /// Writes a block of `byte` at block `block` of the sandbox's root, as its guest would: the drive
 /// over the base is laid out first where no cut laid it out yet.
-fn write_root(node: &FakeNode, sandbox: SandboxId, block: u64, byte: u8) {
+pub(crate) fn write_root(node: &FakeNode, sandbox: SandboxId, block: u64, byte: u8) {
     let (backend, _) = node.engine().core.live.filed(&sandbox).unwrap();
     let dir = node
         .settings
@@ -102,7 +102,7 @@ fn write_root(node: &FakeNode, sandbox: SandboxId, block: u64, byte: u8) {
     engine.flush().unwrap();
 }
 
-fn cut_phase(node: &FakeNode, operation: agentrun_identity::OperationId) -> String {
+pub(crate) fn cut_phase(node: &FakeNode, operation: agentrun_identity::OperationId) -> String {
     let stored = node
         .engine()
         .store()
@@ -133,7 +133,7 @@ pub(crate) fn install_head(node: &FakeNode, document: &[u8]) {
         .unwrap();
 }
 
-fn head(node: &FakeNode, sandbox: SandboxId) -> (u64, HeadRecord) {
+pub(crate) fn head(node: &FakeNode, sandbox: SandboxId) -> (u64, HeadRecord) {
     let row = node
         .engine()
         .store()
@@ -157,7 +157,7 @@ fn a_pass_exports_a_capture_installs_its_head_releases_its_hold_and_publishes() 
     let report = node.engine().maintain(Some(&origin));
     assert_eq!(report.exported, 1, "{report:?}");
     assert_eq!(report.released, 1, "{report:?}");
-    assert_eq!(report.published, 1, "{report:?}");
+    assert_eq!(report.stored, 1, "{report:?}");
     assert_eq!(cut_phase(&node, first.operation_id), phase::SEALED);
     let hold = node
         .settings
@@ -188,7 +188,7 @@ fn a_pass_exports_a_capture_installs_its_head_releases_its_hold_and_publishes() 
 
     // A pass with nothing due stores nothing again.
     let report = node.engine().maintain(Some(&origin));
-    assert_eq!(report.published, 0);
+    assert_eq!((report.stored, report.published), (0, 0));
     assert_eq!(origin.keys.lock().len(), 3);
     // The replay of the capture still answers from its row.
     assert_eq!(
@@ -219,8 +219,8 @@ fn heads_install_in_reserved_revision_order() {
     assert_eq!(record.document().unwrap().lowers.len(), 3);
     assert!(record.published.is_none(), "no origin stores it");
     // Each capture is whole: the second names every local delta above the base.
-    assert_eq!(cut_phase(&node, first.operation_id), phase::SEALED);
-    assert_eq!(cut_phase(&node, second.operation_id), phase::SEALED);
+    assert_eq!(cut_phase(&node, first.operation_id), phase::ENCODED);
+    assert_eq!(cut_phase(&node, second.operation_id), phase::ENCODED);
 }
 
 #[test]
@@ -481,6 +481,45 @@ fn an_aged_entry_of_the_encode_cache_leaves_its_object_to_retirement() {
 }
 
 #[test]
+fn a_layer_whose_encode_ended_before_anything_named_it_is_retired() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let store = engine.publication_store().unwrap();
+    let images = tempfile::tempdir().unwrap();
+    let image = images.path().join("image");
+    fs::write(&image, vec![5; 8192]).unwrap();
+    let encode = || {
+        agentrun_publication::disk::image_layer(
+            &store,
+            &image,
+            Default::default(),
+            &agentrun_publication::Stop::new(),
+        )
+    };
+    // The process ends between the layer's name and its index entry: no entry can be written.
+    let index = store.objects().join(".delta-layers");
+    fs::write(&index, b"").unwrap();
+    encode().unwrap_err();
+    fs::remove_file(&index).unwrap();
+    let left = store.new_layers().unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(store.object_path(&left[0]).exists());
+
+    // The pass that finds it records it, and the guard keeps it for a take in the meantime.
+    assert_eq!(engine.maintain(None).retired, 0);
+    assert!(store.new_layers().unwrap().is_empty());
+    assert!(store.object_path(&left[0]).exists());
+    node.clock.advance(5_000);
+    assert_eq!(engine.maintain(None).retired, 1);
+    assert!(!store.object_path(&left[0]).exists());
+
+    // A layer that its index names leaves no note.
+    let layer = encode().unwrap();
+    assert!(store.new_layers().unwrap().is_empty());
+    assert!(store.holds(&layer.name, layer.encoded_size));
+}
+
+#[test]
 fn a_retirement_with_nothing_to_take_does_not_hold_the_store() {
     let node = guarded_node();
     let engine = node.engine();
@@ -530,12 +569,23 @@ fn retirement_and_the_encoders_put_each_other_off() {
         "an encoder holds the store"
     );
     assert!(store.object_path(&loose).exists());
+    let waited = || {
+        let waiting = engine.core.retirement.waiting.lock();
+        waiting
+            .as_ref()
+            .map(|waiting| engine.core.now_ms() - waiting.since_ms)
+    };
+    assert_eq!(waited(), Some(0));
+    node.clock.advance(20_000);
+    engine.maintain(None);
+    assert_eq!(waited(), Some(20_000), "it waits since the first pass");
     drop(encoding);
 
     let reclaiming = store.reclaiming().unwrap().unwrap();
     assert!(store.encoding().unwrap().is_none());
     drop(reclaiming);
     assert_eq!(engine.maintain(None).retired, 1);
+    assert_eq!(waited(), None);
 }
 
 // ---------------------------------------------------------------- roots over a told chain
@@ -561,6 +611,17 @@ fn write_laid_out(node: &FakeNode, sandbox: SandboxId, drive: u32, block: u64, b
 /// the sandbox's run without reading its base, as an engine records a whole-block write: the
 /// payload, then the block's byte of the map. A served device's base opens on Linux alone.
 fn write_writer(node: &FakeNode, sandbox: SandboxId, drive: u32, block: u64, byte: u8) {
+    write_block(node, sandbox, drive, block, &[byte; 4096]);
+}
+
+/// [`write_writer`] of the block `bytes`.
+pub(crate) fn write_block(
+    node: &FakeNode,
+    sandbox: SandboxId,
+    drive: u32,
+    block: u64,
+    bytes: &[u8; 4096],
+) {
     let link = node.run_dir_of(sandbox).join(format!("d{drive}"));
     let path = fs::canonicalize(link).unwrap();
     let file = fs::OpenOptions::new()
@@ -570,7 +631,7 @@ fn write_writer(node: &FakeNode, sandbox: SandboxId, drive: u32, block: u64, byt
         .unwrap();
     let io = agentrun_cow::PositionalIo::new(file.try_clone().unwrap());
     let layout = agentrun_cow::file::read_header(&io).unwrap().layout();
-    file.write_all_at(&[byte; 4096], layout.block_offset(block))
+    file.write_all_at(bytes, layout.block_offset(block))
         .unwrap();
     file.write_all_at(
         &[agentrun_cow::delta::Ownership::Data.as_byte()],
@@ -579,7 +640,7 @@ fn write_writer(node: &FakeNode, sandbox: SandboxId, drive: u32, block: u64, byt
     .unwrap();
 }
 
-fn captured(node: &FakeNode, operation: OperationId) -> RootfsRow {
+pub(crate) fn captured(node: &FakeNode, operation: OperationId) -> RootfsRow {
     let stored = node
         .engine()
         .store()
@@ -590,7 +651,7 @@ fn captured(node: &FakeNode, operation: OperationId) -> RootfsRow {
     RootfsRow::decode(&stored).unwrap()
 }
 
-fn held(node: &FakeNode, operation: OperationId) -> PathBuf {
+pub(crate) fn held(node: &FakeNode, operation: OperationId) -> PathBuf {
     node.settings
         .data_dir
         .join("deltas")
@@ -675,7 +736,7 @@ fn a_capture_over_a_pulled_template_references_its_layers_and_uploads_only_its_o
     let origin = Origin::new(&node.dir.path().join("origin"));
     let report = node.engine().maintain(Some(&origin));
     assert_eq!(report.exported, 1, "{report:?}");
-    assert_eq!(report.published, 1, "{report:?}");
+    assert_eq!(report.stored, 1, "{report:?}");
     assert_head_over(&node, id, &disk.document, &origin);
     assert!(!hold.exists(), "the hold goes once the head is installed");
 }
@@ -717,7 +778,7 @@ fn a_root_served_from_a_device_is_captured_over_the_chain_it_serves() {
     let origin = Origin::new(&node.dir.path().join("origin"));
     let report = node.engine().maintain(Some(&origin));
     assert_eq!(report.exported, 1, "{report:?}");
-    assert_eq!(report.published, 1, "{report:?}");
+    assert_eq!(report.stored, 1, "{report:?}");
     assert_head_over(&node, id, &document, &origin);
 }
 
@@ -741,4 +802,65 @@ fn a_served_root_whose_chain_the_node_was_not_told_is_refused_untouched() {
         .read(|view| view.rootfs_cut(&attempt.operation_id))
         .unwrap();
     assert!(planned.is_none(), "no capture is planned");
+}
+
+#[test]
+fn an_aged_entry_whose_layer_an_owner_names_serves_the_next_publication() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let store = engine.publication_store().unwrap();
+    let images = tempfile::tempdir().unwrap();
+    let image = images.path().join("image");
+    fs::write(&image, vec![6; 8192]).unwrap();
+    let layer = agentrun_publication::disk::image_layer(
+        &store,
+        &image,
+        Default::default(),
+        &agentrun_publication::Stop::new(),
+    )
+    .unwrap();
+    crate::entry::held::keep_entry(
+        &crate::entry::held::imports_dir(&node.settings.data_dir).join("m.entry"),
+        ObjectDigest::from_bytes([8; 32]),
+        &[content(&layer.name)],
+    );
+    let entries = || agentrun_publication::disk::cache_entries(&store).unwrap();
+    let aged = std::time::SystemTime::now() - 2 * super::CACHE_KEPT;
+    fs::File::options()
+        .write(true)
+        .open(&entries()[0].path)
+        .unwrap()
+        .set_modified(aged)
+        .unwrap();
+    assert_eq!(engine.maintain(None).retired, 0);
+    // It stands, as one used now: no pass looks at its owners again before its hour is over.
+    let kept = entries();
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].used > aged + super::CACHE_KEPT);
+    node.clock.advance(5_000);
+    assert_eq!(engine.maintain(None).retired, 0);
+    assert!(store.holds(&layer.name, layer.encoded_size));
+}
+
+#[test]
+fn what_a_dead_encode_left_half_made_goes_after_a_day() {
+    let node = guarded_node();
+    let engine = node.engine();
+    let store = engine.publication_store().unwrap();
+    let left = |name: &str, age: Duration| {
+        let path = store.objects().join(".staging").join(name);
+        fs::write(&path, b"half").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        path
+    };
+    let old = left("memory.1.partial", super::HALF_MADE_KEPT);
+    let young = left("memory.2.partial", super::HALF_MADE_KEPT / 24);
+    engine.maintain(None);
+    assert!(!old.exists());
+    assert!(young.exists());
 }

@@ -33,17 +33,8 @@ use agentrun_chains::index::maps;
 use agentrun_cow::delta::{BLOCK, Ownership, OwnershipMap, PartKind};
 use agentrun_cow::{Run, RunSource, RunTable};
 
-/// The fewest runs a cap allows: every memory up to 4 GiB.
-pub const RUN_CAP_FLOOR: u64 = 1024;
-/// The guest memory one run more of the cap stands for: 256 runs a GiB above 4 GiB.
-pub const RUN_CAP_BYTES: u64 = 4 << 20;
 /// The pages a merge below the cap may cost: a seal's join.
 pub const JOIN_PAGES: u64 = 4;
-
-/// The run cap of a memory of `bytes` bytes: `max(1024, bytes / 4 MiB)`.
-pub fn run_cap(bytes: u64) -> u64 {
-    (bytes / RUN_CAP_BYTES).max(RUN_CAP_FLOOR)
-}
 
 /// The newest owner of `block` among `maps` (newest first): the layer (from 1) and whether it
 /// holds data there; none where every layer inherits (the base).

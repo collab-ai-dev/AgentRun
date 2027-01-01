@@ -64,6 +64,9 @@ pub struct OpenReport {
     pub shards: usize,
     /// Why the shards were made again, where they were.
     pub shards_made: Option<ShardsMade>,
+    /// The host was reset since the store was last served, or nothing says that it was not: no
+    /// file the node wrote before is trusted. Another instance on the same boot is no reset.
+    pub was_reset: bool,
     /// The rows held decoded.
     pub live_rows: usize,
     /// What the reconcile at open dropped.
@@ -172,7 +175,8 @@ impl NodeStore {
     ///
     /// The node database is opened (and made, where empty). The shards of another instance or
     /// boot, and shards made only in part, are removed unread and made again, and the node
-    /// database forgets every sandbox in one transaction; the incarnation file is written last.
+    /// database forgets every sandbox in one transaction, and after a reset of the host every
+    /// file the node held; the incarnation file is written last.
     /// A database of another layout, or one that does not open, refuses the open. Every live
     /// row is decoded and held, the roster resumes above its stored floor, the ledger is
     /// rebuilt from the rows, and the records no row stands on are dropped.
@@ -192,7 +196,10 @@ impl NodeStore {
         let node = Self::open_node(&config)?;
 
         let incarnation_path = config.incarnation_path();
-        let (shard_count, made) = match layout::read_incarnation(&incarnation_path)? {
+        let read = layout::read_incarnation(&incarnation_path)?;
+        let same_boot =
+            matches!(&read, IncarnationRead::Found(found) if found.boot_id == identity.boot_id);
+        let (shard_count, made) = match read {
             IncarnationRead::Found(found) if found.belongs_to(&identity) => {
                 if found.shards == 0 || found.shards > 256 {
                     return Err(layout::unreadable(
@@ -287,15 +294,20 @@ impl NodeStore {
             opened: OpenReport {
                 shards: shard_count,
                 shards_made: made,
+                was_reset: made.is_some() && !same_boot,
                 live_rows: 0,
                 reconciled: ReconcileReport::default(),
             },
         };
 
         if made.is_some() {
-            store
-                .node
-                .write(WriterUse::Open, |txn| txn.forget_sandboxes())?;
+            store.node.write(WriterUse::Open, |txn| {
+                txn.forget_sandboxes()?;
+                if !same_boot {
+                    txn.forget_files(i64::try_from(crate::unix_now_ms()).unwrap_or(i64::MAX))?;
+                }
+                Ok(())
+            })?;
             layout::write_incarnation(
                 &incarnation_path,
                 &Incarnation {
@@ -437,7 +449,6 @@ impl NodeStore {
         let writer = StoreWriter::new(
             Arc::clone(&opened.name),
             DatabaseKind::Node,
-            &opened.path,
             opened.conn,
             Arc::clone(degraded),
             Arc::clone(signal),
@@ -470,7 +481,6 @@ impl NodeStore {
         let writer = StoreWriter::new(
             Arc::clone(&opened.name),
             DatabaseKind::Shard,
-            &opened.path,
             opened.conn,
             Arc::clone(degraded),
             Arc::clone(signal),
@@ -606,6 +616,17 @@ impl NodeStore {
     /// drop the guard after the shard commit.
     pub fn begin_sealing(&self, step: SealingStep) -> SealGuard {
         self.shared.sealing.begin(step)
+    }
+
+    /// Has the store refuse writes as one on a full disk does, or take them again. A write probe
+    /// that lands has it take them too.
+    #[cfg(feature = "test-support")]
+    pub fn refuse_writes(&self, refuse: bool) {
+        if refuse {
+            self.shared.degraded.degrade(DegradedReason::Full);
+        } else {
+            self.shared.degraded.clear();
+        }
     }
 
     /// Why the store refuses writes, if it does.

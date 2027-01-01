@@ -3,11 +3,14 @@
 //! A sandbox's record names its owner's data-plane address (`data_plane`); a connect ticket
 //! grants its agent stream and every guest port. Each stream is an HTTP/1.1 `GET` with
 //! `Upgrade: agentrun-vsock` and the ticket as a bearer: `/v1/sandboxes/{id}/agent` reaches the
-//! guest agent, `/v1/sandboxes/{id}/ports/{port}` a guest TCP port. A refusal answers the
-//! data-plane error body.
+//! guest agent, `/v1/sandboxes/{id}/ports/{port}` a guest TCP port. A desktop guest's screen and
+//! pointer are plain requests with the same ticket. A refusal answers the data-plane error body.
 
 mod agent;
+mod connect;
+mod desktop;
 mod port;
+mod process;
 mod wire;
 
 use std::fmt;
@@ -18,18 +21,22 @@ use agentrun_error::{BodyCode, DataPlaneCode, ErrorExt, PublicCode};
 use agentrun_identity::{RequestId, SandboxId};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONNECTION, HOST, UPGRADE, USER_AGENT};
-use http::{HeaderMap, HeaderValue, Request, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use snafu::ResultExt;
 
-pub use agent::{
-    AgentConnection, ExecEvent, ExecEvents, ExecInput, ExecOutput, Execution, Session,
-    SessionEvent, SessionEvents, SessionInputHandle, agent_key,
-};
+pub(crate) use agent::REQUEST_TIMEOUT;
+pub use agent::{AgentConnection, agent_key};
 pub use agentrun_guest_wire::{AgentError, AgentErrorCode, GuestWireVersion, IdempotencyKey};
+pub use connect::ConnectPolicy;
+pub use desktop::{ACCESSIBILITY_TIMEOUT, Screen};
 pub use port::PortStream;
+pub use process::{
+    ExecEvent, ExecEvents, ExecInput, ExecOutput, Execution, RunOptions, Session, SessionEvent,
+    SessionEvents, SessionInputHandle, StreamCursor,
+};
 pub use wire::{
     DownloadOptions, ExecAccepted, ExecRequest, ExecResult, FileKind, FileStat, HttpLivenessProbe,
     Liveness, LivenessProbe, OutputStream, RestartPolicy, RunAs, SessionCreated, SessionExit,
@@ -39,7 +46,7 @@ pub use wire::{
 
 use crate::client::{Client, REQUEST_ID_HEADER, answer_error, random};
 use crate::endpoint::Endpoint;
-use crate::error::{ConnectSnafu, Error, InvalidArgumentSnafu, Result};
+use crate::error::{ConnectSnafu, Error, InvalidArgumentSnafu, ReadBodySnafu, Result};
 use crate::retry::{Failure, Replay, Verdict, judge};
 
 /// The protocol a data-plane stream upgrades to.
@@ -47,6 +54,9 @@ pub const UPGRADE_PROTOCOL: &str = "agentrun-vsock";
 
 /// The header of [`PortOptions::idle`].
 const STREAM_IDLE_HEADER: &str = "x-agentrun-stream-idle-secs";
+
+/// The largest answer a data-plane request reads: a screen as PNG, whatever it shows.
+const MAX_ANSWER_BYTES: usize = 16 << 20;
 
 /// A ticket is renewed once less than this is left of it.
 const RENEW_MARGIN: Duration = Duration::from_secs(30);
@@ -191,6 +201,30 @@ impl PortOptions {
     }
 }
 
+/// A data-plane request, beside its target's address and ticket.
+struct Call<'a> {
+    method: Method,
+    path: &'a str,
+    headers: HeaderMap,
+    body: Bytes,
+    /// Whether it may be sent again once the owner may have it.
+    replay: Replay,
+    /// How long the owner may take for what is asked, beside the time of any request.
+    takes: Duration,
+}
+
+/// The owner's answer to a request that it took.
+enum Answer {
+    /// It switched protocols.
+    Stream(TokioIo<Upgraded>),
+    /// A success, or a `304`.
+    Whole {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Bytes,
+    },
+}
+
 impl Client {
     /// Resolves a sandbox's data plane: its owner's address from a fresh read of its record,
     /// and a renewed connect ticket.
@@ -242,15 +276,6 @@ impl Client {
         Ok(())
     }
 
-    /// Opens the agent stream of `target`'s sandbox and runs the handshake. A ticket about to
-    /// expire is renewed first; a retryable refusal is retried after its wait, an expired
-    /// ticket renewed, and an unreachable owner looked up again.
-    pub async fn connect_agent(&self, target: &mut DataPlaneTarget) -> Result<AgentConnection> {
-        let path = format!("/v1/sandboxes/{}/agent", target.sandbox_id);
-        let io = self.upgrade(target, &path, &HeaderMap::new()).await?;
-        AgentConnection::handshake(io).await
-    }
-
     /// Opens a byte stream to guest TCP `port` of `target`'s sandbox.
     pub async fn connect_port(
         &self,
@@ -292,6 +317,30 @@ impl Client {
         path: &str,
         headers: &HeaderMap,
     ) -> Result<TokioIo<Upgraded>> {
+        let mut headers = headers.clone();
+        headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+        headers.insert(UPGRADE, HeaderValue::from_static(UPGRADE_PROTOCOL));
+        let call = Call {
+            method: Method::GET,
+            path,
+            headers,
+            body: Bytes::new(),
+            replay: Replay::Safe,
+            takes: Duration::ZERO,
+        };
+        match self.exchange(target, &call).await? {
+            Answer::Stream(io) => Ok(io),
+            Answer::Whole {
+                status,
+                headers,
+                body,
+            } => Err(answer_error(status.as_u16(), &headers, &body)),
+        }
+    }
+
+    /// Sends `call`, again where that is safe: with a renewed ticket after the old one expired, and
+    /// to the address that the record names after an owner went away.
+    async fn exchange(&self, target: &mut DataPlaneTarget, call: &Call<'_>) -> Result<Answer> {
         let policy = self.inner.retry;
         let mut attempt = 0u32;
         loop {
@@ -299,8 +348,8 @@ impl Client {
             if !target.fresh() {
                 self.renew(target).await?;
             }
-            let error = match self.upgrade_once(target, path, headers).await {
-                Ok(io) => return Ok(io),
+            let error = match self.exchange_once(target, call).await {
+                Ok(answer) => return Ok(answer),
                 Err(error) => error,
             };
             let failure = match &error {
@@ -315,13 +364,15 @@ impl Client {
                     retry_after: None,
                 },
                 Error::Dial { .. } => Failure::Connect,
-                Error::Connect { .. } | Error::Timeout { .. } => Failure::Sent,
+                Error::Connect { .. } | Error::Timeout { .. } | Error::ReadBody { .. } => {
+                    Failure::Sent
+                }
                 _ => return Err(error),
             };
             let refresh = refresh_for(&error);
             let verdict = match (
                 refresh,
-                judge(&policy, Replay::Safe, attempt, failure, random()),
+                judge(&policy, call.replay, attempt, failure, random()),
             ) {
                 // An expired ticket is not retryable as such, but a renewed one may pass.
                 (Refresh::Ticket, _) if attempt < policy.max_attempts => {
@@ -347,15 +398,10 @@ impl Client {
         }
     }
 
-    async fn upgrade_once(
-        &self,
-        target: &DataPlaneTarget,
-        path: &str,
-        headers: &HeaderMap,
-    ) -> Result<TokioIo<Upgraded>> {
-        let uri = target.endpoint.uri(path, "")?;
+    async fn exchange_once(&self, target: &DataPlaneTarget, call: &Call<'_>) -> Result<Answer> {
+        let uri = target.endpoint.uri(call.path, "")?;
         let authority = target.endpoint.authority().to_string();
-        let timeout = self.inner.request_timeout;
+        let timeout = self.inner.request_timeout + call.takes;
         let exchange = async {
             let io = self.inner.transport.dial(&uri).await?;
             let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
@@ -376,13 +422,13 @@ impl Client {
                     .build()
                 })?;
             bearer.set_sensitive(true);
-            let mut request = Request::get(path)
+            let mut request = Request::builder()
+                .method(call.method.clone())
+                .uri(call.path)
                 .header(HOST, authority.as_str())
-                .header(CONNECTION, "upgrade")
-                .header(UPGRADE, UPGRADE_PROTOCOL)
                 .header(AUTHORIZATION, bearer)
                 .header(USER_AGENT, self.inner.user_agent.clone())
-                .body(Full::new(Bytes::new()))
+                .body(Full::new(call.body.clone()))
                 .map_err(|error| {
                     InvalidArgumentSnafu {
                         what: "request",
@@ -390,7 +436,7 @@ impl Client {
                     }
                     .build()
                 })?;
-            request.headers_mut().extend(headers.clone());
+            request.headers_mut().extend(call.headers.clone());
             let mut response = sender.send_request(request).await.context(ConnectSnafu {
                 endpoint: authority.clone(),
             })?;
@@ -400,16 +446,27 @@ impl Client {
                     .context(ConnectSnafu {
                         endpoint: authority.clone(),
                     })?;
-                return Ok(TokioIo::new(upgraded));
+                return Ok(Answer::Stream(TokioIo::new(upgraded)));
             }
-            let status = response.status().as_u16();
             let (parts, body) = response.into_parts();
+            if parts.status.is_success() || parts.status == StatusCode::NOT_MODIFIED {
+                let body = Limited::new(body, MAX_ANSWER_BYTES)
+                    .collect()
+                    .await
+                    .context(ReadBodySnafu)?
+                    .to_bytes();
+                return Ok(Answer::Whole {
+                    status: parts.status,
+                    headers: parts.headers,
+                    body,
+                });
+            }
             let bytes = Limited::new(body, 64 << 10)
                 .collect()
                 .await
                 .map(|collected| collected.to_bytes())
                 .unwrap_or_default();
-            Err(answer_error(status, &parts.headers, &bytes))
+            Err(answer_error(parts.status.as_u16(), &parts.headers, &bytes))
         };
         match tokio::time::timeout(timeout, exchange).await {
             Ok(outcome) => outcome,

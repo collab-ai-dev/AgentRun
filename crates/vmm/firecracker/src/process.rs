@@ -9,12 +9,12 @@ use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentrun_identity::BackendId;
-use agentrun_vmm_driver::discovery::{HostView, PoolLeftover};
+use agentrun_vmm_driver::discovery::{HostView, PoolLeftover, Presence};
 use agentrun_vmm_driver::jail::account::VmmAccount;
-use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CpuShare};
+use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, CpuShare, LeafKeeper};
 use agentrun_vmm_driver::jail::run_dir::RunDir;
 use agentrun_vmm_driver::{DriverError, ExitWatch, VmUsage};
 use agentrun_vmm_ir::{JailShape, OwnerManifest};
@@ -74,6 +74,8 @@ pub struct Launched {
     /// where the spawn named its VM's chain directory. A start keeps the one its VM is laid out
     /// in, and the others go.
     pub own_dirs: Vec<std::path::PathBuf>,
+    /// How long its spawn waited for its API socket to listen.
+    pub awaited: Duration,
     /// The token of the network slot a jailed pooled process was born holding (its TAP queue at
     /// the spawn's first inherited number), until a start's run takes the slot.
     pub slot: Option<u64>,
@@ -119,8 +121,28 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
     /// What discovery reads of the host's processes.
     fn view(&self) -> &dyn HostView;
 
+    /// Whether a process is in the leaf of `backend_id`.
+    fn in_leaf(&self, backend_id: BackendId) -> Presence {
+        let _ = backend_id;
+        Presence::Unknown
+    }
+
+    /// Ends a VMM of an earlier start that no file names, with its leaf and its directories.
+    fn end_nameless(&self, backend_id: BackendId) -> Result<(), DriverError> {
+        let _ = backend_id;
+        Err(DriverError::unsupported(
+            "end_nameless",
+            "this host keeps no leaves",
+        ))
+    }
+
     /// Writes the leaf's `memory.max`, through `file` where the host opened one.
     fn set_memory_max(&self, leaf: &CgroupLeaf, file: Option<&File>, bytes: u64) -> io::Result<()>;
+
+    /// Puts what the page cache holds of `file` alone on the disk, and waits for it.
+    fn write_back(&self, file: &File) -> io::Result<()> {
+        agentrun_vmm_driver::write_back(file)
+    }
 
     /// The leaf's `memory.current`.
     fn memory_current(&self, leaf: &CgroupLeaf) -> io::Result<u64>;
@@ -128,11 +150,19 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
     /// Writes the vCPU child's `cpu.max`.
     fn set_vcpu_cap(&self, leaf: &CgroupLeaf, vcpus: u32) -> io::Result<()>;
 
-    /// Writes the leaf's CPU share.
+    /// Writes the leaf's CPU share now, for a VM of a new size.
     fn write_share(&self, leaf: &CgroupLeaf, share: CpuShare) -> io::Result<()>;
+
+    /// The keeper of the leaves, which writes the share a claim is owed off the start's path.
+    fn leaves(&self) -> &LeafKeeper<CgroupLeaf>;
 
     /// What the leaf uses now.
     fn usage(&self, leaf: &CgroupLeaf) -> Option<VmUsage>;
+
+    /// What every leaf uses together now, read from their common group.
+    fn usage_of_all(&self) -> Option<VmUsage> {
+        None
+    }
 
     /// How many times the OOM killer acted in the leaf.
     fn oom_kills(&self, leaf: &CgroupLeaf) -> Option<u64>;
@@ -145,8 +175,8 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
     /// readable by the VMMs' group; a file with no write bit gets none.
     fn share(&self, path: &Path) -> io::Result<()>;
 
-    /// Retires the leaf of a VM that ended; a killed leaf has time to empty.
-    fn retire(&self, leaf: CgroupLeaf, killed: bool);
+    /// Retires the leaf of a VM that ended; where its exit was `unseen` the leaf has time to empty.
+    fn retire(&self, leaf: CgroupLeaf, unseen: bool);
 
     /// Ends the stock a previous process left; answers how many it ended.
     fn reclaim(&self, leftovers: &[PoolLeftover]) -> Result<usize, DriverError>;

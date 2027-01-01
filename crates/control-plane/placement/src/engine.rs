@@ -187,6 +187,8 @@ pub enum Reason {
         class: FailureClass,
         /// The node's code.
         code: NodeErrorCode,
+        /// What the sandbox's own guest said; empty where it said nothing.
+        told: String,
     },
     /// It was refused for good: by a node, or by the engine for a request no node runs.
     Rejected {
@@ -2332,7 +2334,9 @@ impl PlacementEngine {
                 ctx.board.weigh(node, Answer::TakeFault, subjects, 0, now);
                 self.took_none(operation, node, went_on, owns_charge, now);
             }
-            NodeReply::Failed { class, code, .. } => {
+            NodeReply::Failed {
+                class, code, told, ..
+            } => {
                 ctx.claims.release(node, operation);
                 ctx.board
                     .weigh(node, Answer::Failed { class }, subjects, 0, now);
@@ -2368,7 +2372,7 @@ impl PlacementEngine {
                         self.fail(operation, Reason::Unplaced(Unplaced::HostFaults), true, now);
                     }
                     RetryDecision::Fail => {
-                        self.fail(operation, Reason::Failed { class, code }, true, now);
+                        self.fail(operation, Reason::Failed { class, code, told }, true, now);
                     }
                 }
             }

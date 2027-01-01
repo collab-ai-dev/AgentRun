@@ -7,7 +7,7 @@
 //! [`KernelSocket`] opens only on Linux and answers a typed `unsupported` elsewhere, and a fake
 //! stands in for it in tests on any system.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod error;
 mod message;
@@ -16,6 +16,6 @@ mod socket;
 pub use error::Error;
 pub use message::{
     AddressRequest, Ipv6AddrGenMode, LinkQuery, LinkRequest, NeighbourRequest, Reply, Request,
-    RouteRequest, parse_reply,
+    RouteOrigin, RouteRequest, parse_reply,
 };
 pub use socket::{Datagrams, KernelSocket, NetlinkSocket};

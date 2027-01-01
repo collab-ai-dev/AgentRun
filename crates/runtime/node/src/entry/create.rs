@@ -11,11 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_domain::{BootShape, SandboxLimits};
+use agentrun_guest_wire::handshake::READINESS_CHECK_BOUND;
 use agentrun_identity::{
     ArtifactId, BackendId, ExecutionGeneration, ExecutionId, OperationId, Tenancy,
 };
 use agentrun_launch::{
-    Charge, GateEntry, Refusal, RefusalCode, RefusalSubject, SandboxDemand, StartAttempt,
+    Addition, Charge, GateEntry, Refusal, RefusalCode, RefusalSubject, SandboxDemand, StartAttempt,
     StartKind as PlanStart, check_start,
 };
 use agentrun_node_store::{
@@ -30,12 +31,12 @@ use agentrun_vmm_ir::{HostProofs, VmDescription};
 use snafu::ResultExt;
 
 use crate::engine::{
-    Access, AttemptGuard, CheckpointRecord, Core, Engine, Entered, LiveVm, RestorePlace,
-    RootfsSection, StartGuard, TimingSection, decode, section,
+    Access, AttemptGuard, CheckpointRecord, Core, Engine, Entered, LiveVm, Patience, RestorePlace,
+    RootfsSection, StartGuard, Starts, TimingSection, decode, section, timing,
 };
 use crate::entry::admit::{
-    TakenProcess, await_served, claim_pooled, end_admission, lend_network, network_section,
-    open_admission,
+    TakenProcess, await_served, claim_pooled, close_admission, end_admission, lend_network,
+    network_section, open_admission,
 };
 use crate::entry::memory_start::MemoryStart;
 use crate::entry::warm::WarmSpec;
@@ -45,9 +46,13 @@ use crate::entry::{
 use crate::error::{
     AmbiguousSnafu, EndedSnafu, EngineError, Result, StaleInstanceSnafu, StoreSnafu,
 };
+use crate::guest_settings::{GuestSettings, RunStart};
 use crate::kp;
-use crate::metrics::{OperationLabel, PhaseLabel, Timeline, record_ready, record_steps};
-use crate::restore::{RestoreFailure, RestoreInput, guest_failure, restore_vm, wait_failure};
+use crate::metrics::{
+    OperationLabel, PhaseLabel, Timeline, record_bound, record_ready, record_steps,
+};
+use crate::restore::{RestoreFailure, RestoreInput, guest_failure, hook_aborted, restore_vm};
+use crate::service_guest::BindFor;
 use crate::subsystems::{GuestTarget, MountRefusal, MountedLive, ResolvedTemplate};
 
 /// What the admitting transaction found.
@@ -68,6 +73,10 @@ struct Admitted<'a> {
     environment: parking_lot::Mutex<Option<crate::entry::environment::EnvironmentView>>,
     /// What a boot over the run's disks starts again, which the running commit records.
     boot: parking_lot::Mutex<Option<crate::entry::disk_pause::BootRecord>>,
+    /// Why the run's network stays closed: it was restored under a policy revoked meanwhile.
+    closed: parking_lot::Mutex<Option<String>>,
+    /// What the restored checkpoint says its guest was started with.
+    carried: Option<crate::entry::disk_pause::BootRecord>,
     /// The SDK daemon the start brought up: the running commit records its run, and it is
     /// watched on its session from then on.
     envd: parking_lot::Mutex<Option<crate::envd::Brought>>,
@@ -146,8 +155,6 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<CreateOutcome> {
         let core = &self.core;
         core.check_alive()?;
-        // The timeline starts before every refusal: refusals, replays and failures are
-        // operations too.
         let span = tracing::debug_span!(
             target: "perf",
             "create",
@@ -155,12 +162,43 @@ impl<D: Driver + 'static> Engine<D> {
             attempts = tracing::field::Empty
         );
         let _span = span.enter();
-        let mut timeline = crate::metrics::timeline(match &request.source {
-            StartSource::Template { .. } => OperationLabel::VmmCreate,
-            StartSource::Checkpoint { .. } | StartSource::Startup { .. } => {
-                OperationLabel::SandboxRestore
+        let (operation, from) = match &request.source {
+            StartSource::Template { reference } => {
+                (OperationLabel::TemplateCreate, reference.clone())
             }
-        });
+            StartSource::Checkpoint { artifact_id } => {
+                let operation = match (options.fork_child, &options.archived) {
+                    (true, _) => OperationLabel::ForkChild,
+                    (false, Some(_)) => OperationLabel::ArchivedResume,
+                    (false, None) => OperationLabel::CheckpointCreate,
+                };
+                (operation, artifact_id.to_string())
+            }
+            StartSource::Startup { template } => (OperationLabel::StartupCreate, template.clone()),
+        };
+        let operation = warm.map_or(operation, |_| OperationLabel::WarmBuild);
+        let mut timeline = timing::timeline(operation);
+        let created = self.create_timed(request, warm, options, held, &mut timeline);
+        let begun = PhaseLabel::CreatingCommit;
+        if warm.is_some() {
+            // A build of stock keeps nobody waiting: how long it takes is no news.
+            timing::recorded(timeline, begun, &created);
+        } else {
+            let sandbox = Some(request.sandbox_id);
+            timing::ended(core, timeline, sandbox, &from, begun, &created);
+        }
+        created
+    }
+
+    fn create_timed(
+        &self,
+        request: &CreateRequest,
+        warm: Option<&WarmSpec>,
+        options: &StartOptions,
+        held: Option<&AttemptGuard>,
+        timeline: &mut Timeline<'_>,
+    ) -> Result<CreateOutcome> {
+        let core = &self.core;
         let received = Instant::now();
         if let Some(target) = request.target_instance
             && target != core.identity.instance()
@@ -183,6 +221,8 @@ impl<D: Driver + 'static> Engine<D> {
                 "restart_application: the template declares no application",
             ));
         }
+        let admitted = self.admit_create(request, warm, options)?;
+        let options = admitted.as_ref().unwrap_or(options);
         if let Some(not_after) = request.not_after_ms
             && core.now_ms() > not_after
         {
@@ -199,7 +239,7 @@ impl<D: Driver + 'static> Engine<D> {
         let entered;
         let attempt = match held {
             Some(attempt) => attempt,
-            None => match core.attempts.enter(sandbox, deadline) {
+            None => match core.attempts.enter(sandbox, Starts::First, deadline) {
                 Entered::Mine(attempt) => {
                     entered = attempt;
                     &entered
@@ -232,14 +272,14 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let created = match &request.source {
             StartSource::Template { reference } => {
-                self.create_boot(request, reference, &started, &mut timeline)
+                self.create_boot(request, reference, &started, timeline)
             }
             StartSource::Checkpoint { artifact_id } => {
-                self.create_restore(request, *artifact_id, &started, &mut timeline)
+                self.create_restore(request, *artifact_id, &started, timeline)
             }
             StartSource::Startup { template } => {
                 self.startup_artifact(template).and_then(|artifact_id| {
-                    self.create_restore(request, artifact_id, &started, &mut timeline)
+                    self.create_restore(request, artifact_id, &started, timeline)
                 })
             }
         };
@@ -261,8 +301,8 @@ impl<D: Driver + 'static> Engine<D> {
                 .is_none_or(|entry: &Arc<SandboxEntry>| entry.state == NodeState::Ended)
         };
         if !options.is_empty() {
-            // A start that left no run gives back what it bound; a quarantined one keeps it
-            // until its kill.
+            // A start that left no run gives back what it bound; a quarantined one keeps its
+            // mounts until its kill.
             if left.as_ref().map_or(true, runs_none) {
                 let operation = request
                     .placement_operation_id
@@ -364,11 +404,100 @@ impl<D: Driver + 'static> Engine<D> {
             .map_err(|error| Core::<D>::subsystem("mount plane", "set up live mounts", error))
     }
 
-    /// Steps 15 and 17 beyond the handover: the run's egress admitted under its network (withheld
-    /// for stock that does not run under its own, which is bound to its policy all the same),
-    /// then the guest's live mounts, and last what the start runs: the environment, the hooks
-    /// and the application, of the template's start or of the boot record that came with a
-    /// checkpoint's disks.
+    /// Step 11, for the network: the run at `generation` admitted under its binding, with the
+    /// forwards of `mounted`. Stock that does not run under its network is bound to its policy
+    /// with no admission, so no gate opens and a take under that policy finds its chains
+    /// written; a slot the kernel leaves denied is no stock.
+    fn admit_network(
+        &self,
+        admitted: &Admitted<'_>,
+        generation: u64,
+        mounted: &MountedLive,
+        warm: Option<&WarmSpec>,
+    ) -> Result<()> {
+        let core = &self.core;
+        let options = admitted.options;
+        let sandbox = admitted.entry.sandbox_id;
+        let Some(binding) = &options.network else {
+            return Ok(());
+        };
+        if warm.is_some_and(|warm| !warm.network_open) {
+            let bound = core.bind_withheld(sandbox, generation, binding);
+            return bound.map_err(|error| EngineError::Recorded {
+                operation: admitted.operation,
+                code: agentrun_error::InternalCode::NetworkUnavailable,
+                message: format!("the stock {sandbox} was not bound to its policy: {error}"),
+                retryable: true,
+                location: snafu::location!(),
+            });
+        }
+        let opened = open_admission(
+            core,
+            &admitted.operation,
+            sandbox,
+            generation,
+            binding,
+            &mounted.forwards,
+            options.toolkits.table().as_deref(),
+        );
+        match opened {
+            // A restore brings a sandbox back that exists already: under a policy that was
+            // revoked meanwhile it comes back with its network closed.
+            Err(error @ EngineError::PolicyRevoked { .. })
+                if options.archived.is_some() && options.toolkits.guest_mounts().is_empty() =>
+            {
+                tracing::info!(%sandbox, %error, "a restored run goes on with its network closed");
+                *admitted.closed.lock() = Some(error.to_string());
+                Ok(())
+            }
+            opened => opened.map(drop),
+        }
+    }
+
+    /// The network of a guest that booted: nothing it runs asked for one before its agent
+    /// answered.
+    #[allow(clippy::result_large_err)]
+    fn admit_booted(
+        &self,
+        admitted: &Admitted<'_>,
+        live: LiveVm<D::Vm>,
+        mounted: &MountedLive,
+        warm: Option<&WarmSpec>,
+        timeline: &mut Timeline<'_>,
+    ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
+        let networked = admitted.options.network.is_some();
+        let admit = networked.then(|| timeline.begin(PhaseLabel::NetworkAdmit));
+        let given = self.admit_network(admitted, live.generation.0, mounted, warm);
+        if let Some(admit) = admit {
+            timeline.end_nested(admit);
+        }
+        match given {
+            Ok(()) => Ok(live),
+            Err(error) => Err(self.end_failed(admitted, live, error)),
+        }
+    }
+
+    /// Closes the admission of a start that failed, before its row says so: whoever watches the
+    /// rows gives the slot back at that commit. A cut the kernel refuses leaves the record
+    /// `closing`, which is no reason to keep the row.
+    fn close_network(&self, admitted: &Admitted<'_>, runs_none: bool) {
+        if admitted.options.network.is_none() {
+            return;
+        }
+        let (core, operation) = (&self.core, &admitted.operation);
+        let sandbox = admitted.entry.sandbox_id;
+        let closed = match runs_none {
+            true => end_admission(core, operation, sandbox),
+            false => close_admission(core, operation, sandbox),
+        };
+        if let Err(error) = closed {
+            tracing::warn!(%sandbox, %error, "a failed start's admission was not closed");
+        }
+    }
+
+    /// Step 17 beyond the readiness of a guest whose network is admitted: its live mounts, and
+    /// last what the start runs: the environment, the hooks and the application, of the
+    /// template's start or of the boot record that came with a checkpoint's disks.
     #[allow(clippy::result_large_err)]
     fn bind_start(
         &self,
@@ -376,55 +505,13 @@ impl<D: Driver + 'static> Engine<D> {
         live: LiveVm<D::Vm>,
         mounted: &MountedLive,
         warm: Option<&WarmSpec>,
-        deadline: Instant,
+        attempt: &AttemptGuard,
         timeline: &mut Timeline<'_>,
     ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
         let core = &self.core;
+        let deadline = attempt.deadline();
         let sandbox = admitted.entry.sandbox_id;
         let options = admitted.options;
-        let table = options.toolkits.table();
-        // A restore brings a sandbox back that exists already: under a policy that was revoked
-        // meanwhile it comes back with its network closed.
-        let mut revoked = None;
-        if let Some(binding) = &options.network
-            && warm.is_none_or(|warm| warm.network_open)
-        {
-            let admit = timeline.begin(PhaseLabel::NetworkAdmit);
-            let opened = open_admission(
-                core,
-                &admitted.operation,
-                sandbox,
-                live.generation.0,
-                binding,
-                &mounted.forwards,
-                table.as_deref(),
-            );
-            timeline.end_nested(admit);
-            match opened {
-                Ok(_) => {}
-                Err(error @ EngineError::PolicyRevoked { .. })
-                    if options.archived.is_some() && options.toolkits.guest_mounts().is_empty() =>
-                {
-                    tracing::info!(%sandbox, %error, "a restored run goes on with its network closed");
-                    revoked = Some(error.to_string());
-                }
-                Err(error) => return Err(self.end_failed(admitted, live, error)),
-            }
-        } else if let Some(binding) = &options.network
-            && let Err(error) = core.bind_withheld(sandbox, live.generation.0, binding)
-        {
-            // Stock whose egress is withheld: its slot is bound to its create's policy with no
-            // admission, so no gate opens and a take under that policy finds its chains
-            // written. A slot the kernel leaves denied is no stock.
-            let error = EngineError::Recorded {
-                operation: admitted.operation,
-                code: agentrun_error::InternalCode::NetworkUnavailable,
-                message: format!("the stock {sandbox} was not bound to its policy: {error}"),
-                retryable: true,
-                location: snafu::location!(),
-            };
-            return Err(self.end_failed(admitted, live, error));
-        }
         // The live mounts straddle the scratch disks: they are timed in two pieces around them
         // and recorded once, so the scratch disks are not counted twice.
         let mounts_at = Instant::now();
@@ -498,6 +585,7 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         let toolkit_mounts = options.toolkits.guest_mounts();
+        let revoked = admitted.closed.lock().take();
         let closed = revoked.is_some();
         if let Some(reason) = revoked {
             let owed = crate::entry::network_mend::OwedMounts {
@@ -585,7 +673,9 @@ impl<D: Driver + 'static> Engine<D> {
         // owes it to its take.
         let restored = admitted.entry.record.start.kind == agentrun_node_store::StartKind::Restore
             && brought.is_none();
-        if restored && warm.is_none() && admitted.entry.record.after_restore {
+        let holds =
+            crate::engine::holds_after_restore(live.hooks, admitted.entry.record.after_restore);
+        if restored && warm.is_none() && holds {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
                     admitted,
@@ -593,13 +683,19 @@ impl<D: Driver + 'static> Engine<D> {
                     EngineError::invalid("a started row names no execution"),
                 ));
             };
-            let bound = (core.settings.after_restore_bound)
-                .min(deadline.saturating_duration_since(Instant::now()));
+            let most = core.settings.after_restore_bound;
+            let Some(bound) = crate::restore::hook_wait(most, deadline) else {
+                let error = out_of_time(sandbox);
+                return Err(self.end_failed(admitted, live, error));
+            };
             let hook = timeline.begin(PhaseLabel::CreateAfterRestore);
-            let ran = crate::restore::run_after_restore(core, &target, &admitted.operation, bound);
+            let cut = || attempt.cancel_flag().is_set();
+            let operation = &admitted.operation;
+            let ran = crate::restore::run_after_restore(core, &target, operation, bound, &cut);
             timeline.end_nested(hook);
             if let Err(reason) = ran {
-                let error = crate::error::GuestNotReadySnafu { sandbox, reason }.build();
+                let error = attempt.patience().check(sandbox).err();
+                let error = error.unwrap_or_else(|| hook_aborted(sandbox, reason));
                 return Err(self.end_failed(admitted, live, error));
             }
         }
@@ -609,23 +705,19 @@ impl<D: Driver + 'static> Engine<D> {
         // A boot of a template whose start runs a command launches it once the environment is
         // delivered; the start's own environment is every sandbox's defaults beneath the
         // create's, stock's included.
-        let start = (admitted.entry.record.start.kind == agentrun_node_store::StartKind::Boot)
-            .then(|| {
-                options.start.clone().or_else(|| {
-                    admitted
-                        .entry
-                        .record
-                        .start
-                        .template_version
-                        .as_deref()
-                        .and_then(|reference| self.template_start(reference))
-                })
-            })
-            .flatten();
+        let boots = admitted.entry.record.start.kind == agentrun_node_store::StartKind::Boot;
+        let carried = admitted.carried.as_ref();
+        let start = options.start.clone().or_else(|| {
+            let template = admitted.entry.record.start.template_version.as_deref();
+            template
+                .filter(|_| brought.is_none() && carried.is_none())
+                .and_then(|reference| self.template_start(reference))
+        });
         let mut environment = match &brought {
             Some(brought) => brought.environment.clone().unwrap_or_default(),
             None => start
                 .as_ref()
+                .filter(|_| boots)
                 .map(crate::entry::register::start_environment)
                 .unwrap_or_default(),
         };
@@ -702,7 +794,7 @@ impl<D: Driver + 'static> Engine<D> {
             if replaces {
                 let delivered = admitted.environment.lock().clone();
                 let replaced = crate::entry::environment::replace_at_start(
-                    core,
+                    core.guest.as_ref(),
                     &target,
                     admitted.operation,
                     delivered.as_ref(),
@@ -712,14 +804,18 @@ impl<D: Driver + 'static> Engine<D> {
                     let error = EngineError::StartFailed {
                         sandbox,
                         reason,
+                        output: None,
                         location: snafu::location!(),
                     };
                     return Err(self.end_failed(admitted, live, error));
                 }
             }
         }
-        let (application, hooks) = match &brought {
-            Some(brought) => (brought.application.clone(), brought.hooks.clone()),
+        let known_start = brought
+            .as_ref()
+            .or(carried.filter(|_| options.start.is_none()));
+        let (application, hooks) = match known_start {
+            Some(known) => (known.application.clone(), known.hooks.clone()),
             None => {
                 let declared = start
                     .as_ref()
@@ -735,10 +831,10 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         // The boot record: the guest's whole map where the start knows it (a boot's, stock's
-        // included, or what a restore answered once it took the create's), and the application a boot over
-        // the disks launches. Restored stock's map is its checkpoint's, which no start knows.
-        // A boot over a checkpoint's disks brought its own.
-        let boots = admitted.entry.record.start.kind == agentrun_node_store::StartKind::Boot;
+        // included, or what a restore answered once it took the create's), and the application and
+        // the hooks that a boot over the disks starts again, a restored guest's too: a pause of its
+        // disks alone drops the memory that holds them. Restored stock's map is its checkpoint's,
+        // which no start knows. A boot over a checkpoint's disks brought its own.
         let known = boots || (warm.is_none() && !environment.is_empty());
         let mut boot = admitted.boot.lock();
         match boot.as_mut() {
@@ -755,6 +851,12 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         drop(boot);
+        // A restored memory holds both already.
+        let (application, hooks) = if boots || brought.is_some() {
+            (application, hooks)
+        } else {
+            (None, None)
+        };
         // A boot hands the hooks over before its start.
         if let Some(hooks) = hooks {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
@@ -784,7 +886,8 @@ impl<D: Driver + 'static> Engine<D> {
         let launch = || match &application {
             None => Ok(live),
             Some(application) => {
-                match start_application(core, &target, admitted.operation, application, deadline) {
+                let patience = attempt.patience();
+                match start_application(core, &target, admitted.operation, application, patience) {
                     Ok(()) => Ok(live),
                     Err(error) => Err(self.end_failed(admitted, live, error)),
                 }
@@ -821,8 +924,8 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let daemon = || {
             let before = run?;
-            let mut run = before.clone();
-            let up = crate::envd::bring_up(core.guest.as_ref(), &target, &mut run, &ask);
+            let cut = || attempt.cancel_flag().is_set();
+            let (run, up) = crate::envd::bring_up_unless(&core.guest, &target, &before, &ask, &cut);
             Some((before, run, up))
         };
         let (live, brought) = if beside {
@@ -840,6 +943,7 @@ impl<D: Driver + 'static> Engine<D> {
                 session: Some(up.session),
             }),
             Some((_, _, Err(error))) if admitted.options.archived.is_none() => {
+                let error = attempt.patience().check(sandbox).err().unwrap_or(error);
                 return Err(self.end_failed(admitted, live, error));
             }
             Some((before, tried, Err(error))) => {
@@ -968,15 +1072,15 @@ impl<D: Driver + 'static> Engine<D> {
                 .with_subject(RefusalSubject::Template(reference.to_owned())),
             )
         })?;
-        // A sentry guest boots only where the node's tools pairing serves the sentry now (a
-        // restore keeps its snapshot's guest and is not checked).
+        // A sentry guest on the node's own kernel boots only where the node's tools pairing serves
+        // the sentry now (a restore keeps its snapshot's guest and is not checked).
         if template.spec.sentry
             && let Some(kit) = &core.settings.guest
             && let Err(why) = kit
                 .for_start(template.spec.tools.envd.is_some())
                 .as_deref()
                 .unwrap_or(kit)
-                .serves_sentry()
+                .serves_sentry_on(template.kernel.as_ref())
         {
             return Err(EngineError::refused(
                 Refusal::new(RefusalCode::NodeInfeasible, why)
@@ -984,6 +1088,13 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         }
         let size = request.size.unwrap_or(template.spec.size);
+        if let Some(runtime) =
+            (core.settings.guest_base.as_ref()).and_then(|base| base.root_runtime.as_ref())
+        {
+            runtime
+                .admits_shape(size.vcpus(), size.mem_mib())
+                .map_err(EngineError::invalid)?;
+        }
         check_flows(core, request)?;
         // The class's ceilings fill the rates the create left out, and refuse one above them;
         // the row records the result, so a pause and a resume keep it.
@@ -1000,8 +1111,20 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let boot = BootShape::at_create(size, request.vcpus_resize, request.mem_resize)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
-        let disk_mib = SandboxDemand::root_disk_mib(template.disk_mib, request.disk_mib)
-            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        let sizes = core.settings.sizes;
+        sizes.check("the guest", size.vcpus(), size.mem_mib())?;
+        sizes.check(
+            "the most the guest grows to",
+            boot.vcpus_max(),
+            boot.mem_max_mib().unwrap_or(size.mem_mib()),
+        )?;
+        // The disk of a firmware guest is its image's, whatever the placement charged for it: at
+        // another size the end of its partition table would not lie at the disk's end.
+        let disk_mib = match core.guest_profile().bootstrap.is_service() {
+            true => template.disk_mib,
+            false => SandboxDemand::root_disk_mib(template.disk_mib, request.disk_mib)
+                .map_err(|error| EngineError::invalid(error.to_string()))?,
+        };
         let mut spec = template.spec.clone();
         spec.boot = boot;
         spec.size = size;
@@ -1010,8 +1133,11 @@ impl<D: Driver + 'static> Engine<D> {
         spec.priority = request.class;
         // A start that binds a network on a node with a native one boots with its NIC; warm
         // stock built under its network with egress withheld takes it too.
-        spec.nics =
-            crate::entry::admit::guest_nics(core.network.as_ref(), options.network.as_ref());
+        spec.nics = crate::entry::admit::guest_nics(
+            core.network.as_ref(),
+            options.network.as_ref(),
+            crate::service_guest::is_service(&spec),
+        );
         let preflight = VmDescription::new(spec.clone())
             .map_err(|error| EngineError::invalid(error.to_string()))?;
         check_description(&preflight, core.driver.capabilities(), &HostProofs::ALL).map_err(
@@ -1019,6 +1145,12 @@ impl<D: Driver + 'static> Engine<D> {
                 what: error.to_string(),
                 location: snafu::location!(),
             },
+        )?;
+        let settings = GuestSettings::of_start(
+            RunStart::Boot,
+            preflight.spec(),
+            core.settings.trim_free_lists_secs,
+            options.idle_reclaim,
         )?;
         // What the boot asks of disk versions is settled before the sandbox has a row; stock
         // keeps none.
@@ -1066,6 +1198,8 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
         record.role = options.role;
+        record.idle_reclaim = options.idle_reclaim;
+        record.early_kill = options.early_kill;
         record.disk_versions = match &disk_versions {
             Some(kept) => section(kept)?,
             None => None,
@@ -1097,7 +1231,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .map_err(EngineError::refused)?,
         );
         guard.hold_reservation(
-            core.start_memory(&operation, None, request.class, size.mem_mib())
+            core.start_memory(&operation, request.class, size.mem_mib())
                 .map_err(EngineError::refused)?,
         );
         kp::kp_cr1(&operation);
@@ -1136,7 +1270,9 @@ impl<D: Driver + 'static> Engine<D> {
         // and the start takes its VMM process with them. The disks are laid out in that
         // process's chain directory.
         let claimed = claim_pooled(core, &operation, sandbox, generation.0, &spec);
-        let lent = match lend_network(core, &operation, sandbox, generation.0, &spec) {
+        kp::kp_cr5(&operation);
+        let until = attempt.deadline();
+        let lent = match lend_network(core, &operation, sandbox, generation.0, &spec, until) {
             Ok(lent) => lent,
             Err(error) => {
                 self.unwind_unborn(&admitted)?;
@@ -1159,11 +1295,15 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         timeline.lap(PhaseLabel::Network);
+        if claimed.is_some() {
+            timeline.say("process", "stocked");
+        }
         let process = match claimed {
             Some(process) => process,
             None => match TakenProcess::take(
-                &core.driver,
+                core,
                 operation,
+                (sandbox, generation.0),
                 &spec,
                 &network,
                 attempt.deadline(),
@@ -1289,6 +1429,9 @@ impl<D: Driver + 'static> Engine<D> {
                     source: error,
                     location: snafu::location!(),
                 };
+                if disposition.may_release() {
+                    process.left_no_vm();
+                }
                 return Err(match disposition {
                     agentrun_error::Disposition::NotApplied => {
                         self.unwind_unborn(&admitted)?;
@@ -1322,13 +1465,12 @@ impl<D: Driver + 'static> Engine<D> {
         let live = LiveVm {
             backend_id: vm.backend_id(),
             generation,
+            hooks: None,
             vm,
         };
         let guest_at = Instant::now();
-        let expected =
-            crate::subsystems::ready_expectation(&laid, core.driver.capabilities().backend);
         let finished = self.finish_start(
-            &admitted, live, started, None, &expected, &mounted, timeline,
+            &admitted, live, started, settings, &laid, &mounted, timeline,
         );
         let live = match finished {
             Ok(live) => live,
@@ -1341,7 +1483,8 @@ impl<D: Driver + 'static> Engine<D> {
             guest_ms: millis(guest_at.elapsed()),
             total_ms: millis(received.elapsed()),
         };
-        let outcome = self.commit_ready(&admitted, live, ServedFrom::Template, timing, warm);
+        let ready = (ServedFrom::Template, timing);
+        let outcome = self.commit_ready(&admitted, live, ready, warm, attempt);
         timeline.lap(last_commit(warm));
         outcome
     }
@@ -1364,12 +1507,19 @@ impl<D: Driver + 'static> Engine<D> {
         let operation = request
             .placement_operation_id
             .unwrap_or_else(OperationId::new_create);
-        let _place = if options.fork_child {
-            RestorePlace::enter_child(&core.restore_gate, received + request.budget)
-        } else {
-            RestorePlace::enter(&core.restore_gate, GateEntry::Restore)
+        let _place = match (options.place_held, options.fork_child) {
+            (true, _) => None,
+            (false, true) => {
+                let until = received + request.budget;
+                Some(RestorePlace::enter_child(&core.restore_gate, until))
+            }
+            (false, false) => Some(RestorePlace::enter(&core.restore_gate, GateEntry::Restore)),
         }
+        .transpose()
         .map_err(EngineError::refused)?;
+        if options.fork_child && !options.place_held {
+            timeline.lap(PhaseLabel::GateWait);
+        }
         let checkpoint = load_checkpoint(core, &artifact_id)?;
         if options.created_at_ms.is_none() {
             check_flows(core, request)?;
@@ -1426,7 +1576,7 @@ impl<D: Driver + 'static> Engine<D> {
             && (self.pending_parent(artifact_id)?.is_some()
                 || crate::entry::rounds::is_diff_over_rounds(core, &directory));
         // The plan of the checkpoint's memory: a flat image of its whole chain where the node
-        // holds one, leased before the admission. A checkpoint creates restore from is a base:
+        // holds one, leased at once. A checkpoint creates restore from is a base:
         // one restored with no image is wanted by the build.
         let chain = checkpoint
             .memory_chain
@@ -1455,23 +1605,33 @@ impl<D: Driver + 'static> Engine<D> {
         let part_device = chain.is_some()
             && fetched == chain
             && core.assembly.lays_parts()
-            && core.assembly.serves_remote();
-        let flat = core.plan_flat_over(chain, part_device, Some(&directory));
-        let template_part = match (&flat, chain) {
-            (None, Some(chain)) if part_device => core.template_part(chain),
+            && core.assembly.offers_remote();
+        // Held from here on: what follows of the plan stands on it.
+        let mut leased =
+            core.plan_and_lease(&|| core.plan_flat_over(chain, part_device, Some(&directory)))?;
+        let flat = leased.as_ref().map(|leased| &leased.offer);
+        let template_part = match (flat, chain) {
+            (None, Some(chain)) if part_device => core.template_part_device(chain),
             _ => None,
         };
         // A chain the restore maps from a device is wanted by the build: its image, or the
         // filled copy of its part over the image of its older generations.
         if let Some(chain) = chain
-            && flat.as_ref().is_none_or(|offer| offer.remote.is_some())
+            && flat.is_none_or(|offer| offer.remote.is_some())
         {
-            core.flat_builds
-                .note_beside(chain, request.sandbox_id.tenant(), &directory);
+            let tenant = request.sandbox_id.tenant();
+            if over_rounds {
+                core.flat_builds.note_whole(chain, tenant, &directory);
+            } else {
+                core.flat_builds.note_beside(chain, tenant, &directory);
+            }
         }
         // A held chain over a part whose base was a device maps an image of the generations
         // below the part in the device's place, where one is offered.
-        let flat = flat.or_else(|| core.plan_under_part(&directory));
+        if leased.is_none() {
+            leased = core.plan_and_lease(&|| core.plan_under_part(&directory))?;
+        }
+        let flat = leased.as_ref().map(|leased| &leased.offer);
         // A diff over rounds with no image of its chain would answer zeros for every page it
         // does not hold: the restore is refused before anything is admitted or a VMM taken, and
         // retryably, as the build makes the image the chain is wanted for above.
@@ -1496,6 +1656,7 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             });
         };
+        let carried = crate::entry::carried_start::read(&directory)?;
         // A restore of a served closure that would open a backing is refused at once while the
         // remote process's backings are withdrawn: placement chooses another node rather than
         // wait on it. One whose plan stands on what the node holds (an image and a filled part,
@@ -1505,7 +1666,7 @@ impl<D: Driver + 'static> Engine<D> {
             && directory.join(crate::subsystems::SERVED_CLOSURE).exists()
             && let Some(reason) = core.assembly.remote_withdrawn()
         {
-            let mapped = flat.as_ref().map(crate::flat::MappedImage::of);
+            let mapped = flat.map(crate::flat::MappedImage::of);
             let planned = crate::flat::PlannedMemory {
                 image: mapped.as_ref(),
                 part: template_part.as_ref(),
@@ -1528,12 +1689,22 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         super::versioned::check_restore(options)?;
+        // An ask that the checkpoint's guest cannot meet is refused before the sandbox has a row.
+        GuestSettings::of_start(
+            RunStart::Restore,
+            saved.spec(),
+            core.settings.trim_free_lists_secs,
+            options.idle_reclaim,
+        )?;
         // The scratch disks are the checkpoint's drives, fresh over their bases: those the start
         // names, or else those its capture dropped.
         let carrying;
         let options = match crate::entry::capture_mounts::restore_mounts(
             &options.mounts,
             checkpoint.scratch.as_deref(),
+            (checkpoint.disk_chain.as_ref())
+                .and_then(crate::subsystems::HeldChains::of)
+                .is_some_and(|held| held.keeps_scratch()),
             &saved,
         )? {
             Some(mounts) => {
@@ -1585,6 +1756,8 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;
         record.role = options.role;
+        record.idle_reclaim = options.idle_reclaim;
+        record.early_kill = options.early_kill;
         self.envd_of(
             sandbox,
             options,
@@ -1615,9 +1788,8 @@ impl<D: Driver + 'static> Engine<D> {
             core.admit_disk("a create")?;
         }
         let mut guard = StartGuard::new(core);
-        if let Some(offer) = &flat {
-            let (lease, image) = core.lease_flat(offer)?;
-            guard.hold_flat(lease, image);
+        if let Some(leased) = leased {
+            guard.hold_flat(leased.lease, leased.image);
         }
         guard.hold_lease(
             core.plan_launch_of(
@@ -1627,15 +1799,9 @@ impl<D: Driver + 'static> Engine<D> {
             )
             .map_err(EngineError::refused)?,
         );
-        let held = options.inbound_hold.map(OperationId::from_uuid);
         guard.hold_reservation(
-            core.start_memory(
-                &operation,
-                held.as_ref(),
-                request.class,
-                checkpoint.size.mem_mib(),
-            )
-            .map_err(EngineError::refused)?,
+            core.start_memory(&operation, request.class, checkpoint.size.mem_mib())
+                .map_err(EngineError::refused)?,
         );
         kp::kp_cr1(&operation);
         let draft = RowDraft {
@@ -1647,7 +1813,8 @@ impl<D: Driver + 'static> Engine<D> {
             record,
         };
         timeline.lap(PhaseLabel::Preflight);
-        let admitted = self.admit(request, draft, operation, options)?;
+        let mut admitted = self.admit(request, draft, operation, options)?;
+        admitted.carried = carried;
         timeline.lap(PhaseLabel::CreatingCommit);
         kp::kp_cr2(&operation);
         let mut mounted = match self.set_up_mounts(&admitted) {
@@ -1665,12 +1832,14 @@ impl<D: Driver + 'static> Engine<D> {
             .unwrap_or_else(ExecutionId::new_v7);
         let template = checkpoint.template.clone().unwrap_or_default();
         let vmm_at = Instant::now();
+        let generation = entry.record.execution_generation.0;
         let input = RestoreInput {
             sandbox,
             tenant: sandbox.tenant(),
             tenancy: entry.record.tenancy,
             operation,
             checkpoint: &directory,
+            disk_chain: checkpoint.disk_chain.as_ref(),
             template: &template,
             generation: entry.record.execution_generation,
             execution,
@@ -1679,7 +1848,10 @@ impl<D: Driver + 'static> Engine<D> {
             class: Some(request.class),
             limits: Some(request.limits),
             part: template_part,
+            idle_reclaim: options.idle_reclaim,
+            admit: &|| self.admit_network(&admitted, generation, &mounted, warm),
         };
+        let line = (core.guest).hold_line(sandbox, entry.record.execution_generation);
         let restored = match &disks {
             Some(disks) => {
                 let boot = crate::entry::disk_pause::ColdBoot {
@@ -1688,10 +1860,10 @@ impl<D: Driver + 'static> Engine<D> {
                     checkpoint: disks,
                     directory: &directory,
                     execution,
-                    deadline: attempt.deadline(),
+                    patience: attempt.patience(),
                 };
-                // The start binds the guest's network and mounts after this, then applies the
-                // boot record that came with the disks.
+                // The start admits the guest's network and mounts after this, then applies the
+                // boot record that came with the disks: nothing of the guest's own ran yet.
                 let booted = crate::entry::disk_pause::boot_disks(core, &boot, guard);
                 timeline.lap(PhaseLabel::Boot);
                 booted.map(|booted| {
@@ -1710,7 +1882,7 @@ impl<D: Driver + 'static> Engine<D> {
             Err(RestoreFailure::InDoubt { vm, error }) => {
                 let backend = vm.as_ref().map(|live| live.backend_id);
                 if let Some(live) = vm {
-                    core.live.file(sandbox, live);
+                    core.file(sandbox, live);
                 }
                 self.quarantine_start(&admitted, backend, "a restore's VM may run")?;
                 return Err(in_doubt(sandbox, &error));
@@ -1725,15 +1897,14 @@ impl<D: Driver + 'static> Engine<D> {
             entry.record.execution_generation.0,
         );
         let guest_at = Instant::now();
-        let bound = self.bind_start(
-            &admitted,
-            live,
-            &mounted,
-            warm,
-            attempt.deadline(),
-            timeline,
-        );
-        let live = match bound {
+        let live = match &disks {
+            None => live,
+            Some(_) => match self.admit_booted(&admitted, live, &mounted, warm, timeline) {
+                Ok(live) => live,
+                Err(failure) => return Err(self.fail_start(&admitted, failure)?),
+            },
+        };
+        let live = match self.bind_start(&admitted, live, &mounted, warm, attempt, timeline) {
             Ok(live) => live,
             Err(failure) => return Err(self.fail_start(&admitted, failure)?),
         };
@@ -1745,14 +1916,16 @@ impl<D: Driver + 'static> Engine<D> {
             Ok(live) => live,
             Err(failure) => return Err(self.fail_start(&admitted, failure)?),
         };
+        drop(line);
         timeline.lap(PhaseLabel::CreateGuestSetup);
         let timing = TimingSection {
             admit_ms: millis(admitted.admitted_at.saturating_duration_since(received)),
             vmm_ms: millis(guest_at.saturating_duration_since(vmm_at)),
-            guest_ms: 0,
+            guest_ms: millis(guest_at.elapsed()),
             total_ms: millis(received.elapsed()),
         };
-        let outcome = self.commit_ready(&admitted, live, ServedFrom::Snapshot, timing, warm);
+        let ready = (ServedFrom::Snapshot, timing);
+        let outcome = self.commit_ready(&admitted, live, ready, warm, attempt);
         timeline.lap(last_commit(warm));
         outcome
     }
@@ -1770,7 +1943,7 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let core = &self.core;
         let charge = core.with_book(|book| book.charge_in(record, ChargeClass::Full));
-        if core.pressure_beside_own(&charge) >= agentrun_launch::PressureLevel::Elevated {
+        if core.pressure.lock().admits(Addition::WarmBuild).is_err() {
             return Err(EngineError::refused(Refusal::capacity(
                 "the host's pressure builds no warm stock",
             )));
@@ -1949,6 +2122,8 @@ impl<D: Driver + 'static> Engine<D> {
                     options,
                     environment: parking_lot::Mutex::new(None),
                     boot: parking_lot::Mutex::new(None),
+                    closed: parking_lot::Mutex::new(None),
+                    carried: None,
                     envd: parking_lot::Mutex::new(None),
                 })
             }
@@ -1971,8 +2146,8 @@ impl<D: Driver + 'static> Engine<D> {
         admitted: &Admitted<'_>,
         live: LiveVm<D::Vm>,
         started: &Started<'_>,
-        seed: Option<crate::subsystems::RestoreHello<'_>>,
-        expected: &agentrun_guest_wire::ReadyExpectation,
+        settings: GuestSettings,
+        laid: &VmDescription,
         mounted: &MountedLive,
         timeline: &mut Timeline<'_>,
     ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
@@ -1995,27 +2170,78 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         };
         timeline.lap(PhaseLabel::CreateResume);
+        let _line = core.guest.hold_line(sandbox, target.generation);
         let waiting = attempt
             .cancel_flag()
             .or_exit(core.driver.when_ended(&live.vm));
-        let ready =
-            core.guest
-                .wait_ready_timed(&target, seed, expected, attempt.deadline(), &waiting);
+        let hello = crate::subsystems::GuestHello {
+            restore: None,
+            settings,
+        };
+        let backend = core.driver.capabilities().backend;
+        let expected = crate::subsystems::ready_expectation(laid, backend);
+        let wait = core.answer_wait(laid.spec(), attempt.deadline());
+        let ready = core
+            .bind_service(laid.spec(), &target, BindFor::Boot, wait.until, &waiting)
+            .and_then(|bound| {
+                record_bound(timeline, bound.as_ref());
+                core.guest
+                    .wait_ready_timed(&target, hello, &expected, wait.until, &waiting)
+            });
         let waited = timeline.lap(PhaseLabel::Readiness);
         match ready {
             Ok((_, parts)) => record_ready(timeline, waited, &parts),
             Err(error) => {
                 let error = match (attempt.check(), error) {
                     (Err(attempt_error), _) => attempt_error,
-                    (Ok(()), error) => wait_failure(sandbox, error, &waiting),
+                    (Ok(()), error) => core.answer_failure(sandbox, wait, error, &waiting),
                 };
                 return Err(self.end_failed(admitted, live, error));
             }
         }
         core.driver.guest_answered(&live.vm);
-        let live = self.bind_start(admitted, live, mounted, warm, attempt.deadline(), timeline)?;
+        let live = self.admit_booted(admitted, live, mounted, warm, timeline)?;
+        let live = self.bind_start(admitted, live, mounted, warm, attempt, timeline)?;
+        let live = self.android_ready(admitted, live, attempt, timeline)?;
         let live = self.warm_ready(admitted, live, warm)?;
         self.check_attempt(admitted, live, attempt)
+    }
+
+    /// The rest of an Android guest's boot, which goes on after its agent answered. It runs once the
+    /// guest has its egress, without which an Android on IPv6 alone is never ready.
+    #[allow(clippy::result_large_err)]
+    fn android_ready(
+        &self,
+        admitted: &Admitted<'_>,
+        live: LiveVm<D::Vm>,
+        attempt: &AttemptGuard,
+        timeline: &mut Timeline<'_>,
+    ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
+        let core = &self.core;
+        if !core.settings.boots_android() {
+            return Ok(live);
+        }
+        let Some(target) = target_of(core, &admitted.entry, &live) else {
+            return Err(self.end_failed(
+                admitted,
+                live,
+                EngineError::invalid("a started row names no execution"),
+            ));
+        };
+        let waiting = attempt
+            .cancel_flag()
+            .or_exit(core.driver.when_ended(&live.vm));
+        let boot = timeline.begin(PhaseLabel::CreateAndroidBoot);
+        let waited = core.await_android(&target, attempt.deadline(), &waiting);
+        timeline.end_nested(boot);
+        match waited {
+            Ok(()) => Ok(live),
+            // An attempt that ended says why itself.
+            Err(error) => {
+                let error = attempt.check().err().unwrap_or(error);
+                Err(self.end_failed(admitted, live, error))
+            }
+        }
     }
 
     /// Step 19: budget left and no cancel, under the lock.
@@ -2068,7 +2294,7 @@ impl<D: Driver + 'static> Engine<D> {
             StartFailed::InDoubt { vm, error } => {
                 let backend = vm.as_ref().map(|live| live.backend_id);
                 if let Some(live) = vm {
-                    self.core.live.file(admitted.entry.sandbox_id, live);
+                    self.core.file(admitted.entry.sandbox_id, live);
                 }
                 self.quarantine_start(admitted, backend, "a started VM would not die")?;
                 Ok(in_doubt(admitted.entry.sandbox_id, &error))
@@ -2103,6 +2329,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let reason = crate::engine::ErrorRecord::of(cause).code;
         let ended_here = admitted.options.archived.is_none();
+        self.close_network(admitted, true);
         let draft = ended_draft(&admitted.entry, Some(&reason), ended_here, core.now_ms())?;
         core.commit(
             &admitted.operation,
@@ -2124,6 +2351,9 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<()> {
         let core = &self.core;
         tracing::error!(sandbox = %admitted.entry.sandbox_id, ?backend, why, "quarantined");
+        // A guest that nobody controls keeps no network under a run that is reported failed. Its
+        // slot stays with the row, until a kill proves its VMM ended.
+        self.close_network(admitted, false);
         let mut draft = admitted.entry.to_draft();
         draft.state = NodeState::Quarantined;
         draft.updated_at_ms = core.now_ms();
@@ -2146,20 +2376,23 @@ impl<D: Driver + 'static> Engine<D> {
         &self,
         admitted: &Admitted<'_>,
         live: LiveVm<D::Vm>,
-        served_from: ServedFrom,
-        timing: TimingSection,
+        ready: (ServedFrom, TimingSection),
         warm: Option<&WarmSpec>,
+        attempt: &AttemptGuard,
     ) -> Result<CreateOutcome> {
         let core = &self.core;
         let sandbox = admitted.entry.sandbox_id;
         if let Some(warm) = warm.filter(|warm| warm.frozen) {
-            return self.freeze(admitted, live, served_from, timing, warm);
+            return self.freeze(admitted, live, ready, warm, attempt);
         }
+        let (served_from, timing) = ready;
         let now = core.now_ms();
         let mut draft = admitted.entry.to_draft();
         draft.state = NodeState::Running;
         draft.updated_at_ms = now;
         draft.record.backend_id = Some(live.backend_id);
+        draft.record.display = core.shows_display(live.backend_id);
+        live.note_hooks(&mut draft.record);
         draft.record.deadline_ms = admitted.options.deadline_ms.unwrap_or_else(|| {
             running_deadline(core, admitted.entry.record.lifecycle.ttl_secs, now)
         });
@@ -2197,7 +2430,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let backend_id = live.backend_id;
         // The handle is filed before the commit: a crash after it finds the VM by its claim.
-        core.live.file(sandbox, live);
+        core.file(sandbox, live);
         let committed = core.commit(
             &admitted.operation,
             WriterUse::Step,
@@ -2239,23 +2472,60 @@ impl<D: Driver + 'static> Engine<D> {
 }
 
 impl<D: Driver + 'static> Engine<D> {
-    /// A frozen build's preparation: the stock's guest, up and probed, is captured into a local
-    /// checkpoint, and one seal commit moves the `creating` (or `restoring`) row to `paused`
+    /// Runs the `before_checkpoint` hook of a frozen build's guest, which prepares its application
+    /// as for any other capture. An abort ends the build, and so do its deadline and its cancel.
+    fn prepare_to_freeze(
+        &self,
+        admitted: &Admitted<'_>,
+        live: &LiveVm<D::Vm>,
+        attempt: &AttemptGuard,
+    ) -> Result<()> {
+        let core = &self.core;
+        let row = &admitted.entry;
+        if !row.record.before_checkpoint {
+            return Ok(());
+        }
+        let sandbox = row.sandbox_id;
+        let target = target_of(core, row, live)
+            .ok_or_else(|| EngineError::invalid("a started row names no execution"))?;
+        let patience = attempt.patience();
+        let bound = crate::restore::hook_wait(core.settings.hook_bound, patience.until)
+            .ok_or_else(|| out_of_time(sandbox))?;
+        let cut = || core.haste.cuts(&sandbox) || attempt.cancel_flag().is_set();
+        let prepared = crate::entry::pause::before_checkpoint_unless(
+            core,
+            row,
+            &target,
+            admitted.operation,
+            bound,
+            &cut,
+        );
+        patience.check(sandbox)?;
+        prepared.map_err(|abort| abort.into_error(sandbox))
+    }
+
+    /// A frozen build's preparation: the stock's guest, up and probed, runs its
+    /// `before_checkpoint` hook and is captured into a local checkpoint, and one seal commit moves the `creating` (or `restoring`) row to `paused`
     /// frozen stock that owes its `after_restore` hook to the take. A crash before that commit
     /// leaves the row an interrupted create, which the restart ends.
     fn freeze(
         &self,
         admitted: &Admitted<'_>,
         live: LiveVm<D::Vm>,
-        served_from: ServedFrom,
-        timing: TimingSection,
+        ready: (ServedFrom, TimingSection),
         warm: &WarmSpec,
+        attempt: &AttemptGuard,
     ) -> Result<CreateOutcome> {
         let core = &self.core;
+        let (served_from, timing) = ready;
         let sandbox = admitted.entry.sandbox_id;
         let operation = admitted.operation;
         let backend = live.backend_id;
         let generation = live.generation;
+        if let Err(error) = self.prepare_to_freeze(admitted, &live, attempt) {
+            let failure = self.end_failed(admitted, live, error);
+            return Err(self.fail_start(admitted, failure)?);
+        }
         let (directory, staging) =
             crate::entry::capture::capture_dirs(core, sandbox, generation, backend, operation);
         if let Err(error) = crate::entry::capture::prepare_staging(&staging) {
@@ -2263,70 +2533,63 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(self.fail_start(admitted, failure)?);
         }
         kp::kp_fz1(&operation);
-        // The VMM exits as the checkpoint ends it; its layout stays until the seal took the disks.
+        // A VMM that dies meanwhile keeps its layout until the seal took the disks.
         let release = core.hold_release(backend);
-        let checkpointed = core.driver.checkpoint(
-            operation,
-            live.vm,
-            agentrun_vmm_driver::CaptureRequest {
-                dir: &staging,
-                memory: core.assembly.memory_form(sandbox, generation),
-                deadline: Instant::now() + core.settings.hook_bound,
-            },
-        );
-        let capture = match checkpointed {
-            Ok(checkpointed) => {
-                let mut capture = checkpointed.capture;
-                capture.dir = directory.clone();
-                capture
-            }
-            Err(back) => {
-                let disposition = back.disposition();
-                let error = EngineError::Driver {
-                    operation: "checkpoint",
-                    source: back.error,
-                    location: snafu::location!(),
-                };
-                let failure = match back.vm {
-                    Some(vm) => self.end_failed(
-                        admitted,
-                        LiveVm {
-                            vm,
-                            backend_id: backend,
-                            generation,
-                        },
-                        error,
-                    ),
-                    None if disposition.may_release() => StartFailed::NotStarted(error),
-                    None => StartFailed::InDoubt { vm: None, error },
-                };
-                return Err(self.fail_start(admitted, failure)?);
-            }
-        };
-        kp::kp_fz2(&operation);
-        let sealed = crate::entry::capture::place(&staging, &directory).and_then(|()| {
-            core.assembly.seal(sandbox, &capture).map_err(|error| {
-                Core::<D>::subsystem("start assembly", "retain a capture's disks", error)
+        let sealed = core
+            .driver
+            .checkpoint(
+                operation,
+                &live.vm,
+                agentrun_vmm_driver::CaptureRequest {
+                    dir: &staging,
+                    memory: core.assembly.memory_form(sandbox, generation),
+                    deadline: Instant::now() + core.settings.hook_bound,
+                },
+            )
+            .map_err(|source| EngineError::Driver {
+                operation: "checkpoint",
+                source,
+                location: snafu::location!(),
             })
-        });
-        drop(release);
+            .and_then(|mut capture| {
+                kp::kp_fz2(&operation);
+                crate::entry::capture::place(&staging, &directory)?;
+                capture.dir = directory.clone();
+                core.assembly.seal(sandbox, &capture).map_err(|error| {
+                    Core::<D>::subsystem("start assembly", "retain a capture's disks", error)
+                })
+            });
         let disk_chain = match sealed {
             Ok(chain) => chain,
             Err(error) => {
-                // The capture ended the VMM: no checkpoint can be named, and the build ends.
-                self.end_start(admitted, &error)?;
-                return Err(error);
+                // No checkpoint can be named: the build ends, and its VM with it.
+                let failure = self.end_failed(admitted, live, error);
+                drop(release);
+                if let Err(error) =
+                    crate::entry::capture::remove_checkpoint(core, operation, &directory)
+                {
+                    tracing::debug!(%sandbox, %error, "the files of a failed build stay for the sweep");
+                }
+                return Err(self.fail_start(admitted, failure)?);
             }
         };
-        let now = core.now_ms();
         let mut draft = admitted.entry.to_draft();
+        live.note_hooks(&mut draft.record);
+        if let Err((handle, error)) = core.kill_vm(operation, live) {
+            tracing::error!(%sandbox, %error, "the VM of a frozen build did not end; it stays paused");
+            if let Some(live) = handle {
+                core.live.outlive(live);
+            }
+        }
+        drop(release);
+        let now = core.now_ms();
         draft.state = NodeState::Paused;
         draft.updated_at_ms = now;
         draft.record.backend_id = None;
         draft.record.deadline_ms = crate::entry::NO_DEADLINE;
         draft.record.served_from = Some(served_from);
         draft.record.timing = section(&timing)?;
-        draft.record.after_restore_owed = admitted.entry.record.after_restore;
+        draft.record.after_restore_owed = draft.record.after_restore;
         // The captured guest holds its daemon ready: the take routes it at once.
         if let Some(brought) = admitted.envd.lock().take() {
             brought.run.write(&mut draft.record)?;
@@ -2583,6 +2846,8 @@ fn new_record<D: Driver + 'static>(
         archive_after_secs: None,
         replica_period_secs: None,
         diagnostics: None,
+        early_kill: None,
+        idle_reclaim: None,
         network: None,
         mounts: None,
         toolkits: None,
@@ -2592,7 +2857,9 @@ fn new_record<D: Driver + 'static>(
         hooks: None,
         application: None,
         environment: None,
+        runs_again: false,
         backend_id: None,
+        display: false,
         end_reason: None,
         ended_here: None,
         commit_may_land: false,
@@ -2658,6 +2925,14 @@ pub(crate) fn checkpoint_of_row(
     decode(&section, "a checkpoint record")
 }
 
+/// The answer of a start of `sandbox` whose time is over before its guest's hook could run.
+pub(crate) fn out_of_time(sandbox: agentrun_identity::SandboxId) -> EngineError {
+    EngineError::BudgetExhausted {
+        what: format!("no time is left for the hook of {sandbox}"),
+        location: snafu::location!(),
+    }
+}
+
 /// The guest target of a started VM.
 pub(crate) fn target_of<D: Driver + 'static>(
     core: &Core<D>,
@@ -2714,9 +2989,6 @@ fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// The longest one try of an application's readiness probe.
-const PROBE_BOUND: Duration = Duration::from_secs(5);
-
 /// Hands a boot's hooks to its guest under `<op>:hooks`, before the deadline.
 pub(crate) fn set_hooks<D: Driver + 'static>(
     core: &Core<D>,
@@ -2732,17 +3004,19 @@ pub(crate) fn set_hooks<D: Driver + 'static>(
 }
 
 /// Launches a boot's application and waits for its readiness check: the probe every period,
-/// within the readiness timeout and the start's deadline. A guest that answers the launch
-/// `failed`, or whose probe does not pass in time, fails the start.
+/// within the readiness timeout and the start's deadline. An application that did not launch, or
+/// that ended before its probe passed, fails the start then; one whose probe does not pass in
+/// time fails it at the timeout.
 pub(crate) fn start_application<D: Driver + 'static>(
     core: &Core<D>,
     target: &crate::subsystems::GuestTarget,
     operation: OperationId,
     application: &agentrun_guest_wire::operations::StartApplicationRequest,
-    deadline: Instant,
+    patience: Patience<'_>,
 ) -> Result<()> {
     let sandbox = target.sandbox_id;
-    let bound = deadline.saturating_duration_since(Instant::now());
+    patience.check(sandbox)?;
+    let bound = patience.until.saturating_duration_since(Instant::now());
     let launched = core
         .guest
         .start_application(
@@ -2759,31 +3033,97 @@ pub(crate) fn start_application<D: Driver + 'static>(
                 "the application did not launch: {}",
                 launched.failure.unwrap_or_default()
             ),
+            output: launched.last_output,
             location: snafu::location!(),
         });
     }
+    wait_ready(core, target, application, patience)
+}
+
+/// The first look at whether an application still runs, after a probe that did not pass; each
+/// further one of the same period comes after twice the time.
+const FIRST_LOOK: Duration = Duration::from_millis(50);
+/// The longest between two such looks.
+const LONGEST_LOOK: Duration = Duration::from_secs(1);
+
+/// Waits for the readiness check of the guest's application: the probe every period, within the
+/// readiness timeout and what `patience` allows. A probe that does not pass in time fails the
+/// start, and so does an application that ended meanwhile, at once: nothing answers its probe
+/// again.
+pub(crate) fn wait_ready<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &crate::subsystems::GuestTarget,
+    application: &agentrun_guest_wire::operations::StartApplicationRequest,
+    patience: Patience<'_>,
+) -> Result<()> {
+    let sandbox = target.sandbox_id;
+    let deadline = patience.until;
     let readiness = &application.readiness;
     let period = Duration::from_millis(u64::from(readiness.period_ms.max(1)));
-    let until =
-        deadline.min(Instant::now() + Duration::from_millis(u64::from(readiness.timeout_ms)));
+    let timeout = Instant::now() + Duration::from_millis(u64::from(readiness.timeout_ms));
+    let until = deadline.min(timeout);
+    let mut last = "was not tried";
     loop {
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
+            // The start's own time is no fault of the application.
+            if deadline < timeout {
+                return Err(EngineError::BudgetExhausted {
+                    what: format!("the application's last readiness check {last}"),
+                    location: snafu::location!(),
+                });
+            }
             return Err(EngineError::StartFailed {
                 sandbox,
-                reason: "the application's readiness check did not pass in time".to_owned(),
+                reason: format!("its readiness check did not pass in time: the last one {last}"),
+                output: None,
                 location: snafu::location!(),
             });
         }
         match core
             .guest
-            .probe_application(target, &readiness.probe, left.min(PROBE_BOUND))
+            .probe_application(target, application, left.min(READINESS_CHECK_BOUND))
         {
             Ok(true) => return Ok(()),
-            Ok(false) | Err(crate::subsystems::GuestError::Unanswered { .. }) => {}
+            Ok(false) => last = "did not pass",
+            Err(crate::subsystems::GuestError::Unanswered { .. }) => last = "was not answered",
             Err(error) => return Err(guest_failure(sandbox, error)),
         }
-        std::thread::sleep(period.min(until.saturating_duration_since(Instant::now())));
+        let next = until.min(Instant::now() + period);
+        let mut look = FIRST_LOOK;
+        loop {
+            patience.check(sandbox)?;
+            still_runs(core, target, until)?;
+            let left = next.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(look.min(left));
+            look = (look * 2).min(LONGEST_LOOK);
+        }
+    }
+}
+
+/// Fails the start of an application that ended. A guest that does not answer is asked again.
+fn still_runs<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &crate::subsystems::GuestTarget,
+    until: Instant,
+) -> Result<()> {
+    let bound = until
+        .saturating_duration_since(Instant::now())
+        .min(READINESS_CHECK_BOUND);
+    if bound.is_zero() {
+        return Ok(());
+    }
+    match core.guest.application(target, bound) {
+        Ok(application) if application.phase == "failed" => Err(EngineError::StartFailed {
+            sandbox: target.sandbox_id,
+            reason: application.failure.unwrap_or_default(),
+            output: application.last_output,
+            location: snafu::location!(),
+        }),
+        _ => Ok(()),
     }
 }
 

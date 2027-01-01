@@ -46,7 +46,7 @@ impl BenchCase for CodecsCrc {
             .facts
             .insert("host_requirement", "one pinned core".to_owned());
         outcome.facts.insert("pinned_core", "none".to_owned());
-        let check = crc32c::crc32c(b"123456789");
+        let check = agentrun_artifact_format::crc32c(b"123456789");
         if check != CRC32C_CHECK {
             outcome.fail(
                 NAME,
@@ -67,9 +67,15 @@ fn run_size(population: &Population, size: usize, outcome: &mut CaseOutcome) {
 
     let label = format!("crc32c {size_text}");
     let timing = time_cell(population, size, || {
-        black_box(crc32c::crc32c(black_box(&input)));
+        black_box(agentrun_artifact_format::crc32c(black_box(&input)));
     });
     record(outcome, label, "crc32c", size, timing, None);
+
+    let label = format!("crc32c by instruction {size_text}");
+    let timing = time_cell(population, size, || {
+        black_box(crc32c::crc32c(black_box(&input)));
+    });
+    record(outcome, label, "crc32c-instruction", size, timing, None);
 
     let label = format!("lz4 compress {size_text}");
     let mut compressed = vec![0u8; lz4_flex::block::get_maximum_output_size(size)];
@@ -163,12 +169,21 @@ fn record(
 fn crc_instructions() -> &'static str {
     #[cfg(target_arch = "x86_64")]
     {
+        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("vpclmulqdq") {
+            return "avx512 vpclmulqdq";
+        }
+        if std::is_x86_feature_detected!("pclmulqdq") {
+            return "pclmulqdq";
+        }
         if std::is_x86_feature_detected!("sse4.2") {
             return "sse4.2";
         }
     }
     #[cfg(target_arch = "aarch64")]
     {
+        if std::arch::is_aarch64_feature_detected!("pmull") {
+            return "armv8 pmull";
+        }
         if std::arch::is_aarch64_feature_detected!("crc") {
             return "armv8 crc";
         }

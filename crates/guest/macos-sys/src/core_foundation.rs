@@ -28,6 +28,8 @@ pub type CFAllocatorRef = *const __CFType;
 pub type CFStringRef = *const __CFType;
 /// An immutable array.
 pub type CFArrayRef = *const __CFType;
+/// An immutable dictionary.
+pub type CFDictionaryRef = *const __CFType;
 /// `kCFBooleanTrue` or `kCFBooleanFalse`.
 pub type CFBooleanRef = *const __CFType;
 /// A number.
@@ -116,6 +118,10 @@ unsafe extern "C" {
     ) -> CFArrayRef;
     pub fn CFArrayGetCount(theArray: CFArrayRef) -> CFIndex;
     pub fn CFArrayGetValueAtIndex(theArray: CFArrayRef, idx: CFIndex) -> *const c_void;
+
+    pub safe fn CFDictionaryGetTypeID() -> CFTypeID;
+    /// The value under `key` (Get rule); null where there is none.
+    pub fn CFDictionaryGetValue(theDict: CFDictionaryRef, key: *const c_void) -> *const c_void;
 
     pub safe fn CFBooleanGetTypeID() -> CFTypeID;
     pub fn CFBooleanGetValue(boolean: CFBooleanRef) -> Boolean;

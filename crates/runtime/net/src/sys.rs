@@ -28,6 +28,9 @@ pub const KEPT_HUB_THREADS: usize = 2;
 /// How long a hub thread past the kept ones waits idle before it ends.
 pub const HUB_THREAD_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// The most frames one drain of a queue drops: a TAP's queue holds 1,000.
+pub const DRAINED_MOST: usize = 4_096;
+
 /// The virtio-net header a VMM's device uses (`virtio_net_hdr_v1`).
 pub const VNET_HEADER_BYTES: i32 = 12;
 
@@ -107,7 +110,7 @@ mod portable {
     use super::{NetNamespace, TapQueue};
     use crate::error::{Result, UnsupportedSnafu};
     use crate::names::IfName;
-    use crate::plan::Sysctl;
+    use crate::plan::{Sysctl, TapSettings};
 
     impl NetNamespace {
         /// Opens a namespace by path: this system has no network namespaces.
@@ -129,7 +132,7 @@ mod portable {
 
     impl TapQueue {
         /// Makes a TAP: this system has no TUN driver.
-        pub fn create(_name: &IfName, _mtu: u32) -> Result<Self> {
+        pub fn create(_name: &IfName, _settings: TapSettings) -> Result<Self> {
             UnsupportedSnafu {
                 what: "TAP devices",
             }
@@ -156,6 +159,11 @@ mod portable {
     /// Writes a sysctl: this system has no `/proc/sys`.
     pub fn write_sysctl(_sysctl: &Sysctl) -> Result<()> {
         UnsupportedSnafu { what: "sysctls" }.fail()
+    }
+
+    /// Lists the host's tables: this system has no nf_tables.
+    pub fn host_tables() -> Result<Vec<(String, Option<String>)>> {
+        UnsupportedSnafu { what: "nf_tables" }.fail()
     }
 
     /// Sweeps an epoch's sockets: this system has no sock_diag.
@@ -188,6 +196,7 @@ mod linux {
     use std::path::Path;
     use std::sync::Arc;
 
+    use agentrun_network_policy::Family;
     use agentrun_rtnl::{Datagrams, NeighbourRequest, NetlinkSocket};
     use rustix::net::netlink::SocketAddrNetlink;
     use rustix::net::sockopt::{set_socket_send_buffer_size, set_socket_send_buffer_size_force};
@@ -198,20 +207,33 @@ mod linux {
     use snafu::{ResultExt, ensure};
 
     use super::{
-        ANSWER_TIMEOUT, NETFILTER_RECEIVE_BUFFER, NetNamespace, TapQueue, VNET_HEADER_BYTES,
+        ANSWER_TIMEOUT, DRAINED_MOST, NETFILTER_RECEIVE_BUFFER, NetNamespace, TapQueue,
+        VNET_HEADER_BYTES,
     };
     use crate::admission::NamespaceIdentity;
     use crate::conntrack::{IPPROTO_TCP, SockEntry, sock_destroy_request};
     use crate::error::{ChannelSnafu, NetError, Result, RtnlSnafu, SettingSnafu, SystemSnafu};
     use crate::exchange::{
         EOPNOTSUPP, NetlinkQuery, NfSocket, Socket, add_addresses, add_routes, apply_alone,
-        ignore_exists, link_named, purge_hub_conntrack, sweep_hub_conntrack, sweep_hub_sockets,
+        ignore_exists, link_made, link_named, purge_hub_conntrack, purge_hub_sockets,
+        sweep_hub_conntrack, sweep_hub_sockets,
     };
     use crate::hub::{GATEWAY_MAC, HubTables, UPLINK_HUB_MAC, UPLINK_ROOT_MAC};
-    use crate::links::{DeleteLink, FwmarkRule, LinkSetup, NewDummy, NewVeth, VethPeer, no_device};
+    use crate::links::{
+        DeleteLink, DeleteMulticastRoute, FwmarkRule, LinkSetup, NewDummy, NewVeth, NoQueue,
+        VethPeer, no_device, no_route,
+    };
     use crate::names::{IfName, LOOPBACK, STEER, UPLINK_HUB};
-    use crate::plan::{HubPlan, Sysctl, TPROXY_RULE_PRIORITY};
+    use crate::namespace::{Found, Step, step};
+    use crate::plan::{HubPlan, Sysctl, TPROXY_RULE_PRIORITY, TapSettings};
+    use crate::routes::{
+        DeleteRoute, HostRoute, RoutesBeside, judge_routes, parse_route, route_dump_request,
+    };
     use crate::sweep::{Purge, Purged, Refusal, SweepPass};
+    use crate::tables::{
+        DroppingChain, chain_dump_request, parse_dropping_chain, parse_table, rule_dump_request,
+        rule_names, table_dump_request,
+    };
     use crate::threads::HubThreads;
 
     /// The name of a scratch TAP, alone in its namespace.
@@ -247,14 +269,15 @@ mod linux {
             NetNamespace::open(Path::new("/proc/thread-self/ns/net"))
         }
 
-        /// Makes the named namespace `/run/netns/<name>`: a thread of its own unshares a new
-        /// network namespace and binds it at the path, so it outlives the thread.
+        /// Makes the named namespace `/run/netns/<name>`, whose name is free: a thread of its own
+        /// unshares a new network namespace and binds it at the path, so it outlives the thread.
+        /// What fails leaves no name.
         pub fn create(name: &str) -> Result<Self> {
-            let path = format!("/run/netns/{name}");
-            std::fs::create_dir_all("/run/netns").context(SystemSnafu {
+            let path = format!("{NAMESPACES}/{name}");
+            std::fs::create_dir_all(NAMESPACES).context(SystemSnafu {
                 what: "making the namespace directory",
             })?;
-            File::create(&path).context(SystemSnafu {
+            File::create_new(&path).context(SystemSnafu {
                 what: "making a namespace's mount point",
             })?;
             let target = path.clone();
@@ -269,17 +292,60 @@ mod linux {
                     reason: "the namespace thread panicked",
                 }
                 .build()
-            })?;
-            made?;
-            NetNamespace::open(Path::new(&path))
+            })
+            .flatten()
+            .and_then(|()| NetNamespace::open(Path::new(&path)));
+            made.inspect_err(|_| remove_name(&path))
         }
 
-        /// Opens the named namespace, making it where it is not there.
+        /// Makes a namespace that no path names: it goes with the last descriptor, thread and
+        /// socket of it.
+        pub fn scratch() -> Result<Self> {
+            std::thread::spawn(|| {
+                unshare_network()?;
+                NetNamespace::current()
+            })
+            .join()
+            .map_err(|_| {
+                ChannelSnafu {
+                    reason: "the namespace thread panicked",
+                }
+                .build()
+            })?
+        }
+
+        /// Opens the named namespace, making it where it is not there. The directory is locked
+        /// meanwhile, as `ip netns` locks it: an unbound file is one whose maker is gone, and not
+        /// one that another start is about to bind. A name that cannot be looked at refuses: the
+        /// guests that run may be in it, and another under its name would hide it.
         pub fn open_or_create(name: &str) -> Result<Self> {
-            let path = format!("/run/netns/{name}");
-            match NetNamespace::open(Path::new(&path)) {
-                Ok(ns) if ns.identity != NetNamespace::current()?.identity => Ok(ns),
-                _ => NetNamespace::create(name),
+            std::fs::create_dir_all(NAMESPACES).context(SystemSnafu {
+                what: "making the namespace directory",
+            })?;
+            let directory = File::open(NAMESPACES).context(SystemSnafu {
+                what: "opening the namespace directory",
+            })?;
+            rustix::fs::flock(&directory, rustix::fs::FlockOperation::LockExclusive)
+                .map_err(system("locking the namespace directory"))?;
+            let path = format!("{NAMESPACES}/{name}");
+            match step(found_at(Path::new(&path))?) {
+                Step::Open => NetNamespace::open(Path::new(&path)),
+                Step::Make { removes } => {
+                    if removes {
+                        tracing::warn!(
+                            path,
+                            "a namespace's file is there with none bound over it: its maker ended meanwhile, and it is made again"
+                        );
+                        std::fs::remove_file(&path).context(SystemSnafu {
+                            what: "removing an unbound namespace file",
+                        })?;
+                    }
+                    NetNamespace::create(name)
+                }
+                Step::Refuse(reason) => ChannelSnafu {
+                    reason: format!("{path} does not serve as the node's: {reason}"),
+                }
+                .fail(),
             }
         }
 
@@ -299,6 +365,43 @@ mod linux {
                         .build()
                     })?
             })
+        }
+    }
+
+    /// The directory of the named network namespaces.
+    const NAMESPACES: &str = "/run/netns";
+
+    /// The type of the file system that every namespace's file is of (`NSFS_MAGIC`).
+    const NAMESPACE_FILES: u32 = 0x6e73_6673;
+
+    /// What stands at `path`.
+    fn found_at(path: &Path) -> Result<Found> {
+        let what = "looking at a namespace's name";
+        let about = match std::fs::symlink_metadata(path) {
+            Ok(about) => about,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Found::Missing);
+            }
+            Err(error) => return Err(error).context(SystemSnafu { what }),
+        };
+        let kind = rustix::fs::statfs(path).map_err(system(what))?.f_type;
+        if kind as u32 == NAMESPACE_FILES {
+            let is_own = NetNamespace::open(path)?.is(NetNamespace::current()?.identity);
+            return Ok(Found::Namespace { is_own });
+        }
+        let is_empty_file = about.is_file() && about.len() == 0;
+        Ok(if is_empty_file {
+            Found::Unbound
+        } else {
+            Found::Other
+        })
+    }
+
+    /// Takes a namespace's name away: what is bound there first, which its removal would leave.
+    fn remove_name(path: &str) {
+        let _ = rustix::mount::unmount(path, rustix::mount::UnmountFlags::DETACH);
+        if let Err(error) = std::fs::remove_file(path) {
+            tracing::warn!(path, %error, "the file of a namespace that was not made stays");
         }
     }
 
@@ -449,7 +552,7 @@ mod linux {
     /// one that cannot be there, one that does says it is not.
     pub fn destroys_sockets() -> Result<bool> {
         let nobody = SockEntry {
-            family: agentrun_network_policy::Family::V4,
+            family: Family::V4,
             protocol: IPPROTO_TCP,
             state: 0,
             local: std::net::Ipv4Addr::UNSPECIFIED.into(),
@@ -506,9 +609,16 @@ mod linux {
         NetlinkQuery::over(netfilter()?).element(table, set, key)
     }
 
-    /// The purge at start, run on a hub thread.
+    /// The purge at start, run on a hub thread: the sockets first, whose packets would make the
+    /// entries again.
     pub fn purge_hub(purge: &Purge) -> Result<Purged> {
-        purge_hub_conntrack(&mut NetlinkQuery::conntrack()?, purge)
+        let mut sockets = purge_hub_sockets(&mut NetlinkQuery::sock_diag()?, purge)?;
+        let entries = purge_hub_conntrack(&mut NetlinkQuery::conntrack()?, purge)?;
+        sockets.refused.extend(entries.refused);
+        Ok(Purged {
+            deleted: entries.deleted,
+            ..sockets
+        })
     }
 
     /// Writes one sysctl under `/proc/sys` of the calling thread's namespace.
@@ -533,21 +643,26 @@ mod linux {
     const TUNSETOFFLOAD: u64 = 0x4004_54d0;
     const TUNSETVNETHDRSZ: u64 = 0x4004_54d8;
     const TUNGETIFF: u64 = 0x8004_54d2;
-    const IFF_TAP: i16 = 0x0002;
-    const IFF_NO_PI: i16 = 0x1000;
-    const IFF_VNET_HDR: i16 = 0x4000;
+    const IFF_TAP: u16 = 0x0002;
+    const IFF_NO_PI: u16 = 0x1000;
+    const IFF_VNET_HDR: u16 = 0x4000;
+    /// The TAP is made by this call: refused with `EBUSY` where one of its name is there.
+    const IFF_TUN_EXCL: u16 = 0x8000;
     const TUN_F_CSUM: libc::c_ulong = 0x01;
     const TUN_F_TSO4: libc::c_ulong = 0x02;
     const TUN_F_TSO6: libc::c_ulong = 0x04;
     const TUN_F_UFO: libc::c_ulong = 0x10;
 
-    /// Attaches a TUN descriptor to the TAP `name` (made where absent), with the virtio header.
+    /// Attaches a TUN descriptor to the TAP `name`, with the virtio header: made by this call
+    /// where `is_new`, and made where absent otherwise.
     #[allow(unsafe_code)]
-    fn tun_attach(fd: &OwnedFd, name: &IfName) -> Result<()> {
+    fn tun_attach(fd: &OwnedFd, name: &IfName, is_new: bool) -> Result<()> {
         use std::os::fd::AsRawFd;
         let mut ifreq = [0u8; 40];
         ifreq[..name.as_str().len()].copy_from_slice(name.as_str().as_bytes());
-        ifreq[16..18].copy_from_slice(&(IFF_TAP | IFF_NO_PI | IFF_VNET_HDR).to_ne_bytes());
+        let exclusive = if is_new { IFF_TUN_EXCL } else { 0 };
+        let flags = IFF_TAP | IFF_NO_PI | IFF_VNET_HDR | exclusive;
+        ifreq[16..18].copy_from_slice(&flags.to_ne_bytes());
         // SAFETY: `ifreq` is a live 40-byte buffer laid out as `struct ifreq` (the name, then the
         // flags), which `TUNSETIFF` reads and writes and does not keep.
         let result = unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, ifreq.as_mut_ptr()) };
@@ -564,7 +679,7 @@ mod linux {
 
     /// The name and flags of the TAP a TUN descriptor is attached to, read back from the kernel.
     #[allow(unsafe_code)]
-    fn tun_name(fd: &OwnedFd) -> Result<(String, i16)> {
+    fn tun_name(fd: &OwnedFd) -> Result<(String, u16)> {
         use std::os::fd::AsRawFd;
         let mut ifreq = [0u8; 40];
         // SAFETY: `ifreq` is a live 40-byte buffer laid out as `struct ifreq`, which `TUNGETIFF`
@@ -580,35 +695,39 @@ mod linux {
         }
         let end = ifreq[..16].iter().position(|byte| *byte == 0).unwrap_or(16);
         let name = String::from_utf8_lossy(&ifreq[..end]).into_owned();
-        Ok((name, i16::from_ne_bytes([ifreq[16], ifreq[17]])))
+        Ok((name, u16::from_ne_bytes([ifreq[16], ifreq[17]])))
     }
 
-    /// Makes the TAP survive its descriptor, sets the virtio header's size and the offloads a
-    /// VMM's device offers.
+    fn tun_failed(what: &'static str) -> NetError {
+        snafu::IntoError::into_error(SystemSnafu { what }, std::io::Error::last_os_error())
+    }
+
+    /// Makes the TAP survive its descriptor.
     #[allow(unsafe_code)]
-    fn tun_configure(fd: &OwnedFd, persist: bool) -> Result<()> {
+    fn tun_persist(fd: &OwnedFd) -> Result<()> {
+        use std::os::fd::AsRawFd;
+        let keep: libc::c_ulong = 1;
+        // SAFETY: `TUNSETPERSIST` takes its argument by value.
+        if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETPERSIST as _, keep) } < 0 {
+            return Err(tun_failed("keeping a TAP"));
+        }
+        Ok(())
+    }
+
+    /// Sets the virtio header's size and the offloads a VMM's device offers.
+    #[allow(unsafe_code)]
+    fn tun_configure(fd: &OwnedFd) -> Result<()> {
         use std::os::fd::AsRawFd;
         let raw = fd.as_raw_fd();
-        let fail = |what: &'static str| {
-            snafu::IntoError::into_error(SystemSnafu { what }, std::io::Error::last_os_error())
-        };
-        if persist {
-            // SAFETY: `TUNSETPERSIST` takes its argument by value.
-            let keep: libc::c_ulong = 1;
-            // SAFETY: as above, by value.
-            if unsafe { libc::ioctl(raw, TUNSETPERSIST as _, keep) } < 0 {
-                return Err(fail("keeping a TAP"));
-            }
-        }
         let size: libc::c_int = VNET_HEADER_BYTES;
         // SAFETY: `TUNSETVNETHDRSZ` reads one int through the pointer, which outlives the call.
         if unsafe { libc::ioctl(raw, TUNSETVNETHDRSZ as _, &size as *const libc::c_int) } < 0 {
-            return Err(fail("setting a TAP's virtio header"));
+            return Err(tun_failed("setting a TAP's virtio header"));
         }
         let offloads = TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6 | TUN_F_UFO;
         // SAFETY: `TUNSETOFFLOAD` takes its argument by value.
         if unsafe { libc::ioctl(raw, TUNSETOFFLOAD as _, offloads) } < 0 {
-            return Err(fail("setting a TAP's offloads"));
+            return Err(tun_failed("setting a TAP's offloads"));
         }
         Ok(())
     }
@@ -616,40 +735,39 @@ mod linux {
     fn open_tun() -> Result<OwnedFd> {
         rustix::fs::open(
             "/dev/net/tun",
-            rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NONBLOCK,
             rustix::fs::Mode::empty(),
         )
         .map_err(system("opening /dev/net/tun"))
     }
 
     impl TapQueue {
-        /// Builds a slot's TAP, on a hub thread: asks over rtnetlink that no link has the name
-        /// (a missing name resolved through the socket interface would start a module load),
-        /// makes the TAP with the virtio header and keeps the descriptor that made it, then sets
-        /// its MTU, the gateway MAC and its up state in one request. It holds no address.
-        pub fn create(name: &IfName, mtu: u32) -> Result<Self> {
-            let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
-            match rtnl.link_index(name.as_str()) {
-                Err(error) if no_device(&error) => {}
-                Ok(_) => {
-                    return ChannelSnafu {
-                        reason: format!("a link already has the TAP's name {name}"),
-                    }
-                    .fail();
-                }
-                Err(error) => return Err(error).context(RtnlSnafu),
-            }
+        /// Builds a slot's TAP, on a hub thread: makes it with the virtio header, refused where a
+        /// link has the name, and keeps the descriptor that made it; gives it no queue discipline,
+        /// then sets its MTU, the gateway MAC and its up state in one request and takes the
+        /// multicast route from it where `settings` says so. It holds no address. Only then is it
+        /// made to stay: what fails before leaves no TAP, since the descriptor closes.
+        pub fn create(name: &IfName, settings: TapSettings) -> Result<Self> {
             let fd = open_tun()?;
-            tun_attach(&fd, name)?;
-            tun_configure(&fd, true)?;
-            let index = rtnl.link_index(name.as_str()).context(RtnlSnafu)?;
+            tun_attach(&fd, name, true)?;
+            tun_configure(&fd)?;
+            let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
+            let index = rtnl.index_of(name.as_str()).context(RtnlSnafu)?;
+            rtnl.execute(&NoQueue { index }).context(RtnlSnafu)?;
             rtnl.execute(&LinkSetup {
                 index,
                 mac: Some(GATEWAY_MAC),
-                mtu: Some(mtu),
+                mtu: Some(settings.mtu),
                 up: true,
             })
             .context(RtnlSnafu)?;
+            if settings.without_multicast_route {
+                match rtnl.execute(&DeleteMulticastRoute { index }) {
+                    Err(error) if !no_route(&error) => return Err(error).context(RtnlSnafu),
+                    _ => {}
+                }
+            }
+            tun_persist(&fd)?;
             Ok(TapQueue {
                 fd,
                 name: name.clone(),
@@ -665,7 +783,7 @@ mod linux {
             let name = IfName::new(SCRATCH_TAP)?;
             std::thread::spawn(move || -> Result<Self> {
                 unshare_network()?;
-                TapQueue::create(&name, mtu)
+                TapQueue::create(&name, TapSettings::alone(mtu))
             })
             .join()
             .map_err(|_| {
@@ -682,8 +800,18 @@ mod linux {
             let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
             let index = rtnl.link_index(name.as_str()).context(RtnlSnafu)?;
             let fd = open_tun()?;
-            tun_attach(&fd, name)?;
-            tun_configure(&fd, false)?;
+            tun_attach(&fd, name, false)?;
+            tun_configure(&fd)?;
+            // The link has its carrier again once the kernel's link watch came to it, which beside
+            // many new links takes seconds, and passes nothing before. The question about one link
+            // by its name has the kernel come to it first.
+            let attached = rtnl.link_index(name.as_str()).context(RtnlSnafu)?;
+            ensure!(
+                attached == index,
+                ChannelSnafu {
+                    reason: format!("the TAP {name} was replaced while its queue was attached"),
+                }
+            );
             Ok(TapQueue {
                 fd,
                 name: name.clone(),
@@ -711,12 +839,14 @@ mod linux {
             })
         }
 
-        /// The index of a held slot's TAP, found by its name with nothing attached, on a hub
-        /// thread: a TAP has one queue, attached to one open file at a time, and a VMM that
-        /// outlived the restart may still hold it.
-        pub fn find(name: &IfName) -> Result<u32> {
+        /// Destroys the TAP `name`, on a hub thread; none is there is the same.
+        pub fn destroy_named(name: &IfName) -> Result<()> {
             let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
-            rtnl.link_index(name.as_str()).context(RtnlSnafu)
+            match rtnl.link_index(name.as_str()) {
+                Ok(index) => TapQueue::destroy_index(index),
+                Err(error) if no_device(&error) => Ok(()),
+                Err(error) => Err(error).context(RtnlSnafu),
+            }
         }
 
         /// Destroys the TAP of `index` with no queue attached, on a hub thread.
@@ -729,27 +859,29 @@ mod linux {
             }
         }
 
-        /// Drops what waits on the queue, after setting `O_NONBLOCK` again (a recycle).
+        /// Drops what waits on the queue, after setting `O_NONBLOCK` again: before a VMM is lent
+        /// it, and at a recycle. At most [`DRAINED_MOST`] frames: a queue holds fewer, and one that
+        /// fills as fast as it is read is not waited for.
         pub fn drain(&self) -> Result<usize> {
             let flags =
                 rustix::fs::fcntl_getfl(&self.fd).map_err(system("reading a queue's flags"))?;
             rustix::fs::fcntl_setfl(&self.fd, flags | rustix::fs::OFlags::NONBLOCK)
                 .map_err(system("setting a queue non-blocking"))?;
             let mut frame = vec![0u8; 65_536 + 64];
-            let mut dropped = 0;
-            loop {
+            for dropped in 0..DRAINED_MOST {
                 match rustix::io::read(&self.fd, &mut frame) {
                     Ok(0) => return Ok(dropped),
-                    Ok(_) => dropped += 1,
+                    Ok(_) => {}
                     Err(errno) if errno == rustix::io::Errno::AGAIN => return Ok(dropped),
                     Err(errno) => return Err(system("draining a queue")(errno)),
                 }
             }
+            Ok(DRAINED_MOST)
         }
 
         /// Sets the header size and offloads again (a recycle).
         pub fn reset(&self) -> Result<()> {
-            tun_configure(&self.fd, false)
+            tun_configure(&self.fd)
         }
 
         /// Destroys the TAP, on a hub thread: the link goes, then the queue closes.
@@ -774,7 +906,21 @@ mod linux {
         let root_end = plan.root_end();
         let hub_end = IfName::new(UPLINK_HUB)?;
         let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
-        if link_named(&mut rtnl, root_end.as_str())?.is_none() {
+        let has_hub_end = hub.run(|| -> Result<bool> {
+            let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
+            Ok(link_named(&mut rtnl, UPLINK_HUB)?.is_some())
+        })??;
+        let stands = match link_named(&mut rtnl, root_end.as_str())? {
+            // Its other end is in a hub whose name is gone: no guest reaches it, and nothing
+            // joins the two again.
+            Some(index) if !has_hub_end => {
+                tracing::warn!(link = %root_end, "the uplink leads to an earlier hub, which has no name any more: it is made again");
+                TapQueue::destroy_index(index)?;
+                false
+            }
+            found => found.is_some(),
+        };
+        if !stands {
             use std::os::fd::AsRawFd;
             rtnl.execute(&NewVeth {
                 name: &root_end,
@@ -795,7 +941,7 @@ mod linux {
         add_addresses(&mut rtnl, &root_addresses)?;
         let (root_neighbours, hub_neighbours) = plan.neighbours();
         for neighbour in &root_neighbours {
-            let index = link_named(&mut rtnl, &neighbour.link)?.unwrap_or(0);
+            let index = link_made(&mut rtnl, &neighbour.link)?;
             rtnl.execute(&NeighbourRequest {
                 index,
                 address: neighbour.address,
@@ -803,7 +949,7 @@ mod linux {
             })
             .context(RtnlSnafu)?;
         }
-        let root_index = link_named(&mut rtnl, root_end.as_str())?.unwrap_or(0);
+        let root_index = link_made(&mut rtnl, root_end.as_str())?;
         rtnl.execute(&LinkSetup {
             index: root_index,
             mac: None,
@@ -819,7 +965,7 @@ mod linux {
         let conntrack = plan.conntrack_sysctls();
         hub.run(move || -> Result<()> {
             let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
-            let lo = link_named(&mut rtnl, LOOPBACK)?.unwrap_or(1);
+            let lo = link_made(&mut rtnl, LOOPBACK)?;
             rtnl.execute(&LinkSetup {
                 index: lo,
                 mac: None,
@@ -834,7 +980,7 @@ mod linux {
                     .context(RtnlSnafu)?;
             }
             for name in [UPLINK_HUB, STEER] {
-                let index = link_named(&mut rtnl, name)?.unwrap_or(0);
+                let index = link_made(&mut rtnl, name)?;
                 rtnl.execute(&LinkSetup {
                     index,
                     mac: None,
@@ -845,7 +991,7 @@ mod linux {
             }
             add_addresses(&mut rtnl, &hub_addresses)?;
             for neighbour in &hub_neighbours {
-                let index = link_named(&mut rtnl, &neighbour.link)?.unwrap_or(0);
+                let index = link_made(&mut rtnl, &neighbour.link)?;
                 rtnl.execute(&NeighbourRequest {
                     index,
                     address: neighbour.address,
@@ -853,7 +999,7 @@ mod linux {
                 })
                 .context(RtnlSnafu)?;
             }
-            add_routes(&mut rtnl, &hub_routes)?;
+            add_routes(&mut rtnl, &hub_routes, true)?;
             for (v6, mark, table) in rules {
                 ignore_exists(rtnl.execute(&FwmarkRule {
                     v6,
@@ -867,7 +1013,88 @@ mod linux {
             apply_alone(&mut nf, &install, "the hub's tables")?;
             conntrack.iter().try_for_each(write_sysctl)
         })??;
-        add_routes(&mut rtnl, &plan.root_routes())?;
+        // The root end came up while its peer was down, and the kernel keeps its queue shut until
+        // its link watch comes to it: a second or more beside many new links. Both ends are up
+        // now, and a queue discipline set on it opens the queue at once.
+        rtnl.execute(&NoQueue { index: root_index })
+            .context(RtnlSnafu)?;
+        // Beside the host's own routes: one of another's to the same pool is kept, and the look at
+        // the host's routes that follows names it.
+        add_routes(&mut rtnl, &plan.root_routes(), false)?;
         Ok(hub)
+    }
+
+    /// Every `inet` table of the calling thread's namespace, with its comment.
+    pub fn host_tables() -> Result<Vec<(String, Option<String>)>> {
+        NetlinkQuery::over(netfilter()?).dump(table_dump_request, parse_table)
+    }
+
+    /// The chains of the calling thread's namespace that drop what is forwarded, each of a table
+    /// with no rule that names the link `uplink`: what a guest sends directly ends there, whatever
+    /// the node's own chain says.
+    pub fn dropping_chains(uplink: &str) -> Result<Vec<DroppingChain>> {
+        let mut query = NetlinkQuery::over(netfilter()?);
+        let mut chains = query.dump(chain_dump_request, parse_dropping_chain)?;
+        let mut kept = Vec::new();
+        for chain in chains.drain(..) {
+            let named = query.dump(
+                |sequence| rule_dump_request(&chain, sequence),
+                |rule| rule_names(rule, &chain, uplink).then_some(()),
+            )?;
+            if named.is_empty() {
+                kept.push(chain);
+            }
+        }
+        Ok(kept)
+    }
+
+    /// The host's routes beside the pools of `plan`: every table's, of the families the pools
+    /// are of.
+    pub fn routes_beside(plan: &HubPlan) -> Result<RoutesBeside> {
+        let socket = || agentrun_rtnl::KernelSocket::open().context(RtnlSnafu);
+        let mut query = NetlinkQuery::over(Box::new(socket()?));
+        let mut routes = Vec::new();
+        for family in [Family::V4, Family::V6] {
+            if plan.pools.iter().any(|pool| pool.family() == family) {
+                routes.extend(query.dump(
+                    |sequence| route_dump_request(family, sequence),
+                    |payload| Some(parse_route(payload)),
+                )?);
+            }
+        }
+        let routes: Vec<HostRoute> = routes.into_iter().flatten().collect();
+        let uplink = link_named(
+            &mut NetlinkSocket::over(socket()?),
+            plan.root_end().as_str(),
+        )?;
+        let names = socket_with(
+            AddressFamily::INET,
+            SocketType::DGRAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(system("opening a socket for the links' names"))?;
+        let name_of = |link| rustix::net::netdevice::index_to_name(&names, link).ok();
+        Ok(judge_routes(&routes, &plan.pools, uplink, name_of))
+    }
+
+    /// Removes routes on the node's own uplink that lead to no pool of its any more. One that is
+    /// gone already counts as removed.
+    pub fn remove_routes(stale: &[HostRoute]) -> Result<()> {
+        let mut rtnl = NetlinkSocket::open().context(RtnlSnafu)?;
+        for route in stale {
+            let Some(index) = route.links.first().copied() else {
+                continue;
+            };
+            match rtnl.execute(&DeleteRoute {
+                index,
+                destination: route.destination,
+                table: route.table,
+            }) {
+                Err(error) if !no_route(&error) => return Err(error).context(RtnlSnafu),
+                _ => {}
+            }
+        }
+        Ok(())
     }
 }

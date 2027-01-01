@@ -12,6 +12,9 @@ pub struct RestoreFormat {
     pub revision: u64,
     #[serde(rename = "virt", skip_serializing_if = "Option::is_none")]
     pub virt: Option<models::Virt>,
+    /// The name of the network link the node gives its guests, or that a saved guest holds in its memory. A saved guest that holds one is restored only on a node of the same one.
+    #[serde(rename = "guest_link", skip_serializing_if = "Option::is_none")]
+    pub guest_link: Option<String>,
 }
 
 impl RestoreFormat {
@@ -20,6 +23,7 @@ impl RestoreFormat {
             family,
             revision,
             virt: None,
+            guest_link: None,
         }
     }
 }

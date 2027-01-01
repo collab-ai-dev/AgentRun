@@ -118,6 +118,48 @@ async fn a_guest_waits_only_for_the_bytes_it_lacks() {
     assert_eq!(f.wait_for(f.start() + CHUNK).await, None);
 }
 
+/// 100 guests wait for the last byte of a run of 64 frames: each is woken once, and one that gave
+/// up is forgotten.
+#[tokio::test(start_paused = true)]
+async fn a_waiter_is_woken_once_and_not_for_each_frame() {
+    let f = flight(4 << 20);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let mut waiters = Vec::new();
+    for _ in 0..100 {
+        let (f, polls) = (Arc::clone(&f), Arc::clone(&polls));
+        waiters.push(tokio::spawn(async move {
+            let mut wait = Box::pin(f.wait_for(f.start() + f.len()));
+            std::future::poll_fn(|cx| {
+                polls.fetch_add(1, Ordering::Relaxed);
+                wait.as_mut().poll(cx)
+            })
+            .await
+        }));
+    }
+    let gone = tokio::spawn({
+        let f = Arc::clone(&f);
+        async move { f.wait_for(f.start() + f.len()).await }
+    });
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    gone.abort();
+    assert!(gone.await.unwrap_err().is_cancelled());
+    assert_eq!(f.state.lock().waiters.len(), 100);
+    let frame = (4 << 20) / 64;
+    for i in 0..64u64 {
+        let from = i * frame;
+        assert_eq!(
+            f.deliver(f.start() + from, bytes(from, frame as usize)),
+            frame
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    for waiter in waiters {
+        assert_eq!(waiter.await.unwrap(), None);
+    }
+    assert_eq!(polls.load(Ordering::Relaxed), 200);
+    assert!(f.state.lock().waiters.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_promotion_wakes_its_fetch() {
     let f = flight(CHUNK);
@@ -128,11 +170,10 @@ async fn a_promotion_wakes_its_fetch() {
     };
     tokio::task::yield_now().await;
     assert!(!watcher.is_finished());
-    assert!(f.join_guest());
-    assert!(!f.join_guest());
+    f.join_guest();
+    f.join_guest();
     watcher.await.unwrap();
     assert!(f.is_demand());
-    assert_eq!(f.guests(), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -174,4 +215,53 @@ async fn a_run_is_stored_only_once_its_write_wrote_it_whole() {
         !skipped.stored(),
         "a write skipped or failed stores nothing"
     );
+}
+
+/// The first guest that reaches a window asked ahead asks the next one, however it reaches it.
+#[test]
+fn a_window_ahead_is_reached_once() {
+    let window = Flight::new(1, 0..4, 0, 4 * CHUNK, false, Some(4));
+    assert_eq!(window.reach(), Some(4));
+    assert_eq!(window.reach(), None);
+    // Any other flight is no window.
+    assert_eq!(flight(CHUNK).reach(), None);
+}
+
+/// A fetch is for nobody once the reads that waited on it left without a byte, or its broker went.
+#[test]
+fn a_flight_is_for_nobody_once_its_reads_left_without_a_byte() {
+    let f = flight(4 * CHUNK);
+    assert!(!f.is_for_nobody(false), "nobody came yet");
+    assert!(f.is_for_nobody(true), "nor will anyone");
+    let (one, other) = (f.read_by(), f.read_by());
+    assert!(!f.is_for_nobody(true));
+    drop(one);
+    assert!(!f.is_for_nobody(false));
+    drop(other);
+    assert!(f.is_for_nobody(false));
+    // Half of it is here: the rest warms the cache.
+    f.deliver(f.start(), Bytes::from(vec![0; 2 * CHUNK as usize]));
+    assert!(!f.is_for_nobody(true));
+    // A read that had its bytes leaves the rest of the run to come.
+    let f = flight(4 * CHUNK);
+    let read = f.read_by();
+    f.deliver(f.start(), Bytes::from(vec![0; CHUNK as usize]));
+    read.served();
+    drop(read);
+    assert!(!f.is_for_nobody(false));
+}
+
+/// A sender of tiny frames costs neither an entry for each nor their receive buffers.
+#[test]
+fn small_frames_are_gathered() {
+    let f = flight(CHUNK);
+    let bytes: Vec<u8> = (0..CHUNK).map(|n| (n % 251) as u8).collect();
+    for (at, byte) in bytes.iter().enumerate().take(4096) {
+        f.deliver(f.start() + at as u64, Bytes::copy_from_slice(&[*byte]));
+    }
+    assert!(f.state.lock().segments.len() <= SMALL_FRAMES);
+    f.deliver(f.start() + 4096, Bytes::copy_from_slice(&bytes[4096..]));
+    let mut read = vec![0; CHUNK as usize];
+    assert_eq!(f.copy_out(f.start(), &mut read), read.len());
+    assert_eq!(read, bytes);
 }

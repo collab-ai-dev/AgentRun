@@ -112,32 +112,6 @@ impl From<NodeKind> for VirtRequirement {
     }
 }
 
-/// Whether the view can place a create of some kind requirement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KindAvailability {
-    /// A live, placeable node of the kind exists.
-    Available,
-    /// The view holds no node of the kind: `unsupported_combination`.
-    NoNodeOfKind,
-    /// Nodes of the kind exist and none is live and placeable: `capacity_unavailable`,
-    /// retryable.
-    NoneLive,
-}
-
-impl KindAvailability {
-    /// The availability from the view's count of nodes of the kind, and of those live and
-    /// placeable.
-    pub const fn of(nodes_of_kind: usize, live_placeable_of_kind: usize) -> Self {
-        if nodes_of_kind == 0 {
-            KindAvailability::NoNodeOfKind
-        } else if live_placeable_of_kind == 0 {
-            KindAvailability::NoneLive
-        } else {
-            KindAvailability::Available
-        }
-    }
-}
-
 /// A node's host pressure, the worst of its readings. It ranks a node and never excludes one;
 /// levels order from `normal` (best) to `critical`.
 #[derive(

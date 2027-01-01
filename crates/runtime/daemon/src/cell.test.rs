@@ -564,8 +564,11 @@ fn the_peer_endpoint_is_read_from_its_record_at_the_advertised_host() {
     let stated = super::peer_endpoint(&record, "https://10.1.2.3:8443").unwrap();
     assert_eq!(stated.endpoint_id, "ab".repeat(32));
     assert_eq!(stated.direct_addresses, vec!["10.1.2.3:7443".to_owned()]);
-    // An advertised name is no address a peer dials: no endpoint is stated.
-    assert!(super::peer_endpoint(&record, "https://node-a.example:8443").is_none());
+    // An advertised name is no address a peer dials. The key is stated all the same: a provider
+    // serves only the members it knows, and this node reads from its peers though none reads from it.
+    let reader = super::peer_endpoint(&record, "https://node-a.example:8443").unwrap();
+    assert_eq!(reader.endpoint_id, "ab".repeat(32));
+    assert!(reader.direct_addresses.is_empty());
     std::fs::write(
         &record,
         serde_json::to_vec(&serde_json::json!({
@@ -720,6 +723,8 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
             post(move |Json(body): Json<serde_json::Value>| async move {
                 let refuse = body["round"] == 2;
                 seen.lock().push(body);
+                // The target fetches within the call.
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 if refuse {
                     return (
                         http::StatusCode::CONFLICT,
@@ -742,7 +747,8 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
         &format!("http://{address}"),
         "node-token".into(),
         None,
-        Duration::from_secs(5),
+        // The bound of the short calls, which a round is none of.
+        Duration::from_millis(50),
     )
     .unwrap();
     let archives: CellArchives<SimBackend> = CellArchives::new(
@@ -758,8 +764,14 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
         artifact: attempt().artifact,
         round: 1,
         memory_chain: chain,
-        rootfs_chain: None,
-        deadline_ms: 5_000,
+        rootfs_chain: Some(chain),
+        rootfs_base: Some(agentrun_node::ChainBase {
+            layers: 2,
+            image: agentrun_identity::ObjectDigest::of_bytes(b"image"),
+            size: 1 << 30,
+        }),
+        rootfs_drive: Some(1),
+        deadline_ms: super::now_ms() + 10_000,
     };
     let fetched = archives.handoff_round(&round).unwrap();
     assert_eq!(
@@ -772,8 +784,15 @@ fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
     let seen = seen.lock().clone();
     assert_eq!(seen[0]["memory_chain"], chain.to_string());
     assert_eq!(seen[0]["round"], 1);
-    assert_eq!(seen[0]["deadline_at"], 5_000);
+    assert_eq!(seen[0]["deadline_at"], round.deadline_ms);
     assert_eq!(seen[0]["sandbox_id"], attempt().sandbox.to_string());
+    let base = serde_json::json!({
+        "layers": 2,
+        "image": agentrun_identity::ObjectDigest::of_bytes(b"image").to_string(),
+        "image_size": 1 << 30,
+    });
+    assert_eq!(seen[0]["rootfs_base"], base);
+    assert_eq!(seen[0]["rootfs_drive"], 1);
 }
 
 #[test]
@@ -907,4 +926,108 @@ fn the_recorded_interests_are_posted_by_their_kind_and_the_answer_written_as_hin
     );
     assert_eq!(written["manifests"][hex.as_str()][0]["expires_at"], 99);
     assert!(written["manifests"].get("0".repeat(64)).is_none());
+}
+
+/// A digest just noted is asked about at once, not at the next round. The wake is an inotify watch,
+/// which only Linux has.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_digest_just_noted_is_asked_about_at_once() {
+    use agentrun_identity::ObjectDigest;
+    use agentrun_node_channel::records::discovery::{
+        INTERESTS_RECORD, Interest, InterestsRecord, POLICY_RECORD, Policy,
+    };
+
+    let (asked, mut asks) = tokio::sync::mpsc::unbounded_channel();
+    let discover = post(
+        move |Json(request): Json<internal::RangeDiscoveryRequest>| {
+            let asked = asked.clone();
+            async move {
+                let digests: Vec<String> = (request.interests.into_iter())
+                    .map(|interest| interest.manifest_digest)
+                    .collect();
+                asked.send((tokio::time::Instant::now(), digests)).unwrap();
+                Json(members_page("g1", &["a"], 4_000_000_000))
+            }
+        },
+    );
+    let router = axum::Router::new().route("/internal/v1/artifacts/ranges:discover", discover);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = CellClient::new(
+        &format!("http://{address}"),
+        "t".into(),
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let endpoint = agentrun_node_api::PeerEndpointSource::new(|| {
+        Some(internal::NodePeerEndpoint {
+            endpoint_id: "ab".repeat(32),
+            ..Default::default()
+        })
+    });
+    let stop = tokio_util::sync::CancellationToken::new();
+    let policy = || -> Option<Policy> {
+        let bytes = std::fs::read(dir.path().join(POLICY_RECORD)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    };
+    let stands = Arc::new(Mutex::new(Policy::default()));
+    let said = Arc::clone(&stands);
+    let keeping = tokio::spawn(crate::cell::keep_members(
+        client,
+        endpoint,
+        move || *said.lock(),
+        dir.path().join("remote.range-members.json"),
+        stop.clone(),
+    ));
+    let within = Duration::from_secs(10);
+    let (first, digests) = tokio::time::timeout(within, asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(digests.is_empty());
+    assert_eq!(policy(), Some(Policy::default()));
+    // The operator drains the node: the next round tells its remote process.
+    let (leaving, draining) = (true, false);
+    *stands.lock() = Policy { leaving, draining };
+
+    // Past the least time between two asks, and well before the next round.
+    tokio::time::sleep_until(first + crate::cell::INTERESTS_APART).await;
+    let digest = ObjectDigest::of_bytes(b"document");
+    let record = InterestsRecord {
+        interests: vec![Interest {
+            digest,
+            publication_root: false,
+            blob_document: true,
+            blob: "objects/d".to_owned(),
+            tenant: None,
+            artifact_id: None,
+        }],
+    };
+    let noted_at = tokio::time::Instant::now();
+    agentrun_remote::records::store(&dir.path().join(INTERESTS_RECORD), &record).unwrap();
+    let (asked_at, digests) = tokio::time::timeout(within, asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(digests.len(), 1);
+    assert!(
+        asked_at < noted_at + MEMBERS_EVERY / 2,
+        "asked {:?} after it was noted",
+        asked_at - noted_at
+    );
+    assert_eq!(policy(), Some(Policy { leaving, draining }));
+    let draining = true;
+    *stands.lock() = Policy { leaving, draining };
+    tokio::time::timeout(within, asks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(policy(), Some(Policy { leaving, draining }));
+    stop.cancel();
+    keeping.await.unwrap();
 }

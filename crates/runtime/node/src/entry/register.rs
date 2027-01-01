@@ -50,7 +50,11 @@ const NAME_MAX_BYTES: usize = 128;
 pub struct GuestKit {
     /// The one guest runtime the node boots.
     pub runtime: GuestRuntime,
-    /// The tools drive: the image a Linux guest boots from, and its agent's wire.
+    /// The runtime spelled as a root's, where the node's guests boot UEFI: the one a whole disk
+    /// boots under.
+    pub root_runtime: Option<agentrun_artifact_format::Runtime>,
+    /// The tools drive: the image a Linux guest boots from (a UEFI guest's agent disk), and its
+    /// agent's wire.
     pub tools: ToolsDrive,
     /// The drive of a start with the SDK daemon, where the node has one: [`GuestKit::for_start`]
     /// puts it in the place of `tools`.
@@ -107,6 +111,16 @@ impl GuestKit {
             sentry_revision: sdk.sentry_revision.clone(),
             ..self.clone()
         }))
+    }
+
+    /// Whether a sentry guest that boots `kernel` runs here, `Err` with why not. The node's own
+    /// kernel is judged with the node's own drive. A version's kernel is another: the store pinned
+    /// it with the version's drive, both of one sentry, whatever this node's file names.
+    pub fn serves_sentry_on(&self, kernel: Option<&HostPath>) -> std::result::Result<(), String> {
+        if kernel.is_some() && kernel != self.kernel.as_ref() {
+            return Ok(());
+        }
+        self.serves_sentry()
     }
 
     /// Whether the kit serves a sentry guest: a drive that carries a sentry, an attested
@@ -278,6 +292,26 @@ impl GuestBase {
         })
     }
 
+    /// The runtime a root boots under on this node, as a root names it.
+    pub fn runtime_of_roots(&self) -> agentrun_artifact_format::Runtime {
+        use agentrun_artifact_format::{Architecture, Boot, Os, Platform, Runtime};
+        self.root_runtime.unwrap_or(Runtime {
+            platform: Platform {
+                os: match self.runtime.os {
+                    agentrun_vmm_ir::GuestOs::Linux => Os::Linux,
+                    agentrun_vmm_ir::GuestOs::Android => Os::Android,
+                    agentrun_vmm_ir::GuestOs::Windows => Os::Windows,
+                    agentrun_vmm_ir::GuestOs::Macos => Os::Macos,
+                },
+                architecture: match self.runtime.architecture {
+                    agentrun_vmm_ir::GuestArch::X86_64 => Architecture::X86_64,
+                    agentrun_vmm_ir::GuestArch::Aarch64 => Architecture::Aarch64,
+                },
+            },
+            boot: Boot::LinuxKernel,
+        })
+    }
+
     /// What a cold-booted guest of this base keeps of each kernel feature, as the node's start
     /// logs it: off, kept, named by the base, or absent on this architecture.
     pub fn kernel_features_kept(&self) -> String {
@@ -288,6 +322,7 @@ impl GuestBase {
     pub fn with_tools(self, tools: ToolsDrive) -> GuestKit {
         GuestKit {
             runtime: self.runtime,
+            root_runtime: self.root_runtime,
             tools,
             sdk: None,
             kernel: self.kernel,
@@ -870,13 +905,84 @@ struct Decoded {
     size: u64,
 }
 
-/// The root a manifest names: its upper and its lowers in attach order, and its direct subtrees.
+/// The root a manifest names: its writable disk, and the images under it.
 #[derive(Clone, Debug)]
 struct ConfiguredRoot {
     upper: (Manifest, DiskChainDocument),
-    lowers: Vec<(Manifest, DiskChainDocument)>,
-    direct: Vec<String>,
-    runtime: Option<agentrun_artifact_format::Runtime>,
+    kind: ConfiguredKind,
+}
+
+#[derive(Clone, Debug)]
+enum ConfiguredKind {
+    /// An overlay upper: its lowers in attach order and its direct subtrees.
+    Overlay {
+        lowers: Vec<(Manifest, DiskChainDocument)>,
+        direct: Vec<String>,
+        runtime: Option<agentrun_artifact_format::Runtime>,
+    },
+    /// A firmware guest's whole disk.
+    WholeDisk {
+        runtime: agentrun_artifact_format::Runtime,
+    },
+}
+
+impl ConfiguredRoot {
+    fn lowers(&self) -> &[(Manifest, DiskChainDocument)] {
+        match &self.kind {
+            ConfiguredKind::Overlay { lowers, .. } => lowers,
+            ConfiguredKind::WholeDisk { .. } => &[],
+        }
+    }
+
+    /// How the root lies on its VM's disk on the node of `kit`: refused where it is another
+    /// runtime's.
+    fn shape(&self, kit: &GuestKit) -> Result<RootShape> {
+        let (direct, runtime) = match &self.kind {
+            ConfiguredKind::WholeDisk { runtime } => {
+                let (_, sectors) =
+                    super::registered::whole_disk_vm(runtime, kit.root_runtime.as_ref())?;
+                return Ok(RootShape::WholeDisk { sectors });
+            }
+            ConfiguredKind::Overlay {
+                direct, runtime, ..
+            } => (direct, runtime),
+        };
+        // A node whose guests boot UEFI boots whole disks alone.
+        if kit.runtime.boot == agentrun_vmm_ir::GuestBoot::Uefi {
+            return Err(infeasible(
+                "an overlay root boots a Linux kernel: this node's guests boot UEFI",
+            ));
+        }
+        // A root that names no runtime is a Linux guest's, of the node's architecture.
+        let wanted = match runtime {
+            None => GuestRuntime::linux(kit.runtime.architecture),
+            Some(runtime) => GuestRuntime {
+                os: runtime.platform.os.into(),
+                architecture: runtime.platform.architecture.into(),
+                boot: match runtime.boot {
+                    agentrun_artifact_format::Boot::LinuxKernel => {
+                        agentrun_vmm_ir::GuestBoot::LinuxKernel
+                    }
+                    agentrun_artifact_format::Boot::Uefi { .. } => agentrun_vmm_ir::GuestBoot::Uefi,
+                },
+            },
+        };
+        if wanted != kit.runtime {
+            return Err(infeasible("the root's guest runtime is not the node's"));
+        }
+        Ok(RootShape::Overlay {
+            direct: direct.clone(),
+        })
+    }
+}
+
+/// How a template's root lies on its VM's disk.
+#[derive(Clone, Debug)]
+enum RootShape {
+    /// The upper of an overlay over read-only images, with its direct subtrees.
+    Overlay { direct: Vec<String> },
+    /// The guest's own disk, in its sectors.
+    WholeDisk { sectors: BlockSize },
 }
 
 fn invalid(what: impl Into<String>) -> EngineError {
@@ -993,9 +1099,9 @@ fn read_chain(dir: &Path, manifest: &Manifest) -> Result<DiskChainDocument> {
     Ok(document.into_parts().0)
 }
 
-/// The root the manifest at `path` names: an overlay upper, its layers and, over two or more,
-/// its image of metadata, each read from the file its digest names in the same directory; and
-/// the manifest's bytes.
+/// The root the manifest at `path` names: a whole disk, or an overlay upper, its layers and, over
+/// two or more, its image of metadata, each read from the file its digest names in the same
+/// directory; and the manifest's bytes.
 fn read_root(path: &Path) -> Result<(ContentDigest, ConfiguredRoot, Vec<u8>)> {
     let dir = path
         .parent()
@@ -1013,10 +1119,10 @@ fn read_root(path: &Path) -> Result<(ContentDigest, ConfiguredRoot, Vec<u8>)> {
             direct,
             runtime,
         } => (layers.clone(), *metadata, direct.clone(), *runtime),
-        RootRole::WholeDisk { .. } => {
-            return Err(unsupported(
-                "a whole disk root: this node boots the Linux kernel of its guest kit",
-            ));
+        RootRole::WholeDisk { runtime } => {
+            let kind = ConfiguredKind::WholeDisk { runtime: *runtime };
+            let upper = (upper, upper_chain);
+            return Ok((root_digest, ConfiguredRoot { upper, kind }, bytes));
         }
         other => {
             return Err(invalid(format!(
@@ -1052,9 +1158,11 @@ fn read_root(path: &Path) -> Result<(ContentDigest, ConfiguredRoot, Vec<u8>)> {
         root_digest,
         ConfiguredRoot {
             upper: (upper, upper_chain),
-            lowers,
-            direct,
-            runtime,
+            kind: ConfiguredKind::Overlay {
+                lowers,
+                direct,
+                runtime,
+            },
         },
         bytes,
     ))
@@ -1087,15 +1195,14 @@ fn decode_image(data_dir: &Path, dir: &Path, document: &DiskChainDocument) -> Re
     let store = data_dir.join("decoded");
     fs::create_dir_all(&store).map_err(io("create the decoded store", &store))?;
     let path = store.join(decoded_name(document));
-    let held = fs::metadata(&path).is_ok_and(|meta| meta.len() == document.virtual_size);
-    if !held {
+    super::decoded::hold(&path, document.virtual_size, None, || {
         let layers: Vec<PathBuf> = document
             .lowers
             .iter()
             .map(|layer| dir.join(layer.name.to_string()))
             .collect();
-        super::pull::decode_chain(document, &layers, &path)?;
-    }
+        super::decoded::decode_chain(document, &layers, &path)
+    })?;
     Ok(Decoded {
         path,
         digest: document.subject,
@@ -1103,19 +1210,22 @@ fn decode_image(data_dir: &Path, dir: &Path, document: &DiskChainDocument) -> Re
     })
 }
 
-/// Whether every read-only image and the root's file a template's VM names is on disk.
-fn images_present(spec: &VmSpec) -> bool {
+/// The root's file and every read-only image a template's VM names.
+pub(crate) fn images_of(spec: &VmSpec) -> impl Iterator<Item = &HostPath> {
     let root = match &spec.root {
         Root::Block { backing, .. } => backing.attach_path(),
         Root::Pmem { image } => &image.path,
     };
-    std::iter::once(root)
-        .chain(
-            spec.overlay
-                .iter()
-                .flat_map(|o| o.images.iter().map(|i| &i.path)),
-        )
-        .all(|path| fs::metadata(path.as_path()).is_ok())
+    std::iter::once(root).chain(
+        spec.overlay
+            .iter()
+            .flat_map(|o| o.images.iter().map(|i| &i.path)),
+    )
+}
+
+/// Whether every read-only image and the root's file a template's VM names is on disk.
+fn images_present(spec: &VmSpec) -> bool {
+    images_of(spec).all(|path| fs::metadata(path.as_path()).is_ok())
 }
 
 fn host_path(path: &Path) -> Result<HostPath> {
@@ -1123,12 +1233,12 @@ fn host_path(path: &Path) -> Result<HostPath> {
 }
 
 /// The template's VM: the kit's runtime, tools drive and default size, its writable disk over
-/// `upper` and its lowers over `transport`.
+/// `upper`, as `shape` says, and its lowers over `transport`.
 fn template_spec(
     kit: &GuestKit,
     upper: &Decoded,
     lowers: &[Decoded],
-    direct: Vec<String>,
+    shape: RootShape,
     size: Size,
     sentry: bool,
     transport: OverlayTransport,
@@ -1144,6 +1254,19 @@ fn template_spec(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    let (layout, block_size, overlay) = match shape {
+        RootShape::Overlay { direct } => (
+            RootLayout::OverlayUpper,
+            BlockSize::B4096,
+            Some(OverlayStack {
+                images,
+                direct,
+                transport,
+                served: std::collections::BTreeMap::new(),
+            }),
+        ),
+        RootShape::WholeDisk { sectors } => (RootLayout::WholeDisk, sectors, None),
+    };
     Ok(VmSpec {
         runtime: kit.runtime,
         boot,
@@ -1152,19 +1275,15 @@ fn template_spec(
         limits: SandboxLimits::UNLIMITED,
         priority: SandboxClass::LatencySensitive,
         root: Root::Block {
-            layout: RootLayout::OverlayUpper,
+            layout,
             backing: RootBacking::LocalChain {
                 writer: host_path(&upper.path)?,
                 size_bytes: upper.size,
             },
-            block_size: BlockSize::B4096,
+            block_size,
         },
         tools: kit.tools.clone(),
-        overlay: Some(OverlayStack {
-            images,
-            direct,
-            transport,
-        }),
+        overlay,
         data_disks: Vec::new(),
         filesystems: Vec::new(),
         nics: Vec::new(),
@@ -1377,28 +1496,7 @@ impl<D: Driver + 'static> Engine<D> {
                 return Ok(RegisterOutcome::Held(identity));
             }
         }
-        // A node whose guests boot UEFI boots whole disks alone.
-        if kit.runtime.boot == agentrun_vmm_ir::GuestBoot::Uefi {
-            return Err(EngineError::refused(agentrun_launch::Refusal::new(
-                agentrun_launch::RefusalCode::NodeInfeasible,
-                "an overlay root boots a Linux kernel: this node's guests boot UEFI",
-            )));
-        }
-        if let Some(runtime) = &root.runtime {
-            let wanted = GuestRuntime {
-                os: runtime.platform.os.into(),
-                architecture: runtime.platform.architecture.into(),
-                boot: kit.runtime.boot,
-            };
-            if wanted != kit.runtime
-                || !matches!(runtime.boot, agentrun_artifact_format::Boot::LinuxKernel)
-            {
-                return Err(EngineError::refused(agentrun_launch::Refusal::new(
-                    agentrun_launch::RefusalCode::NodeInfeasible,
-                    "the root's guest runtime is not the node's",
-                )));
-            }
-        }
+        let shape = root.shape(kit)?;
         let dir = registration
             .manifest
             .parent()
@@ -1407,7 +1505,7 @@ impl<D: Driver + 'static> Engine<D> {
         // already is read in place.
         let shards = core.settings.shard_dirs();
         let room = crate::flat::DiskRoom::new(
-            std::sync::Arc::clone(&core.disk),
+            std::sync::Arc::clone(&core.disk_readings) as _,
             core.settings.disk_pressure_ppm.1,
         );
         let key = decoded_name(&root.upper.1);
@@ -1424,7 +1522,7 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(invalid("a template's writable disk is above 0 bytes"));
             }
             let lowers = root
-                .lowers
+                .lowers()
                 .iter()
                 .map(|(_, document)| decode_homed(&shards, &home, dir, document))
                 .collect::<Result<Vec<_>>>()?;
@@ -1437,7 +1535,7 @@ impl<D: Driver + 'static> Engine<D> {
             kit,
             &upper,
             &lowers,
-            root.direct.clone(),
+            shape.clone(),
             device_only,
             sentry.is_some(),
             crate::entry::registered::image_transport(&core.settings),
@@ -1449,7 +1547,7 @@ impl<D: Driver + 'static> Engine<D> {
             kit,
             &upper,
             &lowers,
-            root.direct,
+            shape,
             kit.default_size,
             sentry.is_some(),
             crate::entry::registered::image_transport(&core.settings),

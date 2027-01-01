@@ -65,8 +65,9 @@ Mac, stage inside the Linux VM onto its own disk (not onto a shared mount) and b
 **`check`** computes each import plus its series with `git apply --cached` in a temporary index and
 compares it with the working copy (read through another temporary index, ignore rules respected);
 it prints each differing path. It also refuses a malformed series (unlisted, missing or misnumbered
-patches), a patch without the AgentRun author, a re-wrap, a citation of a design document, and a
-kernel patch that does not name the pin. With `AGENTRUN_KERNEL_SRC` naming a clone that holds the
+patches), a patch without the AgentRun author, a re-wrap, a citation of a design document, a
+kernel patch that does not name the pin, and a tree whose `Cargo.lock` names other dependencies of
+a staged crate than the crate has, which a build with `--locked` refuses. With `AGENTRUN_KERNEL_SRC` naming a clone that holds the
 kernel commit, the kernel series is also applied there in order (in a temporary index; the clone is
 not touched); where that path is not on this host but `AGENTRUN_LINUX_SHELL` (below) is set, the
 kernel check runs through it. Git writes nothing into a repository: objects go to a private object

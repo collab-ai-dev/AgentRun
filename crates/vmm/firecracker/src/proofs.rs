@@ -642,32 +642,36 @@ pub fn hotplug_boot_args() -> String {
     )
 }
 
-/// The verdict of the hotplug proofs from the plugged size after the plug and after the unplug:
-/// whether memory grows, whether it shrinks, and what was found.
-pub fn hotplug_verdict(after_plug: Option<u64>, after_unplug: Option<u64>) -> (bool, bool, String) {
+/// The verdict of the hotplug proofs from the plugged size after the plug and after the unplug,
+/// each unknown where the guest's driver took no request.
+pub fn hotplug_verdict(after_plug: Option<u64>, after_unplug: Option<u64>) -> HotplugAnswer {
+    let shown = |mib: Option<u64>| mib.map_or_else(|| "unknown".to_owned(), |mib| mib.to_string());
     match (after_plug, after_unplug) {
-        (Some(HOTPLUG_STEP_MIB), Some(0)) => (
-            true,
-            true,
-            format!("one {HOTPLUG_STEP_MIB} MiB step plugged and unplugged"),
-        ),
-        (Some(HOTPLUG_STEP_MIB), unplugged) => (
-            true,
-            false,
-            format!(
+        (Some(HOTPLUG_STEP_MIB), Some(0)) => HotplugAnswer {
+            grow: true,
+            shrink: true,
+            found: format!("one {HOTPLUG_STEP_MIB} MiB step plugged and unplugged"),
+            is_final: true,
+        },
+        (Some(HOTPLUG_STEP_MIB), unplugged) => HotplugAnswer {
+            grow: true,
+            shrink: false,
+            found: format!(
                 "one {HOTPLUG_STEP_MIB} MiB step plugged; {} MiB stayed plugged after the unplug",
-                unplugged.map_or_else(|| "unknown".to_owned(), |mib| mib.to_string())
+                shown(unplugged)
             ),
-        ),
-        (plugged, _) => (
-            false,
-            false,
-            format!(
+            is_final: unplugged == Some(HOTPLUG_STEP_MIB),
+        },
+        (plugged, _) => HotplugAnswer {
+            grow: false,
+            shrink: false,
+            found: format!(
                 "{} MiB plugged of a {HOTPLUG_STEP_MIB} MiB step within {} s",
-                plugged.map_or_else(|| "unknown".to_owned(), |mib| mib.to_string()),
+                shown(plugged),
                 HOTPLUG_STEP_BOUND.as_secs()
             ),
-        ),
+            is_final: plugged == Some(0),
+        },
     }
 }
 
@@ -680,6 +684,10 @@ pub struct HotplugAnswer {
     pub shrink: bool,
     /// What was found, or why a proof failed.
     pub found: String,
+    /// The answer is the guest kernel's, and a node keeps it: both steps held, or the guest took
+    /// the request and not one block moved, as with a kernel that lacks the option. What a slow
+    /// host left half done, or never asked, is proved again at the next start.
+    pub is_final: bool,
 }
 
 /// The memory hotplug proofs (optional): one VM, booted on `kernel` with the tools drive `tools`
@@ -690,6 +698,7 @@ pub fn memory_hotplug(binary: &Path, kernel: &Path, tools: &Path, dir: &Path) ->
         grow: false,
         shrink: false,
         found,
+        is_final: false,
     };
     if let Err(error) = fs::create_dir_all(dir) {
         return failed(format!("{}: {error}", dir.display()));
@@ -744,12 +753,7 @@ pub fn memory_hotplug(binary: &Path, kernel: &Path, tools: &Path, dir: &Path) ->
         _ => None,
     };
     drop(vmm);
-    let (grow, shrink, found) = hotplug_verdict(plugged, unplugged);
-    HotplugAnswer {
-        grow,
-        shrink,
-        found,
-    }
+    hotplug_verdict(plugged, unplugged)
 }
 
 /// Asks the VM's hotplug region for `requested` MiB and answers the plugged size once it is
@@ -780,7 +784,7 @@ fn step_to(vmm: &ProofVmm, requested: u64, bound: Duration) -> Option<u64> {
     plugged
 }
 
-pub use agentrun_vmm_driver::proofs::{KeptProof, files_key, keep_answer, kept_answer, proof_key};
+pub use agentrun_vmm_driver::proofs::{KeptProof, host_answer_key, keep_answer, kept_answer};
 
 #[cfg(test)]
 #[path = "proofs.test.rs"]

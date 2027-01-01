@@ -2,7 +2,11 @@
 //!
 //! Commands: `echo ARGS...` prints its arguments; `cat` echoes its input until the end of it;
 //! `fail` prints to stderr and exits 3; `sleep` runs until it is killed (exit 137); `refuse` is
-//! refused `resource_exhausted`. Sessions echo their input, report a resize, and end on `exit`.
+//! refused `resource_exhausted`. `print N` prints N bytes as far as it was granted; `deaf` has room
+//! for 16 KiB of input and never reads; `head` takes 10 bytes of input, prints them and ends;
+//! `copy` echoes its input and has room for 64 KiB more each time; `hole` prints four bytes, loses
+//! ten and prints one; `cut` prints half of [`CUT`] and loses its connection, and whoever attaches
+//! gets the rest. Sessions echo their input, report a resize, and end on `exit`.
 //! Uploads grant 8 bytes of credit at a time; the key `done-key` names an ended upload and
 //! `resume-key` one the agent holds 3 bytes of. Downloads serve `/etc/hello`.
 
@@ -11,10 +15,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use agentrun_desktop_protocol::WindowsDiagnostics;
 use agentrun_desktop_protocol::bounds::WINDOWS_HELPER_PATH;
+use agentrun_guest_wire::agent::v1::output_credit::Process as Credited;
 use agentrun_guest_wire::agent::v1::{
-    ExecutionOutput, FileCredit, FileOutput, GuestEnvelope, HostEnvelope, OutputStream,
-    SessionOutput, guest_envelope, host_envelope,
+    ExecutionCredit, ExecutionOutput, FileCredit, FileOutput, GuestEnvelope, HostEnvelope,
+    OutputStream, SessionOutput, guest_envelope, host_envelope,
 };
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -30,9 +36,16 @@ pub struct Seen {
     pub resizes: Vec<(u64, u64)>,
     pub keys: Vec<String>,
     pub killed: Vec<u64>,
+    /// The payload of each attach.
+    pub attaches: Vec<Value>,
+    /// The connections that `cut` cuts after its first.
+    pub cuts: usize,
     /// The one desktop of the guest.
     pub desktop: Desktop,
 }
+
+/// What `cut` prints.
+pub const CUT: &[u8] = b"0123456789";
 
 /// The guest's Windows desktop as its helper keeps it.
 #[derive(Debug, Default)]
@@ -44,6 +57,8 @@ pub struct Desktop {
     /// What the helper answers in place of its descriptor: its exit status, its standard output
     /// and its standard error.
     pub instead: Option<(i64, Vec<u8>, &'static str)>,
+    /// What the macOS helper and PowerShell read; they answer `instead` alone.
+    pub inputs: Vec<Vec<u8>>,
     /// The helper reads its request and never ends.
     pub hangs: bool,
 }
@@ -73,6 +88,15 @@ struct Download {
     start: u64,
 }
 
+/// The standard output of a process that goes as far as it is granted, and what follows it.
+struct Printing {
+    stdout: Vec<u8>,
+    sent: usize,
+    granted: u64,
+    stderr: &'static str,
+    code: i64,
+}
+
 struct Upload {
     path: String,
     data: Vec<u8>,
@@ -88,6 +112,11 @@ struct Agent<W> {
     sessions: HashMap<u64, u64>,
     uploads: HashMap<u64, Upload>,
     downloads: HashMap<u64, Download>,
+    /// The output each process may print before it is granted more.
+    windows: HashMap<u64, u64>,
+    prints: HashMap<u64, Printing>,
+    /// The connection is lost.
+    lost: bool,
     /// What each running desktop helper has read.
     helpers: HashMap<u64, Vec<u8>>,
 }
@@ -159,6 +188,60 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
         .await;
     }
 
+    async fn print_all(&mut self, id: u64, stdout: Vec<u8>, stderr: &'static str, code: i64) {
+        let printing = Printing {
+            stdout,
+            sent: 0,
+            granted: self.windows[&id],
+            stderr,
+            code,
+        };
+        self.prints.insert(id, printing);
+        self.print(id).await;
+    }
+
+    async fn print(&mut self, id: u64) {
+        while let Some(printing) = self.prints.get_mut(&id) {
+            let total = printing.stdout.len();
+            if printing.sent == total {
+                let Printing { stderr, code, .. } = self.prints.remove(&id).unwrap();
+                if !stderr.is_empty() {
+                    let stderr = stderr.as_bytes();
+                    self.output(id, OutputStream::Stderr, stderr).await;
+                }
+                self.exit(id, code).await;
+                return;
+            }
+            let most = total.min(usize::try_from(printing.granted).unwrap_or(total));
+            let end = most.min(printing.sent + (64 << 10));
+            if end == printing.sent {
+                return;
+            }
+            let bytes = printing.stdout[printing.sent..end].to_vec();
+            printing.sent = end;
+            self.output(id, OutputStream::Stdout, &bytes).await;
+        }
+    }
+
+    /// Prints more of [`CUT`], from `from`, until the connection is cut or all of it is out.
+    async fn cut(&mut self, id: u64, from: usize) {
+        self.exec_out.insert(id, from as u64);
+        let cut = {
+            let mut seen = self.seen.lock();
+            let cut = seen.cuts > 0;
+            seen.cuts = seen.cuts.saturating_sub(1);
+            cut
+        };
+        if cut {
+            let end = CUT.len().min(from + 3);
+            self.output(id, OutputStream::Stdout, &CUT[from..end]).await;
+            self.lost = true;
+        } else {
+            self.output(id, OutputStream::Stdout, &CUT[from..]).await;
+            self.exit(id, 0).await;
+        }
+    }
+
     async fn exit(&mut self, execution_id: u64, code: i64) {
         self.running.remove(&execution_id);
         self.json(
@@ -198,14 +281,12 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
                 }
             }
         };
-        for chunk in stdout.chunks(512 << 10) {
-            self.output(id, OutputStream::Stdout, chunk).await;
-        }
-        if !stderr.is_empty() {
-            self.output(id, OutputStream::Stderr, stderr.as_bytes())
-                .await;
-        }
-        self.exit(id, code).await;
+        self.end_helper(id, (code, stdout, stderr)).await;
+    }
+
+    async fn end_helper(&mut self, id: u64, answer: (i64, Vec<u8>, &'static str)) {
+        let (code, stdout, stderr) = answer;
+        self.print_all(id, stdout, stderr, code).await;
     }
 
     async fn session_output(&mut self, session_id: u64, data: &[u8]) {
@@ -273,12 +354,16 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
                 }
                 self.next_id += 1;
                 let id = self.next_id;
-                self.respond(
-                    request_id,
-                    "exec_accepted",
-                    Some(json!({"execution_id": id, "started": true})),
-                )
-                .await;
+                let window = payload["output_window"].as_u64().unwrap();
+                self.windows.insert(id, window);
+                let mut accepted = json!({"execution_id": id, "started": true});
+                match argv[0].as_str() {
+                    "deaf" | "head" => accepted["input_credit"] = json!(16 << 10),
+                    "copy" => accepted["input_credit"] = json!(64 << 10),
+                    _ => {}
+                }
+                self.respond(request_id, "exec_accepted", Some(accepted))
+                    .await;
                 self.running.insert(id, argv[0].clone());
                 match argv[0].as_str() {
                     "echo" => {
@@ -286,14 +371,44 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
                         self.output(id, OutputStream::Stdout, text.as_bytes()).await;
                         self.exit(id, 0).await;
                     }
-                    WINDOWS_HELPER_PATH => {
+                    program
+                        if program == WINDOWS_HELPER_PATH
+                            || argv == WindowsDiagnostics::COMMAND =>
+                    {
                         self.helpers.insert(id, Vec::new());
                     }
+                    "print" => {
+                        let total: usize = argv[1].parse().unwrap();
+                        let bytes = (0..total).map(|at| (at % 251) as u8).collect();
+                        self.print_all(id, bytes, "", 0).await;
+                    }
+                    "hole" => {
+                        self.output(id, OutputStream::Stdout, b"0123").await;
+                        self.exec_out.insert(id, 14);
+                        self.output(id, OutputStream::Stdout, b"x").await;
+                        self.exit(id, 0).await;
+                    }
+                    "cut" => self.cut(id, 0).await,
                     "fail" => {
                         self.output(id, OutputStream::Stderr, b"boom\n").await;
                         self.exit(id, 3).await;
                     }
                     _ => {}
+                }
+            }
+            "attach" => {
+                self.seen.lock().attaches.push(payload.clone());
+                let id = payload["id"].as_u64().unwrap();
+                let kind = payload["kind"].clone();
+                let attached = json!({"kind": kind, "id": id, "output": [], "input_offset": 3});
+                self.respond(request_id, "attached", Some(attached)).await;
+                if kind == "session" {
+                    self.sessions.insert(id, 0);
+                    self.session_output(id, b"$ ").await;
+                } else {
+                    let from = payload["output"][0]["offset"].as_u64().unwrap_or(0);
+                    self.running.insert(id, "cut".to_string());
+                    self.cut(id, from as usize).await;
                 }
             }
             "create_session" => {
@@ -331,7 +446,7 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
                 let path = payload["path"].as_str().unwrap().to_string();
                 if path == "/missing" {
                     self.refuse(Some(request_id), "not_found", false).await;
-                } else {
+                } else if path != "/never" {
                     self.respond(
                         request_id,
                         "file_stat",
@@ -435,18 +550,60 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
                     read.extend_from_slice(&input.data);
                     if input.eof {
                         let read = self.helpers.remove(&id).unwrap();
-                        self.desktop(id, &read).await;
+                        if self.running[&id] == WINDOWS_HELPER_PATH {
+                            self.desktop(id, &read).await;
+                        } else {
+                            let answer = {
+                                let desktop = &mut self.seen.lock().desktop;
+                                desktop.inputs.push(read);
+                                desktop.instead.clone().unwrap()
+                            };
+                            self.end_helper(id, answer).await;
+                        }
                     }
                     return;
                 }
-                if self.running.get(&id).map(String::as_str) == Some("cat") {
-                    if !input.data.is_empty() {
-                        let data = input.data.to_vec();
-                        self.output(id, OutputStream::Stdout, &data).await;
+                match self.running.get(&id).map(String::as_str) {
+                    Some(program @ ("cat" | "copy")) => {
+                        let grants = program == "copy";
+                        if !input.data.is_empty() {
+                            let data = input.data.to_vec();
+                            self.output(id, OutputStream::Stdout, &data).await;
+                        }
+                        if grants {
+                            let up_to = input.offset + input.data.len() as u64 + (64 << 10);
+                            self.send(frame(guest_envelope::Payload::ExecutionCredit(
+                                ExecutionCredit {
+                                    execution_id: id,
+                                    up_to,
+                                },
+                            )))
+                            .await;
+                        }
+                        if input.eof {
+                            self.exit(id, 0).await;
+                        }
                     }
-                    if input.eof {
+                    Some("head") if input.offset == 0 && !input.data.is_empty() => {
+                        self.json(json!({"op": "input_refused", "execution_id": id,
+                            "accepted": 10, "ended": true}))
+                            .await;
+                        let data = input.data[..10].to_vec();
+                        self.output(id, OutputStream::Stdout, &data).await;
                         self.exit(id, 0).await;
                     }
+                    _ => {}
+                }
+            }
+            host_envelope::Payload::OutputCredit(credit) => {
+                let Some(Credited::ExecutionId(id)) = credit.process else {
+                    return;
+                };
+                if credit.stream == OutputStream::Stdout as i32
+                    && let Some(printing) = self.prints.get_mut(&id)
+                {
+                    printing.granted = printing.granted.max(credit.up_to);
+                    self.print(id).await;
                 }
             }
             host_envelope::Payload::SessionInput(input) => {
@@ -524,6 +681,9 @@ where
         sessions: HashMap::new(),
         uploads: HashMap::new(),
         downloads: HashMap::new(),
+        windows: HashMap::new(),
+        prints: HashMap::new(),
+        lost: false,
         helpers: HashMap::new(),
     };
     let Some(first) = read(&mut reader).await else {
@@ -560,7 +720,9 @@ where
             return;
         }
     }
-    while let Some(envelope) = read(&mut reader).await {
+    while !agent.lost
+        && let Some(envelope) = read(&mut reader).await
+    {
         agent.host_frame(envelope).await;
     }
 }

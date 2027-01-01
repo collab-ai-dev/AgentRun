@@ -12,6 +12,7 @@ fn element(index: u32, text: &str) -> Element {
             indexes: vec![index],
             role: "AXStaticText".to_string(),
         },
+        identifier: Some(text.to_string()),
         subrole: Some(text.to_string()),
         title: Some(text.to_string()),
         description: Some(text.to_string()),

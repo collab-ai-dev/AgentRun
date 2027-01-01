@@ -11,8 +11,8 @@ const OPTIONS: DriveOptions = DriveOptions {
     disk_queues: 4,
 };
 
-fn deltas(path: &std::path::Path) -> bool {
-    path.to_string_lossy().ends_with(".cow")
+fn deltas(path: &std::path::Path) -> Result<bool> {
+    Ok(path.to_string_lossy().ends_with(".cow"))
 }
 
 fn boot(description: &VmDescription) -> Vec<ApiCall> {
@@ -29,6 +29,21 @@ fn boot(description: &VmDescription) -> Vec<ApiCall> {
         &deltas,
     )
     .unwrap()
+}
+
+#[test]
+fn a_writable_drive_whose_file_cannot_be_told_starts_no_vm() {
+    let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
+    let inputs = BootInputs {
+        description: &description,
+        kernel: "/kernels/vmlinux",
+        boot_args: "",
+        boot_line: BootLine::default(),
+        cpu_template: None,
+        track_dirty_pages: false,
+        drives: OPTIONS,
+    };
+    boot_calls(inputs, &crate::capture::is_delta).unwrap_err();
 }
 
 #[test]
@@ -158,10 +173,9 @@ fn the_nodes_words_leave_out_what_the_base_names() {
 }
 
 #[test]
-fn android_aarch64_and_sentry_guests_take_their_own_features() {
+fn android_arm_and_sentry_guests_take_their_own_features() {
     let mut android = linux_spec("/d").unwrap();
     android.runtime.os = GuestOs::Android;
-    android.runtime.architecture = agentrun_vmm_ir::GuestArch::Aarch64;
     let android = VmDescription::new(android).unwrap();
     let line = kernel_command_line(&android, "", &BootLine::default()).unwrap();
     assert!(
@@ -171,9 +185,21 @@ fn android_aarch64_and_sentry_guests_take_their_own_features() {
                         damon_reclaim.quota_reset_interval_ms=500 damon_reclaim.wmarks_high=990 \
                         damon_reclaim.wmarks_mid=990 damon_reclaim.wmarks_low=200 \
                         damon_reclaim.wmarks_interval=1000000 damon_reclaim.skip_anon=Y \
-                        damon_reclaim.monitor_region_start=2147483648 \
-                        damon_reclaim.monitor_region_end=4294967296 \
-                        page_reporting.page_reporting_order=6 mitigations=off nowatchdog"
+                        damon_reclaim.monitor_region_start=4096 \
+                        damon_reclaim.monitor_region_end=2147483648 \
+                        page_reporting.page_reporting_order=6 mitigations=off nowatchdog nopvspin"
+        ),
+        "{line}"
+    );
+    let mut arm = linux_spec("/d").unwrap();
+    arm.runtime.architecture = agentrun_vmm_ir::GuestArch::Aarch64;
+    let arm = VmDescription::new(arm).unwrap();
+    let line = kernel_command_line(&arm, "", &BootLine::default()).unwrap();
+    assert!(
+        line.ends_with(
+            "damon_reclaim.monitor_region_start=2147483648 \
+             damon_reclaim.monitor_region_end=4294967296 \
+             page_reporting.page_reporting_order=6 mitigations=off nowatchdog selinux=0 debugfs=off"
         ),
         "{line}"
     );

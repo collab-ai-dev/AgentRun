@@ -25,18 +25,23 @@
 
 pub mod audit_files;
 pub mod backend;
+pub mod boot_stores;
 pub mod cell;
 pub mod children;
 pub mod claims;
 pub mod command;
 pub mod control;
 pub mod dev;
+pub mod doctor;
 pub mod egress;
 pub mod error;
+pub mod guest_firmware;
+pub mod guest_kernel;
 pub mod keepers;
 pub mod mounts;
 pub mod native;
 pub mod net;
+pub mod preemption;
 pub mod probes;
 pub mod publish_tools;
 pub mod remote;

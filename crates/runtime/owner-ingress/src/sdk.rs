@@ -12,7 +12,7 @@ use agentrun_error::DataPlaneCode;
 use agentrun_identity::{Run, SandboxId};
 use agentrun_node_channel::net::v1 as wire;
 use http::header::AUTHORIZATION;
-use http::{HeaderMap, Method};
+use http::{HeaderMap, HeaderValue, Method};
 use parking_lot::Mutex;
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::control::ControlLink;
 use crate::metrics::METRICS;
 use crate::refusal::{Refusal, RefusalReason};
-use crate::route::{Meets, Route};
+use crate::route::{Meets, Route, SdkCredential};
 
 /// How long a request waits for the next daemon: one that ended is usually back within tens of
 /// milliseconds.
@@ -136,7 +136,7 @@ struct GateState {
 #[derive(Debug)]
 struct Open {
     epoch: u64,
-    credential: Arc<str>,
+    credential: SdkCredential,
     closed: CancellationToken,
 }
 
@@ -164,7 +164,7 @@ impl SdkGate {
             (Some(sdk), Some(credential)) => (
                 Some(Open {
                     epoch: sdk.epoch,
-                    credential: Arc::clone(credential),
+                    credential: credential.clone(),
                     closed: CancellationToken::new(),
                 }),
                 None,
@@ -201,7 +201,7 @@ impl SdkGate {
         }
         let open = state.open.as_ref()?;
         let pass = SdkPass {
-            credential: Arc::clone(&open.credential),
+            credential: open.credential.clone(),
             closed: open.closed.clone(),
             sandbox: route.sandbox_id,
             gate: Arc::clone(self),
@@ -253,7 +253,7 @@ impl SdkGate {
 /// that ends it when the gate closes. Whoever drives the connection to the guest holds it, and
 /// drops it after the connection: the last one of a closed route acknowledges the drain.
 pub(crate) struct SdkPass {
-    credential: Arc<str>,
+    credential: SdkCredential,
     closed: CancellationToken,
     sandbox: SandboxId,
     gate: Arc<SdkGate>,
@@ -261,8 +261,8 @@ pub(crate) struct SdkPass {
 }
 
 impl SdkPass {
-    pub(crate) fn credential(&self) -> &str {
-        &self.credential
+    pub(crate) fn credential(&self) -> &HeaderValue {
+        self.credential.header()
     }
 
     pub(crate) fn closed(&self) -> CancellationToken {

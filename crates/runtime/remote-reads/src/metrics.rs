@@ -7,11 +7,11 @@
 
 use std::time::Duration;
 
-use agentrun_metrics::{Collection, Counter, Gauge, LabelSet, ShardedCounter};
+use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet, ShardedCounter};
 
 use crate::broker::ReadStatsSnapshot;
 use crate::object::BrokerKind;
-use crate::scheduler::{FloorChange, RequestClass};
+use crate::scheduler::{BACKGROUND_CLASSES, FloorChange, RequestClass};
 
 /// The copies each family keeps.
 const SHARDS: usize = 64;
@@ -48,7 +48,8 @@ impl From<BrokerKind> for ReadsKind {
 #[label(name = "class")]
 pub(crate) enum FloorClass {
     Startup,
-    Fill,
+    MemoryFill,
+    DiskFill,
     Publish,
 }
 
@@ -60,6 +61,16 @@ pub(crate) enum FloorWhy {
     Raise,
     /// Requests queued at the origin.
     Cut,
+}
+
+/// The source that a request asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "source")]
+pub(crate) enum AskedSource {
+    /// An origin: an object store, a directory or a registry.
+    Origin,
+    /// Another node.
+    Peer,
 }
 
 /// A quantile of the busiest origin's recent times to a first byte.
@@ -104,7 +115,10 @@ pub(crate) enum WriteBehindClass {
 pub(crate) enum Read {
     FaultedBytes,
     FetchedBytes,
+    DiscardedBytes,
     LocalReads,
+    LocalReadErrors,
+    LocalDamaged,
     CacheHitChunks,
     CacheMissChunks,
     CacheCorruptChunks,
@@ -117,8 +131,18 @@ pub(crate) enum Read {
     SourceRetries,
     SourceFailures,
     Hedges,
+    HedgesWon,
+    LosersDrained,
+    LosersCut,
     Readaheads,
+    ReadaheadsReached,
+    WindowsDoubled,
+    WindowsCut,
+    FetchesLeft,
+    RacesHeldBack,
     Withdrawals,
+    FormatFailures,
+    FormatUnrecovered,
 }
 
 /// One read family: a count by kind.
@@ -132,8 +156,16 @@ pub struct EngineMetrics {
     read_faulted_bytes_total: Family,
     /// Bytes fetched from remote sources and kept.
     fetched_bytes_total: Family,
+    /// Bytes that a source sent and no flight kept: another source had brought them.
+    discarded_bytes_total: Family,
     /// Reads answered from a complete local object.
     local_reads_total: Family,
+    /// Reads of a complete local object that failed: each went on to the cache and the
+    /// sources, and the object's file is no longer read by the process.
+    local_read_errors_total: Family,
+    /// Complete local objects let go because a span read from their file failed its format's
+    /// check: the read again went to the cache and the sources.
+    local_damaged_total: Family,
     /// Chunks answered from the sparse cache.
     cache_hit_chunks_total: Family,
     /// Chunks the sparse cache did not hold.
@@ -158,10 +190,31 @@ pub struct EngineMetrics {
     source_failures_total: Family,
     /// Hedged requests.
     hedges_total: Family,
+    /// Hedges whose bytes came before the silent request's.
+    hedges_won_total: Family,
+    /// Losing requests read to their end, so that their connections are used again.
+    losers_drained_total: Family,
+    /// Losing requests cancelled, each with its connection.
+    losers_cut_total: Family,
     /// Readahead flights.
     readaheads_total: Family,
+    /// Readahead flights whose window a guest reached; the others moved bytes that nobody read
+    /// in time.
+    readaheads_reached_total: Family,
+    /// Windows that a stream widened past the first one, with room in the window budget.
+    windows_doubled_total: Family,
+    /// Doubled windows and windows ahead cut to the first window: the window budget had no room.
+    windows_cut_total: Family,
+    /// Fetches ended early because nobody waited for them any more.
+    fetches_left_total: Family,
+    /// Reads that asked one source and not two at once: the process races no more at a time.
+    races_held_back_total: Family,
     /// Chunks a reader withdrew.
     withdrawals_total: Family,
+    /// Spans whose bytes failed their format's check, each read again from one source at a time.
+    format_failures_total: Family,
+    /// Those that no source had bytes for which pass, or none in time.
+    format_failures_unrecovered_total: Family,
     /// Source requests in flight, by class; demand counts those outside the ceiling too.
     pub(crate) scheduler_in_flight: Gauge<RequestClass, { RequestClass::CARDINALITY }>,
     /// Source requests waiting for a place, by class.
@@ -205,7 +258,32 @@ pub struct EngineMetrics {
     peer_seeded_reads_total: Counter,
     /// Bytes fetched from peers and kept: the part of `fetched_bytes_total` that no origin sent.
     peer_fetched_bytes_total: Counter,
+    /// Requests of peers that brought nothing or stopped in the middle, busy answers apart.
+    peer_failed_reads_total: Counter,
+    /// Requests of peers answered busy, by the peer or by the node itself past its grant.
+    peer_busy_reads_total: Counter,
+    /// Requests of peers that answered that they do not hold the object.
+    peer_lacked_reads_total: Counter,
+    /// Times a peer was left out of reads for a while because its requests failed.
+    pub(crate) peer_cooldowns_total: Counter,
+    /// Times a peer was asked only behind another source for a while, because it began to answer none
+    /// of several reads in a row before that source had brought them whole.
+    pub(crate) peer_outrun_total: Counter,
+    /// From a request of a range to the head of its answer, by the source asked.
+    #[metric(buckets = FIRST_BYTE_EDGES)]
+    pub(crate) source_first_byte_seconds: Histogram<12, AskedSource, { AskedSource::CARDINALITY }>,
+    /// From the first read of a digest with no holder for long to the first hint of one.
+    #[metric(buckets = PEER_HINT_EDGES)]
+    pub(crate) peer_hint_seconds: Histogram<10>,
 }
+
+/// 12 edges from 250 µs to 5 s.
+const FIRST_BYTE_EDGES: [f64; 12] = [
+    0.00025, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0,
+];
+
+/// 10 edges from 50 ms to 120 s.
+const PEER_HINT_EDGES: [f64; 10] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 15.0, 60.0, 120.0];
 
 impl std::fmt::Debug for EngineMetrics {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -223,7 +301,10 @@ impl EngineMetrics {
         match read {
             Read::FaultedBytes => &self.read_faulted_bytes_total,
             Read::FetchedBytes => &self.fetched_bytes_total,
+            Read::DiscardedBytes => &self.discarded_bytes_total,
             Read::LocalReads => &self.local_reads_total,
+            Read::LocalReadErrors => &self.local_read_errors_total,
+            Read::LocalDamaged => &self.local_damaged_total,
             Read::CacheHitChunks => &self.cache_hit_chunks_total,
             Read::CacheMissChunks => &self.cache_miss_chunks_total,
             Read::CacheCorruptChunks => &self.cache_corrupt_chunks_total,
@@ -236,8 +317,18 @@ impl EngineMetrics {
             Read::SourceRetries => &self.source_retries_total,
             Read::SourceFailures => &self.source_failures_total,
             Read::Hedges => &self.hedges_total,
+            Read::HedgesWon => &self.hedges_won_total,
+            Read::LosersDrained => &self.losers_drained_total,
+            Read::LosersCut => &self.losers_cut_total,
             Read::Readaheads => &self.readaheads_total,
+            Read::ReadaheadsReached => &self.readaheads_reached_total,
+            Read::WindowsDoubled => &self.windows_doubled_total,
+            Read::WindowsCut => &self.windows_cut_total,
+            Read::FetchesLeft => &self.fetches_left_total,
+            Read::RacesHeldBack => &self.races_held_back_total,
             Read::Withdrawals => &self.withdrawals_total,
+            Read::FormatFailures => &self.format_failures_total,
+            Read::FormatUnrecovered => &self.format_failures_unrecovered_total,
         }
     }
 
@@ -262,16 +353,17 @@ impl EngineMetrics {
         self.scheduler_waiting.with(class).set(gauge(waiting));
     }
 
-    /// Records the startup, fill and publish floors.
-    pub(crate) fn floors(&self, floors: [usize; 3]) {
-        let [startup, fill, publish] = floors;
-        self.scheduler_floor
-            .with(FloorClass::Startup)
-            .set(gauge(startup));
-        self.scheduler_floor.with(FloorClass::Fill).set(gauge(fill));
-        self.scheduler_floor
-            .with(FloorClass::Publish)
-            .set(gauge(publish));
+    /// Records the floor of each background class, highest first.
+    pub(crate) fn floors(&self, floors: [usize; BACKGROUND_CLASSES]) {
+        let classes = [
+            FloorClass::Startup,
+            FloorClass::MemoryFill,
+            FloorClass::DiskFill,
+            FloorClass::Publish,
+        ];
+        for (class, floor) in classes.into_iter().zip(floors) {
+            self.scheduler_floor.with(class).set(gauge(floor));
+        }
     }
 
     /// Counts a move of the startup floor.
@@ -325,6 +417,28 @@ impl EngineMetrics {
     /// Counts `bytes` that a peer sent and a flight kept.
     pub(crate) fn peer_fetched(&self, bytes: u64) {
         self.peer_fetched_bytes_total.add(bytes);
+    }
+
+    /// Counts a request of a peer that failed, or that was answered `busy`.
+    pub(crate) fn peer_read_failed(&self, busy: bool) {
+        if busy {
+            self.peer_busy_reads_total.inc();
+        } else {
+            self.peer_failed_reads_total.inc();
+        }
+    }
+
+    /// Counts a request of a peer that does not hold the object.
+    pub(crate) fn peer_lacked(&self) {
+        self.peer_lacked_reads_total.inc();
+    }
+
+    /// Requests of peers that failed, and those answered busy, since the process started.
+    pub fn peer_reads_failed(&self) -> (u64, u64) {
+        (
+            self.peer_failed_reads_total.value(),
+            self.peer_busy_reads_total.value(),
+        )
     }
 
     /// The bytes peers sent and flights kept, since the process started.
@@ -409,7 +523,10 @@ impl EngineMetrics {
         ReadStatsSnapshot {
             faulted_bytes: get(Read::FaultedBytes),
             fetched_bytes: get(Read::FetchedBytes),
+            discarded_bytes: get(Read::DiscardedBytes),
             local_reads: get(Read::LocalReads),
+            local_read_errors: get(Read::LocalReadErrors),
+            local_damaged: get(Read::LocalDamaged),
             cache_hit_chunks: get(Read::CacheHitChunks),
             cache_miss_chunks: get(Read::CacheMissChunks),
             cache_corrupt_chunks: get(Read::CacheCorruptChunks),
@@ -422,8 +539,18 @@ impl EngineMetrics {
             source_retries: get(Read::SourceRetries),
             source_failures: get(Read::SourceFailures),
             hedges: get(Read::Hedges),
+            hedges_won: get(Read::HedgesWon),
+            losers_drained: get(Read::LosersDrained),
+            losers_cut: get(Read::LosersCut),
             readaheads: get(Read::Readaheads),
+            readaheads_reached: get(Read::ReadaheadsReached),
+            windows_doubled: get(Read::WindowsDoubled),
+            windows_cut: get(Read::WindowsCut),
+            fetches_left: get(Read::FetchesLeft),
+            races_held_back: get(Read::RacesHeldBack),
             withdrawals: get(Read::Withdrawals),
+            format_failures: get(Read::FormatFailures),
+            format_unrecovered: get(Read::FormatUnrecovered),
         }
     }
 

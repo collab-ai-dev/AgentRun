@@ -8,8 +8,9 @@
 //!   tenant and checkpoint are not, so every checkpoint of one source over one chain shares it.
 //! - **The founder** opens the chain and brings the device up; a joiner opens nothing. A
 //!   replacement's first reopen takes the device back by its record; later reopens join it.
-//! - **The read record** is the device's, published by the founder's flush alone as
-//!   `worker.reads`: the page cache answers a member's read of a block another read first.
+//! - **The read record** is the device's: what all its members read first, since the page cache
+//!   answers a member's read of a block another read first. Any member's flush publishes it as
+//!   `worker.reads`, so the cut of one that joined carries it too, its founder gone or not.
 //! - **A failed base** ends every member through the shared device's end; the last member's
 //!   close deletes it.
 

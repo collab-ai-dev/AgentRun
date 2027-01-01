@@ -308,9 +308,26 @@ fn a_stop_of_the_module_writes_n() {
         fake.writes.lock().last().cloned(),
         Some((PathBuf::from("/module/enabled"), "N".to_string()))
     );
-    // The pacer of a guest restored from this stop starts the module again.
+    // The pacer of a guest restored from this stop goes on in the module's place.
     assert!(reclaim.hold().module.load(Ordering::Relaxed));
     assert!(reclaim.hold().held.load(Ordering::Relaxed));
+}
+
+/// A capture may come after the pacer stopped the reclaim: without the hold the pacer could start
+/// one between the stop and the cut.
+#[test]
+fn a_module_the_pacer_stopped_is_held_for_the_capture_too() {
+    let fake = fake();
+    fake.files
+        .lock()
+        .insert("/module/enabled".into(), "N\n".to_string());
+    let (reclaim, fake) = reclaim(fake);
+    reclaim.hold().module.store(true, Ordering::Relaxed);
+    let response = reclaim.run(&request(&[ReclaimStep::StopReclaim], 1000, None), &[]);
+    assert_eq!(response.steps[0].outcome, ReclaimResult::Ran);
+    assert!(fake.writes.lock().is_empty());
+    assert!(reclaim.hold().held.load(Ordering::Relaxed));
+    assert_eq!(reclaim.hold().floor.load(Ordering::Relaxed), 128 * 1024);
 }
 
 #[test]

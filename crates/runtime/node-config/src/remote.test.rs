@@ -9,7 +9,8 @@ fn keys(f: impl FnOnce(&mut Check)) -> Vec<String> {
 #[test]
 fn the_defaults_are_the_documented_ones_and_valid() {
     let r = RemoteSettings::default();
-    assert_eq!((r.startup_floor, r.fill_floor, r.publish_floor), (0, 0, 0));
+    assert_eq!((r.startup_floor, r.publish_floor), (0, 0));
+    assert_eq!((r.memory_fill_floor, r.disk_fill_floor), (0, 0));
     assert!(r.startup_floor_follows);
     assert_eq!(
         (
@@ -22,22 +23,16 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         (5_000, 2_000, 125, 300, 50)
     );
     assert_eq!((r.demand_ceiling, r.background_budget), (1_024, 128));
-    assert_eq!(
-        (
-            r.window_budget_mib,
-            r.decoded_cache_mib,
-            r.response_piece_mib
-        ),
-        (512, 128, 2)
-    );
+    assert_eq!((r.window_budget_mib, r.decoded_cache_mib), (512, 128));
     assert_eq!(
         (
             r.device_ring_threads,
             r.device_io_threads,
             r.device_read_threads,
-            r.memory_read_ahead_kib
+            r.memory_read_ahead_kib,
+            r.image_read_ahead_kib
         ),
-        (64, 64, 64, 128)
+        (64, 64, 64, 128, 4096)
     );
     assert!(keys(|c| r.check(c)).is_empty());
 
@@ -61,6 +56,7 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         ),
         (4, 64, 256 * 1_024, 120)
     );
+    assert_eq!(b.device.worker_recovery, Choice::Auto);
     let p = b.range_provider.clone();
     assert!(p.enabled);
     assert_eq!(p.bind_addr.to_string(), "0.0.0.0:0");
@@ -95,13 +91,14 @@ fn the_defaults_are_the_documented_ones_and_valid() {
 }
 
 #[test]
-fn memory_read_ahead_is_at_most_16384_kib() {
-    for (kib, ok) in [(0, true), (16_384, true), (16_385, false)] {
+fn a_read_ahead_is_at_most_16384_kib() {
+    for (kib, refused) in [(0, 0), (16_384, 0), (16_385, 2)] {
         let r = RemoteSettings {
             memory_read_ahead_kib: kib,
+            image_read_ahead_kib: kib,
             ..RemoteSettings::default()
         };
-        assert_eq!(keys(|c| r.check(c)).is_empty(), ok, "{kib}");
+        assert_eq!(keys(|c| r.check(c)).len(), refused, "{kib}");
     }
     let r = RemoteSettings {
         demand_ceiling: 0,
@@ -181,6 +178,15 @@ fn a_guests_read_deadline_of_zero_is_refused() {
     hedge.body_stall_percent = 0;
     hedge.stream.readahead_percent = 101;
     assert_eq!(keys(|c| hedge.check(c)).len(), 3);
+    for (quantile, is_refused) in [(0.3, true), (0.5, false), (0.996, false), (f64::NAN, true)] {
+        let mut hedge = RemoteReadSettings::default();
+        hedge.hedge.quantile = quantile;
+        assert_eq!(
+            !keys(|c| hedge.check(c)).is_empty(),
+            is_refused,
+            "{quantile}"
+        );
+    }
 }
 
 #[test]
@@ -263,6 +269,61 @@ fn the_remote_process_s_threads_peer_limits_and_identity_have_their_defaults_and
 }
 
 #[test]
+fn a_device_s_shape_is_one_the_driver_takes() {
+    type Shape = (u32, u32, u64);
+    let refused = |(queues, queue_depth, max_io_bytes): Shape| {
+        let block = RemoteBlockSettings {
+            device: crate::BlockDeviceSettings {
+                queues,
+                queue_depth,
+                max_io_bytes,
+                ..Default::default()
+            },
+            ..RemoteBlockSettings::default()
+        };
+        keys(|c| block.check(c))
+    };
+    assert!(refused((1, 1, 4_096)).is_empty());
+    assert!(refused((4_096, 4_096, 1 << 30)).is_empty());
+    for (shape, key) in [
+        ((0, 64, 4_096), "queues"),
+        ((4_097, 64, 4_096), "queues"),
+        ((4, 0, 4_096), "queue_depth"),
+        ((4, 4_097, 4_096), "queue_depth"),
+        ((4, 64, 2_048), "max_io_bytes"),
+        ((4, 64, 12_288), "max_io_bytes"),
+        ((4, 64, 1 << 31), "max_io_bytes"),
+    ] {
+        assert_eq!(refused(shape), [format!("remote_block.device.{key}")]);
+    }
+    for queues in [0, 4_097] {
+        let memory = RemoteMemorySettings {
+            device_queues: queues,
+            ..RemoteMemorySettings::default()
+        };
+        assert_eq!(
+            keys(|c| memory.check(c)),
+            ["remote_memory.device_queues"],
+            "{queues}"
+        );
+    }
+}
+
+#[test]
+fn a_boot_over_a_served_disk_is_refused_while_it_is_not_built() {
+    for (text, key) in [
+        ("serve_held_images = true", "serve_held_images"),
+        (
+            "serve_overlay_startup_builds = true",
+            "serve_overlay_startup_builds",
+        ),
+    ] {
+        let block: RemoteBlockSettings = toml::from_str(text).unwrap();
+        assert_eq!(keys(|c| block.check(c)), [format!("remote_block.{key}")]);
+    }
+}
+
+#[test]
 fn the_device_plane_s_control_workers_and_mark_directory_have_their_defaults() {
     assert_eq!(RemoteSettings::default().device_control_workers, 0);
     let pool = crate::PoolSettings::default();
@@ -310,4 +371,29 @@ fn a_metrics_listener_that_other_hosts_reach_has_a_token_or_is_said_to_be_open()
     assert_eq!(refused(&format!("{exposed}{open}")), 0);
     assert_eq!(refused(&format!("{exposed}{token}{open}")), 1);
     assert_eq!(refused("metrics_token_file = \"scraper.token\""), 1);
+}
+
+#[test]
+fn the_floors_of_the_background_classes_fit_its_budget() {
+    let floors = |budget: u32, floors: [u32; 4]| RemoteSettings {
+        background_budget: budget,
+        startup_floor: floors[0],
+        memory_fill_floor: floors[1],
+        disk_fill_floor: floors[2],
+        publish_floor: floors[3],
+        ..RemoteSettings::default()
+    };
+    let refused = |settings: RemoteSettings| keys(|check| settings.check(check));
+    for (settings, memory) in [
+        (floors(128, [0; 4]), 64),
+        (floors(24, [0; 4]), 14),
+        (floors(128, [32, 0, 4, 1]), 64),
+        (floors(64, [16, 40, 4, 4]), 40),
+    ] {
+        assert_eq!(settings.memory_fill_floor_used(), memory);
+        assert!(refused(settings).is_empty(), "{memory}");
+    }
+    for settings in [floors(10, [0; 4]), floors(64, [16, 41, 4, 4])] {
+        assert_eq!(refused(settings), ["remote.background_budget"]);
+    }
 }

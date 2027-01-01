@@ -41,8 +41,9 @@ test drives a kill point by one of these means, never by a hook compiled into a 
 | Fault device | `dm-error`, `dm-flakey` or `dm-delay` under a delta root, the node store or a data directory |
 | Test double | A double of the far side at a crate boundary: an origin that answers `503`, a store that refuses a write |
 
-**The breakpoint harness.** sandbox-lab ran none of these tests, so this harness is AgentRun's own and is built before
-milestone M2 needs it:
+**The breakpoint harness.** Evidence (sandbox-lab): a debugger's breakpoints cut 9 steps of a launch and 6 of a recovery there, with
+Windows guests; the stopped launcher below comes from it. The table of points is AgentRun's own, and none of its points ran with
+such a guest under a drill. The harness is built before milestone M2 needs it:
 
 1. Each named boundary is one function of its own in a `kp` module of the crate, `kp_<group><n>(operation: &OperationId)`,
 marked `#[inline(never)]`, whose body does nothing with its argument but keep it observable (`std::hint::black_box`), called
@@ -72,17 +73,19 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 | CR2 | CP | Create, steps 10 to 13 | driver `create` | Row ended, recorded cancelled; a redelivery is refused; `QueryOperation` answers `failed` (`failure-matrix.md#failures-by-node-state`, `create.md#dedup-across-a-restart`) | BP after the `creating` commit |
 | CR3 | CP | Create, steps 13 to 20 | `running` commit | As CR2, and the VM is killed. Where its death is not proven the row and its resources stay (`restart-and-adoption.md#inventory`); a VMM that does not end leaves the row `quarantined` with its backend ID, holding its resources until a kill proves the VMM gone (`restart-and-adoption.md#inventory`) | BP after driver `create` returns |
 | CR4 | CP | Create, after step 20 | — | `running`, adopted where the claim verifies, watched | BP after the `running` commit |
+| CR5 | CP | Create or restore, the VMM process taken (from the pool or spawned) | the manifest file | As CR2. A VMM with no manifest that no row names is ended by the next start, with its run directory (`restart-and-adoption.md#adoption-evidence`) | BP after the start took its process |
 | AP1 | API | Create, `TryCreate` sent | node's answer | Attempt unknown; charge held for budget plus `clock_skew_allowance_ms`; a ready orphan lives until its TTL (`create.md#charge`). a ready attempt the dead replica dispatched lives until its TTL, listed and safe to delete (the stated limit of `create.md#charge`) | `SIGKILL` the replica at BP after send |
 | T1 | CP | Take, steps 2 to 7 | take commit | Stock stays; an admission a crash left on stock is closed; stock with an unfinished configuration intent is destroyed (`warm-stock.md#restart`) | BP before the step 7 write |
 | T2 | CP | Take, after step 7 | — | `running`; a replay answers the sandbox it took | BP after the commit |
 | P1 | CP | Pause, steps 7 to 9 | `pausing` commit | Row `running` with the pause journaled: recovery runs the pause again under the same operation where it adopts the VMM (the hook answers once for each operation); with no VMM the row is quarantined and the operation ends `indeterminate` (`pause-resume.md#transition-table`) | BP after the shard commit of use "accepted" |
-| P2 | CP | Pause, steps 9 to 11 | driver `checkpoint` | Gated until its launch is held again, then captured again (`failure-matrix.md#failures-by-node-state`) | BP at `checkpoint` entry |
-| P3 | CP | Pause, after step 11 | seal | Manifest exists and decodes: the seal is finished; else an adopted VMM runs again and the pause runs again under `recovery`; no VMM: quarantined, operation `indeterminate` (`pause-resume.md#transition-table`) | BP at `checkpoint` return |
+| P2 | CP | Pause, steps 9 to 11 | driver `checkpoint` | Gated until its launch is held again; a guest the capture left stopped gets its disks and pages back and runs, then is captured again (`failure-matrix.md#failures-by-node-state`) | BP at `checkpoint` entry |
+| P3 | CP | Pause, after step 11 | seal | Manifest exists and decodes: the hold is made, the VMM ended, the seal finished; a VMM that is gone keeps its chain directory until the hold has its files. Else an adopted VMM runs again and the pause runs again under `recovery`; no VMM: quarantined, operation `indeterminate` (`pause-resume.md#transition-table`) | BP at `checkpoint` return |
 | P4 | CP | Pause, step 14 between the two commits | shard commit | Node database record that no row stands on is dropped by the reconcile; the row's seal is finished as P3 (`node/store.md#write-path` rules 5, 6) | BP after the node database commit |
 | P5 | CP | Pause, after step 14 | — | `paused`; a replay answers `200` with the record | BP after the commit of use "seal" |
 | P6 | VMM | Pause, step 11 | VMM answer | The capture failure table by disposition; `gone`: `quarantined`, `operation_outcome_ambiguous` (`snapshot-fork.md#capture-failure`) | `SIGKILL` the VMM at BP in `checkpoint` after the request |
-| P7 | GA | Pause, step 8 hook | — | Bounded by the smaller of `hook_timeout_ms` and the hook's own; an abort is `not_applied`, the guest runs on | `SIGSTOP` the agent; or a hook that exits non-zero |
+| P7 | GA | Pause, step 8a hook | — | Bounded by the smaller of `hook_timeout_ms` and the hook's own; an abort is `not_applied`, the guest runs on | `SIGSTOP` the agent; or a hook that exits non-zero |
 | P8 | RP | Pause or snapshot of a device-served guest, `FlushMemory` | read record | Sealed without a read record: the record of first reads costs only the hint (`snapshot-fork.md#capture-failure`) | `SIGKILL` the RP at `FlushMemory` |
+| S0 | CP | Snapshot, step 2 hook | the hook's answer | The snapshot is journaled: recovery runs it again under the same operation, and the hook answers once for it (`snapshot-fork.md#snapshot-and-fork-source`) | `SIGKILL` the CP while the hook runs |
 | S1 | CP | Snapshot, steps 3 to 4 | driver `snapshot` | Gated until its launch is held again, then captured again (`snapshot-fork.md#transition-table`) | BP at `snapshot` entry |
 | S2 | CP | Snapshot, after `snapshot` returns | seal commit | The writer holds the pages; recovery runs the fork source again under the same operation (`capture.md#what-a-failed-capture-leaves`) | BP at `snapshot` return |
 | S3 | VMM | Snapshot, step 4 | VMM answer | `still_running`, online, retryable: `indeterminate`, reconciled in its budget; other: `not_applied` | `SIGSTOP` the VMM past the 2 s control request |
@@ -134,6 +137,7 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 | H1 | CP (target) | Inbound hold held | hold | The hold is lost; the migration asks again (`restart-and-adoption.md#what-the-restart-rebuilds`) | `SIGKILL` |
 | H2 | CP (source) | Rounds running | rounds | That delivery ends; recovery runs the handoff's pause again, alone, from the journal; a rounds record that disagrees with the VMM refuses the capture and the guest runs on (`migration.md#4-rounds-while-the-guest-runs`, item 8) | BP in `take_round` |
 | H3 | CP (source) | VM held, commit not sent | commit | The held VM is ended; the handoff goes on or rolls back by a restore (`migration.md#rollback-on-the-source`) | BP after `checkpoint_held` |
+| H3b | CP (source) | The held guest runs again, its row not yet without the mark | row `runs_again` | The VM is adopted and the guest runs on; the checkpoint is never restored; no VMM: quarantined (`migration.md#rollback-on-the-source`) | BP after `resume_held` |
 | H4 | CP (source) | Commit sent, answer lost | store transaction | Sent every second, guest stopped; the store answers by the attempt | `tc` loss on the answer |
 | H5 | CP (target) | Hold refused | `refused` | The source never runs on `refused` alone; abandon every second; `abandoned`: run the held VM; `committed`: end it, keep the copy | Target test double refuses `:hold` |
 | H6 | store | Down at commit | — | Source stays stopped to its deadline, then abandons with the guest stopped | Stop PostgreSQL |
@@ -175,12 +179,14 @@ was written.
 
 | Points | Driven by |
 |---|---|
-| CR1, P4, T1, T2 | Crashed in the engine's tests (test `every_named_kill_point_of_the_slice_is_reached`) |
+| CR1, CR5, P4, T1, T2 | Crashed in the engine's tests (test `every_named_kill_point_of_the_slice_is_reached`) |
 | CR2, CR3, CR4, P1, P2, P3, P5, S1, S2, RS2, K1 | Crashed in the engine's tests, as above, and the scenarios `r1.restart.*` that carry the point's name |
+| CR3 at a create and RS2 at a resume, and the commit after each, with a guest whose agent is a service of its own system | Crashed in the engine's tests before the guest is bound to its run, after it, and with a guest that runs and was never bound (tests `a_create_killed_around_its_guest_s_binding_is_ended_by_the_next_process`, `a_resume_killed_around_its_guest_s_binding_is_finished_by_the_next_process`); the guest of the tests is a double, and no such guest ran under a drill |
 | AD1 | Crashed in the engine's tests (test `a_restart_killed_at_the_adoption_of_a_vmm_leaves_it_to_the_next_restart`), and the scenario `r1.restart.ad1-killed-at-adoption` |
 | E1, E2, E3, E4 | Crashed in the engine's tests (tests `e1_a_crash_before_select_leaves_the_row_pending_and_the_retry_installs_its_own`, `e2_a_crash_after_select_installs_the_selected_result_and_never_encodes_again`, `e3_and_e4_resume_from_the_row`), and the scenario `r2.encode-crash` |
 | A1, A2 | Crashed in the engine's tests at every point of an archived pause (test `a_crash_at_every_point_of_an_archived_pause_and_its_archive`) |
 | H2 | Crashed in the engine's tests (test `a_crash_in_a_round_ends_the_delivery_and_recovery_runs_the_guest_on`) |
+| H3b | The engine's tests `a_node_that_dies_once_a_held_guest_runs_keeps_the_guest_and_not_the_checkpoint` and `a_held_guest_that_ran_and_died_with_its_node_is_quarantined` |
 | H3, H4 | Crashed in the engine's tests at every point of a handoff (tests `a_crash_at_every_point_of_a_committed_handoff`, `a_crash_at_every_point_of_an_abandoned_handoff`), and the scenario `r3.migration.interrupted-source` |
 | RP1 | Crashed in the engine's tests (test `a_crash_at_every_point_of_a_round_commits_it_once_or_not_at_all`) |
 | C1, C2, F1 | A model of the disk chain that ends the node before and after the update and during a fold (test `the_visible_disk_equals_the_model_on_several_queues`) |
@@ -197,5 +203,6 @@ was written.
 | CL1, CL2, CL3 | Crashed in the collector's tests, or stopped at the read before a batch until its lease was over (tests `the_next_collector_finishes_a_condemnation_that_was_half_delivered`, `the_delayed_old_collector_deletes_nothing_it_should_not`, `a_republication_during_a_delete_keeps_its_new_copy`) |
 | AP1 | The scenario `r2.killed-replica.create`: the replica is a process of its own, killed while a node makes the sandbox |
 | A3 | The scenario `r2.killed-replica.archive`: as above, killed while the store's answer to the commit is held on its link |
+| S0 | Crashed in the engine's tests with every other point of a snapshot (test `an_application_that_prepared_is_told_that_it_runs_on_wherever_the_process_died`) |
 | P6, P7, S3, S4, C3, C4, C5, L2, L3, L4, F2, F3, R1, R2, M1, M2, RD1, RD2, E5, B1, B2, B3, B4, B5, B6, A4, A5 | Nothing stops at the point: it needs the VMM, the guest agent, the remote process or a fault device of a KVM host, and no scenario names it |
 | AR2, AR3, AR4, H1, H5, H6, H7, H8, H9, RP2, RS1, RS3, RS4, K2, K4, N1, N2, N3, G1, G2, V1 | Nothing, as above |

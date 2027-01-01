@@ -27,7 +27,8 @@ pub use catalog::{Evicted, FlatCatalog, FlatLease, ImageView, Installed, Offer, 
 pub(crate) use checkpoints::CheckpointChains;
 pub(crate) use disk::eviction_need;
 pub use disk::{
-    DiskGuardReport, DiskMeter, DiskReading, DiskRoom, DiskWatermarks, Unmeasured, guard, percent,
+    DiskGuardReport, DiskMeter, DiskReading, DiskReadings, DiskRoom, DiskWatermarks, Unmeasured,
+    guard, percent,
 };
 pub use entry::{
     ENTRY_FILE, EntryFile, FlatEntry, GenerationNames, IMAGE_FILE, ImageId, ReadRun, STAGING_DIR,
@@ -38,6 +39,37 @@ pub use parts::{FilledPart, PartLease, PartStore, PartsEvicted, RemotePart, part
 /// The prefix of the name a run links its mapped image under, in the VM's chain directory: the
 /// image ID follows, so a restart finds what each adopted VMM maps.
 const MAPPED_PREFIX: &str = "flat-memory-";
+
+/// The root of `roots`, each a directory right in its data directory, of the data directory holding
+/// `path`: the only one there is; else the innermost whose data directory is a prefix of `path`,
+/// by name and then by canonical path; else the first. None only where there is no root.
+pub(crate) fn root_holding<'a>(
+    roots: &'a [PathBuf],
+    path: &std::path::Path,
+) -> Option<&'a std::path::Path> {
+    if let [only] = roots {
+        return Some(only.as_path());
+    }
+    let innermost = |path: &std::path::Path, canonical: bool| {
+        roots
+            .iter()
+            .filter_map(|root| {
+                let dir = root.parent()?;
+                let dir = if canonical {
+                    dir.canonicalize().ok()?
+                } else {
+                    dir.to_path_buf()
+                };
+                path.starts_with(&dir)
+                    .then(|| (dir.as_os_str().len(), root.as_path()))
+            })
+            .max_by_key(|(length, _)| *length)
+            .map(|(_, root)| root)
+    };
+    innermost(path, false)
+        .or_else(|| innermost(&path.canonicalize().ok()?, true))
+        .or_else(|| roots.first().map(PathBuf::as_path))
+}
 
 /// What a restore's plan chose to map as its memory in place of the checkpoint's own.
 #[derive(Clone, Copy, Debug, Default)]
@@ -106,4 +138,4 @@ impl MappedImage {
 
 #[cfg(test)]
 #[path = "fixture.test.rs"]
-mod fixture;
+pub(crate) mod fixture;

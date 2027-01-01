@@ -185,7 +185,12 @@ fn a_round_is_fetched_from_its_holders_that_state_a_peer_endpoint_within_20_s() 
         ],
         deadline_at: 1_000_000,
         rootfs_chain: Some(chain.clone()),
-        rootfs_base: None,
+        rootfs_base: Some(internal::RootfsChainBase {
+            layers: 2,
+            image: chain.clone(),
+            image_size: 1 << 30,
+        }),
+        rootfs_drive: Some(1),
     };
     let prefetch = super::prefetch_of(&request, artifact, 1_000).unwrap();
     assert_eq!(prefetch.holders.len(), 1);
@@ -193,6 +198,10 @@ fn a_round_is_fetched_from_its_holders_that_state_a_peer_endpoint_within_20_s() 
     assert_eq!(prefetch.deadline_unix_millis, 21_000);
     assert_eq!(prefetch.memory_chain.to_string(), chain);
     assert_eq!(prefetch.rootfs_chain, Some(prefetch.memory_chain));
+    let base = prefetch.rootfs_base.unwrap();
+    assert_eq!((base.layers, base.size), (2, 1 << 30));
+    assert_eq!(base.image.to_string(), chain);
+    assert_eq!(prefetch.rootfs_drive, Some(1));
     // A round past its deadline, with no holder to dial, or naming no chain is refused.
     assert!(super::prefetch_of(&request, artifact, 1_000_000).is_err());
     request.holders.truncate(2);
@@ -223,5 +232,21 @@ fn the_shortest_replica_period_is_the_contract_s() {
     assert!(fields.len() > 5, "{fields:?}");
     for field in fields {
         assert!(field.contains("/ReplicaPeriodSecs\""), "{field}");
+    }
+}
+
+#[test]
+fn a_closure_of_another_restore_format_is_refused_before_it_is_fetched() {
+    let format = |family: &str, revision| internal::RestoreFormat::new(family.to_owned(), revision);
+    let hardware = format("fc-v1/async+linux-6.18+versioned-14", 2);
+    let pvm = format("fc-v1/async+linux-6.12-pvm+versioned-14", 2);
+    crate::facts::inventory::check_format(&hardware, &hardware).unwrap();
+    crate::facts::inventory::check_format(&hardware, &format(&hardware.family, 1)).unwrap();
+    for saved in [&pvm, &format(&hardware.family, 3)] {
+        let error = crate::facts::inventory::check_format(&hardware, saved).unwrap_err();
+        assert!(
+            error.to_string().contains("is not read by this node"),
+            "{error}"
+        );
     }
 }

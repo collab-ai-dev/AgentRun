@@ -43,15 +43,17 @@ The changes, and no others:
 
 The build refuses a kernel whose resolved configuration differs from these changes. It also checks, and refuses a kernel
 without, options the base configuration turns on and every guest depends on: `VMGENID` (the kernel reseeds its generator as
-a restored guest resumes, [Entropy](#entropy-after-a-restore)), `CGROUP_BPF` (the SDK daemon's metadata address), and
-`PTP_1588_CLOCK` with the `NET_PTP_CLASSIFY` it selects. The PTP classifier is the first BPF program every guest compiles,
+a restored guest resumes, [Entropy](#entropy-after-a-restore)), `CGROUP_BPF` (the SDK daemon's metadata address),
+`DAMON`, `DAMON_PADDR`, `DAMON_SYSFS`, `DAMON_RECLAIM` and `PAGE_REPORTING` (a guest without one runs, and never gives memory
+back to its host), and `PTP_1588_CLOCK` with the `NET_PTP_CLASSIFY` it selects. The PTP classifier is the first BPF program every guest compiles,
 at boot, so it makes the JIT's 2 MiB pack before any startup snapshot; without it, each restored guest would make its own
 2 MiB pack at its first filter. `PTP_1588_CLOCK` also carries the host clock device a tenant's clock daemon may read.
 `INIT_STACK_ALL_ZERO` needs GCC 12 or later; an older compiler leaves it off and the check refuses the kernel. Each recipe has a digest of its inputs; a patch changes the digest of each recipe
 that applies it.
 
 **Each kernel ships with its attestation** `<kernel>.manifest`: `schema_version=1`, `kernel_sha256`, `kernel_release`,
-`recipe_sha256`, `config_sha256` and `switcher_revision` (the switcher patch's interface revision, or `none`). At start a
+`recipe_sha256`, `config_sha256`, `switcher_revision` (the switcher patch's interface revision, or `none`) and `virt` (the kind of node it boots on:
+`pvm` for the PVM recipe, `hardware` for every other), from which a tools release takes the kernel's kind. At start a
 node reads the attestation beside each linked backend's kernel: a `kernel_sha256` that does not match the kernel's bytes, or
 a malformed revision, fails the start; a revision that differs from the configured drive's sentry revision is logged, and a
 sentry start of a node-configuration template on that backend is refused as infeasible.
@@ -66,9 +68,9 @@ sentry start of a node-configuration template on that backend is refused as infe
 | Tools | `init=/agentrun/init`, `agentrun_root=`, `agentrun_disk_atime=`; for an overlay root `agentrun_lower=`, `agentrun_lower_devices=` (two or more layers), `agentrun_lower_dax=1`, `agentrun_direct=`; Android `agentrun_android=1` |
 | Network | `agentrun_net_v1_*` on a fresh boot |
 | DAMON reclaim | `damon_reclaim.*` with the class's age, unless the base names it: `enabled=Y`, `min_age`, `quota_ms=20`, `quota_sz=1073741824`, `quota_reset_interval_ms=500`, `wmarks_high=990`, `wmarks_mid=990`, `wmarks_low=200`, `wmarks_interval=1000000`, `skip_anon=Y`, and the monitored range spelled out to skip the PCI hole (x86_64: from 4096 to the memory size up to 3 GiB, to memory + 1 GiB up to 255 GiB, to memory + 257 GiB above; aarch64: from 2 GiB to 2 GiB + memory up to 254 GiB, to memory + 258 GiB above). The quotas and watermarks are inherited, not measured; the age is measured (M-49); a guest whose memory grows gets `agentrun_reclaim_min_age_ms=` instead, and its agent runs the reclaim |
-| Page reporting | `page_reporting.page_reporting_order=6` (256 KiB) unless the base names it; the setting takes 1 to 10, and a malformed order the base names leaves the kernel's own order 9. Order 6 is reasoned from the mapping bound, not measured for density: at the default `max_map_count` the largest privately mapped guest is about 15.7 GiB at order 6 against 126 GiB at order 9, and 255 GiB at order 6 with the `vm.max_map_count` of 1,048,576 the node's sysctl file sets |
+| Page reporting | `page_reporting.page_reporting_order=` unless the base names it: `machine.page_reporting_order` (1 to 10) where the node file sets it, else the finest of 2 to 6 (blocks of 16 to 256 KiB) that fits the guest and the host. Fits: the blocks in the most memory the guest can have are at most half of the host's `vm.max_map_count`, and with the VMM's reserved mappings ([node/memory/README.md](../node/memory/README.md)) at most the whole. At the 1,048,576 of host setup: order 2 up to 8 GiB, 3 up to 16, 4 up to 32, 5 up to 64, 6 above; at the kernel's own 65,530 a guest of 4 GiB takes 6. Where none fits or the count is unknown it is 6. The other half of the count is for the hosts that restore the guest: a snapshot keeps its guest's order, so every node of a cell takes the count of host setup before one of them boots guests. Evidence (sandbox-lab): 268 of the 567 MiB a 4 GiB sandbox held after 44 minutes of heavy work were free pieces below 256 KiB. A malformed order the base names leaves the kernel's own order 9 |
 | Kernel features | After the base, in this order: `mitigations=off` (guests outside the sentry only), `nowatchdog`, `selinux=0`, `debugfs=off` and, on an x86_64 node, `nopvspin`. The node adds each unless its feature of `vmm.firecracker.kernel_features` or `vmm.cloud_hv.kernel_features` (`cpu_mitigations`, `lockup_detector`, `selinux`, `debugfs`, `pv_spinlocks`) is `true`, or the base names one of its arguments. An Android guest keeps SELinux and debugfs unless told otherwise, and takes `nopvspin` as any x86_64 guest. A node of another architecture adds nothing for `pv_spinlocks`. A UEFI guest gets none. The node logs once at start what a cold-booted guest keeps of each: off, kept, named by the base, or absent on this architecture. A restored guest keeps the line it booted with |
-| Sentry guest | The node drops from the base the 29 arguments the sentry owns, which the template's start decides (an entry that ends with `=` matches each value; any other matches itself and itself with `=` and a value): `aspace=`, `randomize_kstack_offset=`, `init_on_alloc=`, `agentrun_sentry_branch_barrier=`, `agentrun_sentry_userns=`, `agentrun_sentry_file_rules=`, `agentrun_sentry_tenant_root=`, `ia32_emulation=`, `oops=`, `mitigations=`, `nospectre_v1`, `nospectre_v2`, `spectre_v2=`, `spectre_v2_user=`, `spectre_bhi=`, `nopti`, `pti=`, `mds=`, `tsx_async_abort=`, `mmio_stale_data=`, `retbleed=`, `spec_store_bypass_disable=`, `nospec_store_bypass_disable`, `l1tf=`, `srbds=`, `gather_data_sampling=`, `reg_file_data_sampling=`, `spec_rstack_overflow=`, `nosmt`. It adds, in this order: `aspace=on`, `ia32_emulation=off`, `oops=panic` (a fault in the switcher must stop the guest, not leave a tainted kernel running tenant code), `mitigations=off` unless the start's `sentry_options.cpu_mitigations`, then `agentrun_sentry_branch_barrier=on` with `indirect_branch_barrier`, `agentrun_sentry_userns=on` with `user_namespace`, `agentrun_sentry_file_rules=off` without `landlock_file_rules`, `agentrun_sentry_tenant_root=off` without `tenant_root`, `randomize_kstack_offset=on` with `randomize_kstack_offset`, and `init_on_alloc=1` with `init_on_alloc` ([sentry/README.md](../sentry/README.md#when-a-guest-runs-it), [sentry/integration.md](../sentry/integration.md#registration-and-tools-releases)). A guest outside the sentry takes none of these from its start, and its base line keeps whatever it names of them (no base may name `aspace=`) |
+| Sentry guest | The node drops from the base the 32 arguments the sentry owns, which the template's start decides (an entry that ends with `=` matches each value; any other matches itself and itself with `=` and a value): `aspace=`, `randomize_kstack_offset=`, `init_on_alloc=`, `agentrun_sentry_branch_barrier=`, `agentrun_sentry_userns=`, `agentrun_sentry_file_rules=`, `agentrun_sentry_tenant_root=`, `ia32_emulation=`, `oops=`, `transparent_hugepage=`, `transparent_hugepage_shmem=`, `transparent_hugepage_tmpfs=`, `mitigations=`, `nospectre_v1`, `nospectre_v2`, `spectre_v2=`, `spectre_v2_user=`, `spectre_bhi=`, `nopti`, `pti=`, `mds=`, `tsx_async_abort=`, `mmio_stale_data=`, `retbleed=`, `spec_store_bypass_disable=`, `nospec_store_bypass_disable`, `l1tf=`, `srbds=`, `gather_data_sampling=`, `reg_file_data_sampling=`, `spec_rstack_overflow=`, `nosmt`. It adds, in this order: `aspace=on`, `ia32_emulation=off`, `oops=panic` (a fault in the switcher must stop the guest, not leave a tainted kernel running tenant code), `transparent_hugepage=never`, `transparent_hugepage_shmem=never` and `transparent_hugepage_tmpfs=never` (the collapse and the split of huge pages are kernel code that a tenant reaches by plain memory use, and the guest's kernel is this guest's second wall; for shared memory `never`, since Linux 6.18 replaces a boot-time `deny`; the host's huge pages behind the guest's memory are not affected), `mitigations=off` unless the start's `sentry_options.cpu_mitigations`, then `agentrun_sentry_branch_barrier=on` with `indirect_branch_barrier`, `agentrun_sentry_userns=on` with `user_namespace`, `agentrun_sentry_file_rules=off` without `landlock_file_rules`, `agentrun_sentry_tenant_root=off` without `tenant_root`, `randomize_kstack_offset=on` with `randomize_kstack_offset`, and `init_on_alloc=1` with `init_on_alloc` ([sentry/README.md](../sentry/README.md#when-a-guest-runs-it), [sentry/integration.md](../sentry/integration.md#registration-and-tools-releases)). A guest outside the sentry takes none of these from its start, and its base line keeps whatever it names of them (no base may name `aspace=`) |
 | Clock | No argument selects a PIT-backed clock source: a Firecracker VM has no in-kernel PIT ([vmm/firecracker.md](../vmm/firecracker.md)) |
 
 **Why `nopvspin`.** A paravirtual spinlock waiter that spins out halts, and the holder wakes it with a kick hypercall as
@@ -126,14 +128,16 @@ architecture.
 ### Tools releases and pins
 
 A **tools release** is an operator's versioned set of tools images (one per system and architecture) and **guest kernels**
-(at most one per backend and architecture, at most 8: `{architecture, backend, digest, size_bytes, release, switcher_revision?}`), staged, made active and retired as a row of the control store. Staging refuses an image that no guest of its system can use: a Linux guest
+(at most one per backend, architecture and kind of node, at most 8: `{architecture, backend, virt, digest, size_bytes, release, switcher_revision?}`), staged, made active and retired as a row of the control store. Staging refuses an image that no guest of its system can use: a Linux guest
 takes a `plain` or an `envd` drive in the `tools-erofs` format, every other guest an `agent` disk in `agent-disk-fat32` with no sentry, and an image names the version and the
-commit of its SDK daemon exactly where it holds one. It refuses a kernel whose switcher
-revision differs from the sentry revision of a sentry drive of its architecture, and a drive that carries a sentry without its
+commit of its SDK daemon exactly where it holds one. It refuses a kernel for hardware nodes whose switcher
+revision differs from the sentry revision of a sentry drive of its architecture, a kernel for PVM nodes of another backend than Firecracker or another architecture than x86_64, and a drive that carries a sentry without its
 revision. **A registered template version pins one image of a release for its life, and, for a Linux guest of Firecracker or
-Cloud Hypervisor, that release's kernel for its backend and architecture**; every boot of the version takes them. A release with
-no such kernel cannot be pinned by such a version (`409`), and a sentry start needs the kernel's switcher revision to equal the
-drive's sentry revision. Windows, macOS and Android versions pin no kernel. The node takes the image from its tools pool or fetches it from its
+Cloud Hypervisor, that release's kernel for its backend and architecture for each kind of node the release serves**; every boot of the version takes them, and a node boots
+the kernel of its own kind ([control-plane/templates.md](../control-plane/templates.md#tools-releases)). A release with
+no such kernel cannot be pinned by such a version (`409`), and a sentry start pins only a kernel whose switcher revision is the
+drive's sentry revision. Windows, macOS and Android versions pin no kernel. An Android version pins the `plain` Linux drive, whose agent has the Android
+mode, and its guests boot their node's own kernel: a node refuses an Android version that names one. The node takes the image from its tools pool or fetches it from its
 durable origin by digest, in one flight per digest, within a fetch budget. The push owner holds the images of every
 staged and active release and those its template targets pin; once a push is taken it evicts any other image older than
 an hour, except its configured drives. A guest that has the image open keeps reading it, and a restore or a cold-boot
@@ -224,7 +228,7 @@ The node renders the tools arguments in this order (not semantic):
 
 1. `init=`, `agentrun_root`, `agentrun_disk_atime`, `agentrun_dev_shm`?
 
-2. The sentry group: `aspace=on`, `ia32_emulation=off`, `oops=panic`, `mitigations=off`?, then the four `agentrun_sentry_*`, then `randomize_kstack_offset=on`?, `init_on_alloc=1`?
+2. The sentry group: `aspace=on`, `ia32_emulation=off`, `oops=panic`, the three `transparent_hugepage*=never`, `mitigations=off`?, then the four `agentrun_sentry_*`, then `randomize_kstack_offset=on`?, `init_on_alloc=1`?
 
 3. `agentrun_lower`, `agentrun_lower_devices`?, `agentrun_lower_dax=1`?, `agentrun_direct`?, `agentrun_android=1`?
 
@@ -412,7 +416,7 @@ kernel with `VMGENID` reseeds its generator as the guest resumes, before any fra
 no entropy for the kernel.** The agent reports at every handshake whether the kernel binds the device, and the node
 refuses a guest that reports none (any Firecracker guest; a Linux or Windows guest on Cloud Hypervisor). The driver emits
 no event a process can wait for, so **the machine ID is the host's**: a guest that drew one before its kernel reseeded
-would draw what its clones draw. A generator a process keeps in its own memory is not reseeded. Each cold boot writes a
+would draw what its clones draw. A generator a process keeps in its own memory is not reseeded: what a template's author does about it is in [contracts/api/templates.md](../contracts/api/templates.md#random-numbers-in-a-restored-guest). Each cold boot writes a
 machine ID from the kernel's random UUID before the first handshake.
 
 ## Agent disk
@@ -422,8 +426,8 @@ guest runs its agent from it, so an agent upgrade needs no new image.
 
 | Item | Value |
 |---|---|
-| Build | A 64 MiB raw GPT image, one partition of type `0700` with one FAT32 volume `ARAGENT`, a disk and partition GUID fixed per system; it holds the agent and the desktop helper. A macOS agent is signed with a certificate whose key the builder keeps outside the repository, identifier `run.agent.agentrun-agent-macos` |
-| Attestation | `format=agent-disk-fat32`, `guest_os`, `volume_label`, `disk_guid`, `partition_guid`, the digests of the disk, the agent and the helper, `agent_wire_version` |
+| Build | A 64 MiB raw GPT image, one partition of type `0700` with one FAT32 volume `ARAGENT`, a disk and partition GUID fixed per system; it holds the agent and the desktop helper. A macOS agent is signed with a certificate whose key the builder keeps outside the repository, identifier `run.agent.agentrun-agent-macos`; the disk's writer reads the designated requirement back from the signed program and writes no disk of an agent that is unsigned, signed ad hoc or signed under another name |
+| Attestation | `format=agent-disk-fat32`, `guest_os`, `volume_label`, `disk_guid`, `partition_guid`, the digests of the disk, the agent and the helper, `agent_wire_version`; for macOS also `agent_requirement`, the requirement's text, which no node reads: an image's grants hold for every agent of the same one, and `build-agent-disk.sh --same-signer-as` refuses a disk of another |
 | Import | A node whose Cloud Hypervisor runtime boots UEFI imports its configured tools image as the agent disk of its system; it refuses another system's disk, other GUIDs, an agent of a wire major it does not speak, a Linux tools drive, an SDK drive, and a Firecracker driver beside it |
 | Attach | Read-only after the root disk, 512-byte sectors: the firmware boots the root first. A capture records the disk, and a restore is given this node's copy of the same digest |
 | Windows | The image mounts the volume at `C:\Program Files\AgentRun\agent` by its GUID; the service runs the agent there, with no drive letter. The service control manager starts such a service at the end of its automatic starts |
@@ -443,4 +447,5 @@ pays nothing for it, and a daemon upgrade changes only the checkpoints of templa
 3. A sandbox runs one tools image, and one kernel, for its life.
 
 4. A restored guest's kernel is reseeded by its VM generation device before any frame reaches the agent; a guest without
-one is not ready.
+one is not ready. macOS has no driver for one: its agent mixes the node's randomness into the kernel's generator at
+`ServiceResume`, before it takes work.

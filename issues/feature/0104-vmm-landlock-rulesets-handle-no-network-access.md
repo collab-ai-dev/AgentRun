@@ -3,9 +3,11 @@ id: 104
 title: "VMM Landlock rulesets handle no network access: TCP bind and connect are left to the empty network namespace alone"
 type: feature
 labels: [type/feature, area/vmm, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2026-12-31
 milestone: M8
+resolution: "fixed in 6e1fb4dd: a VMM's ruleset handles TCP bind and connect and grants no port"
 ---
 
 ## Summary
@@ -28,11 +30,16 @@ Build the missing parts the summary lists, each with unit tests, and run the sce
 
 None.
 
+## Resolution
+
+The ruleset of every VMM handles both TCP rights and has no rule for a port, so the kernel denies each bind and each connect. A kernel whose Landlock knows no network rights fails the host's qualification.
+
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References
 
 - Found during the acceptance harness work (scenario runner, kill points, levels, isolation).
+- `crates/vmm/driver/src/jail/ruleset.rs`, `crates/vmm/driver/src/jail/ruleset.test.rs`

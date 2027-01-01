@@ -43,7 +43,9 @@ each period until the reclaim stopped ([M-376](../provenance.md)).
 children does ([snapshot-fork.md](snapshot-fork.md#snapshot-and-fork-source)), under an
 operation derived from the sandbox, its tenancy and the round ([contracts/identity.md](../contracts/identity.md#operations)). Its artifact ID is
 the recovery checkpoint's derivation over the sandbox, the tenancy and that operation, which the store recomputes at the replica commit.
-The capture runs no hook.
+The capture runs no hook. Each round that is begun has a number of its own: one that a crash cut off
+is finished under it, and one whose capture or publication failed is followed by the next number, since
+its operation would answer the same failure again. The store takes any round later than the anchor's.
 
 4. It marks the CPU time the VMM used when the capture ended, holds the new checkpoint, and drops
 the one the round before held. It asks for the checkpoint's publication.
@@ -159,5 +161,5 @@ Until recovery, owner resolution finds an `Active` owner that is not in the view
 |---|---|---|---|
 | Control process restart | Every sandbox survives; running guests are adopted | Committed node store rows survive | [node/restart-and-adoption.md](../node/restart-and-adoption.md) |
 | Remote or network process restart | Every sandbox survives; I/O or traffic stalls until the process is back | Nothing is lost | The process's own recovery |
-| Host reboot | Every sandbox on the host is dead | Sandbox state is discarded; templates, artifacts, the node tag and an operator drain survive | The new incarnation registers; its replicas are restored elsewhere |
+| Host reboot | Every sandbox on the host is dead | Sandbox state is discarded, and so is every checkpoint the node held: no file it wrote is trusted ([node/disks/roots.md](../node/disks/roots.md#data-directories)). A checkpoint whose publication is stored at the origin starts from there; one with none is lost, and a start from it answers that the artifact is unavailable. The registrations of templates, the node tag and an operator drain survive; a template's images are decoded or pulled again before its next start | The new incarnation registers; its replicas are restored elsewhere |
 | Permanent host loss | Every sandbox on the host is dead | Gone | An operator retires the incarnation; its replicas are restored; archives restore on the next resume; its other anchored sandboxes get tombstones (`host_lost`) |

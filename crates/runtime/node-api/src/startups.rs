@@ -103,10 +103,8 @@ pub(crate) fn classify(startup: &internal::RegisteredStartupRef, class: &NodeCla
     let Some(templates) = &class.cpu_templates else {
         return Verdict::Declined("the node states no class".to_owned());
     };
-    let format = &startup.restore_format;
     if !templates.contains(&startup.cpu_template)
-        || format.family != class.restore_format.family
-        || class.restore_format.revision < format.revision
+        || !crate::facts::inventory::reads_format(&class.restore_format, &startup.restore_format)
     {
         return Verdict::Other;
     }

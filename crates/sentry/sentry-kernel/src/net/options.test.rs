@@ -7,8 +7,8 @@ fn the_table_has_115_rows_each_pair_once() {
     let pairs: HashSet<(i32, i32)> = TABLE.iter().map(|&(l, n, _)| (l, n)).collect();
     assert_eq!(pairs.len(), 115);
     let by = |level| TABLE.iter().filter(|r| r.0 == level).count();
-    assert_eq!(by(SOL_SOCKET), 33);
-    assert_eq!(by(IPPROTO_TCP), 18);
+    assert_eq!(by(SOL_SOCKET), 35);
+    assert_eq!(by(IPPROTO_TCP), 16);
     assert_eq!(by(IPPROTO_IP), 28);
     assert_eq!(by(IPPROTO_IPV6), 25);
     assert_eq!(by(SOL_NETLINK), 9);
@@ -17,8 +17,18 @@ fn the_table_has_115_rows_each_pair_once() {
     assert_eq!(size_of(IPPROTO_TCP, 11), Some(512));
     assert_eq!(size_of(SOL_NETLINK, 9), Some(1024));
     assert_eq!(size_of(IPPROTO_IP, 46), Some(264));
-    // Off the table: SO_PEERCRED, SO_ATTACH_FILTER, UDP_CORK, IPV6_MTU, TCP_MD5SIG.
-    for (l, n) in [(1, 17), (1, 26), (17, 1), (41, 24), (6, 14)] {
+    // Off the table: SO_PEERCRED, SO_ATTACH_FILTER, UDP_CORK, IPV6_MTU, TCP_MD5SIG, and the two
+    // of Fast Open.
+    let off = [
+        (1, 17),
+        (1, 26),
+        (17, 1),
+        (41, 24),
+        (6, 14),
+        (6, 23),
+        (6, 30),
+    ];
+    for (l, n) in off {
         assert_eq!(size_of(l, n), None);
     }
     // No option that needs CAP_NET_ADMIN is in the table.
@@ -42,8 +52,8 @@ fn the_filter_lists_are_ascending_and_hold_the_sentrys_own() {
                 assert!(sol.contains(&17));
             }
             Call::Set => {
-                assert_eq!(count, 117);
-                assert!(sol.contains(&66) && sol.contains(&67));
+                assert_eq!(count, 115);
+                assert!(!sol.contains(&17));
             }
         }
     }

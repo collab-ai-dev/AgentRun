@@ -8,14 +8,20 @@ pub(crate) mod authority;
 mod cancel;
 pub(crate) mod capture;
 pub(crate) mod capture_mounts;
+mod carried_scratch;
+mod carried_start;
 pub mod claims;
 pub(crate) mod condemn;
 pub(crate) mod create;
 pub(crate) mod custody;
-mod death;
+pub(crate) mod death;
+mod decoded;
+#[cfg(test)]
+pub(crate) use decoded::decode_chain;
 pub(crate) mod delete;
 pub(crate) mod diagnostics;
 pub(crate) mod disk_pause;
+pub(crate) mod disk_plan;
 pub(crate) mod disk_settle;
 pub mod disk_versions;
 pub(crate) mod encode;
@@ -26,29 +32,38 @@ mod exports;
 pub(crate) mod failures;
 pub(crate) mod flat_build;
 pub(crate) mod fork;
+pub(crate) mod going_back;
+mod guest_operations;
 pub(crate) mod handoff;
 pub(crate) mod held;
 pub(crate) mod holding;
 pub(crate) mod home;
+pub(crate) mod host_bytes;
 pub(crate) mod hydration;
+mod image_evict;
+pub(crate) mod image_uses;
 mod kill;
 pub(crate) mod maintenance;
+pub(crate) mod memory_bases;
 pub(crate) mod memory_start;
 pub(crate) mod network_mend;
+pub(crate) mod own_pauses;
 pub(crate) mod owners;
 mod patch;
 pub(crate) mod pause;
 pub(crate) mod policy_update;
 mod prefetch;
 mod prepare;
-mod probe;
+mod prime;
+pub(crate) mod probe;
 pub(crate) mod publish;
+pub(crate) mod publish_memory;
 pub(crate) mod publish_template;
 pub(crate) mod pull;
 pub mod pushed_tools;
 mod reads;
 pub(crate) mod recorder;
-mod register;
+pub(crate) mod register;
 pub(crate) mod registered;
 pub(crate) mod relief;
 pub(crate) mod remote;
@@ -59,6 +74,8 @@ pub(crate) mod resume;
 pub(crate) mod resume_mounts;
 mod rollback;
 pub(crate) mod rootfs_cut;
+pub(crate) mod rootfs_result;
+pub(crate) mod round_disk;
 pub(crate) mod round_part;
 pub(crate) mod rounds;
 pub(crate) mod served_hold;
@@ -70,6 +87,7 @@ mod sweep;
 mod toolkit_flights;
 pub mod toolkits;
 mod touch;
+pub(crate) mod trim;
 pub(crate) mod unarchive;
 mod version_clones;
 pub mod version_imports;
@@ -117,13 +135,14 @@ pub use maintenance::{HeadStore, MaintenanceReport};
 pub use patch::{LifecyclePatch, PatchRequest};
 pub use policy_update::{MAX_BUDGET as MAX_POLICY_BUDGET, MAX_PREPARATIONS, PolicyUpdate};
 pub use prefetch::{RoundPrefetch, RoundPrefetched};
-pub use prepare::{BUILD_GRACE, build_lifecycle};
-pub use probe::ProbeReport;
+pub use prepare::{BUILD_GRACE, build_lifecycle, build_work};
+pub use prime::StartupPrime;
 pub use publish::{JobPhase, PublicationKind, PublicationOrder, PublicationStatus};
 pub use publish_template::{
     CutDisk, LayerPlan, LayerReport, PUBLICATIONS_AT_ONCE, PublishTools, TemplateOrder,
 };
 pub use pull::{TemplateDisk, TemplatePull, hold_registered_files};
+pub use pushed_tools::prove_pool;
 pub use reads::{
     BindingPhase, BindingView, DaemonFigures, ExportEntry, ExportsView, GuestMetrics, GuestSentry,
     GuestSentryLauncher, SnapshotView, UsageView,
@@ -134,8 +153,8 @@ pub use register::{
     read_tools_drive, sentry_boot_line, sentry_of,
 };
 pub use registered::{
-    PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, daemon_of, read_reference,
-    read_registered,
+    PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, boots_kernel_of,
+    checkpoint_format_of, daemon_of, read_reference, read_registered, restore_format_of,
 };
 pub use relief::{FreeDisk, ReliefReport};
 pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk};
@@ -143,6 +162,7 @@ pub use replica::{ReplicaReport, ReplicaStage};
 pub use resume::{ResumeRequest, resume_size};
 pub use rootfs_cut::{RootfsAccepted, RootfsDisposition, RootfsSettings};
 pub use slots::row_live_mounts;
+pub(crate) use startup::shed_steps;
 pub use startup::{BuildImages, ImageFacts, StartupBuildSettings, StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
 pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart, row_toolkits};
@@ -155,6 +175,7 @@ pub use warm::{
 
 pub(crate) use kill::{EndRecord, end_run, end_run_as};
 pub(crate) use stopped_guests::StoppedGuests;
+pub(crate) use warm::RefillWaits;
 
 use crate::clock::after_secs;
 use crate::engine::{Core, Engine, next_generation};
@@ -385,6 +406,9 @@ pub struct StartOptions {
     /// The start is a fork child its coordinator placed here: it waits at the restore gate for
     /// a place, within its budget, where a restore would be refused.
     pub fork_child: bool,
+    /// The caller holds the start's place in the restore gate ([`Engine::hold_restore`]), which
+    /// it took before the start waited for its lane.
+    pub place_held: bool,
     /// The tenant's archive target as the start names it (an origin, or `none`): a pause of
     /// the sandbox carries it.
     pub archive_target: Option<String>,
@@ -394,6 +418,8 @@ pub struct StartOptions {
     /// Whether the guest's memory guard ends processes early; none keeps the guest's default.
     /// A guest told otherwise is told once it is ready.
     pub early_kill: Option<bool>,
+    /// When the guest gives back its caches while its workload rests; none is never.
+    pub idle_reclaim: Option<agentrun_domain::IdleReclaimAsk>,
     /// A restore replaces the template's application once its guest is ready, under the
     /// start's environment: a replacement that is not ready fails the start.
     pub restart_application: bool,
@@ -494,6 +520,7 @@ impl StartOptions {
             && self.archive_target.is_none()
             && self.archive_after_secs.is_none()
             && self.early_kill.is_none()
+            && self.idle_reclaim.is_none()
             && !self.restart_application
             && self.diagnostics.is_none()
             && self.disk_versions.is_none()
@@ -710,7 +737,11 @@ pub(crate) fn live_row<D: Driver + 'static>(
 }
 
 /// Refuses a command the row's state does not accept.
-pub(crate) fn check_accepts(entry: &SandboxEntry, command: Command) -> Result<()> {
+pub(crate) fn check_accepts<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+    command: Command,
+) -> Result<()> {
     if !accepts(entry.state, command) {
         return Err(EngineError::conflict(
             entry.sandbox_id,
@@ -725,7 +756,31 @@ pub(crate) fn check_accepts(entry: &SandboxEntry, command: Command) -> Result<()
     {
         return Err(EngineError::conflict(entry.sandbox_id, entry.state, what));
     }
+    // Neither does one that would find the guest between its old application and its new one.
+    if let Some(what) = waits_for_restart(command)
+        && crate::entry::environment::restarts_unknown(entry, core.now_ms())
+    {
+        return Err(EngineError::conflict(entry.sandbox_id, entry.state, what));
+    }
     Ok(())
+}
+
+/// What a command is refused as while nobody knows how a restart of the application ended; none
+/// for a command that does not wait for that.
+const fn waits_for_restart(command: Command) -> Option<&'static str> {
+    match command {
+        Command::Pause => Some("pause while an application restart has no outcome"),
+        Command::Snapshot => Some("snapshot while an application restart has no outcome"),
+        Command::Resize => Some("resize while an application restart has no outcome"),
+        Command::Rollback
+        | Command::Kill
+        | Command::Resume
+        | Command::Touch
+        | Command::Patch
+        | Command::CancelCreate
+        | Command::DeleteRow
+        | Command::Get => None,
+    }
 }
 
 /// What a command that waits for a whole environment delivery is refused as; none for a
@@ -799,6 +854,46 @@ impl<D: Driver + 'static> Engine<D> {
             })
     }
 
+    /// Whether the run of `sandbox` at `execution` stands on backings of the remote process that
+    /// nobody gave back: what its row says alone is no proof, since it runs a moment longer than
+    /// its VMM.
+    pub fn stands_on_backings(&self, sandbox: SandboxId, execution: u64) -> bool {
+        let generation = ExecutionGeneration(execution);
+        self.core.assembly.holds_backings(sandbox, generation)
+    }
+
+    /// Whether the backings of the run of `sandbox` at `execution` are left over, so that closing
+    /// them stops the device of no guest. That takes proof, and "no run holds them" is none: the
+    /// runs of a control process that starts again are filled in while it takes inventory. So
+    /// nothing is left over before the inventory ended, nor where the row cannot be read, nor
+    /// while the row is of that execution and in a state in which a VM may run.
+    pub fn is_left_over(&self, sandbox: SandboxId, execution: u64) -> bool {
+        if self.core.gate.in_inventory() || self.holds_backings(sandbox, execution) {
+            return false;
+        }
+        match self.core.row_any(&sandbox) {
+            Ok(None) => true,
+            Ok(Some(entry)) => {
+                entry.record.execution_generation.0 != execution || !may_have_vm(entry.state)
+            }
+            Err(error) => {
+                tracing::warn!(%sandbox, execution, %error, "a backing stays: its row cannot be read");
+                false
+            }
+        }
+    }
+
+    /// Whether a close of a run's backing failed and is to be asked again.
+    pub fn owes_closes(&self) -> bool {
+        self.core.assembly.owes_closes()
+    }
+
+    /// Asks the remote process again for each close of a run's backing that failed; answers those
+    /// closed now.
+    pub fn close_owed_backings(&self) -> Vec<(crate::subsystems::BackingKind, SandboxId, u64)> {
+        self.core.assembly.close_owed_backings()
+    }
+
     pub(crate) fn view(&self, entry: Arc<SandboxEntry>) -> SandboxView {
         let since = self
             .core
@@ -807,6 +902,26 @@ impl<D: Driver + 'static> Engine<D> {
             .get(&entry.sandbox_id)
             .and_then(|probe| probe.unresponsive_since_ms);
         SandboxView::new(entry, since)
+    }
+}
+
+/// Whether a VM of the row's own execution may run while the row is in `state`. A paused row's VM
+/// is kept where the row waits for the end of a handoff.
+fn may_have_vm(state: NodeState) -> bool {
+    match state {
+        NodeState::Creating
+        | NodeState::Restoring
+        | NodeState::Warm
+        | NodeState::Running
+        | NodeState::Snapshotting
+        | NodeState::Forking
+        | NodeState::Pausing
+        | NodeState::Paused
+        | NodeState::Resuming
+        | NodeState::RollingBack => true,
+        NodeState::Archiving | NodeState::Killing | NodeState::Quarantined | NodeState::Ended => {
+            false
+        }
     }
 }
 

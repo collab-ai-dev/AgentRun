@@ -1112,14 +1112,30 @@ async fn a_second_pause_of_an_archived_sandbox_answers_409() {
     assert_eq!(reply.status, 409);
 }
 
+/// The caller's own hook said no: the caller reads why, and the sandbox runs on.
+#[tokio::test]
+async fn a_pause_that_the_guests_hook_aborts_is_the_callers_to_repair() {
+    let h = Harness::new();
+    let id = h.backend.insert(SandboxState::Running);
+    let why = "the guest's hook aborted the operation: a build runs";
+    let refused = NativeError::code(PublicCode::InvalidRequest, why);
+    h.backend.fail("pause", refused);
+    let path = format!("/sandboxes/{id}/pause");
+    let reply = h.call("POST", &path, None).await;
+    assert_eq!(reply.status, 400, "{reply:?}");
+    assert_eq!(reply.header(SHOULD_RETRY_HEADER), Some("false"));
+    assert!(reply.error_message().contains(why), "{reply:?}");
+    assert_eq!(h.backend.ops(), ["pause"], "and nothing is read for it");
+}
+
 /// The SDK reads a 409 on a pause as "it is paused": its caller would count on a sandbox that runs on, costs
 /// money and ends at its deadline.
 #[tokio::test]
 async fn a_refused_pause_answers_409_only_for_a_sandbox_that_is_paused() {
-    let hook = || {
+    let busy = || {
         NativeError::code(
             PublicCode::LifecycleConflict,
-            "the guest's before_checkpoint hook aborted: busy",
+            "a process holds a mount that the pause leaves out",
         )
     };
     let handoff = || {
@@ -1132,18 +1148,18 @@ async fn a_refused_pause_answers_409_only_for_a_sandbox_that_is_paused() {
     let superseded = || NativeError::code(PublicCode::OperationSuperseded, "a newer verb runs");
     let resume_first = || NativeError::code(PublicCode::ExplicitResumeRequired, "it is archived");
     for (refused, state, status, should_retry) in [
-        (hook(), SandboxState::Running, 503, "false"),
+        (busy(), SandboxState::Running, 503, "false"),
         (handoff(), SandboxState::Running, 503, "true"),
         (superseded(), SandboxState::Snapshotting, 503, "false"),
-        (hook(), SandboxState::Forking, 503, "false"),
-        (hook(), SandboxState::RollingBack, 503, "false"),
-        (hook(), SandboxState::Resuming, 503, "false"),
-        (hook(), SandboxState::Creating, 503, "false"),
-        (hook(), SandboxState::Restoring, 503, "false"),
+        (busy(), SandboxState::Forking, 503, "false"),
+        (busy(), SandboxState::RollingBack, 503, "false"),
+        (busy(), SandboxState::Resuming, 503, "false"),
+        (busy(), SandboxState::Creating, 503, "false"),
+        (busy(), SandboxState::Restoring, 503, "false"),
         (superseded(), SandboxState::Paused, 409, "false"),
         (resume_first(), SandboxState::Paused, 409, "false"),
-        (hook(), SandboxState::Killing, 404, "false"),
-        (hook(), SandboxState::Quarantined, 404, "false"),
+        (busy(), SandboxState::Killing, 404, "false"),
+        (busy(), SandboxState::Quarantined, 404, "false"),
     ] {
         let h = Harness::new();
         let id = h.backend.insert(state);
@@ -1171,7 +1187,7 @@ async fn a_refused_pause_answers_409_only_for_a_sandbox_that_is_paused() {
 
     // It ended meanwhile.
     let id = h.backend.insert(SandboxState::Running);
-    h.backend.fail("pause", hook());
+    h.backend.fail("pause", busy());
     h.backend.overtake("get", None);
     let path = format!("/sandboxes/{id}/pause");
     assert_eq!(h.call("POST", &path, None).await.status, 404);

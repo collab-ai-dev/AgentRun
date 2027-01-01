@@ -222,8 +222,9 @@ directory, except the newest layer, so the chain stays about as deep as the hold
 
 A **flat memory image** is a complete memory file that the node decodes from a chain it holds whole;
 a restore maps it with no serving process. It is a serving form, never a checkpoint. A node keeps
-whole only bases: a checkpoint's own chain is never decoded whole; its restores map its parts over
-the base.
+whole what several checkpoints stand on: the memory of a template. The chain of a checkpoint over a
+template is not decoded whole, as that would copy the template's pages once for each checkpoint, on disk and
+in the page cache; its restores map its own part over the template's image ([Build](#build)).
 
 ### Catalog
 
@@ -275,12 +276,31 @@ out; where the push asks `flat_memory`, before every unasked one.
 
 3. Others, by the most recent restore of their checkpoint.
 
+What is built for one of the third kind follows from what its chain stands on:
+
+| The chain's oldest generations | Built |
+|---|---|
+| An image here holds them | The filled copy of the newer generations ([Filled parts](#filled-parts)) |
+| Another chain restored here has them too, or a push names the chain and a template pushed here is under it | An image of those generations, once, and then the filled copy of the newer ones |
+| They are a template's, and nothing else restored here stands on them | Nothing: the restores stay on the devices, until another such chain is restored, an image of the template is here, or the next push |
+| Nothing the node knows | An image of the whole chain |
+
+Where several counts of generations are shared, the fewest are taken: those of the template, and not of one guest's
+earlier checkpoint. A template pushed here sets the least. A checkpoint that can start from a file of its whole chain
+alone (a diff over the rounds of a move) gets that file, and so does every chain on a node that lays no parts. A restore over a
+template that is not decoded is slower than one from a file; that is the price of one copy. For a template of
+1 GiB and 20 checkpoints that wrote 64 MiB each, whole files hold 21 GiB and an image with parts 2.25 GiB (computed).
+
 A link needs no remote process: the settling loop links the image of a startup checkpoint this node built on every node
-([D-62](../../decisions/register.md#deviations-from-sandbox-lab)). A decode runs only where the remote process serves, every object of the chain is complete locally,
+([D-62](../../decisions/register.md#deviations-from-sandbox-lab)). A decode runs only where the remote process serves, every object that it reads is complete locally,
+in a store or chunk by chunk in the sparse cache,
 the maintenance ledger admits the job by its bytes, the filesystem stays under
 `capacity.disk.evict_above`, and no restore of that checkpoint records its first reads. Steps:
 
-1. Ask the remote process to flatten the chain into a staging directory.
+1. Ask the remote process to flatten the chain into a staging directory. The output's name must be free: the remote
+process removes, follows and overwrites nothing that it finds under it, and leaves no file unless the flatten ends well.
+Where the node gives it a file instead (an image that later generations are placed onto, an empty layer), that must be
+a regular file of one name and of the image's length.
 
 2. The remote process first verifies each content-named object end to end, in 4 MiB reads at background priority,
 against the SHA-256 and size the manifest pins: a complete object on the node is complete by the contract of whoever
@@ -298,8 +318,15 @@ and indexes it.
 While a flatten runs, the control process looks every second at disk pressure and at the room left in the output
 directory; pressure that is not normal, or no room, cancels the flatten, which settles as a failed decode.
 
-A restore of an image takes a **lease** before admission; an execution that maps an image as its base
-holds the lease for the VM's life. A lease and an eviction take the same lock. Disk pressure evicts
+A flatten whose answer is lost (the connection broke, the node's process ended) may still run, and still fills the disk.
+The control process asks the remote process to stop it, and gives the decode's room back and removes its files only once
+the remote process says that nothing runs. A new life of the node does the same for whatever the staging directories
+hold, and decodes nothing before.
+
+A restore of an image takes a **lease** as it plans, before admission; an execution that maps an image as
+its base holds the lease for the VM's life. Where the image, or the filled part beside it, went between the
+plan and the lease, the restore is planned again with what is left, three times at most, and is then refused
+retryably. A lease and an eviction take the same lock. Disk pressure evicts
 idle images that no distribution asked for first, least recently used first, and those a
 distribution asked for last. Eviction skips an image another name links. A failed build retries after
 5 minutes; a build that found a corrupt object after 6 hours.
@@ -330,12 +357,15 @@ The settling loop fills a remote part worth a copy: one that a running guest map
 (its pause will hold it), or that a paused guest's next resume would map through a device over a
 base it maps with no device. A fill:
 
-1. waits until the node holds every object of the part's chain whole;
+1. waits until the node holds all that the fill reads: the maps of every generation, and the data of the part's own. An
+object is here whole in a store, or with every chunk of it in the sparse cache, which a hot fill or a guest's own reads left
+there. A chunk that goes meanwhile ends the fill, and nothing is fetched;
 
 2. takes a maintenance ledger charge by the bytes it writes, room on the disk, and a hold on the
 objects;
 
-3. makes an empty layer in the part store's staging;
+3. makes an empty layer in the staging of the part store's root in the data directory of the image
+the part lies over;
 
 4. asks the remote process to flatten the part's generations into it, mark the pages they own as
 zero, and seal it as a copy of the part;
@@ -345,8 +375,19 @@ zero, and seal it as a copy of the part;
 A restore whose chain holds a part this node filled maps the copy in the part's place, with no device
 and no remote process: it plans as a local image, links the copy under the part's name, and makes the
 chain's index and run table again in the VM's directory. A publication stops at the copy as at the
-part. Disk pressure removes an idle filled part after the flat memory images; a part that a VM's
-directory or a hold links stays. A failed fill retries after 5 minutes.
+part. Disk pressure removes an idle filled part after the flat memory images, the least recently
+leased first; a part that a VM's directory or a hold links stays, as its space would not come back.
+A failed fill retries after 5 minutes.
+
+**The part store has a root, `memory-parts/`, in every data directory, and a part stays where it was
+filled.** A restore links the part of its own data directory. Where another data directory on another
+filesystem holds the part, the restore makes one copy of it in its own directory's root, under a
+maintenance ledger charge; the starts that ask for it meanwhile wait for that copy, and every later
+run there links it. A copy for each run would be a file of that run alone, whose pages in memory no
+other run shares. A copy that finds no room refuses the start `artifact_unavailable`, retryable; a
+held chain maps the part from its device instead. The copies are counted
+(`agentrun_memory_part_copies_total`). **A memory base is never copied**: a start whose base is
+on another filesystem than its run is refused the same way.
 
 ## The memory device as a source
 
@@ -359,7 +400,7 @@ whole: all), each object's digest bytes and its size as u64 little-endian; then 
 largest request, each little-endian. Nothing else enters it, so two checkpoints whose chains hold the same generations map
 one device, whatever chain, checkpoint or tenant names them: the base of every checkpoint of one template is one device on
 the node, and its page cache holds the template's pages once. The first member **founds** the device: the device reads under
-the founder's grants and tenant and records only the founder's reads. The last member to leave stops and deletes it. A part
+the founder's grants and tenant and keeps one record of first reads, which is the founder's. The last member to leave stops and deletes it. A part
 device that also presents its base presents the generations below the part as a device of their own, whose key covers only
 those generations; the member joins both, and either device that ends ends the member. The VMM maps it `MAP_PRIVATE`, and the
 kernel fills guest faults from the device's page cache. A page the guest writes becomes the VMM's
@@ -375,8 +416,8 @@ buffer it discards; it never uses `O_DIRECT`, which would bypass the cache it fi
 2. It follows the fetch read by read: the playback reports the image pages of each read as it lands,
 and the prefault reads exactly those, neither racing the fetch nor waiting for the whole fetch.
 
-3. Reads of one device in flight are `min(remote.prefault_threads, max(1, queues × depth / 2 / ceil(1 MiB / largest transfer)))`, so the guests' faults always find half the tags free: 8 at the
-defaults (4 queues of 64 tags, 256 KiB). The node shares `remote.prefault_threads_node` (32) reads.
+3. Reads of one device in flight are `min(8, max(1, queues × depth / 2 / ceil(1 MiB / largest transfer)))`, so the guests' faults always find half the tags free: 8 at the
+defaults (4 queues of 64 tags, 256 KiB). The node shares 32 reads.
 Both bounds are queues of waiters in arrival order.
 
 4. The reads run on the threads that hold the process's block devices, never on a thread that shares
@@ -390,8 +431,11 @@ fault at a time.
 A memory that devices serve takes the read advice by device: it reads a page at a time where at least
 `burst_restores_at` (10) restores of the driver are unanswered and at least 64 unanswered restores map
 each of its devices; otherwise its guests read around their faults by the device's own read-ahead
-([node/ublk-devices.md](../ublk-devices.md#a-memory-devices-read-ahead)). The advice holds until 30 s
-after the guest answered, and one thread tells one VMM every 10 ms. Evidence (sandbox-lab): historical
+([node/ublk-devices.md](../ublk-devices.md#the-read-ahead-of-memory-and-image-devices)). The advice holds until 30 s
+after the guest answered, and longer while at least `burst_restores_at` restores are unanswered, since the guests that still
+start need the disk more: the driver looks again each second, and tells a VMM all the same 5 min after it was due. One thread
+tells one VMM every 10 ms, in the order of their answers; it lives only while a VMM waits, and a VMM that ends waits no
+longer. Evidence (sandbox-lab): historical
 measurement M-303: with 1,000 guests on a device the last guest was ready at 272-282 ms reading a page at a
 time against 389-528 ms reading around; with 8 guests on a device, 1,585 against 801 ms.
 
@@ -458,7 +502,9 @@ every registered region (`UFFDIO_WAKE`). Playback starts here ([artifacts/remote
 2. Each turn waits for the descriptor to be readable **and** for the next fault task to end: a task that fails ends the
 loop at once, whether or not the guest faults again.
 
-3. When readable it sets the reading mark and reads up to 64 events without blocking. `ENODEV` (the address space is gone:
+3. When readable it sets the reading mark and, under the chain's install lock taken for write, reads up to 64 events
+without blocking and records their removals (step 7): the guest's discard goes on once its event is read, so an install
+between the read and the record would bring the discarded bytes back. `ENODEV` (the address space is gone:
 the VMM exited) is the ordinary end: it clears the mark, stops its tasks and returns. Another error ends the pager; a
 spurious readiness waits again; zero events end it as `ENODEV` does.
 
@@ -471,9 +517,9 @@ wake. Each event is then dispatched **without waiting for anything**, and the ma
 6. A fault on a page that resolves to zero, while fewer than 16 were answered in this batch, is answered in the loop with
 `UFFDIO_ZEROPAGE` when the claim is its own and the install does not defer; every other fault becomes a task.
 
-7. A remove or unmap event's host range is translated to image pages, rounded inward. For each range, under the chain's
-install lock taken for write, the range joins the removal set, its pages leave the served set and the succession journal
-records it. Removals are handled in the loop, never spawned, so the set changes before any later event is dispatched.
+7. A remove or unmap event's host range is translated to image pages, rounded inward. Before the install lock that the
+batch was read under is let go, each range joins the removal set, its pages leave the served set and the succession journal
+records it. Removals are handled in the loop, never spawned, so the set changes before any event is dispatched.
 
 8. A fork, remap or other event ends the pager: no such feature is negotiated.
 
@@ -483,8 +529,10 @@ a deferral, never a failure (treating it as fatal would end the VM at its first 
 **resolves again** (which is how it learns the pages are now zero) and retries, bounded by the fault's deadline. Every data
 install runs under the install lock taken for read and first checks, word by word, that no page of its span is in the
 removal set; a span that hits one defers. The count drops before the discard itself, so this check is what keeps a copy
-resolved before the discard from landing after it. Zeros need no check: they cannot bring back what was discarded. `ESRCH`
-means the VMM exited, which is not an error. The removal set is atomic 64-bit words read relaxed on resolve; the
+resolved before the discard from landing after it. Zeros need no check before their install: they cannot bring back what
+was discarded. They are counted as served under the install lock, without the pages that a removal took since: a fault on
+a page counted there and not present would be woken for ever. `ESRCH` means the VMM exited, which is not an error; an
+error of `UFFDIO_ZEROPAGE` that is none of those named here ends the pager. The removal set is atomic 64-bit words read relaxed on resolve; the
 install-time check is the only ordering point.
 
 **Spans.** A fault's span is bounded by the span setting, the pages left in its region and the next 128 MiB slot boundary
@@ -523,7 +571,8 @@ remote process:
 
 A replacement reads `pager.vm.json`, which must name the expected VMM, and refuses to serve where the reading mark is set,
 missing or unreadable. It finds the VMM's descriptor by the one `anon_inode:[userfaultfd]` entry of `/proc/<pid>/fd` (more
-than one refuses) and takes it with `pidfd_open` and `pidfd_getfd`. It loads the published bitmap and the journal into its
+than one refuses) and takes it with `pidfd_open` and `pidfd_getfd`, and then checks that the process started when the
+record says: the number of one that ended is given again. It refuses a journal that ends inside a record. It loads the published bitmap and the journal into its
 removal set before it serves (the page count must equal the image's), wakes every region after arming so that a fault its
 predecessor read and never answered is sent round again, continues the read record, and plays nothing back.
 

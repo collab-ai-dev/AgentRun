@@ -26,9 +26,9 @@ use agentrun_vmm_driver::discovery::{
     AdoptionExpectation, DiscoveredVm, Discovery, UnownedReason, UnownedVmm,
 };
 use agentrun_vmm_driver::{
-    Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed,
-    CreateRequest as DriverCreate, Driver, DriverError, Ended, ExitSignal, ExitStatus, ExitWatch,
-    HandleBack, ResizeRequest, Resized, RestoreRequest, SnapshotDescription, Vm, VmShape,
+    Capture, CaptureForm, CaptureRequest, CapturedDisk, CreateRequest as DriverCreate, Driver,
+    DriverError, Ended, ExitSignal, ExitStatus, ExitWatch, HandleBack, ResizeRequest, Resized,
+    RestoreRequest, SnapshotDescription, Vm, VmShape,
 };
 use agentrun_vmm_ir::test_support::linux_spec;
 use agentrun_vmm_ir::{
@@ -39,8 +39,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use agentrun_node::subsystems::{
-    CancelFlag, GuestAgent, GuestError, GuestTarget, HookOutcome, HookPoint, LaidOutRestore,
-    ResolvedTemplate, RestoreHello, RestoreMemory, StartAssembly, TemplateHooks,
+    CancelFlag, GuestAgent, GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint,
+    LaidOutRestore, ResolvedTemplate, RestoreMemory, StartAssembly, TemplateHooks,
 };
 use agentrun_node::{
     CreateRequest, Engine, EngineParts, EngineSettings, LifecyclePolicy, NodeIdentity, StartSource,
@@ -419,6 +419,10 @@ impl Driver for FakeDriver {
                     read_bytes: 4_096,
                     write_bytes: 512,
                 }),
+                shadow_pages: Some(agentrun_vmm_driver::ShadowPages {
+                    bytes: 12 << 20,
+                    limit_bytes: Some(5 << 30),
+                }),
             })
         }))
     }
@@ -593,33 +597,26 @@ impl Driver for FakeDriver {
     fn checkpoint(
         &self,
         _op: OperationId,
-        vm: FakeVm,
+        vm: &FakeVm,
         request: CaptureRequest<'_>,
-    ) -> std::result::Result<Checkpointed, HandleBack<FakeVm>> {
+    ) -> agentrun_vmm_driver::Result<Capture> {
         self.call("checkpoint");
-        if let Err(error) = self.live(&vm, "checkpoint") {
-            return Err(HandleBack::lost(error));
-        }
+        self.live(vm, "checkpoint")?;
         if let Some(FakeFault::CaptureFails(disposition)) = self
             .host
             .take(|fault| matches!(fault, FakeFault::CaptureFails(_)))
         {
-            return match disposition {
-                Disposition::Gone => {
-                    self.host.exit(vm.backend_id);
-                    Err(HandleBack::lost(failed("checkpoint", disposition)))
-                }
+            match disposition {
+                Disposition::Gone => self.host.exit(vm.backend_id),
                 Disposition::Applied => {
-                    self.write_checkpoint(&vm, request.dir);
-                    Err(HandleBack::keep(vm, failed("checkpoint", disposition)))
+                    self.write_checkpoint(vm, request.dir);
                 }
-                _ => Err(HandleBack::keep(vm, failed("checkpoint", disposition))),
-            };
+                _ => {}
+            }
+            return Err(failed("checkpoint", disposition));
         }
-        let (capture, _) = self.write_checkpoint(&vm, request.dir);
-        let exit = self.when_ended(&vm);
-        self.host.exit(vm.backend_id);
-        Ok(Checkpointed { capture, exit })
+        let (capture, _) = self.write_checkpoint(vm, request.dir);
+        Ok(capture)
     }
 
     fn checkpoint_held(
@@ -643,6 +640,18 @@ impl Driver for FakeDriver {
         Err(DriverError::unsupported(
             "resume_held",
             "the fake holds no VM",
+        ))
+    }
+
+    fn resume_stopped(
+        &self,
+        _op: OperationId,
+        _vm: &FakeVm,
+        _dir: &Path,
+    ) -> agentrun_vmm_driver::Result<()> {
+        Err(DriverError::unsupported(
+            "resume_stopped",
+            "the fake stops no VM",
         ))
     }
 
@@ -765,9 +774,10 @@ impl Driver for FakeDriver {
             .filter(|proc| proc.state != ProcState::Exited)
             .ok_or_else(|| refuse("the process is gone"))?;
         if proc.claim.verify(&self.key).is_err()
-            || !proc
-                .claim
-                .names_run(expect.sandbox_id, expect.tenant, expect.generation)
+            || (!expect.to_end
+                && !proc
+                    .claim
+                    .names_run(expect.sandbox_id, expect.tenant, expect.generation))
         {
             return Err(refuse("the claim does not name the run"));
         }
@@ -789,12 +799,16 @@ pub struct Script {
     pub abort_before_checkpoint: Vec<SandboxId>,
     /// An abort of `before_checkpoint` asks for a pause of the disks alone at an expiry.
     pub abort_to_disks_alone: bool,
+    /// How long each hook runs.
+    pub hook_lasts: Duration,
     /// Every hook the guest ran.
     pub hooks: Vec<(SandboxId, HookPoint, String)>,
     /// Every size the guest was asked to online.
     pub sizes: Vec<(SandboxId, u32, u64)>,
     /// Every seed a restore's guest took.
     pub seeds: Vec<(SandboxId, String)>,
+    /// What the hello of each start said of a guest's rest.
+    pub settings: Vec<(SandboxId, agentrun_node::GuestSettings)>,
     /// Guests that disqualify themselves at their next answer.
     pub disqualify: Vec<SandboxId>,
     /// Guests that do not answer when an environment is delivered.
@@ -816,7 +830,7 @@ impl GuestAgent for FakeGuest {
     fn wait_ready(
         &self,
         target: &GuestTarget,
-        restore: Option<RestoreHello<'_>>,
+        hello: GuestHello<'_>,
         _expected: &agentrun_guest_wire::ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
@@ -831,7 +845,9 @@ impl GuestAgent for FakeGuest {
                 });
             }
             if self.host.answers(target.backend_id) {
-                if let Some(restore) = restore {
+                let said = (target.sandbox_id, hello.settings);
+                self.script.lock().settings.push(said);
+                if let Some(restore) = hello.restore {
                     self.script
                         .lock()
                         .seeds
@@ -872,6 +888,10 @@ impl GuestAgent for FakeGuest {
         script
             .hooks
             .push((target.sandbox_id, point, key.to_owned()));
+        let lasts = script.hook_lasts;
+        drop(script);
+        std::thread::sleep(lasts);
+        let script = self.script.lock();
         if point == HookPoint::BeforeCheckpoint
             && script.abort_before_checkpoint.contains(&target.sandbox_id)
         {
@@ -886,7 +906,7 @@ impl GuestAgent for FakeGuest {
     fn prepare_capture(
         &self,
         _target: &GuestTarget,
-        _drop_page_cache: bool,
+        _steps: &[agentrun_guest_wire::operations::ReclaimStep],
         _bound: Duration,
     ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
         Ok(Vec::new())
@@ -992,6 +1012,7 @@ impl GuestAgent for FakeGuest {
             environment_epoch: epoch,
             environment_revision: revision,
             failure: None,
+            last_output: None,
         })
     }
 
@@ -1095,7 +1116,14 @@ impl StartAssembly for FakeAssembly {
         _sandbox: SandboxId,
         capture: &Capture,
     ) -> Result<Option<serde_json::Value>, BoxError> {
-        Ok(Some(serde_json::json!({ "disks": capture.disks.len() })))
+        // It keeps no chain: the disks lie in the checkpoint as they are.
+        let hold = capture.dir.file_name().unwrap_or_default();
+        let held = agentrun_node::subsystems::HeldChains {
+            hold: hold.to_string_lossy().into_owned(),
+            drives: Vec::new(),
+            memory: None,
+        };
+        Ok(Some(serde_json::to_value(held).unwrap()))
     }
 
     fn release(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
@@ -1155,6 +1183,15 @@ impl TestNode {
         tune: impl FnOnce(&mut EngineSettings, &mut NodeApiSettings),
         start: bool,
     ) -> TestNode {
+        TestNode::hooked(TemplateHooks::default(), tune, start)
+    }
+
+    /// As [`TestNode::build`], of a node whose templates declare `hooks`.
+    pub fn hooked(
+        hooks: TemplateHooks,
+        tune: impl FnOnce(&mut EngineSettings, &mut NodeApiSettings),
+        start: bool,
+    ) -> TestNode {
         let dir = tempfile::Builder::new().prefix("na").tempdir().unwrap();
         let mut settings =
             EngineSettings::new(dir.path(), dir.path().join("run"), dir.path(), ceiling());
@@ -1180,7 +1217,7 @@ impl TestNode {
         });
         let assembly = Arc::new(FakeAssembly {
             dir: dir.path().to_path_buf(),
-            hooks: TemplateHooks::default(),
+            hooks,
             released: Mutex::new(Vec::new()),
             held: Mutex::new(Vec::new()),
         });

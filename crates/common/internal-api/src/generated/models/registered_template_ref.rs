@@ -35,8 +35,9 @@ pub struct RegisteredTemplateRef {
     pub flat_memory: bool,
     #[serde(rename = "tools", skip_serializing_if = "Option::is_none")]
     pub tools: Option<models::ToolsImage>,
-    #[serde(rename = "kernel", skip_serializing_if = "Option::is_none")]
-    pub kernel: Option<models::ToolsKernel>,
+    /// The kernels the version pins, at most one for each kind of node; a boot takes the one of its node's kind, and a restore none.
+    #[serde(rename = "kernels", skip_serializing_if = "Option::is_none")]
+    pub kernels: Option<Vec<models::ToolsKernel>>,
     /// The version's mount slots. A boot of the version holds a read-only placeholder at each fixed guest path; the create's own mounts arrive bound. Absent is none.
     #[serde(rename = "mount_slots", skip_serializing_if = "Option::is_none")]
     pub mount_slots: Option<Vec<models::TemplateMountSlot>>,
@@ -69,7 +70,7 @@ impl RegisteredTemplateRef {
             flat_disk,
             flat_memory,
             tools: None,
-            kernel: None,
+            kernels: None,
             mount_slots: None,
             start_vm: None,
         }

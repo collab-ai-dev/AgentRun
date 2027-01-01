@@ -6,11 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64};
 
 use super::*;
 use crate::chain_index::ChainIndex;
-use crate::delta::{FlushPolicy, MAX_LAYERS, PartKind};
+use crate::delta::{FlushPolicy, HEADER, MAX_LAYERS, PartKind};
 use crate::file::{create_delta, load_sealed_map, read_header};
 
 const BLOCKS: u64 = 64;
-const SIZE: u64 = BLOCKS * B;
+pub(super) const SIZE: u64 = BLOCKS * B;
 
 /// What the faulty I/O of the writer does.
 #[derive(Debug, Default)]
@@ -25,7 +25,8 @@ struct Faults {
     map_writes: AtomicU64,
     /// Payload writes so far.
     payload_writes: AtomicU64,
-    /// The payload write (counted from 1) that fails with `ENOSPC`, 0 for none.
+    /// The payload write (counted from 1) that finds the filesystem full after its first block, 0
+    /// for none.
     fail_payload_write_at: AtomicU64,
     punches: AtomicU64,
     allocations: AtomicU64,
@@ -53,6 +54,9 @@ impl FileIo for FaultyIo {
         let errno = if offset >= payload {
             let n = self.faults.payload_writes.fetch_add(1, Ordering::Relaxed) + 1;
             if n == self.faults.fail_payload_write_at.load(Ordering::Relaxed) {
+                if buf.len() > B_LEN {
+                    return self.inner.write_at(&buf[..B_LEN], offset);
+                }
                 rustix::io::Errno::NOSPC.raw_os_error()
             } else {
                 self.faults.payload_write_errno.load(Ordering::Relaxed)
@@ -106,11 +110,11 @@ impl IoFactory for FaultyFactory {
 }
 
 /// The byte every byte of block `block` of the base holds.
-fn base_byte(block: u64) -> u8 {
+pub(super) fn base_byte(block: u64) -> u8 {
     (block * 7 + 0x11) as u8
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     dir: tempfile::TempDir,
     faults: Arc<Faults>,
 }
@@ -133,7 +137,7 @@ fn writer_header(parent_kind: ParentKind, parent: &str, size: u64) -> DeltaHeade
 
 impl Fixture {
     /// A raw base of `size` bytes and a writer `drive-0.cow` over it, with `header` edits.
-    fn new(size: u64, edit: impl FnOnce(&mut DeltaHeader)) -> Self {
+    pub(super) fn new(size: u64, edit: impl FnOnce(&mut DeltaHeader)) -> Self {
         let dir = crate::testkit::extent_dir();
         let base = File::create(dir.path().join("drive-0.base")).unwrap();
         base.set_len(size).unwrap();
@@ -152,7 +156,7 @@ impl Fixture {
         Fixture { dir, faults }
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
 
@@ -188,7 +192,7 @@ fn read_all(engine: &mut CowEngine) -> Vec<u8> {
     buf
 }
 
-fn base_image(size: u64) -> Vec<u8> {
+pub(super) fn base_image(size: u64) -> Vec<u8> {
     let mut image = vec![0u8; size as usize];
     for block in 0..(size / B).min(BLOCKS) {
         image[(block * B) as usize..((block + 1) * B) as usize].fill(base_byte(block));
@@ -544,10 +548,16 @@ fn a_switch_to_a_child_that_breaks_a_rule_is_refused_and_the_writer_stays() {
     bad.write_all_at(&[1; B_LEN], header.payload_offset())
         .unwrap();
     bad.write_all_at(&[1], HEADER).unwrap();
+    // A child whose map records one zero and that holds no payload.
+    create_delta(&fixture.path("bad-zero.cow"), &header)
+        .unwrap()
+        .write_all_at(&[2], HEADER + 5)
+        .unwrap();
     for name in [
         "bad-size.cow",
         "bad-parent.cow",
         "bad-data.cow",
+        "bad-zero.cow",
         "missing.cow",
     ] {
         let error = engine.switch_to(&fixture.path(name)).unwrap_err();
@@ -555,6 +565,23 @@ fn a_switch_to_a_child_that_breaks_a_rule_is_refused_and_the_writer_stays() {
         assert!(!header_of(&fixture.path("drive-0.cow")).sealed, "{name}");
         engine.write(B, &[2; B_LEN]).unwrap();
     }
+}
+
+/// A filesystem whose blocks are larger than the header gives a new file more than the header.
+#[test]
+fn a_switch_takes_a_child_whose_map_was_written_and_owns_nothing() {
+    let fixture = Fixture::new(SIZE, |_| {});
+    let mut engine = fixture.open();
+    engine.write(0, &[1; B_LEN]).unwrap();
+    let child = fixture.child("drive-0.cow", "c1.d0.cow", "drive-0.1.cow", false);
+    File::options()
+        .write(true)
+        .open(&child)
+        .unwrap()
+        .write_all_at(&[0; B_LEN], HEADER)
+        .unwrap();
+    engine.switch_to(&child).unwrap();
+    assert_eq!(read_all(&mut engine)[..B_LEN], [1; B_LEN]);
 }
 
 #[test]
@@ -652,6 +679,27 @@ fn a_rebase_switch_stands_on_the_files_the_names_give() {
     let expected = read_all(&mut engine);
     engine.switch_to(&child).unwrap();
     assert_eq!(engine.depth(), 3);
+    assert_eq!(read_all(&mut engine), expected);
+}
+
+#[test]
+fn a_rebase_never_stands_on_another_base() {
+    let fixture = Fixture::new(SIZE, |_| {});
+    let mut engine = fixture.open();
+    engine.write(0, &[1; B_LEN]).unwrap();
+    let child = fixture.child("drive-0.cow", "c1.d0.cow", "drive-0.1.cow", false);
+    engine.switch_to(&child).unwrap();
+    write_index(&fixture, &["c1.d0.cow"]);
+    // Another file of the same size took the base's name.
+    File::create(fixture.path("other"))
+        .unwrap()
+        .set_len(SIZE)
+        .unwrap();
+    fs::rename(fixture.path("other"), fixture.path("drive-0.base")).unwrap();
+    let child = fixture.child("drive-0.1.cow", "c2.d0.cow", "drive-0.2.cow", true);
+    let expected = read_all(&mut engine);
+    engine.switch_to(&child).unwrap();
+    assert_eq!(engine.depth(), 2);
     assert_eq!(read_all(&mut engine), expected);
 }
 
@@ -1031,12 +1079,12 @@ fn an_aborted_round_does_not_wedge_the_next_update() {
 fn a_zero_over_a_failed_write_reads_zero_after_a_reopen() {
     let fixture = Fixture::new(SIZE, |_| {});
     let mut engine = fixture.open();
-    // A write of two blocks in two segments whose second piece fails: the first block's
-    // payload is allocated, its owner stays the parent's.
+    // A write of two blocks that finds no space after its first: the first block's payload is
+    // allocated, its owner stays the parent's.
     fixture
         .faults
         .fail_payload_write_at
-        .store(2, Ordering::Relaxed);
+        .store(1, Ordering::Relaxed);
     let first = [0xD1; B_LEN];
     let second = [0xD2; B_LEN];
     let bufs = [IoSlice::new(&first), IoSlice::new(&second)];
@@ -1084,9 +1132,9 @@ fn an_unseal_reads_as_the_sealed_file_after_a_rebuild() {
     fixture.faults.fail_punch.store(true, Ordering::Relaxed);
     engine.discard(B, B).unwrap_err();
     fixture.faults.fail_punch.store(false, Ordering::Relaxed);
-    // A write that fails after its first piece leaves allocation under an inherited block.
+    // A write that fails after its first block leaves allocation under an inherited block.
     fixture.faults.fail_payload_write_at.store(
-        fixture.faults.payload_writes.load(Ordering::Relaxed) + 2,
+        fixture.faults.payload_writes.load(Ordering::Relaxed) + 1,
         Ordering::Relaxed,
     );
     let pieces = [[0xB1; B_LEN], [0xB2; B_LEN]];

@@ -27,6 +27,51 @@
     }
   },
   {
+    "name": "an idle reclaim with no growth",
+    "direction": "host",
+    "bytes_hex": "0000006a0a687b2269646c655f7265636c61696d223a7b2261667465725f73656373223a3132302c226d61785f6370755f6d696c6c69636f726573223a35302c226d696e5f67726f7774685f6d6962223a307d2c226f70223a2268656c6c6f222c2277697265223a22312e37227d",
+    "expect": {
+      "refused": "schema",
+      "at": "$"
+    }
+  },
+  {
+    "name": "a look at the free lists past an hour",
+    "direction": "host",
+    "bytes_hex": "000000880a85017b2269646c655f7265636c61696d223a7b2261667465725f73656373223a3132302c226d61785f6370755f6d696c6c69636f726573223a35302c226d696e5f67726f7774685f6d6962223a33327d2c226f70223a2268656c6c6f222c227472696d5f667265655f6c697374735f73656373223a333630312c2277697265223a22312e37227d",
+    "expect": {
+      "refused": "schema",
+      "at": "$"
+    }
+  },
+  {
+    "name": "an unknown field in a keepalive",
+    "direction": "host",
+    "bytes_hex": "0000001e0a1c7b226578747261223a312c226f70223a226b656570616c697665227d",
+    "expect": {
+      "refused": "schema",
+      "at": "$"
+    }
+  },
+  {
+    "name": "an execution's input as a control frame",
+    "direction": "host",
+    "bytes_hex": "000000390a377b2264617461223a2259513d3d222c22657865637574696f6e5f6964223a312c226f70223a22657865637574696f6e5f696e707574227d",
+    "expect": {
+      "refused": "schema",
+      "at": "$"
+    }
+  },
+  {
+    "name": "an execution's output as a control frame",
+    "direction": "guest",
+    "bytes_hex": "0000003b0a397b2264617461223a2259513d3d222c22657865637574696f6e5f6964223a312c226f6666736574223a302c226f70223a227374646f7574227d",
+    "expect": {
+      "refused": "schema",
+      "at": "$"
+    }
+  },
+  {
     "name": "an unknown field",
     "direction": "guest",
     "bytes_hex": "0000004d0a4b7b226578747261223a312c226f70223a22726573706f6e7365222c22726571756573745f6964223a312c22726573706f6e7365223a7b226f7065726174696f6e223a22616c697665227d7d",

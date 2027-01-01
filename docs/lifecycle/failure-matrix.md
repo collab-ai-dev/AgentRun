@@ -59,11 +59,13 @@ row in every state. Every other failure in the tables above keeps the row's stat
 | `running` | VMM adopted, lease verified | Kept and watched |
 | `running` | No VMM | Quarantined |
 | `running` | The pager or the immutable root base failed permanently | The VM is ended |
-| `pausing`, `snapshotting`, `forking` | Journal present, capture sealed on disk | The seal is finished |
-| `pausing`, `snapshotting`, `forking` | Journal present, capture in flight, guest adopted | Held until the launch registry holds the guest's launch again ([node/restart-and-adoption.md](../node/restart-and-adoption.md#adoption-evidence)), then captured again under the same operation |
+| `pausing`, `snapshotting`, `forking` | Journal present, capture sealed on disk | The seal is finished: the checkpoint is held and recorded, then a VMM that a pause left is ended. A VMM that is gone keeps its chain directory until then |
+| `pausing`, `snapshotting`, `forking` | Journal present, capture in flight, guest adopted | Held until the launch registry holds the guest's launch again ([node/restart-and-adoption.md](../node/restart-and-adoption.md#adoption-evidence)), given back its disks and pages where the capture left it stopped, then captured again under the same operation |
 | any transitional state | No journal | Quarantined |
 | `paused`, `archiving` | No VMM, or a VMM at the paused generation | Kept; a VMM one generation behind is ended again |
 | `paused` with a held VM (running handoff) | — | The held VM is ended; the handoff goes on or rolls back by a restore |
+| `running` with `runs_again` (a held VM on its way back) | A VMM at the row's generation | Adopted, given back its disks and pages where it stands still, and running; its checkpoint goes |
+| `running` with `runs_again` | No VMM | Quarantined: the guest may have run after its checkpoint |
 | `killing` | Journal | The kill is finished |
 | `quarantined` | — | Kept quarantined |
 | `ended` | A live VMM with a verified lease one generation behind | The VMM is ended again; the row stays |

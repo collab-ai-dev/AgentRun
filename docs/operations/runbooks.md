@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Status | Normative. Target design, implemented in this repository; known gaps are open in `issues/`. |
-| Scope | Step-by-step operator procedures: drain a node, warm up a node, enable collection on an origin, replace a lost host, restore the control store, rotate a credential or the forwarded metadata key, stage and activate a tools release |
+| Scope | Step-by-step operator procedures: drain a node, warm up a node, enable collection on an origin, replace a lost host, make a PVM host, restore the control store, rotate a credential or the forwarded metadata key, find why starts are slow or a guest has no network, stage and activate a tools release |
 | Owner area | operations |
 | Depends on | [operations/README.md](README.md), [lifecycle/migration.md](../lifecycle/migration.md), [artifacts/collection.md](../artifacts/collection.md) |
 
@@ -68,6 +68,32 @@ host, and ask again with `?confirm=true`. Retirement withdraws the incarnation: 
    before the node is retired: `agentrun_disk_version_uploads_waiting` of the node is 0 when all that were asked for are.
 
 3. Install the new host, run host setup, start the units with the same node ID: a new incarnation registers.
+
+## Make a PVM host
+
+For a host without hardware virtualization ([vmm/pvm.md](../vmm/pvm.md)). It needs Debian or Ubuntu and no Secure Boot.
+
+1. **Decide on Meltdown.** Read `/sys/devices/system/cpu/vulnerabilities/meltdown` on the host. `Mitigation: PTI` means
+   that `kvm_pvm` runs only with the mitigation off; give `--pti-off` below only if you accept that.
+
+2. **Build the host's kernel** on any build machine, with the host's own configuration where the two differ:
+   `scripts/pvm-host.sh build-kernel --work-dir DIR [--base-config FILE]`. It leaves about 6 GiB in `DIR` and prints the
+   tarball's path.
+
+3. **Install it** on the host, as root: `scripts/pvm-host.sh install --kernel TARBALL [--pti-off]`. It is the default boot
+   entry from then on, and the hardware KVM modules no longer load. Reboot.
+
+4. **Check it**: `scripts/doctor.sh` passes `kvm-pvm`. Then set the host up as any node's (`agentrund --setup-host`).
+
+5. **Prepare the runtime** with `scripts/prepare-agentrun-runtime.sh`, leaving the `--kernel-…` pins out: it builds the PVM
+   guest kernel at the host kernel's commit. `agentrund --doctor --json` must then pass and show a `kvm_abi` that ends
+   with `-pvm`.
+
+6. **Pin a kernel for it in the tools release.** A version whose tools hold no kernel for PVM nodes boots on none of them
+   ([control-plane/templates.md](../control-plane/templates.md)).
+
+To go back, remove `/etc/modprobe.d/agentrun-pvm.conf`, `/etc/modules-load.d/agentrun-pvm.conf` and
+`/etc/default/grub.d/90-agentrun-pvm.cfg`, run `update-initramfs -u -k all` and `update-grub`, and reboot.
 
 ## Restore the control store
 
@@ -191,9 +217,30 @@ Four conditions cover most of what a user of the E2B SDK sees. The numbers are w
 | Creates fail | `sum(rate(agentrun_api_requests_total{route=~"e2b_createSandbox.*",code=~"internal\|.*ambiguous\|.*unavailable"}[5m])) / sum(rate(agentrun_api_requests_total{route=~"e2b_createSandbox.*"}[5m])) > 0.01` | The label `code`, then the same create through `/v1` |
 | Calls that nothing serves | `sum(rate(agentrun_api_requests_total{route="unknown"}[1h])) / sum(rate(agentrun_e2b_sdk_requests_total[1h])) > 0.01` | The log line "does not serve": the method, the path and the SDK. A release that is newer than the qualified one is run as a candidate first ([contracts/e2b-facade.md](../contracts/e2b-facade.md#qualification)) |
 
+## Starts are slow, or a guest has no network
+
+The network of a node has its own metrics ([metrics.md](metrics.md#control-process)). Read before anything is changed:
+**no `conntrack -F`**, which cuts every guest's connections, and no link, route, table or namespace of the node removed by hand
+while it runs. A restart of the control process keeps guests and connections, and takes the whole stock over again: it repairs
+no slow stock.
+
+| Condition | Where it shows | First look |
+|---|---|---|
+| Starts wait for a slot | `agentrun_native_slots_supplied_total`: `waited`, `built` or `refused` grow; `agentrun_native_slot_waits` above 0 | `agentrun_native_slots{place="ready"}` that climbs again: the burst was larger than the stock, and `pool.slot.low_watermark` is to hold a burst. One that stays at 0: the log's line of the last build that failed, and the next row. More `pool.slot.refill_workers` than 8 make it slower |
+| The kernel's lock for links is taken by others | `agentrun_native_slot_step_seconds{step="build"}` far above what it is on this host at rest | What else makes or lists links here: a container runtime's network plugin, a monitoring agent that lists links each second, a second node that fills its stock, a network manager that takes the node's links for its own (`agentrund --doctor` names the missing files). The node itself has nothing to change |
+| Addresses are not given out again | `agentrun_native_sweep_waiting_seconds` past 11, `agentrun_native_network_ipam_slots{state="free"}` falling | The log's line of the sweep that failed. It is tried again each second; running guests keep their network. A table that is nearly full makes its dump slow: `agentrun_native_conntrack_entries` beside `agentrun_native_conntrack_maximum`. Drain the node before the pool ends |
+| The pool of addresses ends | `free` at 0 with the sweep in time; `agentrun_native_early_reuse_total` grows | More runs end than the pool holds for the 40 s that each address rests: a wider `network.native.ipv4_cidr` or `ipv6_cidr` on a node that is empty, or fewer slots kept |
+| Nothing of any guest leaves the node | `agentrun_native_uplink_up` is 0 | The uplink's root end (`av<tag>0000000000`): something else on the host manages it, or took it down |
+| Guests have no direct traffic, and all else works | The start's warning about a chain that drops what is forwarded | The other program's table (a container runtime's): it has to let the uplink through, both ways |
+| Single guests have no network | `agentrun_native_runs_without_network`, `agentrun_native_admissions_unserved` | The log names each with its reason, and the node tries again. `agentrun_network_slots_lost_total` above 0: something outside the node removes its links or its namespace |
+| A node does not start: "routes of this host overlap the transit pools" | The refusal names each route and its link | A site's route: another `network.native.ipv4_cidr` or `ipv6_cidr`. The uplink of another node (`av<tag>0000000000`): two nodes of one host have pools of their own. Where that node is gone for good, its network stays until it is removed: `ip netns delete arhub-<tag>` (the refusal names it) and `ariso-<tag>`, then `nft delete table inet` for its `ar_policy_<node ID>` and `ar_marks_<node ID>` |
+| Admissions run out | `agentrun_native_marks_remaining` at 0 | A restart of the control process at a quiet moment begins the next epoch: every guest's open connections through its worker end |
+| The mark ledger's record is gone or does not read | Every networked start is refused with that text | Drain the node, and start it on a new store: with guests still running, no mark is safe to give out |
+
 ## Stage and activate a tools release
 
-1. Build the images, publish them (`agentrun-remote-image publish-tools`), and stage the release (`PUT /internal/v1/tools-releases/{name}`).
+1. Build the images (a new macOS agent disk with `--same-signer-as` the attestation of the one it follows, else the desktop of every
+image prepared with that one stops answering), publish them (`agentrun-remote-image publish-tools`), and stage the release (`PUT /internal/v1/tools-releases/{name}`).
 
 2. Wait until every node's facts show it boots the release's layout and wire major (nodes hold staged images through the push).
 

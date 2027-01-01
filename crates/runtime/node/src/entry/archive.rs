@@ -14,7 +14,7 @@
 
 use std::time::{Duration, Instant};
 
-use agentrun_error::ErrorExt as _;
+use agentrun_error::{BoxError, ErrorExt as _};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_node_store::{
     ArchiveClass, ArchiveRow, BodyCodec, FailureReportRow, KeptCopyRow, NodeState, SandboxEntry,
@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 pub use crate::engine::{ArchiveOwner, ArchivePlan};
-use crate::engine::{Core, Engine, HandoffRecord};
+use crate::engine::{Core, Engine, HandoffRecord, SandboxGuard};
 use crate::entry::archive_tasks::LOOK;
 use crate::entry::failures;
 use crate::entry::handoff::{HandoffFailure, HandoffOutcome, Owed};
@@ -49,6 +49,10 @@ const ASK_AGAIN_MS: i64 = 600_000;
 /// The steps an archive takes in one turn: a commit refused and then settled, each step after
 /// the last with no pause.
 const STEPS: usize = 4;
+
+/// How long an answer of the control store waits for the sandbox's lock, which a call that came
+/// meanwhile holds. An answer that is given up is asked for again under the same attempt.
+const ANSWER_WAIT: Duration = Duration::from_secs(30);
 
 /// An archive's stage, as its row names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,7 +118,7 @@ struct ArchiveRecord {
 }
 
 /// An archive as its row holds it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Archive {
     sandbox: SandboxId,
     artifact: ArtifactId,
@@ -195,14 +199,18 @@ impl Archive {
 
 /// The archive a node's own pause of `entry` owes: the node's own, after the row's delay, where
 /// the row names an archive target other than `none` and a delay, and the node has a control
-/// store to commit it to; none otherwise. A delay of 0 still leaves traffic a second to wake the
-/// sandbox, which then meets a paused one and no commit under way.
+/// store to commit it to; none otherwise. A guest that no archive can hold rests on its node all
+/// the same: its tenant's delay is every sandbox's, and it would never sleep. A delay of 0 still
+/// leaves traffic a second to wake the sandbox, which then meets a paused one and no commit under
+/// way.
 pub(crate) fn row_plan<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
 ) -> Option<ArchivePlan> {
     let target = entry.record.archive_target.as_deref()?;
-    if target.is_empty() || target == "none" || !core.archives.available() {
+    let archives =
+        || (core.guest_profile()).admits(agentrun_artifact_format::GuestOperation::Archive);
+    if target.is_empty() || target == "none" || !core.archives.available() || !archives() {
         return None;
     }
     entry
@@ -268,6 +276,39 @@ pub(crate) enum Driven {
     Again,
     /// It is due and its step changed nothing: the next one waits a moment.
     Paced,
+    /// A handoff rolled back whose guest's checkpoint restore is owed, for a reason.
+    Owed(Box<ArchiveAttempt>, &'static str),
+}
+
+/// What the control store is asked of an archive's attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    /// To commit the archive.
+    Commit,
+    /// To commit the handoff: the call lasts as long as the target's import.
+    Handoff,
+    /// To abandon the attempt.
+    Abandon,
+}
+
+/// A call to the control store that an archive's next step waits for.
+struct Asked {
+    /// The archive as its row stands: the answer is of no other.
+    archive: Archive,
+    attempt: ArchiveAttempt,
+    ask: Ask,
+    /// When it was asked, Unix milliseconds.
+    at_ms: i64,
+}
+
+/// Where one step left an archive.
+enum Stepped {
+    /// It did what it could, and its row says what comes next.
+    Went,
+    /// The control store is asked next.
+    Asks(Box<Asked>),
+    /// The answer was of a sandbox or an archive that ended or changed while the call was out.
+    Overtaken,
     /// A handoff rolled back whose guest's checkpoint restore is owed, for a reason.
     Owed(Box<ArchiveAttempt>, &'static str),
 }
@@ -498,6 +539,7 @@ fn order(archive: &Archive, operation: OperationId) -> PublicationOrder {
             artifact: None,
             memory: None,
             disk: None,
+            written_drives: Vec::new(),
             tools: None,
             class,
         },
@@ -539,6 +581,15 @@ impl<D: Driver + 'static> Engine<D> {
         if core.check_alive().is_err() || core.gate.in_inventory() {
             return report;
         }
+        for sandbox in core.mobility.going_back() {
+            let went = {
+                let Some(_lock) = core.locks.try_acquire(sandbox) else {
+                    continue;
+                };
+                self.go_back_again(sandbox)
+            };
+            self.went_back(sandbox, went);
+        }
         let now = core.now_ms();
         let due = core.store.node().read(|view| {
             let mut due = Vec::new();
@@ -562,11 +613,11 @@ impl<D: Driver + 'static> Engine<D> {
         }
         for sandbox in sandboxes {
             let driven = {
-                let Some(_lock) = core.locks.try_acquire(sandbox) else {
+                let Some(lock) = core.locks.try_acquire(sandbox) else {
                     core.archive_tasks.wake.keep(sandbox);
                     continue;
                 };
-                self.drive_archive(&sandbox, &mut report)
+                self.drive_archive(&sandbox, lock, &mut report)
             };
             match driven {
                 Ok(Driven::Owed(attempt, reason)) => self.settle_rollback(&attempt, reason),
@@ -580,10 +631,12 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Takes the archive of `sandbox` as far as it goes without waiting: an answer leads to the
-    /// next call with no pause. The caller holds the sandbox's lock.
+    /// next call with no pause. `lock` is the sandbox's: it is let go for each call to the
+    /// control store, which may last as long as a target's import, so that a kill waits for none.
     pub(crate) fn drive_archive(
         &self,
         sandbox: &SandboxId,
+        mut lock: SandboxGuard,
         report: &mut ArchiveReport,
     ) -> Result<Driven> {
         let core = &self.core;
@@ -605,11 +658,84 @@ impl<D: Driver + 'static> Engine<D> {
                     return Ok(Driven::Paced);
                 }
             }
-            if let Some((attempt, reason)) = self.step_archive(&row, report)? {
-                return Ok(Driven::Owed(Box::new(attempt), reason));
+            let mut stepped = self.step_archive(&row, report)?;
+            if let Stepped::Asks(asked) = stepped {
+                drop(lock);
+                let answered = self.ask(&asked);
+                lock = match core.locks.acquire_within(*sandbox, ANSWER_WAIT) {
+                    Some(lock) => lock,
+                    None => return Ok(Driven::Again),
+                };
+                stepped = self.settle_asked(*asked, answered, report)?;
+            }
+            match stepped {
+                Stepped::Owed(attempt, reason) => return Ok(Driven::Owed(attempt, reason)),
+                Stepped::Overtaken => before = None,
+                Stepped::Went | Stepped::Asks(_) => {}
             }
         }
+        drop(lock);
         Ok(Driven::Again)
+    }
+
+    /// Asks the control store, with no lock held.
+    fn ask(&self, asked: &Asked) -> std::result::Result<ArchiveAnswer, BoxError> {
+        let archives = &self.core.archives;
+        let operation = &asked.archive.record.operation_id;
+        match asked.ask {
+            Ask::Commit => archives.commit(&asked.attempt),
+            Ask::Handoff => {
+                let sent = Instant::now();
+                let answered = archives.handoff(&asked.attempt);
+                observe(HandoffPhase::Commit, sent.elapsed());
+                kp::kp_h4(operation);
+                answered
+            }
+            Ask::Abandon => {
+                let answered = archives.abandon(&asked.attempt);
+                if asked.archive.record.handoff.is_some() {
+                    kp::kp_h5(operation);
+                }
+                answered
+            }
+        }
+    }
+
+    /// Acts on what the control store answered, or on its silence, under the sandbox's lock
+    /// again. A kill or a resume may have come meanwhile: the answer then changes nothing, as one
+    /// that was lost, and the archive's next step ends what is left of it.
+    fn settle_asked(
+        &self,
+        asked: Asked,
+        answered: std::result::Result<ArchiveAnswer, BoxError>,
+        report: &mut ArchiveReport,
+    ) -> Result<Stepped> {
+        let core = &self.core;
+        core.check_alive()?;
+        let mut archive = asked.archive;
+        let stands = read_archive(core, &archive.sandbox)?.as_ref() == Some(&archive);
+        let entry = core
+            .row_any(&archive.sandbox)?
+            .filter(|entry| matches!(entry.state, NodeState::Paused | NodeState::Archiving));
+        let Some(entry) = entry.filter(|_| stands) else {
+            tracing::info!(sandbox = %archive.sandbox, ask = ?asked.ask, "the control store answered for an archive that ended or changed meanwhile");
+            return Ok(Stepped::Overtaken);
+        };
+        if archive.record.handoff.is_some() {
+            return self.settle_handoff(&entry, archive, asked.ask, asked.at_ms, answered, report);
+        }
+        match answered {
+            Ok(answer) => self.settle_answer(&entry, archive, answer, report)?,
+            Err(error) => {
+                tracing::info!(sandbox = %archive.sandbox, %error, "an archive call is sent again");
+                // The wait counts from the failure: a call that ran to its timeout is not sent
+                // again at once.
+                backoff(core, &mut archive, core.now_ms());
+                write_archive(core, &archive)?;
+                report.retried += 1;
+            }
+        }
+        Ok(Stepped::Went)
     }
 
     /// The archive row of `sandbox`: its stage and the handoff it commits, where it has one.
@@ -621,6 +747,17 @@ impl<D: Driver + 'static> Engine<D> {
             .map(|archive| (archive.stage, archive.record.handoff.clone())))
     }
 
+    /// The end of another try to run a held VM again, its sandbox's lock let go.
+    pub(crate) fn went_back(&self, sandbox: SandboxId, went: Result<bool>) {
+        match went {
+            Ok(true) => {
+                self.restore_after_rollback(sandbox);
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%sandbox, %error, "a held VM waits for its rollback"),
+        }
+    }
+
     /// Owes the migration of `attempt` the end of its handoff.
     pub(crate) fn tell_handoff(&self, attempt: &ArchiveAttempt, failure: HandoffFailure) {
         if let Some(handoff) = &attempt.handoff {
@@ -629,15 +766,19 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
-    fn step_archive(
-        &self,
-        row: &ArchiveRow,
-        report: &mut ArchiveReport,
-    ) -> Result<Option<(ArchiveAttempt, &'static str)>> {
+    fn step_archive(&self, row: &ArchiveRow, report: &mut ArchiveReport) -> Result<Stepped> {
         let core = &self.core;
         let mut archive = Archive::of(row)?;
         let now = core.now_ms();
         let entry = core.row_any(&archive.sandbox)?;
+        if entry
+            .as_ref()
+            .is_some_and(|entry| entry.state == NodeState::Pausing)
+        {
+            // The pause it is of is recorded and its row is not committed yet: it is no archive
+            // of a sandbox that ended.
+            return Ok(Stepped::Went);
+        }
         let Some(entry) =
             entry.filter(|entry| matches!(entry.state, NodeState::Paused | NodeState::Archiving))
         else {
@@ -665,13 +806,13 @@ impl<D: Driver + 'static> Engine<D> {
             self.cancel_archive_publication(&archive);
             end_archive(core, &archive, failure)?;
             report.ended += 1;
-            return Ok(None);
+            return Ok(Stepped::Went);
         };
         // Named by an event, not by its time: only the end of its publication, and of its
         // sandbox above, are events to it. A delay and a wait after a failure run out first.
         let early = archive.next_at_ms > now;
         if early && archive.stage != ArchiveStage::Publishing && !archive.record.recopying {
-            return Ok(None);
+            return Ok(Stepped::Went);
         }
         if archive.record.handoff.is_some() {
             return self.step_handoff(&entry, archive, early, report);
@@ -694,13 +835,13 @@ impl<D: Driver + 'static> Engine<D> {
                     tracing::warn!(sandbox = %archive.sandbox, artifact = %archive.artifact, %error, "an archive's publication did not start");
                     if !(error.is_retryable() && lasts) {
                         self.attempt_failed(&entry, archive, "publication_failed", report)?;
-                        return Ok(None);
+                        return Ok(Stepped::Went);
                     }
                     // The attempt keeps its deadline: what stops the start may pass before it.
                     backoff(core, &mut archive, core.now_ms());
                     write_archive(core, &archive)?;
                     report.retried += 1;
-                    return Ok(None);
+                    return Ok(Stepped::Went);
                 }
                 archive.record.publication = Some(operation);
                 archive.stage = ArchiveStage::Publishing;
@@ -715,7 +856,7 @@ impl<D: Driver + 'static> Engine<D> {
                     archive.stage = ArchiveStage::Abandoning;
                     archive.next_at_ms = now;
                     write_archive(core, &archive)?;
-                    return Ok(None);
+                    return Ok(Stepped::Went);
                 }
                 let status = self.publication_status(archive.artifact)?;
                 match status.map(|status| status.phase) {
@@ -746,28 +887,27 @@ impl<D: Driver + 'static> Engine<D> {
             }
             ArchiveStage::Committing | ArchiveStage::Abandoning => {
                 if !self.copies_stored(&mut archive, early)? {
-                    return Ok(None);
+                    return Ok(Stepped::Went);
                 }
-                let call = archive.attempt(self);
-                let answered = if archive.stage == ArchiveStage::Committing {
-                    core.archives.commit(&call)
+                let ask = if archive.stage == ArchiveStage::Committing {
+                    Ask::Commit
                 } else {
-                    core.archives.abandon(&call)
+                    Ask::Abandon
                 };
-                match answered {
-                    Ok(answer) => self.settle_answer(&entry, archive, answer, report)?,
-                    Err(error) => {
-                        tracing::info!(sandbox = %archive.sandbox, %error, "an archive call is sent again");
-                        // The wait counts from the failure: a call that ran to its timeout
-                        // is not sent again at once.
-                        backoff(core, &mut archive, core.now_ms());
-                        write_archive(core, &archive)?;
-                        report.retried += 1;
-                    }
-                }
+                return Ok(self.asks(archive, ask, now));
             }
         }
-        Ok(None)
+        Ok(Stepped::Went)
+    }
+
+    /// The call to the control store that the archive's step comes to at `now`.
+    fn asks(&self, archive: Archive, ask: Ask, now: i64) -> Stepped {
+        Stepped::Asks(Box::new(Asked {
+            attempt: archive.attempt(self),
+            archive,
+            ask,
+            at_ms: now,
+        }))
     }
 
     /// A commit was refused for copies a condemnation took of the objects `stale`: the archive
@@ -886,11 +1026,11 @@ impl<D: Driver + 'static> Engine<D> {
         mut archive: Archive,
         early: bool,
         report: &mut ArchiveReport,
-    ) -> Result<Option<(ArchiveAttempt, &'static str)>> {
+    ) -> Result<Stepped> {
         let core = &self.core;
         let now = core.now_ms();
         let Some(handoff) = archive.record.handoff.clone() else {
-            return Ok(None);
+            return Ok(Stepped::Went);
         };
         tracing::debug!(
             sandbox = %archive.sandbox,
@@ -917,9 +1057,8 @@ impl<D: Driver + 'static> Engine<D> {
                 archive.record.commit_not_after_ms = stopped.saturating_add(bound);
                 archive.stage = ArchiveStage::Publishing;
                 archive.next_at_ms = archive.look_at(now);
-                if handoff.stopped_at_ms > 0 {
-                    let since = u64::try_from(now.saturating_sub(stopped)).unwrap_or(0);
-                    observe(HandoffPhase::Seal, Duration::from_millis(since));
+                if let Some(lasts) = core.mobility.stopped_for(&archive.sandbox) {
+                    observe(HandoffPhase::Seal, lasts);
                 }
                 if let Err(error) = self.start_publication(&archive, operation) {
                     // The guest is stopped for every wait: a closure the node cannot lay out for
@@ -929,7 +1068,7 @@ impl<D: Driver + 'static> Engine<D> {
                 }
                 write_archive(core, &archive)?;
                 report.started += 1;
-                Ok(None)
+                Ok(Stepped::Went)
             }
             ArchiveStage::Publishing => {
                 if now > archive.record.commit_not_after_ms {
@@ -947,7 +1086,7 @@ impl<D: Driver + 'static> Engine<D> {
                         archive.stage = ArchiveStage::Committing;
                         archive.next_at_ms = now;
                         write_archive(core, &archive)?;
-                        Ok(None)
+                        Ok(Stepped::Went)
                     }
                     Some(JobPhase::Failed | JobPhase::Cancelled | JobPhase::Ready) | None => {
                         self.handoff_failed(entry, &archive, "source_failed", report)
@@ -957,94 +1096,112 @@ impl<D: Driver + 'static> Engine<D> {
                             archive.next_at_ms = archive.look_at(now);
                             write_archive(core, &archive)?;
                         }
-                        Ok(None)
+                        Ok(Stepped::Went)
                     }
                 }
             }
             ArchiveStage::Committing => {
                 if !self.copies_stored(&mut archive, early)? {
-                    return Ok(None);
+                    return Ok(Stepped::Went);
                 }
-                let sent = Instant::now();
-                let answered = core.archives.handoff(&archive.attempt(self));
-                observe(HandoffPhase::Commit, sent.elapsed());
-                kp::kp_h4(&archive.record.operation_id);
-                match answered {
-                    Ok(ArchiveAnswer::Committed) => {
-                        self.commit_handoff(entry, &archive)?;
-                        report.committed += 1;
-                        Ok(None)
-                    }
-                    Ok(ArchiveAnswer::Refused | ArchiveAnswer::Expired) => {
-                        // Never run again on a refusal alone: the store's word settles it.
-                        archive.stage = ArchiveStage::Abandoning;
-                        archive.next_at_ms = now;
-                        write_archive(core, &archive)?;
-                        Ok(None)
-                    }
-                    Ok(ArchiveAnswer::StaleCopies(stale)) => {
-                        self.await_new_copies(archive, &stale)?;
-                        Ok(None)
-                    }
-                    Ok(ArchiveAnswer::Superseded) => {
-                        self.handoff_failed(entry, &archive, "aborted", report)
-                    }
-                    Ok(ArchiveAnswer::Abandoned) => {
-                        self.handoff_failed(entry, &archive, "target_failed", report)
-                    }
-                    Ok(ArchiveAnswer::Deleted) => {
-                        self.handoff_deleted(entry, &archive, report)?;
-                        Ok(None)
-                    }
-                    Err(error) => {
-                        tracing::info!(sandbox = %archive.sandbox, %error, "a handoff's commit is sent again");
-                        if now > archive.record.commit_not_after_ms {
-                            archive.stage = ArchiveStage::Abandoning;
-                        }
-                        archive.next_at_ms = now.saturating_add(1_000);
-                        write_archive(core, &archive)?;
-                        report.retried += 1;
-                        Ok(None)
-                    }
-                }
+                Ok(self.asks(archive, Ask::Handoff, now))
             }
-            ArchiveStage::Abandoning => {
-                let answered = core.archives.abandon(&archive.attempt(self));
-                kp::kp_h5(&archive.record.operation_id);
-                match answered {
-                    Ok(ArchiveAnswer::Committed) => {
-                        self.commit_handoff(entry, &archive)?;
-                        report.committed += 1;
-                        Ok(None)
-                    }
-                    Ok(ArchiveAnswer::Deleted) => {
-                        self.handoff_deleted(entry, &archive, report)?;
-                        Ok(None)
-                    }
-                    Ok(_) => self.handoff_failed(entry, &archive, "target_failed", report),
-                    Err(error) => {
-                        tracing::info!(sandbox = %archive.sandbox, %error, "a handoff's abandon is sent again");
-                        archive.next_at_ms = now.saturating_add(1_000);
-                        write_archive(core, &archive)?;
-                        report.retried += 1;
-                        Ok(None)
-                    }
+            ArchiveStage::Abandoning => Ok(self.asks(archive, Ask::Abandon, now)),
+        }
+    }
+
+    /// Acts on the answer to a handoff's commit or abandon, asked at `now`.
+    fn settle_handoff(
+        &self,
+        entry: &std::sync::Arc<SandboxEntry>,
+        mut archive: Archive,
+        ask: Ask,
+        now: i64,
+        answered: std::result::Result<ArchiveAnswer, BoxError>,
+        report: &mut ArchiveReport,
+    ) -> Result<Stepped> {
+        let core = &self.core;
+        match (ask, answered) {
+            (Ask::Handoff | Ask::Commit, Ok(ArchiveAnswer::Committed)) => {
+                self.commit_handoff(entry, &archive)?;
+                report.committed += 1;
+                Ok(Stepped::Went)
+            }
+            (Ask::Handoff | Ask::Commit, Ok(ArchiveAnswer::Refused | ArchiveAnswer::Expired)) => {
+                // Never run again on a refusal alone: the store's word settles it.
+                archive.stage = ArchiveStage::Abandoning;
+                archive.next_at_ms = now;
+                write_archive(core, &archive)?;
+                Ok(Stepped::Went)
+            }
+            (Ask::Handoff | Ask::Commit, Ok(ArchiveAnswer::StaleCopies(stale))) => {
+                self.await_new_copies(archive, &stale)?;
+                Ok(Stepped::Went)
+            }
+            (Ask::Handoff | Ask::Commit, Ok(ArchiveAnswer::Superseded)) => {
+                self.handoff_failed(entry, &archive, "aborted", report)
+            }
+            (Ask::Handoff | Ask::Commit, Ok(ArchiveAnswer::Abandoned)) => {
+                self.handoff_failed(entry, &archive, "target_failed", report)
+            }
+            (Ask::Handoff | Ask::Commit, Ok(ArchiveAnswer::Deleted)) => {
+                self.handoff_deleted(entry, &archive, report)?;
+                Ok(Stepped::Went)
+            }
+            (Ask::Handoff | Ask::Commit, Err(error)) => {
+                tracing::info!(sandbox = %archive.sandbox, %error, "a handoff's commit is sent again");
+                // The call may have lasted until the attempt's deadline.
+                if core.now_ms() > archive.record.commit_not_after_ms {
+                    archive.stage = ArchiveStage::Abandoning;
                 }
+                archive.next_at_ms = now.saturating_add(1_000);
+                write_archive(core, &archive)?;
+                report.retried += 1;
+                Ok(Stepped::Went)
+            }
+            (Ask::Abandon, Ok(ArchiveAnswer::Committed)) => {
+                self.commit_handoff(entry, &archive)?;
+                report.committed += 1;
+                Ok(Stepped::Went)
+            }
+            (Ask::Abandon, Ok(ArchiveAnswer::Deleted)) => {
+                self.handoff_deleted(entry, &archive, report)?;
+                Ok(Stepped::Went)
+            }
+            (Ask::Abandon, Ok(_)) => self.handoff_failed(entry, &archive, "target_failed", report),
+            (Ask::Abandon, Err(error)) => {
+                tracing::info!(sandbox = %archive.sandbox, %error, "a handoff's abandon is sent again");
+                archive.next_at_ms = now.saturating_add(1_000);
+                write_archive(core, &archive)?;
+                report.retried += 1;
+                Ok(Stepped::Went)
             }
         }
     }
 
-    /// Starts the publication of a handoff's closure as `operation`: a fresh attempt where the
-    /// last one ended, and nothing where one stands.
+    /// Starts the publication of an archive's checkpoint as `operation`: a fresh attempt where
+    /// the last one ended, and nothing where one stands. Refuses for good a checkpoint that the
+    /// node cannot publish.
     fn start_publication(&self, archive: &Archive, operation: OperationId) -> Result<()> {
         match self.publication_status(archive.artifact)? {
             Some(status) if status.phase.is_ended() => {
-                self.restart_publication(archive.artifact, operation)?;
+                if self.restart_publication(archive.artifact, operation)? {
+                    return Ok(());
+                }
             }
-            Some(_) => {}
-            None => {
-                self.ensure_publication(order(archive, operation))?;
-            }
+            Some(_) => return Ok(()),
+            None => {}
+        }
+        let status = self.ensure_publication(order(archive, operation))?;
+        if status.phase == JobPhase::Failed {
+            return Err(EngineError::Unsupported {
+                what: format!(
+                    "a publication of {}: {}",
+                    archive.artifact,
+                    status.reason.unwrap_or_default()
+                ),
+                location: snafu::location!(),
+            });
         }
         Ok(())
     }
@@ -1088,10 +1245,10 @@ impl<D: Driver + 'static> Engine<D> {
         archive: &Archive,
         reason: &'static str,
         report: &mut ArchiveReport,
-    ) -> Result<Option<(ArchiveAttempt, &'static str)>> {
+    ) -> Result<Stepped> {
         let core = &self.core;
         let Some(handoff) = archive.record.handoff.clone() else {
-            return Ok(None);
+            return Ok(Stepped::Went);
         };
         let attempt = archive.attempt(self);
         self.cancel_archive_publication(archive);
@@ -1113,9 +1270,9 @@ impl<D: Driver + 'static> Engine<D> {
         match owed {
             Owed::Nothing => {
                 self.tell_handoff(&attempt, failure);
-                Ok(None)
+                Ok(Stepped::Went)
             }
-            Owed::Restore { reason } => Ok(Some((attempt, reason))),
+            Owed::Restore { reason } => Ok(Stepped::Owed(Box::new(attempt), reason)),
         }
     }
 

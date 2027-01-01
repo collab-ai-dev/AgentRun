@@ -6,13 +6,12 @@
 //! ordered; a single remote source is `single`. With `background_peer_first`, a background read
 //! of an object a peer is known to hold leads with the peer, and the origin follows.
 
-use std::time::Duration;
-
 use crate::source::SourceKind;
 
 /// The most peers a plan names.
 pub const MAX_SECONDARIES: usize = 31;
-/// Lifetime attempt starts of the built-in plan.
+/// The attempts a background fetch of the built-in plan starts at most, and those after which a guest's
+/// fetch starts no optional one: a guest's failovers end at its deadline alone.
 pub const BUILT_IN_TOTAL_ATTEMPTS: u16 = 8;
 
 /// How a plan runs its sources.
@@ -24,19 +23,6 @@ pub enum PlanMode {
     Ordered,
     /// The primary and one secondary at once.
     Race,
-    /// The primary, then a secondary after `hedge_delay`.
-    Hedged,
-}
-
-/// What happens to a losing attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoserDisposal {
-    /// The engine decides (abort).
-    Auto,
-    /// Abort it at once.
-    Abort,
-    /// Let it drain a bounded number of bytes.
-    Drain { max_bytes: u64 },
 }
 
 /// One fetch's plan: indexes into the sources the admitted caller supplied.
@@ -45,12 +31,9 @@ pub struct SourcePlan {
     pub primary: usize,
     pub secondaries: Vec<usize>,
     pub mode: PlanMode,
-    pub hedge_delay: Duration,
     pub max_active_attempts: u8,
     pub max_total_attempts: u16,
     pub reserved_failover_attempts: u16,
-    pub loser_disposal: LoserDisposal,
-    pub adaptive: bool,
 }
 
 impl SourcePlan {
@@ -69,7 +52,7 @@ impl SourcePlan {
                 .saturating_sub(self.reserved_failover_attempts)
     }
 
-    /// Whether a failover may start after `started`.
+    /// Whether background work may start a failover after `started`.
     pub fn failover_allowed(&self, started: u16) -> bool {
         started < self.max_total_attempts
     }
@@ -129,12 +112,9 @@ pub fn built_in(
         primary,
         secondaries,
         mode,
-        hedge_delay: Duration::ZERO,
         max_active_attempts: if single { 1 } else { 2 },
         max_total_attempts: BUILT_IN_TOTAL_ATTEMPTS,
         reserved_failover_attempts: u16::from(!single),
-        loser_disposal: LoserDisposal::Auto,
-        adaptive: foreground && !single,
     })
 }
 

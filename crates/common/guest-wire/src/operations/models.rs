@@ -1,7 +1,7 @@
 // Generated from specs/json/agent-operations.schema.json by `npm run codegen`. Never edit by hand.
 
 //! The guest wire's control frames and operation payloads: one type per definition of the operation schema, and one
-//! per inline member of a tagged union. Every object refuses an unknown field and every optional field refuses
+//! per inline member of a tagged union. Every object but the greeting refuses an unknown field and every optional field refuses
 //! `null`; the validation module checks the patterns, lengths, bounds and counts the types do not carry.
 
 #![forbid(unsafe_code)]
@@ -146,8 +146,6 @@ pub enum AgentRequest {
     Execute(ExecRequest),
     #[serde(rename = "create_session")]
     CreateSession(CreateSessionRequest),
-    #[serde(rename = "session_input")]
-    SessionInput(SessionInputPayload),
     #[serde(rename = "resize_pty")]
     ResizePty(ResizePtyPayload),
     #[serde(rename = "close_session")]
@@ -172,7 +170,7 @@ pub enum AgentRequest {
 
 impl AgentRequest {
     /// Every value of `operation`, in the schema's order.
-    pub const OPERATIONS: [&'static str; 45] = [
+    pub const OPERATIONS: [&'static str; 44] = [
         "probe",
         "service_bootstrap",
         "service_resume",
@@ -207,7 +205,6 @@ impl AgentRequest {
         "serve_metadata",
         "execute",
         "create_session",
-        "session_input",
         "resize_pty",
         "close_session",
         "attach",
@@ -257,7 +254,6 @@ impl AgentRequest {
             AgentRequest::ServeMetadata(_) => "serve_metadata",
             AgentRequest::Execute(_) => "execute",
             AgentRequest::CreateSession(_) => "create_session",
-            AgentRequest::SessionInput(_) => "session_input",
             AgentRequest::ResizePty(_) => "resize_pty",
             AgentRequest::CloseSession(_) => "close_session",
             AgentRequest::Attach(_) => "attach",
@@ -521,10 +517,10 @@ pub enum ApplicationProbe {
     /// Passes when this command exits 0.
     #[serde(rename = "exec")]
     Exec(ExecHookAction),
-    /// Passes when a connection to 127.0.0.1 on port is accepted within the timeout.
+    /// Passes when a connection to port of the guest's loopback (127.0.0.1, then ::1) is accepted within the timeout.
     #[serde(rename = "tcp")]
     Tcp(TcpLivenessProbe),
-    /// Passes when a GET of path on 127.0.0.1 port answers a 2xx status within the timeout.
+    /// Passes when a GET of path from port of the guest's loopback (127.0.0.1, then ::1) answers a 2xx status within the timeout.
     #[serde(rename = "http")]
     Http(HttpLivenessProbe),
 }
@@ -572,6 +568,20 @@ pub struct ApplicationStatus {
         skip_serializing_if = "Option::is_none"
     )]
     pub failure: Option<String>,
+    /// The code the application's process ended with, where its end is why the phase is failed.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exit_code: Option<i64>,
+    /// The last of what that process wrote to its standard error, for who asked for the start. It is the workload's own text: the host logs none of it.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_output: Option<String>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -601,6 +611,20 @@ pub struct AttachRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub output: Option<Vec<StreamOffset>>,
+    /// The most bytes of each output stream that the agent sends past what the client granted: the first credit of a stream is the offset it starts at and this. The client raises it with `output_credit` frames as it takes the bytes. Absent sends what there is, as fast as the connection takes it. Added in 1.8.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output_window: Option<u64>,
+    /// Sends the exit frame alone: no output, whose bytes the agent keeps as for a process without a client. It takes the place of no other connection. Added in 1.8.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exit_only: Option<bool>,
 }
 
 /// What follows on this connection: each stream's replay as output frames, then its live output, then the exit frame once the process ends.
@@ -619,6 +643,13 @@ pub struct AttachResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub exit_code: Option<i64>,
+    /// The input offset the client may send up to; `execution_credit` and `session_credit` frames raise it as the process reads. Added in 1.8.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub input_credit: Option<u64>,
 }
 
 /// The filesystem a scratch disk was formatted with.
@@ -761,6 +792,13 @@ pub struct CreateSessionRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub confinement: Option<Confinement>,
+    /// The most bytes of each output stream that the agent sends past what the client granted: the first credit of a stream is the offset it starts at and this. The client raises it with `output_credit` frames as it takes the bytes. Absent sends what there is, as fast as the connection takes it. Added in 1.8.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output_window: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -768,6 +806,21 @@ pub struct CreateSessionRequest {
 pub struct CreateSessionResponse {
     pub kind: SessionKind,
     pub session_id: u64,
+    /// The input offset the client may send up to; `execution_credit` and `session_credit` frames raise it as the process reads. Added in 1.8.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub input_credit: Option<u64>,
+}
+
+/// Another connection attached to the process, whose output and exit no longer come here. Added in 1.8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetachedFrame {
+    pub kind: ProcessKind,
+    pub id: u64,
 }
 
 /// What the guest's CPUs did since the previous sample, in thousandths of all of them.
@@ -969,6 +1022,13 @@ pub struct DownloadTransfer {
     pub window: u64,
 }
 
+/// Gives an open transfer of this connection up: an atomic upload leaves its target as it was, a download sends no more. One that ended already stays as it is. It has no answer. Added in 1.8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndTransferFrame {
+    pub transfer_id: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EnvironmentApplyMode {
     #[serde(rename = "inherit")]
@@ -1049,9 +1109,16 @@ pub struct ExchangeMarks {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecAccepted {
-    /// Whether this execute started the execution: false when it named a command already running, which it answers instead.
+    /// Whether this execute started the execution, whose output and exit follow: false when it named a command already running, which it answers instead. That one's client keeps it: attach to it by its ID to take it over.
     pub started: bool,
     pub execution_id: u64,
+    /// The input offset the client may send up to; `execution_credit` and `session_credit` frames raise it as the process reads. Added in 1.8.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub input_credit: Option<u64>,
 }
 
 /// Passes when this command exits 0.
@@ -1109,6 +1176,13 @@ pub struct ExecRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub oom_score_adj: Option<i32>,
+    /// The most bytes of each output stream that the agent sends past what the client granted: the first credit of a stream is the offset it starts at and this. The client raises it with `output_credit` frames as it takes the bytes. Absent sends what there is, as fast as the connection takes it. Added in 1.8.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub output_window: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1131,32 +1205,6 @@ pub struct ExecResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub oom_killed: Option<bool>,
-}
-
-/// The `execution_input` member of [`HostFrame`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutionInputFrame {
-    pub execution_id: u64,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub offset: Option<u64>,
-    /// Standard base64 with padding; absent or empty for no bytes.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub data: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub eof: Option<bool>,
 }
 
 /// The `exit` member of [`GuestFrame`].
@@ -1444,16 +1492,8 @@ pub enum GuestFrame {
     Ready(Ready),
     #[serde(rename = "response")]
     Response(Response),
-    #[serde(rename = "response_data")]
-    ResponseData(ResponseDataFrame),
-    #[serde(rename = "stdout")]
-    Stdout(StdoutFrame),
-    #[serde(rename = "stderr")]
-    Stderr(StderrFrame),
     #[serde(rename = "exit")]
     Exit(ExitFrame),
-    #[serde(rename = "session_output")]
-    SessionOutput(SessionOutputFrame),
     #[serde(rename = "session_exit")]
     SessionExit(SessionExitFrame),
     #[serde(rename = "file_watch_event")]
@@ -1462,6 +1502,9 @@ pub enum GuestFrame {
     Error(ErrorFrame),
     #[serde(rename = "input_refused")]
     InputRefused(InputRefusedFrame),
+    /// Another connection attached to the process, whose output and exit no longer come here. Added in 1.8.
+    #[serde(rename = "detached")]
+    Detached(DetachedFrame),
     #[serde(rename = "transfer_ended")]
     TransferEnded(TransferEndedFrame),
     #[serde(rename = "transfer_failed")]
@@ -1472,19 +1515,16 @@ pub enum GuestFrame {
 
 impl GuestFrame {
     /// Every value of `op`, in the schema's order.
-    pub const OPS: [&'static str; 15] = [
+    pub const OPS: [&'static str; 12] = [
         "hello_ack",
         "ready",
         "response",
-        "response_data",
-        "stdout",
-        "stderr",
         "exit",
-        "session_output",
         "session_exit",
         "file_watch_event",
         "error",
         "input_refused",
+        "detached",
         "transfer_ended",
         "transfer_failed",
         "keepalive",
@@ -1496,15 +1536,12 @@ impl GuestFrame {
             GuestFrame::HelloAck(_) => "hello_ack",
             GuestFrame::Ready(_) => "ready",
             GuestFrame::Response(_) => "response",
-            GuestFrame::ResponseData(_) => "response_data",
-            GuestFrame::Stdout(_) => "stdout",
-            GuestFrame::Stderr(_) => "stderr",
             GuestFrame::Exit(_) => "exit",
-            GuestFrame::SessionOutput(_) => "session_output",
             GuestFrame::SessionExit(_) => "session_exit",
             GuestFrame::FileWatchEvent(_) => "file_watch_event",
             GuestFrame::Error(_) => "error",
             GuestFrame::InputRefused(_) => "input_refused",
+            GuestFrame::Detached(_) => "detached",
             GuestFrame::TransferEnded(_) => "transfer_ended",
             GuestFrame::TransferFailed(_) => "transfer_failed",
             GuestFrame::Keepalive(_) => "keepalive",
@@ -1543,7 +1580,6 @@ pub struct GuestNativeNetwork {
 pub struct HardenedConfinement {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Hello {
     pub wire: crate::GuestWireVersion,
     #[serde(
@@ -1558,11 +1594,23 @@ pub struct Hello {
         skip_serializing_if = "Option::is_none"
     )]
     pub reclaim_min_age_ms: Option<u64>,
+    /// How often the guest looks at its CPUs' free lists, in seconds, and gives back what a resting guest holds on them; 0 is never. Absent leaves the guest as it is. Added in 1.7.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub trim_free_lists_secs: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub idle_reclaim: Option<IdleReclaim>,
 }
 
 /// The `hello_ack` member of [`GuestFrame`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HelloAck {
     pub wire: crate::GuestWireVersion,
     /// The agent's build.
@@ -1614,7 +1662,7 @@ pub enum HookAction {
     /// Passes when this command exits 0.
     #[serde(rename = "exec")]
     Exec(ExecHookAction),
-    /// Passes when a POST of path, with no body, on 127.0.0.1 port answers a 2xx status.
+    /// Passes when a POST of path, with no body, to port of the guest's loopback (127.0.0.1, then ::1) answers a 2xx status.
     #[serde(rename = "http")]
     Http(HttpHookAction),
 }
@@ -1830,10 +1878,11 @@ pub enum HostFrame {
     Hello(Hello),
     #[serde(rename = "request")]
     Request(RequestFrame),
-    #[serde(rename = "execution_input")]
-    ExecutionInput(ExecutionInputFrame),
     #[serde(rename = "kill_execution")]
     KillExecution(KillExecutionFrame),
+    /// Gives an open transfer of this connection up: an atomic upload leaves its target as it was, a download sends no more. One that ended already stays as it is. It has no answer. Added in 1.8.
+    #[serde(rename = "end_transfer")]
+    EndTransfer(EndTransferFrame),
     #[serde(rename = "keepalive")]
     Keepalive(Keepalive),
 }
@@ -1843,8 +1892,8 @@ impl HostFrame {
     pub const OPS: [&'static str; 5] = [
         "hello",
         "request",
-        "execution_input",
         "kill_execution",
+        "end_transfer",
         "keepalive",
     ];
 
@@ -1853,14 +1902,14 @@ impl HostFrame {
         match self {
             HostFrame::Hello(_) => "hello",
             HostFrame::Request(_) => "request",
-            HostFrame::ExecutionInput(_) => "execution_input",
             HostFrame::KillExecution(_) => "kill_execution",
+            HostFrame::EndTransfer(_) => "end_transfer",
             HostFrame::Keepalive(_) => "keepalive",
         }
     }
 }
 
-/// Passes when a POST of path, with no body, on 127.0.0.1 port answers a 2xx status.
+/// Passes when a POST of path, with no body, to port of the guest's loopback (127.0.0.1, then ::1) answers a 2xx status.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpHookAction {
@@ -1868,12 +1917,21 @@ pub struct HttpHookAction {
     pub path: String,
 }
 
-/// Passes when a GET of path on 127.0.0.1 port answers a 2xx status within the timeout.
+/// Passes when a GET of path from port of the guest's loopback (127.0.0.1, then ::1) answers a 2xx status within the timeout.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpLivenessProbe {
     pub port: u32,
     pub path: String,
+}
+
+/// When a resting guest gives back what its kernel caches: the names and inodes of the files it walked, and the pages of the files it read. A reclaim comes after the workload used at most `max_cpu_millicores` of CPU for `after_secs`, where the caches grew by at least `min_growth_mib` since the guest was told or last reclaimed. `after_secs` 0 is never. Absent in a hello leaves the guest as it is. Added in 1.7.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IdleReclaim {
+    pub after_secs: u32,
+    pub min_growth_mib: u32,
+    pub max_cpu_millicores: u32,
 }
 
 /// The `input_refused` member of [`GuestFrame`].
@@ -1882,6 +1940,13 @@ pub struct HttpLivenessProbe {
 pub struct InputRefusedFrame {
     pub execution_id: u64,
     pub accepted: u64,
+    /// Set where nothing reads this input any more: it ended, or the execution did. It is said once on a connection for each execution. Added in 1.8.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ended: Option<bool>,
 }
 
 /// The `keepalive` member of [`GuestFrame`].
@@ -1927,10 +1992,10 @@ pub struct Liveness {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum LivenessProbe {
-    /// Passes when a connection to 127.0.0.1 on port is accepted within the timeout.
+    /// Passes when a connection to port of the guest's loopback (127.0.0.1, then ::1) is accepted within the timeout.
     #[serde(rename = "tcp")]
     Tcp(TcpLivenessProbe),
-    /// Passes when a GET of path on 127.0.0.1 port answers a 2xx status within the timeout.
+    /// Passes when a GET of path from port of the guest's loopback (127.0.0.1, then ::1) answers a 2xx status within the timeout.
     #[serde(rename = "http")]
     Http(HttpLivenessProbe),
 }
@@ -2570,26 +2635,6 @@ pub struct Response {
     pub response: AgentResponse,
 }
 
-/// The `response_data` member of [`GuestFrame`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResponseDataFrame {
-    pub request_id: u64,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub offset: Option<u64>,
-    /// Standard base64 with padding; absent or empty for no bytes.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub data: Option<String>,
-}
-
 /// Stop the declared application and start it again without overriding its command. The current defaults must match the requested version. A generation precondition fences live retries. The admitted result is retained under its operation key; an identical retry does not stop again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2642,7 +2687,6 @@ impl std::fmt::Display for RestartPolicy {
 
 /// A restore's seed: a fresh machine ID, which also names the restore, and the host's wall clock.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RestoreSeed {
     pub machine_id: String,
     pub wall_clock_unix_nanos: u64,
@@ -2790,7 +2834,7 @@ pub struct RunHookResponse {
         skip_serializing_if = "Option::is_none"
     )]
     pub http_status: Option<u32>,
-    /// The end of what an exec hook wrote to its standard error.
+    /// The end of what an exec hook wrote to its standard error, or why the hook did not run or had no answer.
     #[serde(
         default,
         deserialize_with = "present",
@@ -3084,45 +3128,6 @@ pub struct SessionExitFrame {
     pub oom_killed: Option<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionInputPayload {
-    pub session_id: u64,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub offset: Option<u64>,
-    /// Standard base64 with padding; absent or empty for no bytes.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub data: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub eof: Option<bool>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionInputRequest {
-    pub data: String,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub eof: Option<bool>,
-    /// Position of the first byte of data in the session's input stream. Bytes the agent already accepted are skipped, so a client that cannot tell whether a write landed resends from the last offset it knows was accepted.
-    pub offset: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SessionKind {
     #[serde(rename = "shell")]
@@ -3148,27 +3153,6 @@ impl std::fmt::Display for SessionKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
     }
-}
-
-/// The `session_output` member of [`GuestFrame`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionOutputFrame {
-    pub session_id: u64,
-    pub stream: OutputStream,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub offset: Option<u64>,
-    /// Standard base64 with padding; absent or empty for no bytes.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub data: Option<String>,
 }
 
 /// Node-owned delivery of guest defaults and their atomic file. Inherit reads the current state; merge overlays values; replace supplies the complete map. Persistent sandbox changes use the control-plane environment API. Running processes retain their environments. Names and values total at most 131072 UTF-8 bytes; NUL and reserved platform names are refused.
@@ -3282,46 +3266,6 @@ pub struct StartApplicationRequest {
     pub stop: Option<ApplicationStop>,
 }
 
-/// The `stderr` member of [`GuestFrame`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StderrFrame {
-    pub execution_id: u64,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub offset: Option<u64>,
-    /// Standard base64 with padding; absent or empty for no bytes.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub data: Option<String>,
-}
-
-/// The `stdout` member of [`GuestFrame`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StdoutFrame {
-    pub execution_id: u64,
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub offset: Option<u64>,
-    /// Standard base64 with padding; absent or empty for no bytes.
-    #[serde(
-        default,
-        deserialize_with = "present",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub data: Option<String>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StreamOffset {
@@ -3397,7 +3341,7 @@ pub struct Supervision {
     pub restart: Option<RestartPolicy>,
 }
 
-/// Passes when a connection to 127.0.0.1 on port is accepted within the timeout.
+/// Passes when a connection to port of the guest's loopback (127.0.0.1, then ::1) is accepted within the timeout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TcpLivenessProbe {

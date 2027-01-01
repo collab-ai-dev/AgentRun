@@ -19,7 +19,7 @@ fn a_mark_spells_its_file_name() {
 #[test]
 fn a_created_mark_is_held_and_leaves_no_staging_file() {
     let dir = tempfile::tempdir().unwrap();
-    let held = MarkFile::create(dir.path()).unwrap();
+    let held = MarkFile::create(dir.path(), None).unwrap();
     let names: Vec<_> = fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
@@ -50,7 +50,7 @@ fn a_created_mark_is_held_and_leaves_no_staging_file() {
 #[test]
 fn a_held_mark_is_looked_at_five_times() {
     let dir = tempfile::tempdir().unwrap();
-    let held = MarkFile::create(dir.path()).unwrap();
+    let held = MarkFile::create(dir.path(), None).unwrap();
     let mut sleeps = Vec::new();
     let state = take_mark(dir.path(), held.mark(), |d| sleeps.push(d)).unwrap();
     assert!(matches!(state, MarkState::Held));
@@ -142,4 +142,96 @@ fn a_lock_on_a_file_its_name_no_longer_reaches_is_refused() {
         probe_mark(dir.path(), mark).unwrap(),
         MarkState::Free(_)
     ));
+}
+
+#[test]
+fn a_gone_process_s_mark_is_held_as_long_as_its_devices_are_in_hand() {
+    let dir = tempfile::tempdir().unwrap();
+    let own = MarkFile::create(dir.path(), None).unwrap();
+    let gone = |_: ()| {
+        let file = MarkFile::create(dir.path(), None).unwrap();
+        file.mark()
+    };
+    let (swept, served, empty) = (gone(()), gone(()), gone(()));
+    let live = MarkFile::create(dir.path(), None).unwrap();
+    let marks = HeldMarks::new(own.mark(), dir.path().to_path_buf());
+    let other = HeldMarks::new(live.mark(), dir.path().to_path_buf());
+    let may = |marks: &HeldMarks, mark, keep| marks.may_delete(mark, keep).unwrap();
+    assert_eq!(may(&marks, own.mark(), false), MayDelete::Yes);
+    assert_eq!(may(&marks, live.mark(), false), MayDelete::NotNow);
+    assert_eq!(
+        may(&marks, DeviceMark::new(5).unwrap(), false),
+        MayDelete::Never
+    );
+    assert_eq!(may(&marks, swept, false), MayDelete::Yes);
+    assert_eq!(may(&marks, served, true), MayDelete::Yes);
+    assert_eq!(may(&marks, empty, true), MayDelete::Yes);
+    // Asked again it is still this process's, though its file is locked.
+    assert_eq!(may(&marks, served, false), MayDelete::Yes);
+    assert_eq!(may(&other, swept, false), MayDelete::NotNow);
+
+    // The host could not be read: every file stays, and what was only swept is free again.
+    marks.settle(None);
+    assert!(marks.holds(served) && marks.holds(empty) && !marks.holds(swept));
+    let borne = BTreeSet::from([swept.value(), served.value()]);
+    marks.settle(Some(&borne));
+    assert!(marks.holds(served) && !marks.holds(empty));
+    assert!(!dir.path().join(empty.file_name()).exists());
+    assert_eq!(may(&other, swept, false), MayDelete::Yes);
+    assert_eq!(may(&other, served, false), MayDelete::NotNow);
+}
+
+#[test]
+fn a_node_is_gone_once_the_directory_of_its_state_was_removed() {
+    let marks = tempfile::tempdir().unwrap();
+    let host = tempfile::tempdir().unwrap();
+    let home = host.path().join("node").join("system");
+    fs::create_dir_all(&home).unwrap();
+    let mark = MarkFile::create(marks.path(), Some(&home)).unwrap().mark();
+    let gone = |mark| node_is_gone(marks.path(), mark);
+    assert!(!gone(mark));
+
+    // A directory that cannot be looked at, or whose filesystem is not mounted now, is not gone.
+    let file = marks.path().join(mark.file_name());
+    let stated = fs::read_to_string(&file).unwrap();
+    let of_another_filesystem = {
+        let mut lines: Vec<&str> = stated.lines().collect();
+        lines[1] = "1234567 8";
+        lines.join("\n")
+    };
+    fs::write(&file, of_another_filesystem).unwrap();
+    assert!(!gone(mark));
+    fs::remove_dir_all(host.path().join("node")).unwrap();
+    assert!(!gone(mark), "nothing says that it was removed");
+    fs::write(&file, &stated).unwrap();
+    assert!(gone(mark), "its filesystem is here and it is not on it");
+
+    // Another node was laid out in its place.
+    fs::create_dir_all(host.path().join("other")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let is_same_inode = {
+        use std::os::unix::fs::MetadataExt;
+        let ino = fs::metadata(&home).unwrap().ino();
+        stated.lines().nth(1).unwrap().ends_with(&format!(" {ino}"))
+    };
+    assert_eq!(gone(mark), !is_same_inode);
+
+    // A mark that states no directory, or has no file, says nothing.
+    let silent = MarkFile::create(marks.path(), None).unwrap().mark();
+    assert!(!gone(silent) && !gone(DeviceMark::new(7).unwrap()));
+    assert!(MarkFile::create(marks.path(), Some(&marks.path().join("none"))).is_err());
+}
+
+/// Whoever can write the marks' directory decides which started devices are deleted.
+#[test]
+fn a_directory_that_everybody_may_write_holds_no_mark() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    for mode in [0o777, 0o1777, 0o757] {
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+        let refused = MarkFile::create(dir.path(), None).unwrap_err().to_string();
+        assert!(refused.contains("writable by everybody"), "{refused}");
+    }
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o775)).unwrap();
+    MarkFile::create(dir.path(), None).unwrap();
 }

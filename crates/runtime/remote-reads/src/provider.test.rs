@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_artifact_format::ObjectName;
 use tokio::time::Instant;
 
 use super::*;
@@ -30,7 +31,7 @@ fn cost_grows_with_bytes_in_flight_and_latency_and_falls_with_weight() {
     assert_eq!(a.cost(), 2000.0);
     a.finish(
         read,
-        ProviderOutcome::Served { granted: 8 },
+        ProviderOutcome::Served { granted: Some(8) },
         now + Duration::from_millis(4),
     );
     assert_eq!(a.latency_us(), Some(4000));
@@ -39,7 +40,7 @@ fn cost_grows_with_bytes_in_flight_and_latency_and_falls_with_weight() {
     let read = a.start(1, now).unwrap();
     a.finish(
         read,
-        ProviderOutcome::Served { granted: 8 },
+        ProviderOutcome::Served { granted: Some(8) },
         now + Duration::from_millis(12),
     );
     assert_eq!(a.latency_us(), Some(4000 - 500 + 1500));
@@ -50,7 +51,7 @@ fn cost_grows_with_bytes_in_flight_and_latency_and_falls_with_weight() {
     let read = fast.start(0, now).unwrap();
     fast.finish(
         read,
-        ProviderOutcome::Served { granted: 8 },
+        ProviderOutcome::Served { granted: Some(8) },
         now + Duration::from_micros(10),
     );
     assert_eq!(fast.cost(), 1000.0);
@@ -73,10 +74,49 @@ fn a_failure_cools_down_doubling_to_thirty_seconds() {
     }
     // A success resets the failures.
     let read = record.start(1, at).unwrap();
-    record.finish(read, ProviderOutcome::Served { granted: 8 }, at);
+    record.finish(read, ProviderOutcome::Served { granted: Some(8) }, at);
     let read = record.start(1, at).unwrap();
     record.finish(read, ProviderOutcome::Failed, at);
     assert!(record.available(false, at + Duration::from_secs(1)));
+    // What fails together is one failure.
+    let at = at + Duration::from_secs(1);
+    let burst: Vec<_> = (0..8).map(|_| record.start(1, at).unwrap()).collect();
+    for read in burst {
+        record.finish(read, ProviderOutcome::Failed, at);
+    }
+    assert!(!record.available(false, at + Duration::from_millis(1_999)));
+    assert!(record.available(false, at + Duration::from_secs(2)));
+}
+
+/// A provider that never answers first loses its place in guests' races, for longer each time, and
+/// keeps its place in every other read; any answer of it ends that.
+#[test]
+fn a_provider_that_is_always_outrun_is_asked_behind_the_others() {
+    let mut at = Instant::now();
+    let record = Arc::new(ProviderRecord::new(key(1), 1));
+    for _ in 1..OUTRUN_AFTER {
+        record.outran(at);
+        assert!(!record.is_outrun(at));
+    }
+    for expected in [1u64, 2, 4, 8, 16, 30, 30] {
+        // Those that were under way together count once.
+        for _ in 0..5 {
+            record.outran(at);
+        }
+        let end = at + Duration::from_secs(expected);
+        assert!(record.is_outrun(end - Duration::from_millis(1)));
+        assert!(!record.is_outrun(end));
+        assert!(record.available(true, at) && record.available(false, at));
+        assert!(!record.cooled(at));
+        at = end;
+    }
+    record.outran(at);
+    assert!(record.is_outrun(at));
+    let read = record.start(1, at).unwrap();
+    record.finish(read, ProviderOutcome::Served { granted: Some(8) }, at);
+    assert!(!record.is_outrun(at));
+    record.outran(at);
+    assert!(!record.is_outrun(at));
 }
 
 #[test]
@@ -88,7 +128,7 @@ fn busy_passes_over_for_a_hundred_milliseconds_and_background_busy_only_for_back
         read,
         ProviderOutcome::Busy {
             background: true,
-            granted: 8,
+            granted: Some(8),
         },
         t0,
     );
@@ -100,7 +140,7 @@ fn busy_passes_over_for_a_hundred_milliseconds_and_background_busy_only_for_back
         read,
         ProviderOutcome::Busy {
             background: false,
-            granted: 8,
+            granted: Some(8),
         },
         t0,
     );
@@ -115,7 +155,7 @@ fn reads_in_flight_stop_at_the_grant_without_a_round_trip() {
     let mut held: Vec<_> = (0..8).map(|_| record.start(1, now).unwrap()).collect();
     assert!(record.start(1, now).is_none(), "8 before the first answer");
     let first = held.pop().unwrap();
-    record.finish(first, ProviderOutcome::Served { granted: 2 }, now);
+    record.finish(first, ProviderOutcome::Served { granted: Some(2) }, now);
     // Seven still in flight, past the grant of 2.
     assert!(record.start(1, now).is_none());
     held.truncate(1);
@@ -172,8 +212,28 @@ fn far() -> Instant {
     Instant::now() + Duration::from_secs(60)
 }
 
+/// An answer that states no grant leaves the last one; a provider that grants nothing is asked by
+/// one read at a time, whose answer says when it grants again.
+#[test]
+fn a_grant_stands_until_the_next_one_and_one_of_nothing_is_probed() {
+    let now = Instant::now();
+    let record = Arc::new(ProviderRecord::new(key(1), 1));
+    let answered = |granted, most: usize| {
+        let read = record.start(1, now).unwrap();
+        record.finish(read, ProviderOutcome::Served { granted }, now);
+        let held: Vec<_> = (0..most).map(|_| record.start(1, now)).collect();
+        assert!(held.iter().all(Option::is_some), "{granted:?}");
+        assert!(record.start(1, now).is_none(), "{granted:?}");
+    };
+    answered(None, 8);
+    answered(Some(32), 32);
+    answered(None, 32);
+    answered(Some(0), 1);
+    answered(Some(4), 4);
+}
+
 const SERVED: ProviderOutcome = ProviderOutcome::Served {
-    granted: INITIAL_CONCURRENCY,
+    granted: Some(INITIAL_CONCURRENCY),
 };
 
 #[tokio::test(start_paused = true)]
@@ -253,7 +313,7 @@ async fn waiting_reads_hold_no_more_than_a_busy_provider_admitted() {
         .collect();
     let busy = ProviderOutcome::Busy {
         background: true,
-        granted: 32,
+        granted: Some(32),
     };
     // Two of the four were too many: two are what it took.
     record.finish(held.pop().unwrap(), busy, Instant::now());
@@ -265,7 +325,7 @@ async fn waiting_reads_hold_no_more_than_a_busy_provider_admitted() {
     drop(record.start(1, Instant::now()).unwrap());
 
     // One read served makes room for its successor and one more.
-    let served = ProviderOutcome::Served { granted: 32 };
+    let served = ProviderOutcome::Served { granted: Some(32) };
     record.finish(held.pop().unwrap(), served, Instant::now());
     let first = record.start_waiting(1, far()).await;
     let second = record.start_waiting(1, far()).await;
@@ -279,10 +339,90 @@ async fn a_waiting_read_starts_once_the_busy_pass_is_over() {
     let read = record.start(1, Instant::now()).unwrap();
     let busy = ProviderOutcome::Busy {
         background: true,
-        granted: 32,
+        granted: Some(32),
     };
     record.finish(read, busy, Instant::now());
     let asked = Instant::now();
     assert!(record.start_waiting(1, far()).await.is_some());
     assert_eq!(asked.elapsed(), BUSY_PASS);
+}
+
+#[test]
+fn a_provider_that_lacks_an_object_is_not_asked_for_it_and_serves_its_others() {
+    let now = Instant::now();
+    let providers = Providers::new();
+    let record = providers.record(&key(1), 1);
+    let name = |n: u8| ObjectName::Content(agentrun_identity::ObjectDigest::of_bytes(&[n]));
+    let lacks = |n: u8, at: Instant| {
+        let read = record.start(1, at).unwrap();
+        record.finish(read, ProviderOutcome::Lacks(name(n)), at);
+    };
+    for _ in 0..5 {
+        lacks(1, now);
+    }
+    assert!(record.lacks(&name(1), now));
+    assert!(!record.lacks(&name(2), now));
+    assert!(record.available(false, now), "nothing is held against it");
+    assert!(!record.lacks(&name(1), now + LACKS_FOR));
+
+    // It remembers so many, the newest.
+    for n in 0..=u8::try_from(LACKS_MOST).unwrap() {
+        lacks(n, now);
+    }
+    assert!(!record.lacks(&name(0), now));
+    assert!(record.lacks(&name(1), now));
+}
+
+#[test]
+fn a_provider_nobody_asks_is_forgotten_and_one_in_use_is_not() {
+    let start = Instant::now();
+    let providers = Providers::new();
+    for n in 0..200 {
+        providers.record(&key(n), 1);
+    }
+    let held = providers.record(&key(0), 1);
+    let read = providers.record(&key(1), 1);
+    let half = start + FORGOTTEN_AFTER / 2;
+    let one = read.start(1, half).unwrap();
+    read.finish(one, ProviderOutcome::Failed, half);
+    drop(read);
+    providers.expire(start + FORGOTTEN_AFTER + Duration::from_secs(1));
+    assert_eq!(providers.records.lock().len(), 2);
+    assert!(Arc::ptr_eq(&held, &providers.record(&key(0), 1)));
+}
+
+/// One damaged object may be that object's fault; a second one is the peer's.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_serves_two_objects_damaged_is_passed_over_for_all() {
+    let name = |n: u8| ObjectName::Content(agentrun_identity::ObjectDigest::from_bytes([n; 32]));
+    let record = Arc::new(ProviderRecord::new(key(1), 1));
+    let now = Instant::now();
+    record.damaged(name(1), now);
+    record.damaged(name(1), now);
+    assert!(record.lacks(&name(1), now + DAMAGED_FOR / 2));
+    assert!(!record.lacks(&name(1), now + DAMAGED_FOR));
+    assert!(!record.lacks(&name(2), now));
+    assert!(record.available(false, now));
+    record.damaged(name(2), now);
+    assert!(!record.available(false, now) && record.cooled(now));
+    // A read that ends well takes nothing of it back.
+    let read = record.start(1, now).unwrap();
+    record.finish(read, ProviderOutcome::Served { granted: None }, now);
+    assert!(!record.available(false, now));
+    assert!(record.available(false, now + DISTRUSTED_FOR));
+    // Two damaged objects long apart are not two within the time.
+    let later = now + DISTRUSTED_FOR;
+    record.damaged(name(3), later);
+    assert!(record.available(false, later));
+}
+
+/// A provider that filled up since its first hint is no more preferred than its last one says.
+#[test]
+fn each_hint_states_the_headroom_anew() {
+    let providers = Providers::new();
+    let key = key(7);
+    let record = providers.record(&key, 100);
+    let roomy = record.cost();
+    assert!(Arc::ptr_eq(&record, &providers.record(&key, 1)));
+    assert!((record.cost() / roomy - 100.0).abs() < 1e-6);
 }

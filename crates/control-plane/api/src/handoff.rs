@@ -578,8 +578,6 @@ impl Drive {
         let recovery = &self.recovery;
         let spec = &archive.restore_spec;
         let virt = self.service.creator().tenant_virt(self.sandbox.tenant())?;
-        let view = self.service.nodes().view();
-        let source = view.incarnation(&recovery.source.node_id, &recovery.source.instance_uid);
         let start = Restore {
             operation: restore_attempt(self.migration(), recovery.attempts.len() as u64),
             room: Room::of(&spec.resources),
@@ -591,7 +589,7 @@ impl Drive {
             remote_memory: &recovery.restore_plan.remote_memory,
             memory: Some(Memory {
                 image: agentrun_identity::ArtifactId::parse(&recovery.artifact_id).ok(),
-                ..Memory::of_guest(&spec.cpu_template, source.map(Arc::as_ref))
+                ..Memory::of_format(&spec.cpu_template, &recovery.restore_format)
             }),
         }
         .start();

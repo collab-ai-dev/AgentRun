@@ -53,6 +53,9 @@ pub struct CloudHypervisorConfig {
     pub owner_key: OwnerKey,
     /// The host's KVM ABI class.
     pub kvm_abi: KvmAbiClass,
+    /// What the state of the node's guests is marked with beside the VMM's format; none for
+    /// Linux guests.
+    pub guest_mark: Option<String>,
     /// The host's CPU identity, which names the derived CPU template.
     pub host_cpu_identity: Vec<u8>,
     /// What the host's KVM offers a guest, where a test states it: by default a catalog is
@@ -89,6 +92,8 @@ pub struct CloudHypervisorConfig {
     pub pool: PoolConfig,
     /// `machine.balloon_free_page_reporting`.
     pub balloon_free_page_reporting: bool,
+    /// `machine.given_back_huge_pages`.
+    pub given_back_huge_pages: bool,
     /// The physical address bits the guests see, where set.
     pub max_phys_bits: Option<u8>,
     /// The devices of desktop guests, on a node that runs them.
@@ -149,6 +154,7 @@ impl CloudHypervisorConfig {
             firmware: None,
             owner_key,
             kvm_abi,
+            guest_mark: None,
             host_cpu_identity: Vec::new(),
             host_cpu: None,
             cpu_profile_dir: None,
@@ -166,6 +172,7 @@ impl CloudHypervisorConfig {
             timeouts: Timeouts::cloud_hypervisor(DEFAULT_API_READY),
             pool: PoolConfig::default(),
             balloon_free_page_reporting: true,
+            given_back_huge_pages: false,
             max_phys_bits: None,
             desktop: None,
             unplug_stall: UNPLUG_STALL,

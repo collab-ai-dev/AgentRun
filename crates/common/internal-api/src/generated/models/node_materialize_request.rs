@@ -30,6 +30,10 @@ pub struct NodeMaterializeRequest {
     pub class: models::SandboxClass,
     #[serde(rename = "limits")]
     pub limits: models::SandboxLimits,
+    #[serde(rename = "memory_guard", skip_serializing_if = "Option::is_none")]
+    pub memory_guard: Option<models::SandboxMemoryGuardRequest>,
+    #[serde(rename = "idle_reclaim", skip_serializing_if = "Option::is_none")]
+    pub idle_reclaim: Option<models::SandboxIdleReclaimRequest>,
     #[serde(rename = "effective_lifecycle")]
     pub effective_lifecycle: models::LifecyclePolicy,
     #[serde(rename = "network")]
@@ -86,6 +90,8 @@ impl NodeMaterializeRequest {
             resources,
             class,
             limits,
+            memory_guard: None,
+            idle_reclaim: None,
             effective_lifecycle,
             network,
             labels,

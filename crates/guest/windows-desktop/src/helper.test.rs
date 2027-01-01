@@ -80,7 +80,7 @@ fn away_from_windows_every_request_is_refused() {
         Cursor::new(input),
         &mut output,
         &store,
-        &Unsupported,
+        &Unsupported::default(),
         Duration::from_secs(5),
     );
     assert_eq!(exit, HelperExit::Refused);

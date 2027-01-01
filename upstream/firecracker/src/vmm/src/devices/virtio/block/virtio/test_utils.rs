@@ -120,6 +120,11 @@ pub fn simulate_queue_event(b: &mut VirtioBlock, maybe_expected_irq: Option<bool
 
 #[cfg(test)]
 pub fn simulate_async_completion_event(b: &mut VirtioBlock, expected_irq: bool) {
+    #[cfg(feature = "local-cow")]
+    if let FileEngine::LocalCow(engine) = &mut b.resources_mut()[0].disk.file_engine {
+        engine.drain(false);
+        b.process_async_completion_event();
+    }
     if let FileEngine::Async(engine) = &mut b.resources_mut()[0].disk.file_engine {
         // Wait for all the async operations to complete.
         engine.drain(false).unwrap();
@@ -149,7 +154,8 @@ pub fn simulate_queue_and_async_completion_events(b: &mut VirtioBlock, expected_
         }
         #[cfg(feature = "local-cow")]
         FileEngine::LocalCow(_) => {
-            simulate_queue_event(b, Some(expected_irq));
+            simulate_queue_event(b, None);
+            simulate_async_completion_event(b, expected_irq);
         }
     }
 }

@@ -4,6 +4,8 @@ use super::*;
 fn the_defaults_are_the_wire_s() {
     let config = LinkConfig::default();
     assert_eq!(config.attempt_timeout, Duration::from_secs(5));
+    let longest_gap = Duration::from_millis(2);
+    assert_eq!(config.pace, Pace::Start { longest_gap });
     assert_eq!(config.session.keepalive_after, Duration::from_secs(15));
     assert!(config.session.silence >= 2 * config.session.keepalive_after);
 }
@@ -19,4 +21,22 @@ fn a_forward_s_bound_leaves_room_for_its_wait() {
         Duration::from_millis(69_400)
     );
     assert_eq!(forward.prelude().port, 80);
+}
+
+#[test]
+fn a_restored_guest_is_told_the_time_of_the_attempt_and_not_of_the_first() {
+    let fresh = Hello::fresh();
+    let waited = Duration::from_millis(300);
+    assert!(matches!(told_after(&fresh, waited), Cow::Borrowed(_)));
+    let seed = RestoreSeed {
+        machine_id: "4f2c0a9e8b7d4c3a9f1e2d3c4b5a6978".to_owned(),
+        wall_clock_unix_nanos: 1_000,
+    };
+    let restore = Hello::restore(seed.clone(), Some(5));
+    let told = told_after(&restore, waited).into_owned();
+    let later = RestoreSeed {
+        wall_clock_unix_nanos: 300_001_000,
+        ..seed
+    };
+    assert_eq!(told, Hello::restore(later, Some(5)));
 }

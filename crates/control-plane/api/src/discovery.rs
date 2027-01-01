@@ -60,7 +60,7 @@ struct Provider {
 impl Provider {
     fn serves(&self, caller: &NodeId, now_ms: i64) -> bool {
         self.entry.node_id != *caller
-            && self.entry.peer.is_some()
+            && (self.entry.peer.as_ref()).is_some_and(|peer| !peer.direct_addresses.is_empty())
             && !self.stated.draining
             && self.stated.read_permits > 0
             && self.stated.buffer_bytes > 0

@@ -18,9 +18,9 @@ use std::fmt;
 use std::io;
 use std::os::fd::OwnedFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -32,17 +32,33 @@ use parking_lot::{Condvar, Mutex};
 use snafu::ResultExt;
 
 use crate::error::{ControlGoneSnafu, IoSnafu, Result};
-use crate::metrics::{METRICS, ReadPath, ReadStep, ThreadKind, UblkMetrics};
+use crate::metrics::{DeviceFailure, METRICS, ReadPath, ReadStep, ThreadKind, UblkMetrics};
 use crate::queue::{QueueState, TagEvent, TagState, command_token, split_token};
 use crate::request::{
     Answer, BackendSlot, Bound, Detached, Handed, IoOp, errno, is_large_read, map_request, serve,
 };
+use crate::rings::{ENTER_GIVE_UP, Patience, goes_away};
 use crate::shape::DeviceShape;
 use crate::spares::SPARES;
-use crate::wake::{drain, notify};
+use crate::wake::Wake;
 
 /// The time a ring thread spends trying reads on itself between two entries of its ring.
 pub const INLINE_BUDGET: Duration = Duration::from_micros(100);
+
+/// The completions of one queue that a pass serves before those of the thread's other queues: a
+/// queue with many requests holds up none with one.
+const QUEUE_TURN: u32 = 32;
+
+/// The answers that a thread commits before it hands them to the driver, with more to serve: the
+/// guest of the first one waits for no more than these.
+const COMMITS_TOGETHER: usize = 32;
+
+/// The bytes that a thread copies into requests before it hands their answers to the driver: a
+/// guest's fault answered beside a prefault's large reads waits for one of those and not for 32.
+const COPIED_TOGETHER: usize = 256 << 10;
+
+/// The answers of handed-off reads that a pass takes, before it serves completions again.
+const ANSWERS_A_PASS: usize = 64;
 
 /// The user data of the wake descriptor's poll.
 const WAKE: u64 = u64::MAX;
@@ -96,11 +112,16 @@ impl PoolShared {
     }
 }
 
+/// What a queue that ended leaves to close.
+type Closing = Box<dyn FnOnce() + Send>;
+
 /// The device I/O pool: threads, shared by every ring thread of the process, that serve the
-/// reads no backing detaches, each on a thread that may block.
+/// reads no backing detaches, each on a thread that may block; and the thread that closes what
+/// ended queues leave.
 pub struct ReadPool {
     shared: Arc<PoolShared>,
     threads: usize,
+    closing: Sender<Closing>,
 }
 
 impl fmt::Debug for ReadPool {
@@ -146,7 +167,28 @@ impl ReadPool {
                 });
             }
         }
-        Ok(Arc::new(ReadPool { shared, threads }))
+        let (closing, closings) = mpsc::channel::<Closing>();
+        let spawned = std::thread::Builder::new()
+            .name("ublk-close".to_owned())
+            .spawn(move || closings.into_iter().for_each(|close| close()));
+        if let Err(error) = spawned {
+            shared.close();
+            return Err(error).context(IoSnafu {
+                op: "spawn the closing thread",
+            });
+        }
+        Ok(Arc::new(ReadPool {
+            shared,
+            threads,
+            closing,
+        }))
+    }
+
+    /// Has the closing thread do `close`, which may wait; without that thread it is done here.
+    fn close_later(&self, close: Closing) {
+        if let Err(mpsc::SendError(close)) = self.closing.send(close) {
+            close();
+        }
     }
 
     /// The pool's threads.
@@ -214,22 +256,27 @@ struct Answered {
     at: Instant,
 }
 
+/// A queue's descriptors, mapped from its character device.
+pub trait Descriptors: Send {
+    /// A copy of tag `tag`'s descriptor; `None` past the depth.
+    fn get(&self, tag: u16) -> Option<UblkIoDescriptor>;
+}
+
+/// Maps the descriptors of a device's queue (its ID and its depth) from its character device. A
+/// map and an unmap wait for the locks of the process's address space, which every fault and map of
+/// some hundred threads takes, so neither is made on a ring thread: whoever hands a queue over maps
+/// it, and the closing thread unmaps it.
+pub type MapDescriptors =
+    Box<dyn Fn(&Arc<OwnedFd>, u16, u16) -> io::Result<Box<dyn Descriptors>> + Send + Sync>;
+
 /// What a ring thread needs of its ring and of its queues' character devices.
 pub trait QueueRing: Send + 'static {
-    /// A queue's descriptors, mapped from its character device.
-    type Descriptors: Send;
-
-    /// Maps the descriptors of queue `q_id`, of `depth` tags, from `device`.
-    fn map_descriptors(
-        &self,
-        device: &Arc<OwnedFd>,
-        q_id: u16,
-        depth: u16,
-    ) -> io::Result<Self::Descriptors>;
-    /// A copy of tag `tag`'s descriptor; `None` past the depth.
-    fn descriptor(descriptors: &Self::Descriptors, tag: u16) -> Option<UblkIoDescriptor>;
+    /// How a queue's descriptors are mapped.
+    fn maps(&self) -> MapDescriptors;
     /// The submissions that fit before the ring is full.
     fn room(&mut self) -> usize;
+    /// The submissions that the kernel has yet to take.
+    fn queued(&mut self) -> usize;
     /// Queues a fetch or a commit-and-fetch (`op`) of `cmd`'s tag on `device`.
     fn push_command(
         &mut self,
@@ -244,6 +291,8 @@ pub trait QueueRing: Send + 'static {
     fn submit_and_wait(&mut self, want: usize) -> io::Result<usize>;
     /// Moves every ready completion into `out`.
     fn reap(&mut self, out: &mut Vec<IoCompletion>);
+    /// Whether completions wait in the kernel because the ring had no room for them.
+    fn has_overflowed(&mut self) -> bool;
 }
 
 /// What a queue serves: its device's character device, its place on the device, and the
@@ -266,20 +315,74 @@ pub struct QueueSpec {
 /// A device's failure, which any of its queues raises.
 #[derive(Debug, Default)]
 pub struct DeviceHealth {
-    failed: AtomicBool,
+    reason: OnceLock<String>,
+    failures: Failures,
+    /// The device is being stopped: its queues end because they are to.
+    stopping: AtomicBool,
+}
+
+/// Where the failures of a process's devices are told, each once as it happens: whoever holds the
+/// devices needs no look at each of them to learn of it.
+#[derive(Clone, Default)]
+pub struct Failures {
+    told: Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for Failures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Failures")
+            .field("told", &self.told.get().is_some())
+            .finish()
+    }
+}
+
+impl Failures {
+    /// Calls `tell` for each device that fails from here on. It runs on the thread that met the
+    /// failure, a ring thread as a rule, and may not wait. The first one given stays.
+    pub fn tell(&self, tell: Box<dyn Fn() + Send + Sync>) {
+        let _ = self.told.set(tell);
+    }
 }
 
 impl DeviceHealth {
-    /// Raises the failure.
-    pub fn fail(&self) {
-        self.failed.store(true, Ordering::Release);
+    /// The health of a device whose failure is told to `failures`.
+    pub fn telling(failures: &Failures) -> Self {
+        DeviceHealth {
+            failures: failures.clone(),
+            ..DeviceHealth::default()
+        }
     }
 
-    /// Whether the device failed: a queue failed or a read panicked.
-    pub fn failed(&self) -> bool {
-        self.failed.load(Ordering::Acquire)
+    /// Raises the failure, counts it and tells it. The first reason stays: a later one follows
+    /// from it.
+    pub fn fail(&self, what: DeviceFailure, reason: impl Into<String>) {
+        if self.reason.set(reason.into()).is_err() {
+            return;
+        }
+        crate::METRICS.device_failed(what);
+        if let Some(tell) = self.failures.told.get() {
+            tell();
+        }
+    }
+
+    /// Why the device failed; none while it serves.
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.get().map(String::as_str)
+    }
+
+    /// The device is stopped from here on. Said before the driver is asked, so that no queue ends
+    /// ahead of it.
+    pub fn stops(&self) {
+        self.stopping.store(true, Ordering::Release);
+    }
+
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
     }
 }
+
+/// What a read or a write of a device's bytes that panicked says of the device.
+const PANICKED: &str = "serving a request panicked";
 
 /// How a queue ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,17 +428,57 @@ impl QueueHandle {
     }
 }
 
+/// A queue's place on a ring thread, counted from the choice of the thread to the queue's end.
+#[derive(Debug)]
+pub(crate) struct Place {
+    queues: Arc<AtomicUsize>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.queues.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A queue on its way to its ring thread.
+#[derive(Debug)]
+pub struct Arming {
+    answer: Receiver<Result<QueueHandle>>,
+}
+
+impl Arming {
+    /// Waits until every tag of the queue is armed.
+    pub fn wait(self) -> Result<QueueHandle> {
+        self.answer.recv().map_err(|_| ControlGoneSnafu.build())?
+    }
+}
+
 enum Command {
-    Serve(Box<QueueSpec>, SyncSender<Result<QueueHandle>>),
+    Serve(
+        Box<QueueSpec>,
+        Box<dyn Descriptors>,
+        Place,
+        SyncSender<Result<QueueHandle>>,
+    ),
 }
 
 /// A ring thread and the way to it.
-#[derive(Debug)]
 pub struct QueueThread {
+    maps: MapDescriptors,
     commands: Option<Sender<Command>>,
-    wake: Arc<OwnedFd>,
+    wake: Arc<Wake>,
     queues: Arc<AtomicUsize>,
+    alive: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for QueueThread {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueueThread")
+            .field("queues", &self.queues())
+            .field("alive", &self.is_alive())
+            .finish_non_exhaustive()
+    }
 }
 
 impl QueueThread {
@@ -350,15 +493,18 @@ impl QueueThread {
         pool: Arc<ReadPool>,
     ) -> Result<Self> {
         let queues = Arc::new(AtomicUsize::new(0));
+        let alive = Arc::new(AtomicBool::new(true));
         let (tx, rx) = mpsc::channel();
-        let thread_queues = Arc::clone(&queues);
-        let notifier = Arc::clone(&notify);
+        let living = Arc::clone(&alive);
+        let wake = Arc::new(Wake::new(notify, poll));
+        let woken = Arc::clone(&wake);
         let metrics = pool.shared.metrics;
+        let maps = ring.maps();
         metrics.threads(ThreadKind::Ring, 1);
         let thread = std::thread::Builder::new()
             .name(name)
             .spawn(move || {
-                Worker::new(ring, poll, notifier, thread_queues, pool).run(rx);
+                Worker::new(ring, woken, pool).run(rx, &living);
                 metrics.threads(ThreadKind::Ring, -1);
             })
             .context(IoSnafu {
@@ -366,9 +512,11 @@ impl QueueThread {
             })
             .inspect_err(|_| metrics.threads(ThreadKind::Ring, -1))?;
         Ok(QueueThread {
+            maps,
             commands: Some(tx),
-            wake: notify,
+            wake,
             queues,
+            alive,
             thread: Some(thread),
         })
     }
@@ -378,23 +526,39 @@ impl QueueThread {
         self.queues.load(Ordering::Relaxed)
     }
 
+    /// Whether the thread serves: its ring did not break.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Takes a place for a queue on this thread.
+    pub(crate) fn place(&self) -> Place {
+        self.queues.fetch_add(1, Ordering::Relaxed);
+        Place {
+            queues: Arc::clone(&self.queues),
+        }
+    }
+
     /// Hands `spec` to the thread, which arms every tag of the queue before it answers.
     pub fn serve(&self, spec: QueueSpec) -> Result<QueueHandle> {
+        self.begin(spec, self.place())?.wait()
+    }
+
+    /// Maps the queue's descriptors and hands `spec` to the thread, on the `place` taken for it
+    /// there.
+    pub(crate) fn begin(&self, spec: QueueSpec, place: Place) -> Result<Arming> {
+        let descriptors =
+            (self.maps)(&spec.device, spec.q_id, spec.shape.queue_depth).context(IoSnafu {
+                op: format!("map the descriptors of queue {}", spec.q_id),
+            })?;
         let (reply, answer) = mpsc::sync_channel(1);
-        let sent = self
-            .commands
-            .as_ref()
-            .is_some_and(|tx| tx.send(Command::Serve(Box::new(spec), reply)).is_ok());
+        let command = Command::Serve(Box::new(spec), descriptors, place, reply);
+        let sent = (self.commands.as_ref()).is_some_and(|tx| tx.send(command).is_ok());
         if !sent {
             return ControlGoneSnafu.fail();
         }
-        notify(&self.wake);
-        answer.recv().map_err(|_| ControlGoneSnafu.build())?
-    }
-
-    /// The thread of `threads` that holds the fewest queues.
-    pub fn least_loaded(threads: &[QueueThread]) -> Option<&QueueThread> {
-        threads.iter().min_by_key(|t| t.queues())
+        self.wake.notify();
+        Ok(Arming { answer })
     }
 }
 
@@ -405,7 +569,7 @@ impl Drop for QueueThread {
     /// would hold the process's exit for as long as the device stands.
     fn drop(&mut self) {
         self.commands = None;
-        notify(&self.wake);
+        self.wake.notify();
         if let Some(thread) = self.thread.take()
             && self.queues() == 0
         {
@@ -414,15 +578,17 @@ impl Drop for QueueThread {
     }
 }
 
-struct Slot<D> {
+struct Slot {
     spec: QueueSpec,
-    descriptors: D,
+    descriptors: Box<dyn Descriptors>,
     state: QueueState,
     /// The slot's generation: an answer for an earlier queue in this slot is dropped.
     generation: u64,
     done: Arc<(Mutex<Option<QueueEnd>>, Condvar)>,
     busy_since: Arc<AtomicU64>,
     failure: Option<i32>,
+    /// Given back as the slot goes.
+    _place: Place,
 }
 
 /// How a request a pass took ended on that pass.
@@ -435,10 +601,8 @@ enum Started {
 
 struct Worker<R: QueueRing> {
     ring: R,
-    wake: Arc<OwnedFd>,
-    notify: Arc<OwnedFd>,
-    count: Arc<AtomicUsize>,
-    slots: Vec<Option<Slot<R::Descriptors>>>,
+    wake: Arc<Wake>,
+    slots: Vec<Option<Slot>>,
     epoch: Instant,
     buffer: Vec<u8>,
     pool: Arc<ReadPool>,
@@ -451,23 +615,24 @@ struct Worker<R: QueueRing> {
     spent: Duration,
     /// When this thread's last wait ended, while it serves what that wait brought.
     serving_from: Option<Instant>,
+    /// Completions taken from the ring and not yet served.
+    reaped: Vec<IoCompletion>,
+    /// The commits queued since the ring was entered last, and when the first of them was.
+    commits: usize,
+    committed_from: Option<Instant>,
+    /// The bytes copied into requests since then.
+    copied: usize,
+    /// Why the ring serves nothing any more.
+    broken: Option<String>,
 }
 
 impl<R: QueueRing> Worker<R> {
-    fn new(
-        ring: R,
-        wake: Arc<OwnedFd>,
-        notify: Arc<OwnedFd>,
-        count: Arc<AtomicUsize>,
-        pool: Arc<ReadPool>,
-    ) -> Self {
+    fn new(ring: R, wake: Arc<Wake>, pool: Arc<ReadPool>) -> Self {
         let (answer_tx, answers) = mpsc::channel();
         let metrics = pool.shared.metrics;
         Worker {
             ring,
             wake,
-            notify,
-            count,
             slots: Vec::new(),
             epoch: Instant::now(),
             buffer: Vec::new(),
@@ -478,18 +643,54 @@ impl<R: QueueRing> Worker<R> {
             generations: 0,
             spent: Duration::ZERO,
             serving_from: None,
+            reaped: Vec::new(),
+            commits: 0,
+            committed_from: None,
+            copied: 0,
+            broken: None,
         }
     }
 
-    fn run(mut self, commands: Receiver<Command>) {
+    /// Serves until the thread is told to end and holds no queue. A thread that cannot go on
+    /// takes no queue any more and fails the devices of those it holds.
+    fn run(mut self, commands: Receiver<Command>, alive: &AtomicBool) {
+        let served = catch_unwind(AssertUnwindSafe(|| self.serve(&commands)));
+        alive.store(false, Ordering::Release);
+        drop(commands);
+        let reason = match served {
+            Ok(()) => self.broken.take(),
+            Err(_) => Some("its ring thread panicked".to_owned()),
+        };
+        if let Some(reason) = reason {
+            self.give_up(&reason);
+        }
+    }
+
+    /// Ends every queue with `reason`. The devices' failure is raised first, for whoever ends
+    /// their guests. The ring closes before a joiner hears: the close cancels the fetches that
+    /// the driver holds, and with them it takes back the requests that were being served here,
+    /// which it waits for as it stops the device.
+    fn give_up(self, reason: &str) {
+        self.metrics.ring_thread_ended();
+        for slot in self.slots.iter().flatten() {
+            slot.spec.health.fail(DeviceFailure::Ring, reason);
+        }
+        let Worker { ring, slots, .. } = self;
+        drop(ring);
+        for slot in slots.into_iter().flatten() {
+            end(slot, QueueEnd::Failed { errno: errno::EIO });
+        }
+    }
+
+    fn serve(&mut self, commands: &Receiver<Command>) {
         let mut closed = false;
         let mut polling = self.arm_wake();
         let mut completions: Vec<IoCompletion> = Vec::new();
         loop {
             loop {
                 match commands.try_recv() {
-                    Ok(Command::Serve(spec, reply)) => {
-                        let _ = reply.send(self.arm(*spec));
+                    Ok(Command::Serve(spec, descriptors, place, reply)) => {
+                        let _ = reply.send(self.arm(*spec, descriptors, place));
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
@@ -498,9 +699,17 @@ impl<R: QueueRing> Worker<R> {
                     }
                 }
             }
-            while let Ok(answered) = self.answers.try_recv() {
+            let mut answers = 0;
+            while answers < ANSWERS_A_PASS
+                && let Ok(answered) = self.answers.try_recv()
+            {
+                answers += 1;
                 self.answered(answered);
+                if !self.commit_together() {
+                    return;
+                }
             }
+            let more_answers = answers == ANSWERS_A_PASS;
             if closed && self.slots.iter().all(Option::is_none) {
                 return;
             }
@@ -513,45 +722,103 @@ impl<R: QueueRing> Worker<R> {
             }
             // The budget of reads tried on this thread is charged again from here.
             self.spent = Duration::ZERO;
-            // A thread with no poll armed never blocks: an answer could wait for ever.
-            let want = usize::from(polling);
-            if self.ring.submit_and_wait(want).is_err() {
-                // A ring that cannot be entered serves nothing again: end every queue.
-                for index in 0..self.slots.len() {
-                    self.finish(index, QueueEnd::Failed { errno: errno::EIO });
-                }
+            // A thread with no poll armed never blocks: an answer could wait for ever. Nor does
+            // one that has completions or answers to serve.
+            let want = usize::from(polling && self.reaped.is_empty() && !more_answers);
+            if !self.enter(want) {
                 return;
             }
-            if want == 0 {
+            if !polling {
                 // No poll armed and none waited for: let other threads run before the next try.
                 std::thread::yield_now();
             }
             self.serving_from = Some(Instant::now());
             completions.clear();
+            std::mem::swap(&mut completions, &mut self.reaped);
             self.ring.reap(&mut completions);
             self.large_reads_last(&mut completions);
+            in_turns(&mut completions);
             for done in &completions {
                 if done.user_data == WAKE {
-                    drain(&self.wake);
+                    self.wake.acknowledge();
                     polling = false;
                     continue;
                 }
                 self.complete(*done);
+                if !self.commit_together() {
+                    return;
+                }
             }
         }
+    }
+
+    /// Hands the commits queued to the driver once there are [`COMMITS_TOGETHER`], or once
+    /// [`COPIED_TOGETHER`] bytes were copied for them; answers false once the ring is broken.
+    fn commit_together(&mut self) -> bool {
+        (self.commits < COMMITS_TOGETHER && self.copied < COPIED_TOGETHER) || self.enter(0)
+    }
+
+    /// Enters the ring: submits what is queued and waits for at least `want` completions. An
+    /// error that goes away is waited out here, as nothing of this thread's reaches the driver
+    /// without its ring. Answers false once the ring is broken.
+    fn enter(&mut self, want: usize) -> bool {
+        self.commits = 0;
+        self.copied = 0;
+        if let Some(from) = self.committed_from.take() {
+            self.metrics.commit_wait(from.elapsed());
+        }
+        let mut patience = Patience::new();
+        while self.broken.is_none() {
+            let Err(error) = self.ring.submit_and_wait(want) else {
+                if self.ring.has_overflowed() {
+                    self.metrics.ring_overflowed();
+                }
+                return true;
+            };
+            let Some(why) = goes_away(&error) else {
+                self.broken = Some(format!("its ring failed: {error}"));
+                break;
+            };
+            self.metrics.enter_retried(why);
+            // The completions make room in the ring as they are taken.
+            self.ring.reap(&mut self.reaped);
+            if want > 0 && !self.reaped.is_empty() {
+                return true;
+            }
+            match patience.next(Instant::now()) {
+                Some(pause) => std::thread::sleep(pause),
+                None => {
+                    let secs = ENTER_GIVE_UP.as_secs();
+                    self.broken = Some(format!("its ring took nothing for {secs} s: {error}"));
+                }
+            }
+        }
+        false
+    }
+
+    /// Hands the driver everything that is queued; answers false once the ring is broken.
+    fn submit(&mut self) -> bool {
+        while self.ring.queued() > 0 {
+            if !self.enter(0) {
+                return false;
+            }
+        }
+        self.broken.is_none()
     }
 
     /// Arms the poll of the wake descriptor, submitting a full submission queue first so the
     /// poll always finds room; answers whether it is armed.
     fn arm_wake(&mut self) -> bool {
-        if self.ring.room() == 0 && self.ring.submit_and_wait(0).is_err() {
+        if self.ring.room() == 0 && !self.submit() {
             return false;
         }
-        self.ring.push_poll(&self.wake, WAKE).is_ok()
+        self.ring.push_poll(self.wake.poll(), WAKE).is_ok()
     }
 
-    /// Orders a batch so every small read is served before any large one: a guest's fault
-    /// beside a prefault's large reads does not queue behind them.
+    /// Orders the batch of each queue so every small read is served before any large one: a
+    /// guest's fault beside a prefault's large reads of the same device does not queue behind
+    /// them. Queues keep their places: a guest's fault of an image, whose device reads ahead,
+    /// is itself a large read.
     fn large_reads_last(&self, completions: &mut [IoCompletion]) {
         let large = |done: &IoCompletion| {
             if done.user_data == WAKE || done.result != UBLK_IO_RES_OK {
@@ -562,7 +829,7 @@ impl<R: QueueRing> Worker<R> {
                 .get(index as usize)
                 .and_then(Option::as_ref)
                 .filter(|slot| slot.state.tag(tag) == Some(TagState::Fetching))
-                .and_then(|slot| R::descriptor(&slot.descriptors, tag))
+                .and_then(|slot| slot.descriptors.get(tag))
                 .is_some_and(|desc| {
                     let max = self
                         .slots
@@ -573,18 +840,22 @@ impl<R: QueueRing> Worker<R> {
                 })
         };
         if completions.iter().any(&large) {
-            crate::request::large_last(completions, large);
+            let queue = |done: &IoCompletion| match done.user_data {
+                WAKE => u32::MAX,
+                token => split_token(token).0,
+            };
+            crate::request::large_last(completions, queue, large);
         }
     }
 
-    /// Maps the queue's descriptors and fetches every tag.
-    fn arm(&mut self, spec: QueueSpec) -> Result<QueueHandle> {
-        let descriptors = self
-            .ring
-            .map_descriptors(&spec.device, spec.q_id, spec.shape.queue_depth)
-            .context(IoSnafu {
-                op: format!("map the descriptors of queue {}", spec.q_id),
-            })?;
+    /// Fetches every tag of the queue. A queue that cannot be armed whole keeps its slot until
+    /// the fetches that the driver has are aborted, by the stop of its device.
+    fn arm(
+        &mut self,
+        spec: QueueSpec,
+        descriptors: Box<dyn Descriptors>,
+        place: Place,
+    ) -> Result<QueueHandle> {
         let index = match self.slots.iter().position(Option::is_none) {
             Some(free) => free,
             None => {
@@ -613,11 +884,13 @@ impl<R: QueueRing> Worker<R> {
             done,
             busy_since,
             failure: None,
+            _place: place,
         });
-        self.count.fetch_add(1, Ordering::Relaxed);
         let restore = if clear_admin { drop_admin() } else { None };
         let mut armed = Ok(());
-        for tag in tags {
+        let mut tags = tags.into_iter();
+        let mut unsent = None;
+        for tag in tags.by_ref() {
             let cmd = UblkIoCommand {
                 q_id,
                 tag,
@@ -627,15 +900,25 @@ impl<R: QueueRing> Worker<R> {
             let token = command_token(index as u32, tag);
             if let Err(e) = self.push(&device, UBLK_U_IO_FETCH_REQ, &cmd, token) {
                 armed = Err(e);
+                unsent = Some(tag);
                 break;
             }
         }
         // The fetches reach the driver before the capability comes back.
-        let submitted = self.ring.submit_and_wait(0);
+        let submitted = self.submit();
         if let Some(sets) = restore {
             restore_admin(sets);
         }
-        armed.and(submitted.map(drop)).context(IoSnafu {
+        if !submitted {
+            armed = Err(self.broken_error());
+        } else if let (Err(error), Some(slot)) = (&armed, self.slots[index].as_mut()) {
+            slot.failure = Some(error.raw_os_error().unwrap_or(errno::EIO));
+            for tag in unsent.into_iter().chain(tags) {
+                slot.state.never_fetched(tag);
+            }
+            self.end_if_done(index);
+        }
+        armed.context(IoSnafu {
             op: format!("arm queue {q_id}"),
         })?;
         Ok(handle)
@@ -648,10 +931,14 @@ impl<R: QueueRing> Worker<R> {
         cmd: &UblkIoCommand,
         token: u64,
     ) -> std::io::Result<()> {
-        if self.ring.room() == 0 {
-            self.ring.submit_and_wait(0)?;
+        if self.ring.room() == 0 && !self.submit() {
+            return Err(self.broken_error());
         }
         self.ring.push_command(device, op, cmd, token)
+    }
+
+    fn broken_error(&self) -> io::Error {
+        io::Error::other(self.broken.clone().unwrap_or_default())
     }
 
     fn complete(&mut self, done: IoCompletion) {
@@ -672,7 +959,11 @@ impl<R: QueueRing> Worker<R> {
             TagEvent::Aborted(_) => {}
             TagEvent::Failed { errno, .. } => {
                 slot.failure.get_or_insert(errno);
-                slot.spec.health.fail();
+                let q_id = slot.spec.q_id;
+                slot.spec.health.fail(
+                    DeviceFailure::Driver,
+                    format!("the driver refused a tag of queue {q_id}: errno {errno}"),
+                );
             }
         }
         self.end_if_done(index);
@@ -689,7 +980,10 @@ impl<R: QueueRing> Worker<R> {
                 .as_nanos()
                 .max(1) as u64
         });
-        slot.busy_since.store(since, Ordering::Release);
+        // Who judges the queue reads it once a second; most answers leave it as it is.
+        if slot.busy_since.load(Ordering::Relaxed) != since {
+            slot.busy_since.store(since, Ordering::Release);
+        }
     }
 
     /// Starts serving tag `tag`'s request: answered on this pass, or handed off.
@@ -697,7 +991,7 @@ impl<R: QueueRing> Worker<R> {
         let Some(slot) = self.slots.get(index).and_then(Option::as_ref) else {
             return Started::Answered(-errno::EIO);
         };
-        let Some(desc) = R::descriptor(&slot.descriptors, tag) else {
+        let Some(desc) = slot.descriptors.get(tag) else {
             return Started::Answered(-errno::EINVAL);
         };
         let size = slot.spec.size.load(Ordering::Acquire);
@@ -739,12 +1033,13 @@ impl<R: QueueRing> Worker<R> {
                         -errno::EIO
                     };
                     self.metrics.read_step(ReadStep::Commit, commit.elapsed());
+                    self.copied += length;
                     return Started::Answered(answer);
                 }
                 Ok(Ok(false)) => tried_here = true,
                 Ok(Err(_)) => return Started::Answered(-errno::EIO),
                 Err(_) => {
-                    slot.spec.health.fail();
+                    slot.spec.health.fail(DeviceFailure::Panic, PANICKED);
                     return Started::Answered(-errno::EIO);
                 }
             }
@@ -776,7 +1071,7 @@ impl<R: QueueRing> Worker<R> {
                 });
             }
             // The channel was dropped in the panic: it answered the read EIO.
-            Err(_) => slot.spec.health.fail(),
+            Err(_) => slot.spec.health.fail(DeviceFailure::Panic, PANICKED),
         }
         Started::Pending
     }
@@ -785,7 +1080,7 @@ impl<R: QueueRing> Worker<R> {
     /// wake descriptor is written.
     fn answer_channel(&self, index: usize, generation: u64, tag: u16) -> Detached {
         let tx = self.answer_tx.clone();
-        let notifier = Arc::clone(&self.notify);
+        let wake = Arc::clone(&self.wake);
         Detached::answering(move |buf, answer| {
             let sent = tx.send(Answered {
                 index,
@@ -796,7 +1091,7 @@ impl<R: QueueRing> Worker<R> {
                 at: Instant::now(),
             });
             if sent.is_ok() {
-                notify(&notifier);
+                wake.notify();
             }
         })
         .lending(SPARES.here())
@@ -838,11 +1133,12 @@ impl<R: QueueRing> Worker<R> {
                 }
             }
             Answer::Panicked => {
-                slot.spec.health.fail();
+                slot.spec.health.fail(DeviceFailure::Panic, PANICKED);
                 answer.result()
             }
             Answer::Failed { .. } => answer.result(),
         };
+        self.copied += buf.len();
         SPARES.here().give_back(buf);
         self.metrics.read_step(ReadStep::Commit, commit.elapsed());
         self.commit(index, tag, result);
@@ -869,12 +1165,21 @@ impl<R: QueueRing> Worker<R> {
         self.mark_busy(index);
         let token = command_token(index as u32, tag);
         let pushed = self.push(&device, UBLK_U_IO_COMMIT_AND_FETCH_REQ, &cmd, token);
+        self.commits += 1;
+        self.committed_from.get_or_insert(now);
+        if self.broken.is_some() {
+            // The device fails with the ring, and the driver takes the request back.
+            return;
+        }
         if let (Err(e), Some(slot)) = (pushed, self.slots.get_mut(index).and_then(Option::as_mut)) {
             // The kernel does not hold the tag: it ends here, and the queue fails.
             let errno = e.raw_os_error().unwrap_or(errno::EIO);
             slot.state.complete(tag, -errno, now);
             slot.failure = Some(errno);
-            slot.spec.health.fail();
+            slot.spec.health.fail(
+                DeviceFailure::Driver,
+                format!("an answer cannot be handed to the driver: {e}"),
+            );
         }
     }
 
@@ -890,19 +1195,57 @@ impl<R: QueueRing> Worker<R> {
         }
     }
 
-    /// Drops the queue's slot (its mapping and its hold on the character device), then tells
-    /// its joiner.
-    fn finish(&mut self, index: usize, end: QueueEnd) {
+    fn finish(&mut self, index: usize, how: QueueEnd) {
         let Some(slot) = self.slots.get_mut(index).and_then(Option::take) else {
             return;
         };
-        self.count.fetch_sub(1, Ordering::Relaxed);
-        let done = Arc::clone(&slot.done);
-        drop(slot);
-        let (state, changed) = &*done;
-        *state.lock() = Some(end);
-        changed.notify_all();
+        if how == QueueEnd::Stopped && !slot.spec.health.is_stopping() {
+            self.metrics.queue_ended_unasked();
+            let q_id = slot.spec.q_id;
+            slot.spec.health.fail(
+                DeviceFailure::Unasked,
+                format!("the driver ended queue {q_id}, and no stop asked it to"),
+            );
+        }
+        self.pool.close_later(Box::new(move || end(slot, how)));
     }
+}
+
+/// Orders `completions` so that each queue has [`QUEUE_TURN`] of them served, in their order,
+/// before any queue has its next ones.
+fn in_turns(completions: &mut Vec<IoCompletion>) {
+    if completions.len() <= QUEUE_TURN as usize {
+        return;
+    }
+    let mut seen: Vec<u32> = Vec::new();
+    let mut turns: Vec<(u32, IoCompletion)> = Vec::with_capacity(completions.len());
+    for done in completions.drain(..) {
+        if done.user_data == WAKE {
+            turns.push((0, done));
+            continue;
+        }
+        let queue = split_token(done.user_data).0 as usize;
+        if seen.len() <= queue {
+            seen.resize(queue + 1, 0);
+        }
+        let turn = seen.get_mut(queue).map_or(0, |seen| {
+            *seen += 1;
+            (*seen - 1) / QUEUE_TURN
+        });
+        turns.push((turn, done));
+    }
+    turns.sort_by_key(|(turn, _)| *turn);
+    completions.extend(turns.into_iter().map(|(_, done)| done));
+}
+
+/// Drops the queue's slot (its mapping, its hold on the character device and its place), then
+/// tells its joiner.
+fn end(slot: Slot, how: QueueEnd) {
+    let done = Arc::clone(&slot.done);
+    drop(slot);
+    let (state, changed) = &*done;
+    *state.lock() = Some(how);
+    changed.notify_all();
 }
 
 /// Serves a request that is not a read on the ring thread: moves a write's data in by user
@@ -923,7 +1266,7 @@ fn serve_inline(
     }
     let answer = serve(&spec.backend, request, buffer);
     if answer == Answer::Panicked {
-        spec.health.fail();
+        spec.health.fail(DeviceFailure::Panic, PANICKED);
     }
     answer.result()
 }
@@ -931,6 +1274,7 @@ fn serve_inline(
 fn copy_in(device: &OwnedFd, mut data: &mut [u8], mut at: u64) -> bool {
     while !data.is_empty() {
         match rustix::io::pread(device, &mut *data, at) {
+            Err(rustix::io::Errno::INTR) => {}
             Ok(0) | Err(_) => return false,
             Ok(n) => {
                 data = &mut data[n..];
@@ -944,6 +1288,7 @@ fn copy_in(device: &OwnedFd, mut data: &mut [u8], mut at: u64) -> bool {
 fn copy_out(device: &OwnedFd, mut data: &[u8], mut at: u64) -> bool {
     while !data.is_empty() {
         match rustix::io::pwrite(device, data, at) {
+            Err(rustix::io::Errno::INTR) => {}
             Ok(0) | Err(_) => return false,
             Ok(n) => {
                 data = &data[n..];
@@ -972,7 +1317,10 @@ fn drop_admin() -> Option<rustix::thread::CapabilitySets> {
 
 #[cfg(target_os = "linux")]
 fn restore_admin(sets: rustix::thread::CapabilitySets) {
-    let _ = rustix::thread::set_capabilities(None, sets);
+    if let Err(error) = rustix::thread::set_capabilities(None, sets) {
+        // The thread serves on: what it lacks is refused later, far from here.
+        tracing::error!(%error, "a ring thread cannot take CAP_SYS_ADMIN back");
+    }
 }
 
 /// No capability sets here: nothing to clear.

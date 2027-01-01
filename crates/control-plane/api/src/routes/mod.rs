@@ -298,6 +298,7 @@ pub fn internal_error(error: &ApiError) -> Response {
         InternalErrorCode::NotFound => StatusCode::NOT_FOUND,
         InternalErrorCode::Gone => StatusCode::GONE,
         InternalErrorCode::QuotaExceeded => StatusCode::TOO_MANY_REQUESTS,
+        InternalErrorCode::SandboxNotReady => StatusCode::UNPROCESSABLE_ENTITY,
         InternalErrorCode::Internal
         | InternalErrorCode::CreateOutcomeAmbiguous
         | InternalErrorCode::OperationOutcomeAmbiguous => {

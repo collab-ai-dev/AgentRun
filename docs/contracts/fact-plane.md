@@ -49,10 +49,11 @@ asks no node that does not state it, and its refusal names what is missing.
 | `capture.disk` | Takes the disk of a guest that runs on, apart from its memory ([node/disks/chains.md](../node/disks/chains.md#frozen-cuts)) | A publication of a template from a sandbox: the sandbox's own node states it, or no operation is written |
 | `disk.versions` | Its backend cuts a disk of a running guest under a name that stays, so a data disk there keeps versions ([node/disks/versions.md](../node/disks/versions.md)) | A create that names `data_disk` or `disk_versions` |
 | `build.toolkit` | Builds toolkit images and stores them in the cell's durable origin ([node/toolkits-and-exports.md](../node/toolkits-and-exports.md#build)) | A toolkit build, by the API server and by the settlement worker |
+| `guest-link.<name>` | Gives its guests this network link: the guest's MAC, the MTU, the gateway's MAC and the addresses, named by 16 hex digits ([node/network/topology.md](../node/network/topology.md#the-guest-link-of-a-snapshot)) | A restore of a memory that holds a link |
 | `virt.hardware`, `virt.pvm` | Is of this kind | Every start, by the tenant's policy or the memory it restores |
 | `egress_connect_v4` and the other network requirements | Reaches this on its network | A sandbox whose effective network needs it |
 
-A restore asks for no guest: the restore format and the CPU template say which nodes read its memory.
+A restore asks for no guest: the restore format, the CPU template and the network link say which nodes read its memory.
 
 ## State report sections
 

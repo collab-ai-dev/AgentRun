@@ -55,6 +55,13 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         ),
         (48, 16, 4, 15, 0)
     );
+    assert_eq!(
+        (
+            o.pvm_shadow_limit_per_guest_gib_mib,
+            o.pvm_shadow_charge_per_guest_gib_mib
+        ),
+        (41, 21)
+    );
     assert!(capacity_keys(&c).is_empty());
     let m = MachineSettings::default();
     assert_eq!(
@@ -62,7 +69,9 @@ fn the_defaults_are_the_documented_ones_and_valid() {
         (2, 2_048, 1, 16)
     );
     assert_eq!((m.min_mem_mib, m.max_mem_mib), (128, 32_768));
-    assert!(m.balloon_free_page_reporting);
+    assert!(m.balloon_free_page_reporting && m.page_reporting_order.is_none());
+    assert!(!m.given_back_huge_pages);
+    assert_eq!(m.trim_free_lists_secs, 10);
     assert!(machine_keys(&m).is_empty());
     let d = DiagnosticsSettings::default();
     assert_eq!(
@@ -214,6 +223,35 @@ fn a_volume_states_a_reserve_only_when_mixed() {
     assert!(VolumeRole::Mixed.holds_guests());
     assert!(VolumeRole::Sellable.holds_guests());
     assert!(!VolumeRole::Internal.holds_guests());
+}
+
+#[test]
+fn an_order_of_free_blocks_is_one_the_guest_s_kernel_hands_out() {
+    for (order, refused) in [(0, true), (1, false), (10, false), (11, true)] {
+        let machine = MachineSettings {
+            page_reporting_order: Some(order),
+            ..MachineSettings::default()
+        };
+        let keys = machine_keys(&machine);
+        assert_eq!(keys == ["machine.page_reporting_order"], refused, "{order}");
+        assert_eq!(keys.is_empty(), !refused, "{order}");
+    }
+}
+
+#[test]
+fn the_free_lists_are_looked_at_at_least_once_an_hour_or_never() {
+    for (secs, refused) in [(0, false), (1, false), (3_600, false), (3_601, true)] {
+        let machine = MachineSettings {
+            trim_free_lists_secs: secs,
+            ..MachineSettings::default()
+        };
+        let expected: &[&str] = if refused {
+            &["machine.trim_free_lists_secs"]
+        } else {
+            &[]
+        };
+        assert_eq!(machine_keys(&machine), expected, "{secs}");
+    }
 }
 
 #[test]

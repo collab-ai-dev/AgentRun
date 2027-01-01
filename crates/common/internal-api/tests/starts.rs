@@ -148,10 +148,16 @@ fn the_bytes_of_a_workload_are_one_whatever_order_its_maps_have() {
     let digest = |workload: &NodeWorkload| ContentDigest::of_bytes(&bytes(workload)).to_string();
     assert_eq!(
         digest(&one),
-        "sha256:fd5ee018644bacab4b368e91cf60b37680b1e6f6d05f4378085b074f3757714a"
+        "sha256:a22bb17b695ffcd0a526efc7ec0a0896abaa9d3770c44312a4f2dcd4d4ff9f5a"
     );
     // One that has none of a later member has the digest that it had before there was one.
     let mut body = serde_json::to_value(&one).unwrap();
+    let members = body.as_object_mut().unwrap();
+    assert!(members.remove("idle_reclaim").is_some());
+    assert_eq!(
+        digest(&serde_json::from_value(body.clone()).unwrap()),
+        "sha256:fd5ee018644bacab4b368e91cf60b37680b1e6f6d05f4378085b074f3757714a"
+    );
     let start = body["start"].as_object_mut().unwrap();
     assert!(start.remove("disk_versions").is_some());
     assert_eq!(

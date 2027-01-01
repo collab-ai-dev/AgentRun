@@ -237,6 +237,7 @@ pub fn after_refusal(code: InternalErrorCode) -> AfterRefusal {
         | C::OperationSuperseded
         | C::AnchorSuperseded
         | C::NotCapturable
+        | C::SandboxNotReady
         | C::ExplicitResumeRequired => AfterRefusal::EndChild,
     }
 }
@@ -460,13 +461,29 @@ pub fn owed_at_the_end(view: &InternalOperationView) -> Vec<NodeNoticeRequest> {
     notices
 }
 
-/// When the fork's children must have settled, in Unix milliseconds.
+/// When the fork's children must have settled, in Unix milliseconds: their time counts from the
+/// seal of the checkpoint. Until then it is when the parent must have been captured, whose hook may
+/// take as long as all of a child's time.
 pub fn child_deadline<P: Ports>(ctx: &Context<P>, view: &InternalOperationView) -> i64 {
-    let accepted = view.coordinator_plan.as_ref().map_or(0, |p| p.accepted_at);
     let lifetime = i64::try_from(ctx.settings.fork_child_deadline.as_millis());
-    i64::try_from(accepted)
-        .unwrap_or(i64::MAX)
-        .saturating_add(lifetime.unwrap_or(i64::MAX))
+    let lifetime = lifetime.unwrap_or(i64::MAX);
+    if let Some(sealed_at) = sealed_at(view) {
+        return sealed_at.saturating_add(lifetime);
+    }
+    let plan = view.coordinator_plan.as_ref();
+    let source = plan.and_then(|plan| plan.fork_source_request.as_ref());
+    source
+        .and_then(|source| source.not_after_ms)
+        .unwrap_or_else(|| {
+            i64::try_from(plan.map_or(0, |plan| plan.accepted_at))
+                .unwrap_or(i64::MAX)
+                .saturating_add(lifetime)
+        })
+}
+
+fn sealed_at(view: &InternalOperationView) -> Option<i64> {
+    let progress = view.artifact_progress.as_ref();
+    progress.and_then(|progress| progress.sealed_at)
 }
 
 /// How a fork ends, once every child settled.
@@ -650,6 +667,8 @@ fn materialize_request(
         resources: parent.resources.clone(),
         class: parent.class,
         limits: parent.limits.clone(),
+        memory_guard: parent.memory_guard.clone(),
+        idle_reclaim: parent.idle_reclaim.clone(),
         effective_lifecycle: parent.effective_lifecycle.clone(),
         network: child_network(parent, &sources.sealed, authority),
         labels: child
@@ -697,7 +716,6 @@ struct Pass<'a, P: Ports> {
     parent_id: String,
     fork_source: NodeForkSourceRequest,
     accepted_at: u64,
-    child_deadline_ms: i64,
     publish: bool,
     capture: Capture,
     /// Why the capture failed.
@@ -750,7 +768,6 @@ where
         parent_id,
         fork_source,
         accepted_at: plan.accepted_at,
-        child_deadline_ms: child_deadline(ctx, &view),
         publish: publishes(&view),
         capture: Capture::Open,
         capture_error: None,
@@ -767,7 +784,7 @@ where
     P::Store: Clone,
 {
     fn children_late(&self) -> bool {
-        self.ctx.now_ms() >= self.child_deadline_ms
+        self.ctx.now_ms() >= child_deadline(self.ctx, &self.view)
     }
 
     async fn run(mut self) -> Result<Outcome> {
@@ -805,9 +822,19 @@ where
         Ok(())
     }
 
+    /// Why a child that no node was asked for ends at its deadline.
+    fn late(&self) -> InternalError {
+        let words = match sealed_at(&self.view) {
+            Some(_) => "the fork's child deadline passed",
+            None => "the parent was not captured in the time that the fork gives it",
+        };
+        internal_error(InternalErrorCode::AttemptExpired, words, false)
+    }
+
     /// Settles the children past their deadline; answers whether one changed.
     async fn expire_children(&mut self) -> Result<bool> {
-        let mut changed = reject_owed(&mut self.view.children, &child_late());
+        let late = self.late();
+        let mut changed = reject_owed(&mut self.view.children, &late);
         let slots = to_cancel(&self.view.children);
         if slots.is_empty() {
             return Ok(changed);
@@ -974,6 +1001,7 @@ where
                 let dropped = release_notice(&self.view);
                 return self.owe(dropped.into_iter().collect()).await;
             }
+            let sealed_at = self.ctx.now_ms();
             self.write(|u| {
                 u.status = OperationStatus::Running;
                 u.phase = OperationPhase::Distributing;
@@ -982,6 +1010,7 @@ where
                     manifest_digest: None,
                     ready_revision: None,
                     error: None,
+                    sealed_at: Some(sealed_at),
                 });
             })
             .await?;
@@ -1007,12 +1036,14 @@ where
                 }
                 self.source = Source::Everywhere;
                 if self.progress() != Some(ArtifactProgressState::Ready) {
+                    let sealed_at = sealed_at(&self.view);
                     self.write(|u| {
                         u.artifact_progress = Some(ArtifactProgress {
                             state: ArtifactProgressState::Ready,
                             manifest_digest: record.manifest_digest.clone(),
                             ready_revision: record.ready_revision,
                             error: None,
+                            sealed_at,
                         });
                     })
                     .await?;
@@ -1020,8 +1051,8 @@ where
             }
             Ok(Published::Failed(reason)) => {
                 self.source = Source::PublicationFailed;
-                self.write(|u| u.artifact_progress = Some(not_published(reason)))
-                    .await?;
+                let failed = not_published(&self.view, reason);
+                self.write(|u| u.artifact_progress = Some(failed)).await?;
             }
             Ok(Published::Waiting(_)) => {}
             Err(error) => {
@@ -1156,9 +1187,10 @@ where
             }
             if !open && self.lease.valid() && calls.is_empty() && writing.is_none() {
                 // Their deadline passed, and nothing is to be cancelled of a child never sent.
+                let late = self.late();
                 let children = self.view.children.iter_mut();
                 for child in children.filter(|child| unsent.contains(&child.slot)) {
-                    reject(child, child_late());
+                    reject(child, late.clone());
                     dirty = true;
                 }
                 unsent.clear();
@@ -1319,7 +1351,7 @@ where
         let unfinished = !artifact_done || artifact.is_none();
         if self.publish && !artifact_done && self.capture != Capture::Failed {
             let words = "the checkpoint was not published before the fork ended";
-            self.view.artifact_progress = Some(not_published(words.to_owned()));
+            self.view.artifact_progress = Some(not_published(&self.view, words.to_owned()));
         }
         let (status, error) = if self.view.children.is_empty() {
             let error = match self.capture {
@@ -1344,14 +1376,6 @@ where
     }
 }
 
-fn child_late() -> InternalError {
-    internal_error(
-        InternalErrorCode::AttemptExpired,
-        "the fork's child deadline passed",
-        false,
-    )
-}
-
 fn parent_gone() -> InternalError {
     internal_error(
         InternalErrorCode::OwnerUnavailable,
@@ -1360,12 +1384,13 @@ fn parent_gone() -> InternalError {
     )
 }
 
-fn not_published(reason: String) -> ArtifactProgress {
+fn not_published(view: &InternalOperationView, reason: String) -> ArtifactProgress {
     ArtifactProgress {
         state: ArtifactProgressState::PublicationFailed,
         manifest_digest: None,
         ready_revision: None,
         error: Some(reason),
+        sealed_at: sealed_at(view),
     }
 }
 

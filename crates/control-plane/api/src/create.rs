@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
+use agentrun_artifact_format::GuestOperation;
 use agentrun_cp_e2b::{Size, Startup};
 use agentrun_cp_placement::delivered::Delivered;
 use agentrun_cp_placement::engine::{Born, CreateKind, PlaceRequest, Reason, Unplaceable};
@@ -60,7 +61,7 @@ use crate::toolkits::Toolkits;
 #[path = "version_start.rs"]
 mod version_start;
 #[path = "wait.rs"]
-mod wait;
+pub(crate) mod wait;
 #[path = "warm.rs"]
 pub mod warm;
 
@@ -708,6 +709,42 @@ pub(crate) fn check_env(env: &std::collections::HashMap<String, String>) -> Resu
     Ok(())
 }
 
+/// When the guest gives back its idle caches, as the node is asked it: checked, its figures
+/// filled, and absent where the create asks for nothing.
+fn idle_reclaim_of(
+    asked: Option<&public::SandboxIdleReclaimRequest>,
+) -> Result<Option<internal::SandboxIdleReclaimRequest>> {
+    let Some(asked) = asked else {
+        return Ok(None);
+    };
+    let checked = agentrun_domain::IdleReclaimAsk::checked(
+        asked.after_secs,
+        asked.min_growth_mib,
+        asked.max_cpu_millicores,
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    Ok(checked.map(|ask| internal::SandboxIdleReclaimRequest {
+        after_secs: ask.after_secs(),
+        min_growth_mib: Some(ask.min_growth_mib()),
+        max_cpu_millicores: Some(ask.max_cpu_millicores()),
+    }))
+}
+
+/// Refuses an ask for a guest's idle caches where the guests of `runtime` give none back: the
+/// node's refusal, which comes back through the placement, would name no field.
+fn check_guest_rests(runtime: Option<&internal::TemplateRuntime>) -> Result<()> {
+    use internal::template_platform::Os;
+    let Some(runtime) = runtime else {
+        return Ok(());
+    };
+    match runtime.platform.os {
+        Os::Linux | Os::Android => Ok(()),
+        Os::Windows | Os::Macos => Err(unsupported(
+            "idle_reclaim: a Windows or macOS guest gives back no caches while it rests",
+        )),
+    }
+}
+
 /// Why a cell refuses a data disk and the calls of disk versions.
 /// Every rule of a create that its request alone decides, before anything is read or charged. A
 /// refusal names the field.
@@ -737,6 +774,8 @@ fn check_request(request: &public::CreateSandboxRequest) -> Result<()> {
         // Carried to the node, which checks them.
         diagnostics: _,
         memory_guard: _,
+        // Read by `idle_reclaim_of`, and carried to the node.
+        idle_reclaim: _,
         source_policy,
         // Bound by `data_disk::of_request`, with the tenant's policy.
         data_disk: _,
@@ -1059,6 +1098,16 @@ impl CreateBoundary {
                 .map_err(|_| no_time_left())
         };
         let (mut budget, mut spent_ms) = time_left()?;
+        let idle_reclaim = idle_reclaim_of(request.idle_reclaim.as_ref())?;
+        let runtime = (start.template.as_deref()).and_then(|record| record.runtime.as_ref());
+        if idle_reclaim.is_some() {
+            check_guest_rests(runtime)?;
+        }
+        let guests = crate::guests::profile_of(runtime);
+        if mode.warm.is_some() {
+            crate::guests::admit(guests, GuestOperation::WarmStart)?;
+        }
+        crate::guests::check_create(guests, &request, &lifecycle)?;
         let mut workload = internal::NodeWorkload {
             restart_application: request.restart_application,
             tenant_id: caller.tenant.to_string(),
@@ -1081,6 +1130,7 @@ impl CreateBoundary {
                 .as_ref()
                 .map(|m| same_shape("memory guard", m))
                 .transpose()?,
+            idle_reclaim,
             remote_memory,
             rootfs,
             // A disk that keeps versions stays on its node: nothing of the sandbox is archived,
@@ -1593,12 +1643,19 @@ impl CreateBoundary {
         pin: &agentrun_domain::RegisteredPin,
     ) -> Result<Start> {
         let shape = guest_shape(wanted)?;
-        let record = self.startup_version(caller.tenant, pin).await?;
+        let mut record = self.startup_version(caller.tenant, pin).await?;
         let virt = crate::policy::virt_of(&caller.policy);
         let stock = |startup: &_| self.stock_restored_from(caller, startup);
         let facts = || self.placer.node_facts();
-        let (startup, ready) = pick_startup(&record, &shape, virt, facts, stock)
-            .map_err(|none| none.refusal(&record))?;
+        let mut picked = pick_startup(&record, &shape, virt, facts, stock);
+        if matches!(picked, Err(NoStartup::Shape { .. } | NoStartup::Kind(_))) {
+            record = self
+                .catalog
+                .stored(caller.tenant, pin.name(), &record)
+                .await?;
+            picked = pick_startup(&record, &shape, virt, facts, stock);
+        }
+        let (startup, ready) = picked.map_err(|none| none.refusal(&record))?;
         let needs = Needs {
             template: Some(artifact_of(&record)?),
             origin: targets::one_origin(Some(&ready), Some(&record))?,
@@ -1637,7 +1694,8 @@ impl CreateBoundary {
 
     /// The version a startup restore of `pin` takes: the version it names, else the highest
     /// version with a ready startup checkpoint `reader` may read. A name with none prepared is
-    /// refused with its latest version, the one to prepare.
+    /// refused with its latest version, the one to prepare. That a version has none is final for the
+    /// caller, so the store says it and not what this replica holds.
     async fn startup_version(
         &self,
         reader: TenantId,
@@ -1649,9 +1707,16 @@ impl CreateBoundary {
             }
             agentrun_domain::RegisteredPin::Version(_) => None,
         };
+        let is_pinned = matches!(pin, agentrun_domain::RegisteredPin::Version(_));
         let record = match prepared {
             Some(record) => record,
-            None => self.catalog.template(reader, pin).await?,
+            None => {
+                let held = self.catalog.template(reader, pin).await?;
+                match is_pinned && !has_ready_startup(&held) {
+                    true => self.catalog.stored(reader, pin.name(), &held).await?,
+                    false => held,
+                }
+            }
         };
         match has_ready_startup(&record) {
             true => Ok(record),
@@ -1828,9 +1893,8 @@ impl CreateBoundary {
             disk_mib: record.virtual_size.div_ceil(MIB).max(1),
             scratch_mib: None,
         };
-        let virt = crate::policy::virt_of(policy);
         let allowed = Allowed {
-            virt,
+            virt: crate::policy::virt_of(policy),
             remote_memory: &[],
             rootfs: &policy.rootfs,
         };
@@ -1845,6 +1909,7 @@ impl CreateBoundary {
         };
         let view = self.nodes.view();
         let facts = self.placer.node_facts();
+        let virt = asked.constraints.virt;
         let nodes = targets::of_kind(view.nodes().map(|node| &**node), &facts, virt)?;
         let (node, node_class) = pick_build_node(&record, &nodes, &facts, &asked)?;
         let node = node.clone();
@@ -1880,6 +1945,7 @@ impl CreateBoundary {
             limits,
             diagnostics: None,
             memory_guard: None,
+            idle_reclaim: None,
             // The build's recorder restores over a memory device, as every start of the
             // checkpoint may: the tenant's backends, as a create carries them.
             remote_memory: policy.remote_memory.clone(),
@@ -1890,6 +1956,7 @@ impl CreateBoundary {
             env: None,
         };
         Ok(StartupBuild {
+            calls: wait::build_calls(record.start.as_ref()),
             request: internal::NodeTemplatePrepareRequest {
                 mutation,
                 sandbox_id: sandbox.to_string(),
@@ -2378,6 +2445,8 @@ pub const STARTUP_CLASSES_MAX: usize = 8;
 /// A startup build a request asks: the node that builds, and what the worker sends it.
 #[derive(Clone, Debug)]
 pub struct StartupBuild {
+    /// What the first calls of the version's application add to the build's lifetime.
+    pub calls: Duration,
     /// The node that builds.
     pub node: crate::nodes::NodeEntry,
     /// The build request.
@@ -2385,7 +2454,7 @@ pub struct StartupBuild {
 }
 
 /// What a boot of `record` asks of its node beside room.
-fn boot_needs(record: &internal::StoreTemplateRecord) -> Result<Needs> {
+pub(crate) fn boot_needs(record: &internal::StoreTemplateRecord) -> Result<Needs> {
     Ok(Needs {
         template: Some(artifact_of(record)?),
         origin: targets::one_origin(None, Some(record))?,
@@ -2394,7 +2463,8 @@ fn boot_needs(record: &internal::StoreTemplateRecord) -> Result<Needs> {
             .as_ref()
             .and_then(|tools| targets::wire_major(&tools.image.agent_wire)),
         backend: Some(record.backend),
-        guest: Some(targets::guest_capability(record.runtime.as_ref())),
+        guest: targets::guest_capabilities(record.runtime.as_ref()),
+        kernels: targets::kernels_of(record),
         ..Needs::default()
     })
 }
@@ -2756,7 +2826,7 @@ pub fn registered_ref(record: &internal::StoreTemplateRecord) -> internal::Regis
         flat_disk: record.flat_disk,
         flat_memory: record.flat_memory,
         tools: record.tools.as_ref().map(|t| t.image.clone()),
-        kernel: record.tools.as_ref().and_then(|t| t.kernel.clone()),
+        kernels: record.tools.as_ref().and_then(|t| t.kernels.clone()),
         durable_location: record.durable_location.clone(),
         copies: record.copies.clone(),
         lower_manifests: record.lower_manifests.clone(),
@@ -2766,7 +2836,7 @@ pub fn registered_ref(record: &internal::StoreTemplateRecord) -> internal::Regis
 }
 
 /// The public refusal of a create the placement step did not place: one fixed text per reason,
-/// never one that a node wrote.
+/// never one that a node wrote. What the sandbox's own guest said is added to it.
 pub fn refusal(why: &Reason) -> ApiError {
     match why {
         Reason::QueueFull => ApiError::refused_when(
@@ -2788,11 +2858,19 @@ pub fn refusal(why: &Reason) -> ApiError {
         ),
         Reason::Failed {
             class: FailureClass::GuestFault,
+            told,
             ..
-        } => ApiError::refused(
-            PublicCode::SandboxNotReady,
-            "the guest did not become ready",
-        ),
+        } => {
+            let ready = "the guest did not become ready";
+            ApiError::refused(
+                PublicCode::SandboxNotReady,
+                if told.is_empty() {
+                    ready.to_owned()
+                } else {
+                    format!("{ready}: {told}")
+                },
+            )
+        }
         Reason::Unsupported => unsupported("no node of this cell can ever take the create"),
         Reason::Rejected {
             code: RejectionCode::DiskVersionNotFound,

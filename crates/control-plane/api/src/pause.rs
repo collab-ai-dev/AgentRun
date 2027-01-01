@@ -6,6 +6,10 @@
 //! only once a node has said that it runs the sandbox, it carries a deadline, and the node's final
 //! refusal ends it.
 //!
+//! No archive holds a guest whose runtime takes none. The tenant's policy is every sandbox's, so a
+//! pause that names no retention leaves such a sandbox on its node, and one that asks for the
+//! archive is refused.
+//!
 //! | A crash, or a lost answer, after | Leaves | Who ends it |
 //! |---|---|---|
 //! | the operation was written | an open operation | the caller's repeat sends the pause again under it; else its deadline |
@@ -13,6 +17,7 @@
 //! | the node refused for good | an operation no node works on | the caller's repeat, refused again; else its deadline |
 
 use agentrun_api::models as public;
+use agentrun_artifact_format::GuestOperation;
 use agentrun_cp_rules::pause::{ArchivePolicy, PauseAsk, PausePlan, pause_plan};
 use agentrun_domain::IdempotencyKey;
 use agentrun_error::{OperationKind, PublicCode};
@@ -30,6 +35,16 @@ use crate::service::{
     ApiService, OwnerCall, Paused, Reply, Sent, mutation, no_node, operation_deadline, uuid_of,
 };
 use crate::store::{decode_reply, encode};
+
+/// The bound of a capture's hook as the node takes it.
+pub(crate) fn hook_timeout(ms: Option<u64>) -> Result<Option<u32>> {
+    ms.map(|ms| {
+        u32::try_from(ms).map_err(|_| {
+            ApiError::refused(PublicCode::InvalidRequest, "hook_timeout_ms is too large")
+        })
+    })
+    .transpose()
+}
 
 fn archive_policy(policy: &internal::TenantPolicy) -> ArchivePolicy {
     ArchivePolicy {
@@ -51,6 +66,8 @@ struct ArchivedPause<'a> {
     key: &'a IdempotencyKey,
     operation: OperationId,
     digest: String,
+    /// Whether the request itself asks for the archive, and not only the tenant's policy.
+    asked: bool,
 }
 
 impl ApiService {
@@ -74,14 +91,7 @@ impl ApiService {
             archive_policy(policy),
         )
         .map_err(|refused| ApiError::refused(refused.code(), refused.to_string()))?;
-        let hook_timeout_ms = request
-            .hook_timeout_ms
-            .map(|ms| {
-                u32::try_from(ms).map_err(|_| {
-                    ApiError::refused(PublicCode::InvalidRequest, "hook_timeout_ms is too large")
-                })
-            })
-            .transpose()?;
+        let hook_timeout_ms = hook_timeout(request.hook_timeout_ms)?;
         let (operation, mutation) = mutation(
             caller.tenant,
             &sandbox,
@@ -91,7 +101,7 @@ impl ApiService {
         )?;
         let digest = mutation.operation_digest.clone();
         let (retention, archive_after_secs) = plan.of_node();
-        let node_request = internal::NodePauseRequest {
+        let mut node_request = internal::NodePauseRequest {
             mutation,
             kind: match request.kind {
                 Some(kind) => same_shape("pause kind", &kind)?,
@@ -100,6 +110,7 @@ impl ApiService {
             retention,
             reuse: None,
             archive_after_secs,
+            tenant_delay: Some(request.archive_after_secs.is_none()),
             archive_target: Some(policy.archive_target),
             memory_compression: request
                 .memory_compression
@@ -109,7 +120,7 @@ impl ApiService {
             hook_timeout_ms,
             drop_page_cache: request.drop_page_cache,
         };
-        let body = encode("pause", &node_request)?;
+        let mut body = encode("pause", &node_request)?;
         let path = InternalPath::new("/internal/v1/sandboxes")
             .segment(sandbox)
             .verb("pause");
@@ -125,8 +136,13 @@ impl ApiService {
                 key,
                 operation,
                 digest,
+                asked: request.retention.is_some(),
             };
-            return self.pause_archived(&pause, call, body).await;
+            if let Some(reply) = self.pause_archived(&pause, call.clone(), body).await? {
+                return Ok(reply);
+            }
+            (node_request.retention, node_request.archive_after_secs) = PausePlan::Local.of_node();
+            body = encode("pause", &node_request)?;
         }
         let (node, reply) = match self.send_owner(caller, sandbox, call, Some(body)).await? {
             Sent::Node(node, reply) => (node, reply),
@@ -144,12 +160,14 @@ impl ApiService {
         })
     }
 
+    /// An archived pause; none, with nothing written or sent, where the guest takes no archive
+    /// and only the tenant's policy asks for one.
     async fn pause_archived(
         &self,
         pause: &ArchivedPause<'_>,
         call: OwnerCall<'_>,
         body: Vec<u8>,
-    ) -> Result<Reply<Paused>> {
+    ) -> Result<Option<Reply<Paused>>> {
         let (caller, sandbox) = (pause.caller, pause.sandbox);
         if sandbox.tenant() != caller.tenant {
             return Err(ApiError::refused(PublicCode::NotFound, "no such sandbox"));
@@ -159,11 +177,11 @@ impl ApiService {
         let known = self.store().operation(uuid_of(pause.operation)).await?;
         let repeated = known.is_some();
         let answer = |view: &internal::InternalOperationView, replayed| {
-            Ok(Reply {
+            Ok(Some(Reply {
                 status: StatusCode::ACCEPTED,
                 body: Paused::Operation(Box::new(convert::operation(view)?)),
                 replayed,
-            })
+            }))
         };
         let view = match known {
             Some(view) if view.request_digest != pause.digest => {
@@ -175,7 +193,16 @@ impl ApiService {
             Some(view) if crate::migration::terminal(view.status) => return answer(&view, true),
             Some(view) => view,
             None => {
-                self.owner_node(caller, sandbox).await?;
+                let (node, _) = self.owner_node(caller, sandbox).await?;
+                if let Err(why) = node.guests.require(GuestOperation::Archive) {
+                    if !pause.asked {
+                        return Ok(None);
+                    }
+                    return Err(ApiError::refused(
+                        PublicCode::UnsupportedCombination,
+                        format!("{why}: pause it with retention node_local"),
+                    ));
+                }
                 self.create_pause(pause).await?
             }
         };

@@ -30,15 +30,17 @@ numbers: [schemas/peer.proto](schemas/peer.proto). A `200` answer is a 4-byte bi
 
 | Message | Fields |
 |---|---|
-| `RangeRead` | `artifact_id`, `manifest_digest` (32 bytes), `blob`, `object_digest` (32 bytes), `object_size`, `first_chunk`, `chunk_count`, `offset`, `length`, `tenant_id`, consumer and provider endpoint and node instance, `max_returned_bytes`, `deadline_ms` (what the consumer will still wait, a duration from receipt), `priority` (`foreground`, `background`). An empty `artifact_id` names content by `manifest_digest` alone; a nonempty one names a registered artifact and its manifest |
-| `RangeAnswer` | `status` (`served`, `refused`, `busy`), `offset` and `length` of the body (echoed for the consumer's check; zero on a refusal), `reason` (a refusal only), `retryable`, `granted_reads` |
+| `RangeRead` | `artifact_id`, `manifest_digest` (32 bytes), `blob`, `object` (the object's name as text: `sha256:<64 hex>`, or `uuid7:<tenant>-<32 hex>` for one that its writer named; any other text is a `400`), `object_size`, `first_chunk`, `chunk_count`, `offset`, `length`, `tenant_id`, consumer and provider endpoint and node instance, `max_returned_bytes`, `deadline_ms` (what the consumer will still wait, a duration from receipt), `priority` (`foreground`, `background`). An empty `artifact_id` names content by `manifest_digest` alone; a nonempty one names a registered artifact and its manifest |
+| `RangeAnswer` | `status` (`served`, `refused`, `busy`, `not_held`), `offset` and `length` of the body (echoed for the consumer's check; zero on a refusal), `reason` (a refusal only), `retryable`, `granted_reads` |
 | `RootRead` | `artifact_id`, `manifest_digest`, `root_digest`, `tenant_id` (the authorized reader), consumer and provider endpoint and node instance, optional `operation_id`, `maximum_bytes` (1 to 16 MiB, a ceiling) |
 | `RootAnswer` | `status`, `root_digest`, `body_bytes` (at most the ceiling; zero on a refusal), `retryable` |
 | `DocumentRead` | `digest`, consumer and provider endpoint and node instance, `maximum_bytes` (1 to 16 MiB) |
 | `DocumentAnswer` | `status`, `digest`, `body_bytes`, `retryable` |
 
 **No token travels**: the provider admits the caller on the endpoint its transport proved and the node incarnation that cluster membership binds
-to it. `busy` means not served now (the provider drains, or its serve or rate budget for this consumer is spent): asking later can be answered, and
+to it. `not_held` means the provider does not hold what the read names: it is hinted for a manifest as soon as one of the manifest's
+objects is there, so the consumer leaves that object out at this provider for 10 s, asks it for the others, and holds nothing against it.
+`busy` means not served now (the provider drains, or its serve or rate budget for this consumer is spent): asking later can be answered, and
 the consumer holds it against nothing the provider did wrong. `retryable` on a refusal means the provider could not read an object it holds, rather
 than deciding not to serve it.
 
@@ -46,21 +48,26 @@ than deciding not to serve it.
 
 1. A node keeps at most 2 connections to each provider endpoint (design goal, not measured); range, root and document reads share them.
 
-2. A read takes the kept connection with fewer reads in flight; the node dials another only while each kept one has a read in flight.
+2. A read takes the kept connection with fewer reads in flight. Reads that find none wait for the one dial that runs, so a start's first reads cost
+their provider one handshake; a second connection is dialled once four reads share the first, and no read waits for it.
 
 3. A dial connects to every address the provider states at once; the first connection whose handshake proves the key the read names carries HTTP/2;
 a connection that proves another key is not used.
 
-4. A connection unused for 30 s is let go; one a read failed on is let go too (reads on it finish).
+4. A connection unused for 30 s is let go; one a read failed on is let go too (reads on it finish). A read fails when the peer sends nothing for
+2 s (design goal, not measured), from its request to the answer's first byte and from each byte to the next. A read whose own deadline ends sooner
+says nothing about its connection.
 
-5. The provider lets go a connection that sends no request within 2 s of its handshake, and reads each request body within the same budget.
+5. The provider lets go a connection that sends no request within 2 s of its handshake, and reads each request body within the same budget. A
+   handshake has 5 s, and 256 run at once: a connection past them is closed at once, since nothing is known of its caller yet. After its handshake
+   one key has at most 8 connections and all keys have 4,096; one past them is closed (`agentrun_peer_serve_turned_away_total`).
 
-6. Each end pings every 10 s (design goal, not measured); the provider closes a connection that leaves a ping unanswered. A consumer that gives up a
+6. Each end pings every 10 s (design goal, not measured), and closes a connection that leaves a ping unanswered for 10 s. A consumer that gives up a
 read resets its stream, and the provider lets go of that answer at once.
 
-**Addresses.** A provider bound to one address states it; one bound to an unspecified address states each routable address of the host, read once
-at bind on a blocking thread, leaving out loopback, link-local and multicast addresses and every link of the node's own naming (the uplink's root
-end): no peer reaches a guest's transit address. A provider states a change of the host's addresses only after the remote process starts again.
+**Addresses.** A provider bound to one address states it; one bound to an unspecified address states the host of the node's data-plane address with
+the port it bound, where that host is an IP address. Where it is a name, the node states its key with no address and logs once that no peer can read
+from it: the cell names it as nobody's provider, and its peers know its key all the same and serve it.
 
 ## Provider authorization
 
@@ -68,7 +75,7 @@ A provider authorizes before it reads metadata or bytes; the request's own claim
 
 | Mode | Selected by | Check |
 |---|---|---|
-| Trusted node membership (default) | No explicit list | The caller key is a current member bound to the exact node incarnation the request names; a key the view does not name, or names with a lapsed entry or as another incarnation of the node, is answered busy (the view trails the cluster by a refresh); a key that names itself another node is refused |
+| Trusted node membership (default) | No explicit list | The caller key is a current member bound to the exact node incarnation the request names; a key the view does not name, or names with a lapsed entry or as another incarnation of the node, is answered busy (the view trails the cluster by a refresh); a key that names itself another node is refused; a key that two nodes state (a copied key file) is served to neither, and is logged once |
 | Endpoint allow list | `remote_block.range_provider.allowed_endpoints` | The caller key is on the list (standalone nodes) |
 
 **The nodes of a cluster trust each other** at this layer: a provider serves only an object it holds complete and pinned under its own name, and that
@@ -103,8 +110,14 @@ busy, states the share in `granted_reads`; a draining provider sends 0. A backgr
 
 A provider serves a request in this order: read it (2 s budget, holding no serve place meanwhile); decode and admit it (identity and size checks,
 authorization, last a serve place); read the bytes on a blocking thread under that place (documents from the node's materialized documents, its
-publication store or a complete local origin); send the answer as the stream's flow-control window takes it, letting go of the bytes and the place when
-the last part is sent, the stream is reset or the connection closes.
+publication store or a complete local origin); send the answer as the stream's flow-control window takes it. The bytes of a part count against
+the buffer until the transport sent them, and the place is held until the last of them went, the stream is reset or the connection closes: a place
+is held for the transfer, not for the disk read alone. A read of the disk that outlasts its request holds the place itself until the disk
+answers: a disk that hangs fills the provider's places and makes it busy, and no more. A root or a document is read within 10 s. A reader that takes nothing for 5 s of a part that is on its way to it loses its connection. A connection has at
+most two streams for each serve of the provider. A range is answered once its first 256 KiB are read; the rest is read in
+pieces of 1 MiB, at most two of them ahead of the stream. A read that fails after the answer began resets the stream. The consumer hands each
+frame on as it arrives, so a guest has its first chunk after one round trip and one piece, and a body cut in the middle leaves the bytes before the cut:
+the rest is asked of another source.
 
 ## Open work
 

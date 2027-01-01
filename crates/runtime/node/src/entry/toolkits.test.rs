@@ -13,7 +13,7 @@ use super::{
 };
 use crate::error::EngineError;
 use crate::metrics::{ImageLoss, METRICS};
-use crate::subsystems::{RemoteFile, RemoteStore};
+use crate::subsystems::{FetchPurpose, RemoteFile, RemoteStore};
 
 /// An origin of one object, which counts its fetches and may serve other bytes.
 struct Origin {
@@ -35,6 +35,7 @@ impl RemoteStore for CopyOrigin {
         into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        _purpose: &FetchPurpose,
     ) -> Result<u64, BoxError> {
         let named = &files[0].digest;
         self.asked.lock().push(named.clone());
@@ -60,6 +61,7 @@ impl RemoteStore for Origin {
         into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        _purpose: &FetchPurpose,
     ) -> Result<u64, BoxError> {
         *self.fetches.lock() += 1;
         std::fs::write(into.join(&files[0].name), &self.bytes).unwrap();
@@ -185,6 +187,7 @@ impl RemoteStore for Together {
         into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        _purpose: &FetchPurpose,
     ) -> Result<u64, BoxError> {
         self.gate.wait();
         let object = self.objects.iter().find(|bytes| {
@@ -352,6 +355,7 @@ impl RemoteStore for Scripted {
         into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        _purpose: &FetchPurpose,
     ) -> Result<u64, BoxError> {
         *self.fetches.lock() += 1;
         let answer = self.answers.lock().remove(0);

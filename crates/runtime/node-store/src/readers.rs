@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crossbeam_utils::CachePadded;
 use parking_lot::Mutex;
 use rusqlite::Connection;
 use snafu::IntoError;
@@ -15,7 +16,8 @@ use crate::error::{Result, SqliteSnafu, StoreError};
 /// A database's readers. A read takes a free connection, or waits for the next in turn.
 pub(crate) struct ReaderPool {
     name: Arc<str>,
-    conns: Vec<Mutex<Connection>>,
+    /// Each on cache lines of its own.
+    conns: Vec<CachePadded<Mutex<Connection>>>,
     next: AtomicUsize,
     degraded: Arc<DegradedState>,
 }
@@ -46,7 +48,7 @@ impl ReaderPool {
                 }
                 .into_error(error)
             })?;
-            conns.push(Mutex::new(conn));
+            conns.push(CachePadded::new(Mutex::new(conn)));
         }
         Ok(ReaderPool {
             name,

@@ -189,6 +189,7 @@ fn a_build_of_another_class_than_the_node_s_is_refused() {
         family: "fc".to_owned(),
         revision,
         virt,
+        guest_link: None,
     };
     let asked = |restore_format, cpu_template: &str| internal::NodeClass {
         restore_format,

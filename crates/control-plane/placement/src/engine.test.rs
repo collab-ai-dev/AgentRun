@@ -1982,6 +1982,7 @@ fn only_a_create_that_left_no_sandbox_gives_its_quota_charge_back() {
     let failed = Reason::Failed {
         class: FailureClass::Ambiguous,
         code: NodeErrorCode::Ambiguous,
+        told: String::new(),
     };
     let node = testkit::key("node-0", 1);
     for (reason, attempted, left_none) in [

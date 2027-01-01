@@ -27,12 +27,18 @@ sellable disk      = (guest volume x disk.refuse_above - host reserve - node res
 
 ```
 
+`memory.reserved_mib` also holds what the kernel keeps for the node's stocks and no sandbox is charged for: at about 116 KB a
+network slot, a full stock of 2,048 and the 2,048 of the pooled VMM processes take some 460 MiB. A node with larger stocks
+reserves more. The slot of a running sandbox is in its overhead.
+
 The **guest volume** is the sum of the filesystems of the data directories (`node.data_dirs`), where guests' disks,
 uppers and paused checkpoints live. `capacity.disk.volumes` names each mounted disk's role: `internal` (OS and node data,
 sold nothing), `sellable` (all below `refuse_above` less the node reserve), `mixed` (the same less its own `reserve_mib`).
 A data directory's volume must be `sellable` or `mixed`; with no volume named the first data directory's filesystem is
 `mixed` and keeps a tenth for the host. **The guest volume is sold as one.** The node refuses to start with two data
-directories on one filesystem, or with a volume that would hold guests and holds no data directory. A checkpoint's
+directories on one filesystem, or with a volume that would hold guests and holds no data directory. A node
+with real guests also refuses to start where it cannot read the host's memory or a data directory's
+filesystem: it would sell what nobody measured. A checkpoint's
 directory is in the shard of its VM, and a base it keeps from another disk is a copy
 ([node/disks/roots.md](disks/roots.md#data-directories)). The node reserve (`disk.node_reserve_mib`; 0 keeps a twentieth, at most
 16 GiB) is for what the node can neither fetch again nor evict: its stores and logs, run state, tools images, local
@@ -53,7 +59,7 @@ resources.
 
 **One function charges a running sandbox**: its vCPUs and memory, its disk (the template's writable disk, which every
 checkpoint keeps; a request may state more, never less), and an overhead (`capacity.overhead`: `memory_base_mib` 48, `memory_per_guest_gib_mib` 16,
-`memory_per_vcpu_mib` 4, `memory_remote_mib` 15 for the remote process's share of one guest, `cpu_millicores` 0; design goals, not measured),
+`memory_per_vcpu_mib` 4, `memory_remote_mib` 15 for the remote process's share of one guest, `cpu_millicores` 0; design goals, not measured; on a PVM host `pvm_shadow_charge_per_guest_gib_mib` more for each GiB, [vmm/pvm.md](../vmm/pvm.md#memory)),
 multiplied by the overcommit factor
 because it is resident whatever the guest touches. A paused sandbox is charged its disk alone. Scratch disks are
 charged beside the root, each rounded up to whole GiB: the API server asks placement for the root and the scratch disks
@@ -136,7 +142,10 @@ at once; a guest that ends first gives it back when its VMM is reaped.
 A placed create reserves before the node answers it. An offer is checked against the last reading less what the live
 offers and the reservations take, and reserves nothing; the create that redeems it reserves without being refused. A
 sampler thread
-reads `/proc/meminfo` once a second.
+reads `/proc/meminfo` once a second, and with it the memory stall, the `avg10` of the `some` line of
+`/proc/pressure/memory`: guests' images fill the page cache, so a node reclaims long before its available memory runs
+out. A kernel that tells no stall is judged by the used share alone, with one warning at the start; a read that fails
+keeps the last value.
 
 ### The restore gate
 
@@ -166,7 +175,8 @@ rejections** over the root mode ([node/disks/README.md](disks/README.md#root-mod
 
 Admission offers the [launch ledger](#the-launch-ledger) **the top-ranked candidate only**, with the capacity ledger and the host:
 it never falls through to a second candidate. A local root ranks before a remote one. A plan input that has gone since planning
-(a decoded image, the remote disk plane) is a retryable node fault, never a fall-through to the served plan; a candidate whose
+(a decoded image, the remote disk plane) is a retryable node fault, never a fall-through to the served plan (a flat memory
+image is leased as it is planned, and one that is gone by then is planned again); a candidate whose
 bindings drifted gives no feasible plan; recovery's rebuild also admits one re-planned candidate. A rejection names its reason
 (a mode not qualified for a restore, a backend not qualified, no device room). A start with no plan is refused `infeasible`
 ("no launch plan for this request", with every rejection summarized) and carries a subject only in one case: every device and
@@ -174,6 +184,11 @@ paged memory rejection names a backend not allowed or a memory device or remote 
 rejection exists; the subject is then `memory_backend`, the request's backends without `pager`, sorted and joined by `,`. Every
 other plan refusal names no subject, so the scheduler remembers the workload. A served plan reserves the node's shared device shape independently
 of the guest's vCPUs, so admission needs no sharing lookup.
+
+**Not built**: the planner does not choose the form of a restore's root and memory, and the ledger counts no ublk device or
+queue yet. The form is chosen where the restore's closure is fetched and laid out. A start that would open a backing while the
+remote process has withdrawn them (it is down or hung, or the host has no device room) is refused before anything is made,
+as a retryable node fault.
 
 ### The launch ledger
 
@@ -208,11 +223,10 @@ are never journaled: a plan re-derived from a row is checked against the facts o
 
 ## Host pressure
 
-Host pressure is a measurement, the worst of three readings, on four levels:
+Host pressure is a measurement, the worse of two readings, on four levels:
 
 | Reading | Elevated | High | Critical |
 |---|---|---|---|
-| Ledger | — | — | Any ceiling reached |
 | Host memory | Used at 0.85, or `some avg10` stall at 10 % | Used at 0.95 | Available below `min_available_mib` |
 | Disk | Above `evict_above` (0.85) | Above `high_above` (0.90) after eviction | Above `refuse_above` (0.95) after eviction |
 
@@ -226,7 +240,11 @@ A level rises with the first reading above its threshold and falls only once the
 filesystem below the thresholds it leaves (and the stall below half its threshold). Freeing paused bytes is taken only
 on the level a reading enters, never on a level held, because it deletes what a tenant holds. The node reports host
 memory in steps of one sixty-fourth, moving a step only a whole step from the middle, so a host at a boundary does not
-advance the capacity revision on every sample. **A scheduler ranks a pressed node behind others and never excludes it.**
+advance the capacity revision on every sample. **A full capacity ledger is no pressure of the host.** It refuses each start by
+itself and names the resource that is short, so a start that needs no network slot is admitted where the slots are used
+up, a kill makes room for the next create at once, and idle warm stock stays, since a take of it needs no room. The level
+in the node's report is critical, though, while the ledger's sandboxes, vCPU, memory or disk are used up, read as
+the report is built. **A scheduler ranks a pressed node behind others and never excludes it.**
 
 ## The placement actor
 
@@ -353,7 +371,7 @@ its request said.
 | `node.max_sandboxes` | 4,096 |
 | `node.placement_workers` | 0: as many as the starts lane, one for each CPU, from 32 to 256 |
 | `node.lanes.starts` | 0: one for each CPU, from 32 to 256 ([node/control-process.md](control-process.md#threads-and-bounds)) |
-| `node.lanes.reads`, `mutations`, `background` | 16, 64, 8 |
+| `node.lanes.reads`, `ends`, `mutations`, `captures`, `background` | 16, 32, 64, 64, 8 |
 | `node.placement.worker_queue_capacity`, `event_capacity` | 256, 1,024 |
 | `node.placement.tickets`, `tickets_per_scheduler`, `tickets_per_tenant` | 256, 128, 64 |
 | `node.placement.live_offers`, `scheduling_classes` | 256, 256 |

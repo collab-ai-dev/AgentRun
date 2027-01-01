@@ -24,7 +24,7 @@ directory needs nothing but the directory.
 | Database | File | Holds | Process restart | Host reboot |
 |---|---|---|---|---|
 | Sandbox shards | `<system_dir>/live/live-N.sqlite`, N in `0..live_shards` (8). A sandbox's shard is FNV-1a 64 (offset `0xcbf29ce484222325`, prime `0x100000001b3`) over the sandbox ID's text, modulo `live_shards`: the same in every process of the host, because the shards outlive the process that chose them. | Each sandbox's row and operations from its create until history retention collects them; the native network records; restore refusals; create cancellations; the mark epoch (shard 0) | Kept | Removed unread at the next open |
-| Node database | `<system_dir>/node.sqlite` | What the node owns: artifacts, templates, its identity, the operator drain; and the records a paused row stands on: archives, pending memory encodes, kept copies, publication intents, rootfs cuts and heads, mount ledgers, condemnations, peer custody | Kept | Kept; every sandbox record is forgotten in one transaction at the first open |
+| Node database | `<system_dir>/node.sqlite` | What the node owns: artifacts, templates, its identity, the operator drain; and the records a paused row stands on: archives, pending memory encodes, kept copies, publication intents, rootfs cuts and heads, mount ledgers, condemnations, peer custody | Kept | Kept; every sandbox record, and every row that says a file is held, is forgotten in one transaction at the first open |
 | Diagnostics store | `<system_dir>/diagnostics.sqlite` | What guests recorded for diagnosis, one table, one writer thread. No hot path reads or writes it. | Kept, less what a crash lost | Kept |
 
 Every database of the node store is in the system directory (`node.system_dir`); no data directory holds a
@@ -34,7 +34,8 @@ The shards live for one boot of one incarnation. Their **incarnation file** `<sy
 names the instance, the host's boot ID and the shard count. The store writes it last, after every
 shard is declared and the mark ledger is begun, and reads it before any shard. At open, the store
 removes unread the shards of another instance or boot, and shards made only in part; it makes them
-again and makes the node database forget every sandbox in one transaction. Shards that cannot be
+again and makes the node database forget every sandbox in one transaction, and, where the boot ID is
+another or is not known, every file the node held. Shards that cannot be
 read, or of another layout version, refuse the open.
 
 ## Pragmas and durability
@@ -61,8 +62,9 @@ measurement M-283: with the node database at `NORMAL` its checkpoints were 60 of
 burst, and the volume committed its journal 30 to 128 times in 10 s; with nothing synced, once or
 twice, and the bursts answered 98.9 to 100 % of creates within 1,000 ms.
 
-- A second connection of each database runs `wal_checkpoint(PASSIVE)` every 5 s and whenever a
-writer, every 256 holds, finds the logs at 4 MiB or more. A log the pass emptied that is still
+- A second connection of each database runs `wal_checkpoint(PASSIVE)` every 5 s, and sooner when a
+log is at 4 MiB or more: a writer, every 256 holds, has the checkpoint thread look at the logs, and
+never reads the file system itself while it holds a database. A log the pass emptied that is still
 above 16 MiB is truncated (`TRUNCATE`) once no start has run for a second. That connection has no
 busy handler: a truncate that meets a reader or a writer answers `blocked` at once. A pass syncs
 nothing.
@@ -117,7 +119,8 @@ ahead of the seal.
 at every open and before every pass of history retention.
 
 7. A step that no start waits on (a seal, an archive's step, a kept copy) takes a permit of the
-background steps (`background_steps`, 4) for its commits, FIFO. A running handoff's seal takes
+background steps (`background_steps`, 4) for its commits, FIFO: a permit given back is handed to the
+longest waiter, and only that one wakes. A running handoff's seal takes
 none: its guest is stopped for every wait. Four is the owner's choice between two measured ends: with
 one permit a pause's median was 4.76 ms at 32 threads and 41.2 ms at 256; with no bound 1.52 and 9.14 ms,
 but a resume's median rose from 0.41 to 0.61 ms at 32 threads and from 0.43 to 1.45 ms at 256 (M-52).
@@ -180,7 +183,9 @@ write of a sandbox row replaces or removes its entry under the writer right afte
 search of live rows (expiry, state counts, the checkpoints live rows name, drain progress) reads
 this cache, not the table. The table indexes a row only by its key, its creating and its taking
 operation, and an ended row by age (a partial index), so a step of a live row writes its row's page
-of the log and no index page. The roster and the row observers (the network feed, the warm index)
+of the log and no index page. A statement writes every index of a column it sets, whether or not the value changed,
+so a step sets only the columns that a step may change; a take, a first write and the write that completes an
+operation have the statement that moves their index entry. The roster and the row observers (the network feed, the warm index)
 see every committed change in commit order, under the writer that wrote it.
 
 ## Schema
@@ -217,7 +222,9 @@ The sandbox record in `body`:
 | `snapshot` | The checkpoint the row stands on: artifact ID, directory, memory form, disk chain, memory chain (set by the encode) |
 | `warm` | The warm key, `ready_at`, frozen or running |
 | `hooks`, `application`, `environment` | The hooks the guest holds, the application start, the environment epoch and revision with delivery acknowledgements |
+| `runs_again` | Set on a `running` row whose guest a move held stopped and that is being run again: the guest may stand still yet, over the checkpoint that `snapshot` still names ([lifecycle/migration.md](../lifecycle/migration.md#rollback-on-the-source)) |
 | `backend_id` | The VMM's ID while a VM may exist; kept on a quarantined row |
+| `display` | Whether that VMM shows a display, read once when the run starts; the route of the sandbox says it from the row alone |
 | `end_reason`, `ended_here` | Set by the end. `ended_here` is true when the node ended the run by a kill, or at its deadline with no archive commit sent; it is false for an end by which the sandbox left the node (an archive commit, a handoff, a run that its node discarded because the sandbox runs elsewhere), and for an archived restore whose run failed before it ran here (the sandbox stays archived on the checkpoint it restored from), so owner resolution follows the anchor ([control-plane/anchors.md](../control-plane/anchors.md#owner-resolution)) |
 | `commit_may_land`, `end_owed` | Set by the end: whether the control store may come to hold an anchor of the run, and the end the cell has yet to hear of, with the kill's operation ([lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#kill)) |
 | `served_from`, `timing` | The create's answer fields |
@@ -273,7 +280,7 @@ answers from the record. Survives: a process restart.
 | Table | Holds | Key | Writer use | Retention |
 |---|---|---|---|---|
 | `artifacts` | Local artifacts: snapshots, checkpoints with their recovery binding, layers | `artifact_id` | step records | Until released or evicted |
-| `templates` | Registered templates as the node holds them, with the document they carried; a registered template's name is its artifact ID | `name` | template pulls | Until evicted |
+| `templates` | Registered templates as the node holds them, with the document they carried; a registered template's name is its artifact ID | `name` | template pulls | Until the disk guard lets go of one that nothing wants |
 | `metadata` | `sequence_floor`, the write probe, `operator_drain` while held | `key` | — | Forever |
 | `node_identity` | The node tag for each node ID, and whether the control plane accepted it | `node_id` | registration | Forever |
 | `archives` | Each paused sandbox's archive: stage, attempt, `next_at`, and its class (0 a handoff, 1 any other), by which the due ones are read | `sandbox_id`; indexes on (`class`, `next_at`) and `artifact_id` | step records | Until the archive ends |
@@ -333,7 +340,7 @@ pass with nothing due holds no writer.
 | Failure | Shards | Node database |
 |---|---|---|
 | Control process crash | Every committed transaction | Every committed transaction |
-| Host reboot | Removed at the next open | Kept; every sandbox record forgotten in one transaction: `archives`, `failure_reports`, the pause-owned `memory_encodes`, `mount_pins`, `mount_attachments`, `mount_sessions`, `rootfs_cuts`, `rootfs_heads`, `rootfs_objects`, `replicas` |
+| Host reboot | Removed at the next open | Kept; every sandbox record forgotten in one transaction: `archives`, `failure_reports`, the pause-owned `memory_encodes`, `mount_pins`, `mount_attachments`, `mount_sessions`, `rootfs_cuts` (a disk checkpoint that the origin has stays, and one that was accepted and that it does not have becomes `lost`), `rootfs_heads`, `rootfs_objects`, `replicas`. In the same transaction: `artifacts`, `kept_copies`, every `memory_encodes`, the `custody` rows not released yet. A `publication_intents` row not stored at the origin becomes `failed` (`host_reset`); every row of that table says that its files are not held |
 | Host power loss or kernel crash | Removed (another boot) | The file may not open as a database: the control process then refuses to start. The operator removes the node's store; the node starts with an empty store and joins as a node that holds nothing: its local artifacts, templates, kept copies, node tag and operator drain are gone. A file that opens but fails a later read as corrupt closes the `store_degraded` fence and stops the process; the operator removes the store the same way |
 | Filesystem read-only or full at start | The control process waits in place, 1 s doubling to 30 s | Same |
 | Filesystem refuses writes while serving | The `store_degraded` fence closes admission; reads and adopted sandboxes keep serving; a kill stops its VM and is remembered in `<run_dir>/unrecorded-kills/` | Same |

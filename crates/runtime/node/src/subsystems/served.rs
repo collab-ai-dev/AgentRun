@@ -28,16 +28,36 @@ use parking_lot::Mutex;
 use crate::subsystems::assembly::{RunningClosure, ServedClosure, ServedDisk};
 use crate::subsystems::backings::{BackingHold, BackingKind, ServedBackings};
 
-/// The queues of a memory device a restore asks for.
-pub const MEMORY_DEVICE_QUEUES: u16 = 4;
-/// The depth of each queue of a memory device.
-pub const MEMORY_DEVICE_DEPTH: u16 = 64;
-/// The largest request of a memory device.
-pub const MEMORY_DEVICE_IO_BYTES: u32 = 256 << 10;
-/// How long a guest's fault waits for its page.
-pub const FAULT_DEADLINE_MS: u64 = 30_000;
-/// The pages a memory device's playback warms at most (1 GiB).
-pub const PLAYBACK_BUDGET_PAGES: u64 = (1 << 30) / 4096;
+/// How a restore opens its memory. Its device's shape is the one that the remote process keeps
+/// started ahead, from the same settings: a restore that asked for another would start its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryOpen {
+    /// The device's queues (`remote_memory.device_queues`).
+    pub queues: u16,
+    /// The depth of each (`remote_block.device.queue_depth`).
+    pub queue_depth: u16,
+    /// The largest request (`remote_block.device.max_io_bytes`).
+    pub max_io_bytes: u32,
+    /// How long a guest's fault waits for its page (`remote_read.guest_read_deadline_secs`).
+    pub fault_deadline_ms: u64,
+    /// What is read ahead of the guest (`remote_memory.playback`).
+    pub playback: Playback,
+    /// The pages of it at most (`remote_memory.playback_budget_mib`).
+    pub playback_budget_pages: u64,
+}
+
+impl Default for MemoryOpen {
+    fn default() -> Self {
+        MemoryOpen {
+            queues: 4,
+            queue_depth: 64,
+            max_io_bytes: 256 << 10,
+            fault_deadline_ms: 30_000,
+            playback: Playback::RecordedOrNewest,
+            playback_budget_pages: (1 << 30) / 4096,
+        }
+    }
+}
 
 /// A part a run's memory device presents: generations `first` to `last` of the closure's memory
 /// chain, over `base` where the run maps a base of its own, else over the device of the
@@ -50,6 +70,17 @@ pub(crate) struct PartOpen {
     pub last: u32,
     /// The base the run maps under the part.
     pub base: Option<PathBuf>,
+}
+
+impl PartOpen {
+    /// The first generation whose data the part's devices read: with no base to map, the device
+    /// under the part reads those below it.
+    fn reads_from(&self) -> usize {
+        match self.base {
+            Some(_) => usize::try_from(self.first).unwrap_or(0),
+            None => 0,
+        }
+    }
 }
 
 /// A run's memory backing's open sent, its answer not yet read. A start waits for every open
@@ -99,6 +130,7 @@ impl SentMemoryOpen<'_> {
             let run = runs.entry((self.sandbox, self.generation.0)).or_default();
             run.closure
                 .get_or_insert_with(|| Arc::new(self.closure.clone()));
+            run.memory_from = self.part.as_ref().map_or(0, PartOpen::reads_from);
             run.memory.replace((backing, served.node, served.hold))
         };
         // A device opened beside the disks that the layout does not map: the run maps this
@@ -165,6 +197,21 @@ pub(crate) fn images_to_serve(
         return Ok(None);
     }
     let decoded = data_dir.join("decoded");
+    let mut missing = Vec::new();
+    for (index, image) in overlay.images.iter().enumerate() {
+        let Some(name) = image.path.as_path().file_name() else {
+            continue;
+        };
+        let held = decoded.join(name);
+        crate::entry::image_uses::uses(&held);
+        if !held.is_file() {
+            missing.push((index, name));
+        }
+    }
+    // Once the template is decoded here, no restore of it reads the images' documents.
+    if missing.is_empty() {
+        return Ok(None);
+    }
     // Each served image by the name the decoded store holds it under.
     let named: Vec<(
         std::ffi::OsString,
@@ -183,13 +230,7 @@ pub(crate) fn images_to_serve(
         .collect();
     let mut places = Vec::new();
     let mut lowers = Vec::new();
-    for (index, image) in overlay.images.iter().enumerate() {
-        let Some(name) = image.path.as_path().file_name() else {
-            continue;
-        };
-        if decoded.join(name).is_file() {
-            continue;
-        }
+    for (index, name) in missing {
         let Some((_, served)) = named.iter().find(|(held, _)| held.as_os_str() == name) else {
             continue;
         };
@@ -225,28 +266,63 @@ pub(crate) fn images_to_serve(
 #[derive(Debug, Default)]
 struct ServedRun {
     memory: Option<(u64, PathBuf, Box<dyn BackingHold>)>,
+    /// The first generation of the chain whose data the memory device reads.
+    memory_from: usize,
     roots: Vec<(u32, u64, Box<dyn BackingHold>)>,
     /// The root backing of the run's images alone, where it stands on no root device: the
     /// backing, each image's place among the overlay's, and the hold.
     images: Option<(u64, Vec<usize>, Box<dyn BackingHold>)>,
     /// The closure its backings serve.
     closure: Option<Arc<ServedClosure>>,
+    /// Who reads its disks' device beside its VMM ([`ServedRuns::keep`]).
+    readers: u32,
+    /// Its VMM is gone: the run closes with the last of its readers.
+    left: bool,
+}
+
+/// A run's root backing kept for a reader that outlives its VMM, until this is dropped.
+#[derive(Debug)]
+struct KeptRoot {
+    runs: Arc<ServedRuns>,
+    sandbox: SandboxId,
+    execution: u64,
+}
+
+impl Drop for KeptRoot {
+    fn drop(&mut self) {
+        let closes = {
+            let mut runs = self.runs.runs.lock();
+            let Some(run) = runs.get_mut(&(self.sandbox, self.execution)) else {
+                return;
+            };
+            run.readers = run.readers.saturating_sub(1);
+            run.readers == 0 && run.left
+        };
+        if closes {
+            self.runs.close_run(self.sandbox, self.execution);
+        }
+    }
 }
 
 /// The runs that stand on backings, by sandbox and generation, and the VMM each one runs in.
 #[derive(Debug)]
 pub(crate) struct ServedRuns {
     backings: Arc<dyn ServedBackings>,
+    memory: MemoryOpen,
     runs: Mutex<AHashMap<(SandboxId, u64), ServedRun>>,
     by_backend: Mutex<AHashMap<BackendId, (SandboxId, u64)>>,
+    /// The closes that failed, each by the backing's number: asked again until one is answered.
+    owed: Mutex<AHashMap<(BackingKind, SandboxId, u64), u64>>,
 }
 
 impl ServedRuns {
-    pub(crate) fn new(backings: Arc<dyn ServedBackings>) -> Self {
+    pub(crate) fn new(backings: Arc<dyn ServedBackings>, memory: MemoryOpen) -> Self {
         ServedRuns {
             backings,
+            memory,
             runs: Mutex::new(AHashMap::new()),
             by_backend: Mutex::new(AHashMap::new()),
+            owed: Mutex::new(AHashMap::new()),
         }
     }
 
@@ -392,9 +468,6 @@ impl ServedRuns {
             artifact: closure.artifact,
             grants: closure.grants.clone(),
             owner_path: PathBuf::new(),
-            playback_budget_bytes: 0,
-            boot_hint: Vec::new(),
-            held_base: None,
             lowers: images.lowers.clone(),
             image_reads: images.image_reads.clone(),
             device_root: None,
@@ -487,13 +560,12 @@ impl ServedRuns {
             listener_path: PathBuf::new(),
             state_dir: PathBuf::new(),
             prefetch_pages: 0,
-            fault_deadline_ms: FAULT_DEADLINE_MS,
+            fault_deadline_ms: self.memory.fault_deadline_ms,
             take_over: None,
             device: Some(MemoryDeviceSpec {
-                queues: MEMORY_DEVICE_QUEUES,
-                queue_depth: MEMORY_DEVICE_DEPTH,
-                max_io_bytes: MEMORY_DEVICE_IO_BYTES,
-                resume: None,
+                queues: self.memory.queues,
+                queue_depth: self.memory.queue_depth,
+                max_io_bytes: self.memory.max_io_bytes,
                 part: part.map(|part| DevicePart {
                     chain: chain.document.to_string(),
                     first: part.first,
@@ -503,7 +575,7 @@ impl ServedRuns {
             }),
             playback,
             playback_install: None,
-            playback_budget_pages: PLAYBACK_BUDGET_PAGES,
+            playback_budget_pages: self.memory.playback_budget_pages,
         })?;
         Ok(Some(SentMemoryOpen {
             runs: self,
@@ -516,8 +588,8 @@ impl ServedRuns {
         }))
     }
 
-    /// Each run that stands on backings, with the closure they serve, whether it maps the
-    /// memory device, and the drives of its root devices.
+    /// Each run that stands on backings, with the closure they serve, what its memory device
+    /// reads of it, and the drives of its root devices.
     pub(crate) fn running_closures(&self) -> Vec<RunningClosure> {
         self.runs
             .lock()
@@ -526,7 +598,7 @@ impl ServedRuns {
                 run.closure.as_ref().map(|closure| RunningClosure {
                     sandbox: *sandbox,
                     closure: Arc::clone(closure),
-                    memory: run.memory.is_some(),
+                    memory: run.memory.as_ref().map(|_| run.memory_from),
                     drives: run.roots.iter().map(|(drive, _, _)| *drive).collect(),
                 })
             })
@@ -561,9 +633,6 @@ impl ServedRuns {
             artifact: closure.artifact,
             grants: closure.grants.clone(),
             owner_path: PathBuf::new(),
-            playback_budget_bytes: 0,
-            boot_hint: Vec::new(),
-            held_base: None,
             lowers: images
                 .map(|images| images.lowers.clone())
                 .unwrap_or_default(),
@@ -643,14 +712,47 @@ impl ServedRuns {
             .insert(backend_id, (sandbox, generation.0));
     }
 
-    /// Closes every backing of the run of `sandbox` at `execution`. The run's holds go first:
-    /// the remote process deletes a device only once every open of it is closed, and a root
-    /// backing's hold is the node's own open of its device.
+    /// Keeps the root backing of the run of `sandbox` at `generation` until the answer is dropped,
+    /// also once its VMM is gone: a publication reads the device a cut's chain stands on for as long
+    /// as its encode runs. None where the run holds no backing.
+    pub(crate) fn keep(
+        self: &Arc<Self>,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Option<crate::subsystems::KeptDevice> {
+        let mut runs = self.runs.lock();
+        let run = runs.get_mut(&(sandbox, generation.0))?;
+        run.readers += 1;
+        Some(Box::new(KeptRoot {
+            runs: Arc::clone(self),
+            sandbox,
+            execution: generation.0,
+        }))
+    }
+
+    /// Closes every backing of the run of `sandbox` at `execution`; one whose disks are still read
+    /// ([`Self::keep`]) closes its memory now and the rest with its last reader. The run's holds
+    /// go first: the remote process deletes a device only once every open of it is closed, and a
+    /// root backing's hold is the node's own open of its device.
     pub(crate) fn close_run(&self, sandbox: SandboxId, execution: u64) {
-        let Some(run) = self.runs.lock().remove(&(sandbox, execution)) else {
-            return;
+        let (memory, run) = {
+            let mut runs = self.runs.lock();
+            let Some(run) = runs.get_mut(&(sandbox, execution)) else {
+                return;
+            };
+            let memory = run.memory.take();
+            if run.readers > 0 {
+                run.left = true;
+                tracing::info!(%sandbox, execution, "a run's root backing stays for its readers");
+                (memory, ServedRun::default())
+            } else {
+                (
+                    memory,
+                    runs.remove(&(sandbox, execution)).unwrap_or_default(),
+                )
+            }
         };
-        let memory = run.memory.map(|(backing, _, _)| backing);
+        let memory = memory.map(|(backing, _, _)| backing);
         // One root backing serves an execution: its disks share its device, and a recorder's
         // images have one of their own where it stands on no root device.
         let root = run
@@ -670,9 +772,38 @@ impl ServedRuns {
 
     fn close(&self, kind: BackingKind, sandbox: SandboxId, execution: u64, backing: u64) {
         if let Err(error) = self.backings.close(kind, sandbox, execution, Some(backing)) {
-            // The keeper closes what no execution of the node holds on its next pass.
-            tracing::warn!(%sandbox, execution, ?kind, %error, "a backing was not closed");
+            tracing::warn!(%sandbox, execution, ?kind, %error, "a backing was not closed: the next keeper pass asks again");
+            (self.owed.lock()).insert((kind, sandbox, execution), backing);
         }
+    }
+
+    /// Whether a close failed and is to be asked again.
+    pub(crate) fn owes(&self) -> bool {
+        !self.owed.lock().is_empty()
+    }
+
+    /// Asks again for each close that failed; answers those closed now. A close names its backing's
+    /// number, so a later one of the same run is not touched.
+    pub(crate) fn close_owed(&self) -> Vec<(BackingKind, SandboxId, u64)> {
+        let owed: Vec<_> = (self.owed.lock().iter())
+            .map(|(key, backing)| (*key, *backing))
+            .collect();
+        let mut closed = Vec::new();
+        for (key @ (kind, sandbox, execution), backing) in owed {
+            match self.backings.close(kind, sandbox, execution, Some(backing)) {
+                Ok(()) => {
+                    let mut owed = self.owed.lock();
+                    if owed.get(&key) == Some(&backing) {
+                        owed.remove(&key);
+                    }
+                    closed.push(key);
+                }
+                Err(error) => {
+                    tracing::debug!(%sandbox, execution, ?kind, %error, "a backing is still not closed");
+                }
+            }
+        }
+        closed
     }
 
     /// The VMM `backend_id` exited: its run's backings close.

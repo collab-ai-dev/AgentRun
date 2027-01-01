@@ -12,8 +12,10 @@
 //! A restore of a checkpoint over a registered template the node does not hold need not wait for
 //! the template's pull: where the node serves remote roots and its VMM can map each image as the
 //! checkpoint does, the node holds the template's tools image, maps each image it does not hold
-//! decoded from the remote process's device of it, and pulls the template on a thread of its own,
-//! one per template. Later starts map the decoded files.
+//! decoded from the remote process's device of it, and leaves the template to the hydration loop,
+//! which pulls it once, behind what running guests and starts read
+//! ([`Engine::pull_in_background`]). Later starts map the decoded files. A boot that comes while
+//! such a pull runs joins it, and the pull goes on as the boot's own would.
 //!
 //! A template pushed at `head` or `hot` is held at its head where such a restore would not wait
 //! for its pull: the node is told each image's chain and holds the tools files it pins, and its
@@ -23,37 +25,31 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use agentrun_artifact_format::DiskChainDocument;
+use agentrun_artifact_format::{DiskChainDocument, DiskLayer};
+use agentrun_chains::names::temporary_name;
 use agentrun_internal_api::models as internal;
 use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
-use agentrun_layer_codec::{ChainReader, ReadScratch};
-use agentrun_publication::store::FileSource;
 use agentrun_vmm_driver::Driver;
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use parking_lot::{Condvar, Mutex};
 
-use crate::engine::Engine;
+use crate::engine::{Core, Engine};
 use crate::entry::capture::prepare_staging;
+use crate::entry::decoded;
 use crate::entry::registered::{PoolPin, decoded_path};
 use crate::entry::warm::WarmSpec;
 use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
 use crate::error::{EngineError, Result, StaleInstanceSnafu};
-use crate::subsystems::{RemoteFile, ResolvedTemplate, chain_documents};
+use crate::ledger::{Charge, Need};
+use crate::subsystems::{FetchPurpose, RemoteFile, ResolvedTemplate, chain_documents};
 
 /// The wait a busy pull advises.
 const BUSY_RETRY_MS: u64 = 1_000;
-
-/// The bytes a decode reads and writes at once.
-const DECODE_CHUNK: u64 = 1 << 20;
-
-/// Distinguishes the staging directories of one process's pulls.
-static PULLS: AtomicU64 = AtomicU64::new(0);
 
 /// A template's disk as its registration publishes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,13 +86,23 @@ pub struct TemplatePull {
 }
 
 /// A pull in flight, which later starts of the same template join.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Flight {
+    /// Whether a start waits for it: one that joins a pull for later starts says so here.
+    purpose: FetchPurpose,
     landed: Mutex<Option<std::result::Result<(), String>>>,
     woken: Condvar,
 }
 
 impl Flight {
+    fn new(purpose: FetchPurpose) -> Self {
+        Flight {
+            purpose,
+            landed: Mutex::default(),
+            woken: Condvar::new(),
+        }
+    }
+
     fn land(&self, outcome: std::result::Result<(), String>) {
         *self.landed.lock() = Some(outcome);
         self.woken.notify_all();
@@ -119,14 +125,36 @@ impl Flight {
 pub(crate) struct Pulls {
     places: Mutex<AHashMap<String, usize>>,
     flights: Mutex<AHashMap<String, Arc<Flight>>>,
-    /// The templates a thread pulls in the background, by reference: a restore that maps a
-    /// template's images from served devices does not wait for its pull.
-    background: Mutex<AHashSet<String>>,
 }
 
 impl Pulls {
     pub(crate) fn new() -> Self {
         Pulls::default()
+    }
+}
+
+/// The end of the pull a start leads, however it ends: one that panicked lands as a failure for
+/// those who joined it and gives its place back.
+struct Landing<'a> {
+    pulls: &'a Pulls,
+    reference: &'a str,
+    /// The origin whose place the pull holds.
+    place: Option<&'a str>,
+    flight: Arc<Flight>,
+    outcome: std::result::Result<(), String>,
+}
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        // Before it lands: a start that comes after a failed pull pulls again.
+        self.pulls.flights.lock().remove(self.reference);
+        let outcome = std::mem::replace(&mut self.outcome, Ok(()));
+        self.flight.land(outcome);
+        if let Some(origin) = self.place
+            && let Some(taken) = self.pulls.places.lock().get_mut(origin)
+        {
+            *taken = taken.saturating_sub(1);
+        }
     }
 }
 
@@ -150,71 +178,6 @@ fn fault(origin: &str, detail: impl Into<String>) -> EngineError {
         Refusal::new(RefusalCode::NodeFault, detail)
             .with_subject(RefusalSubject::Origin(origin.to_owned())),
     )
-}
-
-/// Decodes the chain `document` (each layer a local file in `layers`) into a sparse flat file at
-/// `into`, written whole under a staged name and renamed.
-pub(super) fn decode_chain(
-    document: &DiskChainDocument,
-    layers: &[PathBuf],
-    into: &Path,
-) -> Result<()> {
-    let open = |what: &'static str| {
-        move |error: agentrun_error::BoxError| EngineError::Subsystem {
-            subsystem: "template decode",
-            what,
-            error,
-            location: snafu::location!(),
-        }
-    };
-    let sources = layers
-        .iter()
-        .map(|path| FileSource::open(path).map_err(agentrun_error::BoxError::new))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(open("open a layer"))?;
-    let reader = ChainReader::open(document, sources)
-        .map_err(|error| open("open a chain")(agentrun_error::BoxError::new(error)))?;
-    let staged = into.with_extension(format!("{}.tmp", std::process::id()));
-    let io = |what: &'static str, path: &Path| {
-        let path = path.to_path_buf();
-        move |error: std::io::Error| EngineError::Io {
-            what,
-            path,
-            error,
-            location: snafu::location!(),
-        }
-    };
-    let file = fs::File::create(&staged).map_err(io("stage a decoded image", &staged))?;
-    file.set_len(document.virtual_size)
-        .map_err(io("size a decoded image", &staged))?;
-    let sector = agentrun_layer_codec::SECTOR;
-    let mut scratch = ReadScratch::new();
-    let mut buffer = vec![0u8; usize::try_from(DECODE_CHUNK).unwrap_or(1 << 20)];
-    for mapping in reader.view() {
-        if mapping.zeroed() {
-            continue;
-        }
-        let start = mapping.offset().saturating_mul(sector);
-        let end = mapping
-            .end()
-            .saturating_mul(sector)
-            .min(document.virtual_size);
-        let mut at = start;
-        while at < end {
-            let step = (end - at).min(DECODE_CHUNK);
-            let piece = buffer
-                .get_mut(..usize::try_from(step).unwrap_or(0))
-                .unwrap_or_default();
-            reader
-                .read(at, piece, &mut scratch)
-                .map_err(|error| open("read a layer")(agentrun_error::BoxError::new(error)))?;
-            file.write_all_at(piece, at)
-                .map_err(io("write a decoded image", &staged))?;
-            at += step;
-        }
-    }
-    drop(file);
-    fs::rename(&staged, into).map_err(io("place a decoded image", into))
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -285,7 +248,7 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(EngineError::recovering("its inventory"));
         }
         let deadline = received + request.budget;
-        self.pull_template(&pull, deadline)?;
+        self.pull_template(&pull, deadline, FetchPurpose::start_waits(), true)?;
         request.budget = request.budget.saturating_sub(received.elapsed());
         if request.budget.is_zero() {
             return Err(EngineError::BudgetExhausted {
@@ -314,7 +277,7 @@ impl<D: Driver + 'static> Engine<D> {
         budget: std::time::Duration,
     ) -> Result<()> {
         self.core.check_alive()?;
-        let pins = crate::entry::registered::pinned_files(template)?;
+        let pins = crate::entry::registered::pinned_files(template, self.virt())?;
         self.hold_pins(&template.origin, &pins, budget)
     }
 
@@ -338,6 +301,7 @@ impl<D: Driver + 'static> Engine<D> {
                     origin,
                     std::slice::from_ref(pin),
                     deadline_ms,
+                    &FetchPurpose::start_waits(),
                 )
             };
             crate::entry::pushed_tools::fetch_once(&path, deadline, &held, &fetch)?;
@@ -364,6 +328,36 @@ impl<D: Driver + 'static> Engine<D> {
     /// checkpoint names the template's files where the node that captured it held them, and a
     /// restore runs only over files this node holds. A held template starts no pull.
     pub fn pull_for_restore(&self, pull: &TemplatePull, budget: std::time::Duration) -> Result<()> {
+        self.pull_as(pull, budget, FetchPurpose::start_waits(), true)
+    }
+
+    /// [`Engine::pull_for_restore`] of a template that only later starts need, as a pushed one
+    /// is: its fetches wait with the fills of disks until a start joins it.
+    pub fn pull_for_later_starts(
+        &self,
+        pull: &TemplatePull,
+        budget: std::time::Duration,
+    ) -> Result<()> {
+        self.pull_as(pull, budget, FetchPurpose::later_starts(), true)
+    }
+
+    /// The hydration loop's pull of a template that a restore left to it. It takes no pull place
+    /// of the origin, which a boot would then find taken: the loop bounds its fills.
+    pub(crate) fn pull_wanted(
+        &self,
+        pull: &TemplatePull,
+        budget: std::time::Duration,
+    ) -> Result<()> {
+        self.pull_as(pull, budget, FetchPurpose::later_starts(), false)
+    }
+
+    fn pull_as(
+        &self,
+        pull: &TemplatePull,
+        budget: std::time::Duration,
+        purpose: FetchPurpose,
+        placed: bool,
+    ) -> Result<()> {
         let core = &self.core;
         core.check_alive()?;
         let deadline = Instant::now() + budget;
@@ -378,7 +372,7 @@ impl<D: Driver + 'static> Engine<D> {
         if core.gate.in_inventory() {
             return Err(EngineError::recovering("its inventory"));
         }
-        self.pull_template(pull, deadline)
+        self.pull_template(pull, deadline, purpose, placed)
     }
 
     /// Readies a restore of a checkpoint over the registered template of `pull`, which the node
@@ -428,11 +422,12 @@ impl<D: Driver + 'static> Engine<D> {
             &pull.origin,
             &pull.pool,
             deadline_ms,
+            &FetchPurpose::start_waits(),
         )?;
         // The node is told each image's chain, whose layers the origin holds: a capture over an
         // image references them, as it does once the pull decodes it.
         for document in &pull.images {
-            chain_documents::record_or_warn(&core.settings.data_dir, document);
+            chain_documents::tell_or_warn(&core.settings.data_dir, document, held_at(pull));
         }
         served.images = images;
         Ok(true)
@@ -444,7 +439,7 @@ impl<D: Driver + 'static> Engine<D> {
     fn served_images_of(&self, pull: &TemplatePull) -> Option<Vec<crate::subsystems::ServedImage>> {
         let core = &self.core;
         if pull.images.is_empty()
-            || !core.assembly.serves_remote()
+            || !core.assembly.offers_remote()
             || (core.settings.lower_dax && !core.settings.served_pmem_images)
         {
             return None;
@@ -498,7 +493,7 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let mut images = Vec::with_capacity(pull.images.len() + 1);
         for document in disk.into_iter().chain(&pull.images) {
-            let assembly = chain_documents::record(&core.settings.data_dir, document)?;
+            let assembly = chain_documents::tell(&core.settings.data_dir, document, held_at(pull))?;
             images.push(chain_documents::assembly_text(&assembly));
         }
         hold_pool(
@@ -507,6 +502,7 @@ impl<D: Driver + 'static> Engine<D> {
             &pull.origin,
             &pull.pool,
             deadline_ms,
+            &FetchPurpose::later_starts(),
         )?;
         core.assembly
             .install_template_head(
@@ -554,43 +550,24 @@ impl<D: Driver + 'static> Engine<D> {
         gone
     }
 
-    /// Pulls the template of `pull` on a thread of its own within `budget`, where no thread
-    /// pulls it in the background already: a restore that maps the template's images from served
-    /// devices does not wait for it, and later starts map its decoded files. A pull a start
-    /// leads is joined; one that fails is logged, and the template's next start pulls it.
+    /// Leaves the template of `pull` to the hydration loop: a restore that maps the template's
+    /// images from served devices does not wait for its pull, and only later starts map its
+    /// decoded files. The loop pulls it within `budget`, `hydration.disk_delay_secs` after the
+    /// first restore that asked: until then the starts of a burst read what they need alone. A
+    /// template asked for again before that is pulled once.
     pub fn pull_in_background(&self, pull: TemplatePull, budget: std::time::Duration) {
-        let template = pull.template.reference.clone();
-        if !self.core.pulls.background.lock().insert(template.clone()) {
-            return;
-        }
-        let engine = self.clone();
-        let named = template.clone();
-        let spawned = std::thread::Builder::new()
-            .name("template-pull".into())
-            .spawn(move || {
-                let started = Instant::now();
-                match engine.pull_for_restore(&pull, budget) {
-                    Ok(()) => tracing::info!(
-                        template = %named,
-                        took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        "a template a restore maps from served devices is pulled in the background"
-                    ),
-                    Err(error) => tracing::warn!(
-                        template = %named,
-                        %error,
-                        "a template a restore maps from served devices was not pulled: its next start pulls it"
-                    ),
-                }
-                engine.core.pulls.background.lock().remove(&named);
-            });
-        if let Err(error) = spawned {
-            self.core.pulls.background.lock().remove(&template);
-            tracing::warn!(%template, %error, "no thread pulls a template in the background");
-        }
+        self.core.hydration.want_template(pull, budget);
     }
 
-    /// Pulls the template, or joins its pull in flight, until `deadline`.
-    fn pull_template(&self, pull: &TemplatePull, deadline: Instant) -> Result<()> {
+    /// Pulls the template for `purpose`, or joins its pull in flight, until `deadline`. A pull
+    /// that is `placed` takes one of the origin's places.
+    fn pull_template(
+        &self,
+        pull: &TemplatePull,
+        deadline: Instant,
+        purpose: FetchPurpose,
+        placed: bool,
+    ) -> Result<()> {
         let core = &self.core;
         let reference = &pull.template.reference;
         let origin = &pull.origin;
@@ -599,47 +576,63 @@ impl<D: Driver + 'static> Engine<D> {
             match flights.get(reference) {
                 Some(flight) => Joined::Follow(Arc::clone(flight)),
                 None => {
-                    let mut places = core.pulls.places.lock();
-                    let taken = places.entry(origin.clone()).or_insert(0);
-                    if *taken >= core.settings.template_pulls.max(1) {
-                        return Err(busy(origin, "every pull place of the origin is taken"));
+                    if placed {
+                        let mut places = core.pulls.places.lock();
+                        let taken = places.entry(origin.clone()).or_insert(0);
+                        if *taken >= core.settings.template_pulls.max(1) {
+                            return Err(busy(origin, "every pull place of the origin is taken"));
+                        }
+                        *taken += 1;
                     }
-                    *taken += 1;
-                    let flight = Arc::new(Flight::default());
+                    let flight = Arc::new(Flight::new(purpose.clone()));
                     flights.insert(reference.clone(), Arc::clone(&flight));
                     Joined::Lead(flight)
                 }
             }
         };
         match joined {
-            Joined::Follow(flight) => match flight.wait(deadline) {
-                Some(Ok(())) => Ok(()),
-                Some(Err(reason)) => Err(fault(origin, reason)),
-                None => Err(busy(
-                    origin,
-                    "another start's pull did not land by the deadline",
-                )),
-            },
-            Joined::Lead(flight) => {
-                let pulled = self.fetch_template(pull, deadline);
-                // Before it lands: a start that comes after a failed pull pulls again.
-                core.pulls.flights.lock().remove(reference);
-                flight.land(pulled.as_ref().map(drop).map_err(ToString::to_string));
-                if let Some(taken) = core.pulls.places.lock().get_mut(origin) {
-                    *taken = taken.saturating_sub(1);
+            Joined::Follow(flight) => {
+                if purpose.is_waited() {
+                    flight.purpose.start_waits_now();
                 }
+                match flight.wait(deadline) {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(reason)) => Err(fault(origin, reason)),
+                    None => Err(busy(
+                        origin,
+                        "another start's pull did not land by the deadline",
+                    )),
+                }
+            }
+            Joined::Lead(flight) => {
+                let mut landing = Landing {
+                    pulls: &core.pulls,
+                    reference,
+                    place: placed.then_some(origin.as_str()),
+                    flight,
+                    outcome: Err("the pull ended without an outcome".to_owned()),
+                };
+                let pulled = self.fetch_template(pull, deadline, &purpose);
+                landing.outcome = pulled.as_ref().map(drop).map_err(ToString::to_string);
                 pulled
             }
         }
     }
 
     /// Fetches the template's disk and holds the template.
-    fn fetch_template(&self, pull: &TemplatePull, deadline: Instant) -> Result<()> {
+    fn fetch_template(
+        &self,
+        pull: &TemplatePull,
+        deadline: Instant,
+        purpose: &FetchPurpose,
+    ) -> Result<()> {
         let core = &self.core;
         let left = deadline.saturating_duration_since(Instant::now());
         let deadline_ms = u64::try_from(core.now_ms())
             .unwrap_or(0)
             .saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
+        let room =
+            |dir: &Path, need: &Need| core.room_to_bring(dir, need, purpose.is_waited(), deadline);
         let base = hold_files(
             core.remote.as_ref(),
             &core.settings.data_dir,
@@ -649,8 +642,12 @@ impl<D: Driver + 'static> Engine<D> {
                 images: &pull.images,
                 pool: &pull.pool,
                 copies: &pull.copies,
+                shards: &[],
+                purpose,
+                room: Some(&room),
             },
             deadline_ms,
+            deadline,
         )?;
         if Instant::now() >= deadline {
             return Err(EngineError::BudgetExhausted {
@@ -669,6 +666,46 @@ impl<D: Driver + 'static> Engine<D> {
     }
 }
 
+/// Asks for room for what a job is about to bring into a directory, before its first byte.
+type AskRoom<'a> = dyn Fn(&Path, &Need) -> Result<Charge<'a>> + 'a;
+
+/// What bringing `layers` and decoding them takes: the objects that are not here already, and at
+/// most what each layer decodes to.
+pub(super) fn need_of(layers: &[DiskLayer], is_here: &dyn Fn(&DiskLayer) -> bool) -> Need {
+    let sum = |sizes: &mut dyn Iterator<Item = u64>| sizes.fold(0, u64::saturating_add);
+    let fetched = layers.iter().filter(|layer| !is_here(layer));
+    Need {
+        staging: sum(&mut fetched.map(|layer| layer.encoded_size)),
+        output: sum(&mut layers.iter().map(|layer| layer.layer_size)),
+        pins: Vec::new(),
+    }
+}
+
+impl<D: Driver + 'static> Core<D> {
+    /// Room for `need` in `dir`, for bytes that come from an origin: where a start waits for them
+    /// it waits for room until `until`, and work that nobody waits for is told at once. Refused
+    /// retryably, so the start finds another node rather than fill this one's disk.
+    pub(super) fn room_to_bring(
+        &self,
+        dir: &Path,
+        need: &Need,
+        is_waited: bool,
+        until: Instant,
+    ) -> Result<Charge<'_>> {
+        let charge = if is_waited {
+            self.ledger.foreground(dir, need, until)
+        } else {
+            self.ledger.background(dir, need)
+        };
+        charge.map_err(|refused| {
+            EngineError::refused(Refusal::busy(
+                format!("what the start needs of an origin is not brought here: {refused}"),
+                agentrun_domain::BUSY_RETRY_AFTER_MS,
+            ))
+        })
+    }
+}
+
 /// The files of a template a pull holds.
 struct PulledFiles<'a> {
     origin: &'a str,
@@ -676,27 +713,37 @@ struct PulledFiles<'a> {
     images: &'a [Vec<u8>],
     pool: &'a [PoolPin],
     copies: &'a BTreeMap<String, String>,
+    /// The data directories whose decoded images are held too, where they are.
+    shards: &'a [PathBuf],
+    purpose: &'a FetchPurpose,
+    /// None where the files are made for another host's disk.
+    room: Option<&'a AskRoom<'a>>,
+}
+
+impl<'a> PulledFiles<'a> {
+    /// Room for `need` under `data`, until the answer drops.
+    fn room(&self, data: &Path, need: &Need) -> Result<Option<Charge<'a>>> {
+        self.room.map(|ask| ask(data, need)).transpose()
+    }
 }
 
 /// Holds `files` under `data`, fetched through `remote` before `deadline_ms`: the disk and each
 /// image decoded into the decoded store, each pinned file in the tools pool. A file held already
-/// is not fetched again. Answers the disk's decoded image, where it has one.
+/// is not fetched again, and one that another caller makes is waited for until `until`. Answers
+/// the disk's decoded image, where it has one.
 fn hold_files(
     remote: &dyn crate::subsystems::RemoteStore,
     data: &Path,
     files: &PulledFiles<'_>,
     deadline_ms: u64,
+    until: Instant,
 ) -> Result<Option<PathBuf>> {
     let origin = files.origin;
-    let staging = data.join("decoded").join(format!(
-        ".pull.{}.{}.tmp",
-        std::process::id(),
-        PULLS.fetch_add(1, Ordering::Relaxed)
-    ));
+    let staging = data.join("decoded").join(temporary_name("pull", "objects"));
     prepare_staging(&staging)?;
     let fetch = |fetched: &[RemoteFile]| {
         remote
-            .fetch(fetched, &staging, deadline_ms, None)
+            .fetch(fetched, &staging, deadline_ms, None, files.purpose)
             .map_err(|error| fault(origin, format!("the template's objects: {error}")))
     };
     let pulled = (|| -> Result<Option<PathBuf>> {
@@ -704,17 +751,21 @@ fn hold_files(
             TemplateDisk::Holes => Ok(None),
             TemplateDisk::Image(image) => {
                 let path = super::remote::decoded_image(data, &image.digest);
-                if fs::metadata(&path).is_ok_and(|meta| meta.len() == image.size) {
-                    return Ok(Some(path));
-                }
-                let mut file = image.clone();
-                file.name = "image".to_owned();
-                fetch(std::slice::from_ref(&file))?;
-                place_decoded(&staging.join("image"), &path)?;
+                decoded::hold(&path, image.size, Some(until), || {
+                    let need = Need {
+                        output: image.size,
+                        ..Need::default()
+                    };
+                    let _room = files.room(data, &need)?;
+                    let mut file = image.clone();
+                    file.name = "image".to_owned();
+                    fetch(std::slice::from_ref(&file))?;
+                    decoded::place(&staging.join("image"), &path, image.size)
+                })?;
                 Ok(Some(path))
             }
             TemplateDisk::Chain { document } => {
-                decode_fetched(document, files.copies, data, &staging, "root", &fetch).map(Some)
+                decode_fetched(document, files, data, &staging, "root", &fetch, until).map(Some)
             }
         }
     })();
@@ -723,14 +774,25 @@ fn hold_files(
         for (index, document) in files.images.iter().enumerate() {
             decode_fetched(
                 document,
-                files.copies,
+                files,
                 data,
                 &staging,
                 &format!("image-{index}"),
                 &fetch,
+                until,
             )?;
         }
         for (index, pin) in files.pool.iter().enumerate() {
+            let need = Need {
+                output: pin.size,
+                ..Need::default()
+            };
+            let is_held = fs::metadata(pin.path(data)).is_ok_and(|meta| meta.len() == pin.size);
+            let _room = if is_held {
+                None
+            } else {
+                files.room(data, &need)?
+            };
             pool_file(pin, data, &staging, index, &fetch)
                 .map_err(|error| fault(origin, error.to_string()))?;
         }
@@ -742,9 +804,10 @@ fn hold_files(
 
 /// Holds what a start of the registered template `root` names fetches, as its pull would: the
 /// root and each image decoded into the decoded store under `data_dir`, the pinned tools image
-/// and kernel in the tools pool, fetched through `remote` before `deadline_unix_ms`. A start of
-/// the template then fetches nothing; that start installs the template. A file held already is
-/// not fetched again.
+/// and the kernel of each kind of node in the tools pool, fetched through `remote` before
+/// `deadline_unix_ms`: the directory may be made on another host than the one it serves. A start
+/// of the template then fetches nothing; that start installs the template. A file held already
+/// is not fetched again.
 pub fn hold_registered_files(
     remote: &dyn crate::subsystems::RemoteStore,
     data_dir: &Path,
@@ -752,11 +815,13 @@ pub fn hold_registered_files(
     deadline_unix_ms: u64,
 ) -> Result<()> {
     let template = &root.template;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let left = Duration::from_millis(deadline_unix_ms).saturating_sub(now.unwrap_or_default());
     let pool: Vec<PoolPin> = template
         .tools
         .iter()
         .map(|tools| tools.file.clone())
-        .chain(template.kernel.iter().cloned())
+        .chain(template.kernels.iter().map(|(_, kernel)| kernel.clone()))
         .collect();
     hold_files(
         remote,
@@ -769,10 +834,50 @@ pub fn hold_registered_files(
             images: &root.images,
             pool: &pool,
             copies: &template.copies,
+            shards: &[],
+            purpose: &FetchPurpose::start_waits(),
+            room: None,
         },
         deadline_unix_ms,
+        Instant::now() + left,
     )
     .map(drop)
+}
+
+/// Decodes the images that the registered template `root` names, but not its root, into the
+/// decoded store of the node, fetched before `until`. An image that one of the data directories
+/// `shards` holds is not fetched again.
+pub(super) fn hold_registered_images<D: Driver + 'static>(
+    core: &Core<D>,
+    shards: &[PathBuf],
+    root: &crate::entry::RegisteredRoot,
+    until: Instant,
+) -> Result<()> {
+    let data_dir = &core.settings.data_dir;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let left = until.saturating_duration_since(Instant::now());
+    let deadline = now.unwrap_or_default().saturating_add(left).as_millis();
+    let room = |dir: &Path, need: &Need| core.room_to_bring(dir, need, true, until);
+    let files = PulledFiles {
+        origin: &root.template.origin,
+        disk: &TemplateDisk::Holes,
+        images: &root.images,
+        pool: &[],
+        copies: &root.template.copies,
+        shards,
+        purpose: &FetchPurpose::later_starts(),
+        room: Some(&room),
+    };
+    let deadline = u64::try_from(deadline).unwrap_or(u64::MAX);
+    hold_files(core.remote.as_ref(), data_dir, &files, deadline, until).map(drop)
+}
+
+/// Where the origin of `pull` holds what the template names.
+fn held_at(pull: &TemplatePull) -> chain_documents::HeldAt<'_> {
+    chain_documents::HeldAt {
+        origin: &pull.origin,
+        copies: &pull.copies,
+    }
 }
 
 /// The image whose chain document is `document`, served by its layers' copies in `copies`;
@@ -796,13 +901,14 @@ fn served_image(
 }
 
 /// Holds each file of the tools pool `pool` names under `data`, fetched from `origin` through
-/// `remote` before `deadline_ms`; a file held already is not fetched again.
+/// `remote` before `deadline_ms` for `purpose`; a file held already is not fetched again.
 pub(crate) fn hold_pool(
     remote: &dyn crate::subsystems::RemoteStore,
     data: &Path,
     origin: &str,
     pool: &[PoolPin],
     deadline_ms: u64,
+    purpose: &FetchPurpose,
 ) -> Result<()> {
     if pool
         .iter()
@@ -810,15 +916,11 @@ pub(crate) fn hold_pool(
     {
         return Ok(());
     }
-    let staging = data.join("decoded").join(format!(
-        ".pool.{}.{}.tmp",
-        std::process::id(),
-        PULLS.fetch_add(1, Ordering::Relaxed)
-    ));
+    let staging = data.join("decoded").join(temporary_name("pool", "objects"));
     prepare_staging(&staging)?;
     let fetch = |fetched: &[RemoteFile]| {
         remote
-            .fetch(fetched, &staging, deadline_ms, None)
+            .fetch(fetched, &staging, deadline_ms, None, purpose)
             .map_err(|error| fault(origin, format!("the template's tools: {error}")))
     };
     let held = pool.iter().enumerate().try_for_each(|(index, pin)| {
@@ -839,16 +941,18 @@ fn key_of(name: &str, copies: &BTreeMap<String, String>) -> String {
 }
 
 /// Decodes the chain `document` into the decoded store where it does not hold it, fetching its
-/// layers into `staging` (named after `label`) through `fetch`; answers the decoded image. The
+/// layers into `staging` (named after `label`) through `fetch`; an image that another caller makes
+/// is waited for until `until`. Answers the decoded image. The
 /// node records the chain it was told, whose layers the origin holds: a capture over the image
 /// references them.
 fn decode_fetched(
     document: &[u8],
-    copies: &BTreeMap<String, String>,
+    files: &PulledFiles<'_>,
     data: &Path,
     staging: &Path,
     label: &str,
     fetch: &dyn Fn(&[RemoteFile]) -> Result<u64>,
+    until: Instant,
 ) -> Result<PathBuf> {
     let bytes = document;
     let document = DiskChainDocument::decode(document)
@@ -857,32 +961,32 @@ fn decode_fetched(
             what: format!("the template's chain does not decode: {error}"),
             location: snafu::location!(),
         })?;
-    chain_documents::record_or_warn(data, bytes);
-    let path = decoded_path(data, &document);
-    if fs::metadata(&path).is_ok_and(|meta| meta.len() == document.virtual_size) {
+    let held = chain_documents::HeldAt {
+        origin: files.origin,
+        copies: files.copies,
+    };
+    chain_documents::tell_or_warn(data, bytes, held);
+    if let Some(path) = super::registered::held_path(files.shards, &document) {
         return Ok(path);
     }
-    let files: Vec<RemoteFile> = document
-        .lowers
-        .iter()
-        .enumerate()
-        .map(|(index, layer)| RemoteFile {
-            digest: key_of(&layer.name.to_string(), copies),
-            size: layer.encoded_size,
-            name: format!("{label}-layer-{index}"),
-        })
-        .collect();
-    fetch(&files)?;
-    let layers: Vec<PathBuf> = files.iter().map(|file| staging.join(&file.name)).collect();
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(|error| EngineError::Io {
-            what: "create the decoded store",
-            path: dir.to_path_buf(),
-            error,
-            location: snafu::location!(),
-        })?;
-    }
-    decode_chain(&document, &layers, &path)?;
+    let path = decoded_path(data, &document);
+    decoded::hold(&path, document.virtual_size, Some(until), || {
+        let _room = files.room(data, &need_of(&document.lowers, &|_| false))?;
+        let files: Vec<RemoteFile> = document
+            .lowers
+            .iter()
+            .enumerate()
+            .map(|(index, layer)| RemoteFile {
+                digest: key_of(&layer.name.to_string(), held.copies),
+                size: layer.encoded_size,
+                name: format!("{label}-layer-{index}"),
+                source: None,
+            })
+            .collect();
+        fetch(&files)?;
+        let layers: Vec<PathBuf> = files.iter().map(|file| staging.join(&file.name)).collect();
+        decoded::decode_chain(&document, &layers, &path)
+    })?;
     Ok(path)
 }
 
@@ -904,6 +1008,7 @@ fn pool_file(
         digest: pin.key(),
         size: pin.size,
         name: name.clone(),
+        source: None,
     }])?;
     let fetched = staging.join(&name);
     let io = |what: &'static str, at: &Path| {
@@ -945,24 +1050,6 @@ fn pool_file(
     fs::rename(&fetched, &path).map_err(io("place a pool file", &path))?;
     crate::entry::pushed_tools::record_copy(data, pin);
     Ok(path)
-}
-
-/// Places a fetched image in the decoded store.
-fn place_decoded(from: &Path, to: &Path) -> Result<()> {
-    if let Some(dir) = to.parent() {
-        fs::create_dir_all(dir).map_err(|error| EngineError::Io {
-            what: "create the decoded store",
-            path: dir.to_path_buf(),
-            error,
-            location: snafu::location!(),
-        })?;
-    }
-    fs::rename(from, to).map_err(|error| EngineError::Io {
-        what: "place a fetched image",
-        path: to.to_path_buf(),
-        error,
-        location: snafu::location!(),
-    })
 }
 
 #[cfg(test)]

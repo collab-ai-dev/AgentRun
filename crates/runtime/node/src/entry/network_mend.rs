@@ -8,6 +8,9 @@
 //! - An open admission that forwards to a live mount's server where it listened before it ended:
 //!   the server that was started again listens elsewhere. The guest's mount stays as it is.
 //! - An open admission that the network plane did not take back after a restart.
+//! - A run whose slot is gone, with the namespace it was in or by a hand: its VMM took the
+//!   slot's queue as it was spawned, so no admission can reach its guest again. The node pauses
+//!   the sandbox and resumes it, and the new run has a slot of its own.
 //! - A binding `closing`: the kernel refused the close of a live update that failed, so a gate of
 //!   it may pass still.
 //! - A binding `transferring` once a restart ended: the kernel had committed a live update whose
@@ -19,9 +22,10 @@
 //! which it does not wait for. One that is not done is due again after [`AGAIN`]'s first, then
 //! twice as long, its second at most.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_identity::{OperationId, SandboxId};
+use agentrun_identity::{OperationId, SandboxId, SemanticDigest};
 use agentrun_mounts::live::GuestLiveMount;
 use agentrun_net::{AdmissionPhase, NET_METRICS};
 use agentrun_node_store::{NodeState, SandboxEntry};
@@ -29,13 +33,15 @@ use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
-use crate::engine::{Core, Engine};
+use crate::engine::{Core, Engine, SandboxGuard};
+use crate::entry::Mutation;
 use crate::entry::admit::{
     Forwards, binding_of, close_admission, reopen_admission_with, section_of, standing,
 };
 use crate::entry::reads::BindingPhase;
 use crate::entry::toolkits::row_toolkits;
 use crate::error::Result;
+use crate::metrics::METRICS;
 use crate::restore::guest_failure;
 use crate::subsystems::{GuestTarget, MountedLive};
 
@@ -222,7 +228,7 @@ fn observe(owed: &AHashMap<SandboxId, Owed>) {
     let missing = owed.values().filter(|owed| owed.missing.is_some()).count();
     NET_METRICS.runs_without_network(missing);
     let unmounted = owed.values().filter(|owed| !owed.mounts.is_none()).count();
-    crate::metrics::METRICS
+    METRICS
         .runs_without_mounts
         .set(i64::try_from(unmounted).unwrap_or(i64::MAX));
 }
@@ -278,10 +284,14 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let mut done = 0;
         for sandbox in core.network_mends.due(now, MOST) {
-            let Some(_lock) = core.locks.try_acquire(sandbox) else {
+            let Some(lock) = core.locks.try_acquire(sandbox) else {
                 core.network_mends.soon(&sandbox, now);
                 continue;
             };
+            if let Some(entry) = self.without_slot(&sandbox) {
+                done += usize::from(self.run_anew(&entry, lock));
+                continue;
+            }
             match self.mend_network(sandbox) {
                 Ok(true) => {
                     core.network_mends.done(&sandbox);
@@ -296,9 +306,56 @@ impl<D: Driver + 'static> Engine<D> {
         done
     }
 
+    /// The row of `sandbox`, whose lock is held, where it runs with no network and never will have
+    /// one: its slot is gone.
+    fn without_slot(&self, sandbox: &SandboxId) -> Option<Arc<SandboxEntry>> {
+        let core = &self.core;
+        core.network_mends.missing(sandbox)?;
+        let entry = core.row(sandbox)?;
+        let generation = entry.record.execution_generation;
+        let runs = core.live.filed(sandbox).map(|(_, runs)| runs) == Some(generation);
+        let lost = || core.network.lost_slot(*sandbox, generation.0);
+        let networked = binding_of(&entry).is_some();
+        (entry.state == NodeState::Running && runs && networked && lost()).then_some(entry)
+    }
+
+    /// Pauses the sandbox of `entry`, whose lock is `held`, and resumes it: its memory stays, and
+    /// its new run has a network. Whether it runs so.
+    fn run_anew(&self, entry: &Arc<SandboxEntry>, held: SandboxGuard) -> bool {
+        let core = &self.core;
+        let sandbox = entry.sandbox_id;
+        tracing::error!(%sandbox, "the network slot of a run is gone: the sandbox is paused and resumed over another");
+        METRICS.network_slots_lost_total.inc();
+        let paused = self.pause_without_network(entry);
+        drop(held);
+        let Some(execution) = entry.record.execution_id.filter(|_| paused) else {
+            return false;
+        };
+        core.network_mends.done(&sandbox);
+        // The operation of a request that meets the paused run: the two are one resume.
+        let tenancy = entry.record.tenancy.0;
+        let operation = OperationId::traffic_resume(sandbox, tenancy, execution);
+        let mutation = Mutation {
+            operation_id: operation,
+            digest: SemanticDigest::of_bytes(operation.uuid().as_bytes()),
+            run: Some(execution),
+        };
+        match self.resume(sandbox, mutation) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::error!(%sandbox, %error, "a sandbox paused for its lost network was not resumed: it stays paused");
+                false
+            }
+        }
+    }
+
     /// Does what the run of `sandbox` is owed, whose lock is held; whether nothing is left.
     fn mend_network(&self, sandbox: SandboxId) -> Result<bool> {
         let core = &self.core;
+        // Whether it runs is not known yet.
+        if core.is_unheld(&sandbox) {
+            return Ok(false);
+        }
         // A run that stopped closed its network, and its next one opens it.
         let Some(entry) = core.row(&sandbox).filter(|entry| {
             let generation = entry.record.execution_generation;

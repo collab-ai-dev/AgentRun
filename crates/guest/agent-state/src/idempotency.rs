@@ -73,7 +73,13 @@ pub enum Claim<A> {
     /// The key's outcome cannot be known.
     Indeterminate,
     /// A bound is full; nothing was claimed.
-    Exhausted(&'static str),
+    Exhausted {
+        /// What is full.
+        what: &'static str,
+        /// Whether a place can come free: not of keys whose outcomes are all unknown, which stay
+        /// for the life of the sandbox.
+        retryable: bool,
+    },
 }
 
 /// A running request's hold on its key.
@@ -145,6 +151,8 @@ pub struct IdempotencyTable<A, W> {
     remembered: usize,
     remembered_bytes: usize,
     uncertain: usize,
+    /// Of those, the keys whose outcome is unknown for good.
+    unknown: usize,
     waiters: usize,
     generation: u64,
 }
@@ -171,9 +179,19 @@ impl<A: Clone, W> IdempotencyTable<A, W> {
             remembered: 0,
             remembered_bytes: 0,
             uncertain: 0,
+            unknown: 0,
             waiters: 0,
             generation: 0,
         }
+    }
+
+    /// Forgets every key: the guest is another sandbox's now. A claim that still runs then ends
+    /// without changing anything, and its waiters are dropped with it.
+    pub fn clear(&mut self) {
+        // The count of claims goes on, so that no older ticket names a claim made from now on.
+        let generation = self.generation;
+        *self = IdempotencyTable::new(self.limits);
+        self.generation = generation;
     }
 
     /// Answers remembered.
@@ -189,6 +207,11 @@ impl<A: Clone, W> IdempotencyTable<A, W> {
     /// Keys reserved or left indeterminate.
     pub fn uncertain(&self) -> usize {
         self.uncertain
+    }
+
+    /// Keys whose outcome cannot be known.
+    pub fn unknown(&self) -> usize {
+        self.unknown
     }
 
     /// Requests waiting for another's outcome.
@@ -232,7 +255,10 @@ impl<A: Clone, W> IdempotencyTable<A, W> {
                     return Claim::Conflict;
                 }
                 if self.waiters >= self.limits.waiters {
-                    return Claim::Exhausted("duplicate waiters");
+                    return Claim::Exhausted {
+                        what: "duplicate waiters",
+                        retryable: true,
+                    };
                 }
                 waiters.push(make_waiter());
                 self.waiters += 1;
@@ -258,7 +284,10 @@ impl<A: Clone, W> IdempotencyTable<A, W> {
             }
             None => {
                 if uncertain && self.uncertain >= self.limits.uncertain {
-                    return Claim::Exhausted("uncertain keys");
+                    return Claim::Exhausted {
+                        what: "uncertain keys",
+                        retryable: self.unknown < self.limits.uncertain,
+                    };
                 }
                 if uncertain {
                     self.uncertain += 1;
@@ -325,6 +354,7 @@ impl<A: Clone, W> IdempotencyTable<A, W> {
                 if !uncertain {
                     self.uncertain += 1;
                 }
+                self.unknown += 1;
                 self.entries
                     .insert(ticket.key, Entry::Indeterminate { digest });
                 Resolution::Indeterminate
@@ -336,18 +366,13 @@ impl<A: Clone, W> IdempotencyTable<A, W> {
             .collect()
     }
 
-    /// Forgets the remembered answer of `key`, so the next request under it runs again: a
-    /// running claim or an indeterminate key is kept. Answers whether an answer was forgotten.
-    pub fn forget(&mut self, key: &str) -> bool {
-        if !matches!(self.entries.get(key), Some(Entry::Remembered { .. })) {
-            return false;
+    /// Drops the waiters of the running request under `key` that nobody listens for any more.
+    pub fn drop_waiters(&mut self, key: &IdempotencyKey, gone: impl Fn(&W) -> bool) {
+        if let Some(Entry::Running { waiters, .. }) = self.entries.get_mut(key.as_str()) {
+            let before = waiters.len();
+            waiters.retain(|waiter| !gone(waiter));
+            self.waiters -= before - waiters.len();
         }
-        if let Some(Entry::Remembered { bytes, .. }) = self.entries.remove(key) {
-            self.remembered -= 1;
-            self.remembered_bytes -= bytes;
-        }
-        self.order.retain(|(held, _)| held != key);
-        true
     }
 
     fn remember(

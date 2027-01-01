@@ -1,8 +1,9 @@
 //! Byte rooms: the window budget and the write-behind rooms.
 //!
 //! A room is a count of bytes. A guest's write-behind and the window budget only ever try (no
-//! read waits for room); a background run's write-behind waits for room, so background fetches go
-//! no faster than the disk takes runs. A waiter wakes on the release that makes room.
+//! read waits for room); a background run's write-behind waits for room and keeps its place in the
+//! scheduler meanwhile, so background fetches go no faster than the disk takes runs. A waiter wakes
+//! on the release that makes room.
 
 use std::fmt;
 use std::sync::Arc;
@@ -30,7 +31,7 @@ impl fmt::Debug for ByteRoom {
 
 /// Bytes taken from a room, given back when dropped.
 pub struct RoomGuard {
-    _permit: Option<OwnedSemaphorePermit>,
+    permit: Option<OwnedSemaphorePermit>,
     bytes: u64,
     /// The room's gauge and the bytes counted in it, taken out as the guard drops.
     counted: Option<(GaugeSeries<'static>, i64)>,
@@ -56,6 +57,24 @@ impl RoomGuard {
     /// The bytes held.
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// Gives back what the guard holds past `bytes`.
+    pub(crate) fn shrink_to(&mut self, bytes: u64) {
+        if bytes >= self.bytes {
+            return;
+        }
+        let over = units(self.bytes) - units(bytes);
+        self.bytes = bytes;
+        let Some(permit) = &mut self.permit else {
+            return;
+        };
+        drop(permit.split(over as usize));
+        if let Some((gauge, counted)) = &mut self.counted {
+            let raw = i64::from(over) * 1024;
+            gauge.add(-raw);
+            *counted -= raw;
+        }
     }
 }
 
@@ -97,7 +116,7 @@ impl ByteRoom {
             _ => None,
         };
         RoomGuard {
-            _permit: permit,
+            permit,
             bytes,
             counted,
         }

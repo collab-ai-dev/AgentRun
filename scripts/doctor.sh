@@ -70,10 +70,10 @@ if [ "${os}" = Linux ]; then
     major=${release%%.*}
     rest=${release#*.}
     minor=${rest%%.*}
-    if [[ "${major}" =~ ^[0-9]+$ ]] && [[ "${minor}" =~ ^[0-9]+$ ]] && { [ "${major}" -gt 6 ] || { [ "${major}" -eq 6 ] && [ "${minor}" -ge 1 ]; }; }; then
+    if [[ "${major}" =~ ^[0-9]+$ ]] && [[ "${minor}" =~ ^[0-9]+$ ]] && { [ "${major}" -gt 6 ] || { [ "${major}" -eq 6 ] && [ "${minor}" -ge 7 ]; }; }; then
         record PASS kernel "${release}"
     else
-        record FAIL kernel "${release}: ublk, io_uring and the memory paths need 6.1 or later"
+        record FAIL kernel "${release}: ublk, io_uring and the memory paths and Landlock's network rules need 6.7 or later"
     fi
     virt=$(systemd-detect-virt 2>/dev/null || true)
     if [ -n "${virt}" ] && [ "${virt}" != none ]; then
@@ -95,7 +95,6 @@ device() { # <name> <path> <why>
 }
 if [ "${os}" = Linux ]; then
     device kvm /dev/kvm "every guest is a KVM guest"
-    device vhost-vsock /dev/vhost-vsock "the agent's channel is vsock"
     device tun /dev/net/tun "a guest's network is a TAP device"
     device ublk /dev/ublk-control "served disks and memory are ublk devices (modprobe ublk_drv)"
     if [ -c /dev/userfaultfd ]; then
@@ -103,7 +102,7 @@ if [ "${os}" = Linux ]; then
     elif [ "$(cat /proc/sys/vm/unprivileged_userfaultfd 2>/dev/null || echo 0)" = 1 ]; then
         record WARN userfaultfd "no /dev/userfaultfd; the syscall is open to every account"
     else
-        record FAIL userfaultfd "no /dev/userfaultfd and the syscall is closed to unprivileged accounts (agentrund --setup-host grants it)"
+        record WARN userfaultfd "no /dev/userfaultfd and the syscall is closed to unprivileged accounts: remote_memory.userfaultfd stays off"
     fi
     if [ "$(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo 0)" = 0 ]; then
         record PASS io_uring "enabled"
@@ -113,13 +112,19 @@ if [ "${os}" = Linux ]; then
     if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
         controllers=$(cat /sys/fs/cgroup/cgroup.controllers)
         missing=
-        for c in cpu memory io pids cpuset; do
+        fewer=
+        for c in cpu memory; do
             [[ " ${controllers} " == *" ${c} "* ]] || missing="${missing} ${c}"
         done
-        if [ -z "${missing}" ]; then
-            record PASS cgroup2 "${controllers}"
-        else
+        for c in io pids cpuset; do
+            [[ " ${controllers} " == *" ${c} "* ]] || fewer="${fewer} ${c}"
+        done
+        if [ -n "${missing}" ]; then
             record FAIL cgroup2 "the unified hierarchy lacks:${missing}"
+        elif [ -n "${fewer}" ]; then
+            record WARN cgroup2 "the unified hierarchy lacks:${fewer}, which a node does without"
+        else
+            record PASS cgroup2 "${controllers}"
         fi
     else
         record FAIL cgroup2 "/sys/fs/cgroup is not the unified (v2) hierarchy"
@@ -283,18 +288,24 @@ if [ "${os}" = Linux ]; then
         record PASS nx-huge-pages "kvm.nx_huge_pages=${nx_huge_pages} is this CPU's mitigation (itlb_multihit: ${multihit:-unknown})"
     fi
 
-    # Which KVM: a PVM host runs its guests as page-table-isolated processes, under a kernel of
-    # its own, and Meltdown's state says what isolation the host kernel pays for.
-    meltdown=$(cat /sys/devices/system/cpu/vulnerabilities/meltdown 2>/dev/null || echo unknown)
-    if [ -d /sys/module/kvm_pvm ]; then
-        record WARN kvm-pvm "kvm_pvm is loaded: guests need a PVM guest kernel and their numbers are not hardware virtualization's (meltdown: ${meltdown})"
-    else
-        kvm_module=none
-        for module in kvm_intel kvm_amd kvm; do
-            if [ -d "/sys/module/${module}" ]; then kvm_module=${module}; break; fi
-        done
-        record PASS kvm-pvm "no kvm_pvm; KVM is ${kvm_module} (meltdown: ${meltdown})"
-    fi
+    # Which KVM serves /dev/kvm, as the node judges it.
+    # shellcheck source=scripts/pvm-lib.sh
+    . "${root}/scripts/pvm-lib.sh"
+    pvm_installed=0
+    if modprobe -n kvm_pvm > /dev/null 2>&1; then pvm_installed=1; fi
+    check_pvm "" "${pvm_installed}"
+
+    # A best-effort guest runs in the idle CPU class: any task that wakes takes its CPU at once,
+    # but under lazy preemption only at the next tick. The file needs root and debugfs.
+    preempt=$(cat /sys/kernel/debug/sched/preempt 2>/dev/null || true)
+    case "${preempt}" in
+        *"(lazy)"*)
+            record WARN preempt "the kernel preempts lazily (${preempt}): a task that wakes beside a best-effort guest waits for the next tick; boot with preempt=full" ;;
+        *"("*")"*)
+            record PASS preempt "a waking task stops a best-effort guest at once (${preempt})" ;;
+        *)
+            record PASS preempt "not known: /sys/kernel/debug/sched/preempt tells no mode (it needs root and debugfs)" ;;
+    esac
 
     # The kernel limits agentrund --setup-host raises and keeps (its sysctl file): a node meets
     # the kernel's own below them. A warning, not a failure: the node checks what its
@@ -309,7 +320,8 @@ if [ "${os}" = Linux ]; then
             record WARN "${key}" "unreadable"
         elif [ "${value}" -lt "${recommended}" ]; then
             if [ "${key}" = vm.max_map_count ]; then
-                record WARN "${key}" "${value} maps a guest of at most $(( value > 1024 ? (value - 1024) / 4096 : 0 )) GiB privately; ${recommended} is what agentrund --setup-host sets (or: sysctl -w ${key}=${recommended})"
+                # A GiB takes 4,096 blocks of 256 KiB and twice the 256 runs of its run cap.
+                record WARN "${key}" "${value} maps a guest of at most $(( value > 1024 ? (value - 1024) / 4608 : 0 )) GiB privately, and guests give back less memory; ${recommended} is what agentrund --setup-host sets on every node of a cell (or: sysctl -w ${key}=${recommended})"
             else
                 record WARN "${key}" "${value} is below the ${recommended} the node's sysctl file sets (agentrund --setup-host)"
             fi
@@ -353,7 +365,7 @@ if [ "${os}" = Linux ]; then
     ublks_max=$(cat /sys/module/ublk_drv/parameters/ublks_max 2>/dev/null || true)
     if [[ "${ublks_max}" =~ ^[0-9]+$ ]]; then
         if [ "${ublks_max}" -lt "${recommended_ublks}" ]; then
-            record WARN ublks-max "ublk_drv's ublks_max is ${ublks_max}, below ${recommended_ublks}: a burst of restores meets device refusals (agentrund --setup-host installs ublks_max=${recommended_ublks} for the next load of ublk_drv)"
+            record WARN ublks-max "ublk_drv's ublks_max is ${ublks_max}, below ${recommended_ublks}: a burst of restores meets device refusals (agentrund --setup-host sets it to ${recommended_ublks}, now and for the next load of ublk_drv)"
         else
             record PASS ublks-max "${ublks_max}"
         fi
@@ -365,16 +377,20 @@ if [ "${os}" = Linux ]; then
 
     # The files that keep networkd and udev's programs off the node's links and disks.
     if [ -x /usr/lib/systemd/systemd-networkd ] || [ -x /lib/systemd/systemd-networkd ]; then
-        if [ -f /etc/systemd/network/10-agentrun-uplink.network ]; then
+        if cmp -s /etc/systemd/network/05-agentrun-uplink.network "${root}/deploy/systemd/05-agentrun-uplink.network"; then
             record PASS networkd "the uplink is unmanaged"
         else
-            record WARN networkd "networkd is installed and no /etc/systemd/network/10-agentrun-uplink.network leaves the uplink alone (agentrund --setup-host)"
+            record WARN networkd "networkd is installed and /etc/systemd/network/05-agentrun-uplink.network is not there as this release's: networkd may manage the uplink (agentrund --setup-host)"
         fi
     else
         record PASS networkd "networkd is not installed"
     fi
     if [ -f /etc/udev/rules.d/59-agentrun.rules ]; then
-        record PASS udevd "the node's udev rules are installed"
+        if cmp -s /etc/udev/rules.d/59-agentrun.rules "${root}/deploy/systemd/59-agentrun.rules"; then
+            record PASS udevd "the node's udev rules are installed"
+        else
+            record WARN udevd "/etc/udev/rules.d/59-agentrun.rules is not this release's: udev may probe and watch every ublk disk (agentrund --setup-host)"
+        fi
     else
         record WARN udevd "no /etc/udev/rules.d/59-agentrun.rules: udev probes and watches every ublk disk and uplink (agentrund --setup-host)"
     fi
@@ -468,10 +484,14 @@ for row in report.get("capabilities", []):
     detail = f'{row.get("kind")} {row.get("choice")}: {row.get("found")}'
     if row.get("refused"):
         print(f"FAIL\t{name}\t{detail}; without it: {row.get('without')}")
+    elif row.get("unproven"):
+        print(f"WARN\t{name}\t{detail} (unproven)")
     elif row.get("kind") == "required" or row.get("enabled"):
         print(f"PASS\t{name}\t{detail}")
     else:
         print(f"WARN\t{name}\t{detail} (disabled)")
+for refusal in report.get("refusals", []):
+    print(f"FAIL\tnode:refusal\t{refusal}")
 for warning in report.get("warnings", []):
     print(f"WARN\tnode:warning\t{warning}")
 PY

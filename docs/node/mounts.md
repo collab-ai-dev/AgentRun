@@ -268,12 +268,15 @@ shared base ([node/disks/roots.md](disks/roots.md#scratch-disks)), so a teardown
 A checkpoint that keeps a disk seals its writer into the checkpoint's hold like the root's
 ([node/disks/chains.md](disks/chains.md#seal-of-a-paused-disk)). A checkpoint that drops a disk seals nothing of it: its hold links no delta of
 that drive, its directory names the drive's shared base alone (`drive-<i>.img`, a link that costs no bytes), and every restore
-lays a fresh writer over that base. The guest that runs on after a fork source keeps its own writer, unsealed.
+lays a fresh writer over that base. Beside the drives, `scratch.json` names each dropped disk as its
+start declared it. It is one of the checkpoint's files and is published with them, so a restore on another node (an archived
+resume, a move, a fork's child, a create from the snapshot) has the guest mount the disk where it was. A restore of a
+checkpoint whose VM has a scratch drive that nothing names is refused before a VM starts. The guest that runs on after a fork source keeps its own writer, unsealed.
 
 The unmount is strict: a filesystem a process holds refuses it, naming up to eight of the processes; the guest
 then flushes the device and mounts an empty read-only `tmpfs` over the path, so a write in the gap fails with
 `EROFS`. A refused unmount mounts again what it unmounted, and the capture fails with the guest running. The node
-refuses to archive or move a checkpoint that keeps its disks. No template is published from the memory of a sandbox
+refuses to archive, move or publish a checkpoint that keeps its disks. No template is published from the memory of a sandbox
 with a scratch disk. No capture trims a scratch disk. The tenant owns the consequences of its path: after a capture
 that drops the disk, the guest finds an empty disk with the declared root again; a process holding a file under the
 path fails such a capture (so `/tmp` is a bad path); the mount hides what the root holds at the path.
@@ -365,7 +368,7 @@ into its cache as the guest uses them, and writes back.
 | What does a full cache do? | Files the store has leave it, the longest unused first. Where only files the store lacks are left, or the disk has less than a twentieth free (10 GiB at most), a write waits up to 3 s and is then answered `NFS3ERR_JUKEBOX`, which the guest's kernel sends again: the program waits and does not fail. After 5 minutes of a full disk it fails with `ENOSPC` |
 | What if the store refuses a change? | It is tried again after 5 s doubling to 5 minutes, and holds up no other file. A new start of the session, or its release, brings the credential as the tenant's file holds it then |
 | Which names are refused? | A key over 1,023 bytes. A new name with a control character, as `NFS3ERR_INVAL`: a store lists its keys in XML, which has no spelling for one, so some stores refuse the key and others answer a listing that cannot be read. In a listing, every key that is no path (`a//b`, `a/../b`), which the log counts. A file is at most 10,000 upload parts of 16 MiB: a write past that answers `NFS3ERR_FBIG` |
-| How large may a volume be? | As large as the store takes. The server keeps 400,000 files and directories in memory and forgets, beyond them, those of the directories asked for the longest ago; what the store is owed and what a call uses stays, up to 1,000,000, where a create answers `ENOSPC`. **One directory** may have 1,000,000 entries of its own: a larger one fails to list (`EIO`), and its files open by name |
+| How large may a volume be? | As large as the store takes. The server keeps 400,000 files and directories in memory and forgets, beyond them, those of the directories asked for the longest ago; what the store is owed and what a call uses stays, up to 1,000,000, where a create answers `ENOSPC`. A name that is forgotten while a call that makes, renames or removes something waits for the store is not free: the call answers `NFS3ERR_JUKEBOX`, and the guest's kernel sends it again. **One directory** may have 1,000,000 entries of its own: a larger one fails to list (`EIO`), and its files open by name |
 | Where are modes, owners, times and links? | In the metadata of a file's object, under the names that S3 file gateways use ([an object's metadata](#an-objects-metadata)); a directory's are on its marker. The first use of a file reads them, and again after a listing shows that the object was stored anew. A change of them alone sends no byte: the store copies the object onto itself, and the rest of its metadata stays. An object that says nothing is `file_mode` (0666), a directory 0777, and both are root's |
 | What does the store not keep? | Hard links and devices, refused as `EPERM`, what Linux says of a file system without them. An object's content type and its other metadata, once a program writes the file or renames it |
 
@@ -548,7 +551,7 @@ charge and no server, and answers so ([contracts/placement.md](../contracts/plac
 | A backend dies under a live device | The attachment becomes `degraded`; never remounted |
 | A busy mount at a checkpoint; a busy scratch disk at a capture that drops it | The capture fails as a conflict naming the holders; the guest runs on |
 | A scratch base cannot be built | The start fails before the VM starts, with `mkfs`'s reason |
-| A kept scratch file is missing at a local resume | The snapshot is refused |
+| A chain that a checkpoint's hold kept, of the root or a scratch disk, is missing at a resume | The resume is refused before a VM starts, and the sandbox stays paused |
 | A provider mount without `live_fs`, or `live_fs` without a provider mount | `invalid` |
 | A provider the node does not register | `node_infeasible` with the provider as its subject: placement asks another node, and sends this one no create with the provider for a while |
 | What a node lacks for this request alone: a scratch disk larger than it sells, a kind that its backend does not serve, no exporter | `node_infeasible` with no subject: placement asks another node, and other creates with the same provider still come here |

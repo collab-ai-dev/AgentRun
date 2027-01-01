@@ -137,7 +137,11 @@ async fn a_build_repeated_at_another_api_server_is_the_same_sandbox() {
 #[tokio::test]
 async fn each_way_a_build_fails_has_its_own_code() {
     let (cell, source, key) = stocked(9).await;
-    let failed = |class, code| Reason::Failed { class, code };
+    let failed = |class, code| Reason::Failed {
+        class,
+        code,
+        told: String::new(),
+    };
     let mut told = Vec::new();
     for (why, code, retryable) in [
         (

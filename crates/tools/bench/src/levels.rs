@@ -31,6 +31,11 @@
 //!   `--dwell-ms` and up to `--dwell-spread-ms` more, and end it, for `--duration-secs`. Its
 //!   creates and commands after `--warmup-secs`, and the line through every gauge of the node
 //!   that counts something: one that grows, or stays above its start after the end, fails it.
+//! - `pause`: one guest paused with its memory, left for `--paused-secs`, resumed, and asked for
+//!   `--exec-argv` at once, a sample at a time: the pause, the resume (the level's own figure) and
+//!   the first command, each apart. It names no shape of its own, so a guest of another system
+//!   is measured with `--template`, `--vcpus`, `--mem-mib`, `--create-timeout-secs` and a command
+//!   of that system.
 //!
 //! The node answers no phase timing on a create, so a sequential level's phases come from the
 //! deltas of the node's `/metrics` around each measured create; a burst has none. A report
@@ -43,6 +48,7 @@ pub mod churn;
 pub mod error;
 pub mod metrics;
 pub mod node;
+pub mod pause;
 pub mod report;
 pub mod run;
 pub mod stock;

@@ -33,8 +33,45 @@ fn the_command_makes_its_socket_and_log_in_vmm() {
             "exit-vmm".to_string(),
         ]
     );
+    let same = command.clone().given_back_huge_pages(false);
+    assert_eq!(same.args, command.args);
+    let left = command.clone().given_back_huge_pages(true);
+    assert_eq!(left.args.last().unwrap(), "--given-back-huge-pages");
     assert_eq!(command.cwd, run_dir.path());
     assert_eq!(staged_api_socket(&run_dir), vmm.join("api.sock"));
+}
+
+#[test]
+fn a_vmm_reaches_its_own_display_and_no_other_s() {
+    let run_dir = run_dir();
+    let settings = RulesetSettings {
+        landlock_abi: 6,
+        vmm_binary: "/opt/ch".into(),
+        display_dir: Some("/run/agentrun/display".into()),
+        ..RulesetSettings::default()
+    };
+    let planned = plan_ruleset(&settings, &run_dir, &[], None).unwrap();
+    let granted = |dir: String| {
+        let file = Path::new("/run/agentrun/display")
+            .join(dir)
+            .join("framebuffer");
+        planned.plan.granted(&file)
+    };
+    let own = granted(run_dir.backend_id().to_string());
+    let used = access::READ_FILE | access::WRITE_FILE;
+    assert_eq!(own & used, used);
+    assert_eq!(own & access::MAKE_REG, 0);
+    let other = BackendId::new(BackendKind::CloudHypervisor, 0xdead, 9).unwrap();
+    assert_eq!(granted(other.to_string()), 0);
+    assert_eq!(granted(".".to_owned()), 0);
+    // A node with no desktop guest grants none.
+    let none = RulesetSettings {
+        display_dir: None,
+        ..settings
+    };
+    let planned = plan_ruleset(&none, &run_dir, &[], None).unwrap();
+    let file = Path::new("/run/agentrun/display").join(run_dir.backend_id().to_string());
+    assert_eq!(planned.plan.granted(&file), 0);
 }
 
 #[test]

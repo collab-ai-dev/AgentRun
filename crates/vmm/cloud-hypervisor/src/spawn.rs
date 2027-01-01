@@ -16,8 +16,7 @@ use agentrun_vmm_driver::jail::ruleset::{RulesetInputs, RulesetPlan, negotiate};
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR, VSOCK_SOCKET};
 use agentrun_vmm_driver::vmm_log::VMM_LOG_FILE;
 
-/// The pointer socket of a desktop guest.
-pub const POINTER_SOCKET: &str = "pointer.sock";
+use crate::desktop::own_display_dir;
 
 /// The devices every Cloud Hypervisor VMM opens.
 pub const VMM_DEVICES: [&str; 2] = ["/dev/kvm", "/dev/urandom"];
@@ -51,6 +50,15 @@ impl VmmCommand {
             cwd: run_dir.path().to_path_buf(),
         }
     }
+
+    /// The command with the host's huge pages left whole in what the guest gives back, where
+    /// `left` (`machine.given_back_huge_pages`).
+    pub fn given_back_huge_pages(mut self, left: bool) -> Self {
+        if left {
+            self.args.push(OsString::from("--given-back-huge-pages"));
+        }
+        self
+    }
 }
 
 /// Where the VMM makes its API socket at start.
@@ -61,11 +69,6 @@ pub fn staged_api_socket(run_dir: &RunDir) -> PathBuf {
 /// Where the VMM makes its vsock socket: its own directory.
 pub fn staged_vsock_socket(run_dir: &RunDir) -> PathBuf {
     run_dir.vmm_dir().join(VSOCK_SOCKET)
-}
-
-/// Where the VMM makes a desktop guest's pointer socket.
-pub fn staged_pointer_socket(run_dir: &RunDir) -> PathBuf {
-    run_dir.vmm_dir().join(POINTER_SOCKET)
 }
 
 /// What every VMM's ruleset grants besides its run directory and its VM's files.
@@ -81,7 +84,7 @@ pub struct RulesetSettings {
     /// Each data directory's delta root, the first data directory's first: a VMM spawned before
     /// its VM is known gets its own directory `vms/<backend id>` in each.
     pub delta_roots: Vec<PathBuf>,
-    /// A desktop guest's display directory.
+    /// The directory of the desktop guests' display directories: a VMM is granted its own there.
     pub display_dir: Option<PathBuf>,
 }
 
@@ -117,8 +120,8 @@ pub fn delta_dirs(
 /// Plans one VMM's ruleset over its delta directories `delta_dirs` ([`delta_dirs`], each made
 /// with its `capture/` before the spawn): each is granted as the VM's delta directory, and its
 /// `capture/` lets the VMM make files. No other VM's directory is granted, and never `vms/`
-/// itself. The spawn makes the VMM's own directory, `vmm/`, the only one of the run directory it
-/// makes files in. Where the node applies CPU profiles, their directory `cpu_profile_dir` is read
+/// itself; of the displays only the VMM's own directory, made before the spawn too. The spawn makes
+/// the VMM's own directory, `vmm/`, the only one of the run directory it makes files in. Where the node applies CPU profiles, their directory `cpu_profile_dir` is read
 /// only, like the guest kernels.
 pub fn plan_ruleset(
     settings: &RulesetSettings,
@@ -127,6 +130,7 @@ pub fn plan_ruleset(
     cpu_profile_dir: Option<&Path>,
 ) -> Result<PlannedRuleset> {
     let abi = negotiate(settings.landlock_abi)?;
+    agentrun_vmm_driver::pool_metrics::METRICS.landlock_abi(abi);
     let mut read_only_dirs = settings.read_only_dirs.clone();
     read_only_dirs.extend(cpu_profile_dir.map(Path::to_path_buf));
     let inputs = RulesetInputs {
@@ -137,7 +141,10 @@ pub fn plan_ruleset(
         delta_dir: delta_dirs.first().cloned(),
         other_delta_dirs: delta_dirs.iter().skip(1).cloned().collect(),
         capture_dirs: delta_dirs.iter().map(|dir| dir.join(CAPTURE_DIR)).collect(),
-        display_dir: settings.display_dir.clone(),
+        display_dir: settings
+            .display_dir
+            .as_deref()
+            .map(|root| own_display_dir(root, run_dir.backend_id())),
     };
     Ok(PlannedRuleset {
         plan: RulesetPlan::new(abi, &inputs),

@@ -28,6 +28,7 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn resize(&self, sandbox: SandboxId, request: ResizeRequest) -> Result<ResizeOutcome> {
         let core = &self.core;
         core.check_alive()?;
+        core.admit_operation(agentrun_artifact_format::GuestOperation::Resize)?;
         let _lock = core.lock(sandbox, Access::Mutate)?;
         let mutation = request.mutation;
         if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
@@ -46,7 +47,7 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         let entry = live_row(core, sandbox)?;
-        check_accepts(&entry, Command::Resize)?;
+        check_accepts(core, &entry, Command::Resize)?;
         check_run(&entry, mutation.run)?;
         if let Some(limits) = request.limits
             && limits.flows() != entry.record.limits().flows()
@@ -61,6 +62,9 @@ impl<D: Driver + 'static> Engine<D> {
             request.mem_mib.unwrap_or(current.mem_mib()),
         )
         .map_err(|error| EngineError::invalid(error.to_string()))?;
+        core.settings
+            .sizes
+            .check("the resize's target", target.vcpus(), target.mem_mib())?;
         let boot = entry.record.boot_shape;
         // A boot that only grows gives memory back by a pause of its filesystem alone and a
         // resume that names the size: a conflict with what it runs as, whatever the size asked,
@@ -127,7 +131,7 @@ impl<D: Driver + 'static> Engine<D> {
                 bound,
             )
         };
-        core.live.file(sandbox, live);
+        core.file(sandbox, live);
         let row = answer?;
         Ok(ResizeOutcome {
             reached: row.record.size,

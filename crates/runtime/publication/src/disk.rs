@@ -12,20 +12,23 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use agentrun_artifact_format::{
-    BootstrapExtent, CHAIN_MAJOR, DiskChainDocument, DiskLayer, Extent, FilesystemProfile, Frozen,
-    MAX_DISK_PREFETCH, MAX_INLINE_BOOTSTRAP_BYTES, MAX_LAYERS, ObjectName, RootRole,
+    BootstrapExtent, CHAIN_MAJOR, Compression, DiskChainDocument, DiskLayer, Extent,
+    FilesystemProfile, Frozen, MAX_DISK_PREFETCH, MAX_INLINE_BOOTSTRAP_BYTES, MAX_LAYERS,
+    ObjectName, RootRole, is_zero,
 };
-use agentrun_block_sys::DataExtents;
+use agentrun_block_sys::FileMapping;
 use agentrun_chains::DiskChain;
 use agentrun_cow::PositionalIo;
 use agentrun_cow::delta::{BLOCK, DeltaHeader, Ownership, OwnershipMap, ParentKind};
 use agentrun_cow::file::{check_length, load_sealed_map, read_header};
 use agentrun_identity::{AssignedName, ObjectDigest, TenantId};
 use agentrun_layer_codec::{
-    ChainReader, LSMT_SLOT, LayerEncoder, LayerSummary, OpenLayer, ReadScratch, SECTOR, TAR_BLOCK,
-    Window, ZFile, ZFileEncoder, tar_headers, tar_trailer,
+    ChainReader, LSMT_SLOT, LayerEncoder, LayerSummary, OpenLayer, PassBlocks, ReadScratch, SECTOR,
+    SegmentMapping, TAR_BLOCK, Window, ZFile, tar_headers, tar_trailer,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,7 +39,7 @@ use crate::error::{
     VerifySnafu, refused,
 };
 use crate::metrics::METRICS;
-use crate::record::Compression;
+use crate::record::compressor_of;
 use crate::stop::Stop;
 use crate::store::{FileSource, PublicationStore, StoredObject, file_key};
 
@@ -56,6 +59,10 @@ pub(crate) const MAX_LAYER_DEPTH: u16 = 64;
 const ENCODER_BUILD: &str = env!("CARGO_PKG_VERSION");
 /// The directory of the index of encoded deltas, under the objects.
 const DELTA_LAYERS: &str = ".delta-layers";
+/// The directory of the index of folded tails, under the objects.
+const DISK_FOLDS: &str = ".disk-folds";
+/// How old the time of an index entry grows before a use of the entry renews it.
+const RENEW_AFTER: Duration = Duration::from_secs(300);
 
 /// A byte range of a layer object, as the index of encoded deltas keeps it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -140,18 +147,14 @@ pub(crate) trait RunSink {
     fn zero(&mut self, offset: u64, length: u64) -> Result<()>;
 }
 
-/// A run a verify reads back.
+/// A run a verify reads back, in disk order. What lies between two runs is absent: the layer
+/// must own nothing there.
 #[derive(Clone, Copy, Debug)]
-enum Checked {
-    Data {
-        offset: u64,
-        length: u64,
-        digest: [u8; 32],
-    },
-    Zero {
-        offset: u64,
-        length: u64,
-    },
+struct Checked {
+    offset: u64,
+    length: u64,
+    /// The CRC32C of the run's data; none where the run is owned zero.
+    data: Option<u32>,
 }
 
 struct Recorder<'a, W: Write> {
@@ -164,10 +167,10 @@ impl<W: Write> RunSink for Recorder<'_, W> {
         self.encoder
             .data(offset, bytes)
             .context(LayerSnafu { what: "a layer" })?;
-        self.checks.push(Checked::Data {
+        self.checks.push(Checked {
             offset,
             length: bytes.len() as u64,
-            digest: Sha256::digest(bytes).into(),
+            data: Some(agentrun_artifact_format::crc32c(bytes)),
         });
         Ok(())
     }
@@ -177,11 +180,14 @@ impl<W: Write> RunSink for Recorder<'_, W> {
             .zero(offset, length)
             .context(LayerSnafu { what: "a layer" })?;
         match self.checks.last_mut() {
-            Some(Checked::Zero {
-                offset: o,
-                length: l,
-            }) if *o + *l == offset => *l += length,
-            _ => self.checks.push(Checked::Zero { offset, length }),
+            Some(last) if last.data.is_none() && last.offset + last.length == offset => {
+                last.length += length;
+            }
+            _ => self.checks.push(Checked {
+                offset,
+                length,
+                data: None,
+            }),
         }
         Ok(())
     }
@@ -214,6 +220,19 @@ pub(crate) enum Naming {
     Assigned(TenantId),
 }
 
+/// Writes one layer object into the node's store as [`write_layer`] does, with a note of it that
+/// stands until something names the layer ([`PublicationStore::new_layers`]).
+fn write_noted_layer(
+    store: &PublicationStore,
+    virtual_size: u64,
+    compression: Compression,
+    naming: Naming,
+    feed: &mut dyn FnMut(&mut dyn RunSink) -> Result<()>,
+) -> Result<EncodedLayer> {
+    let note = |name: &ObjectName| store.note_new_layer(name);
+    write_layer_as(store, virtual_size, compression, naming, &note, feed)
+}
+
 /// Writes one layer object into the store: the layer file encoded from what `feed` gives,
 /// wrapped in its archive, read back, named and committed.
 pub(crate) fn write_layer(
@@ -223,8 +242,20 @@ pub(crate) fn write_layer(
     naming: Naming,
     feed: &mut dyn FnMut(&mut dyn RunSink) -> Result<()>,
 ) -> Result<EncodedLayer> {
+    write_layer_as(store, virtual_size, compression, naming, &|_| Ok(()), feed)
+}
+
+/// Writes one layer object into the store; `named` is told its name before the store has it.
+fn write_layer_as(
+    store: &PublicationStore,
+    virtual_size: u64,
+    compression: Compression,
+    naming: Naming,
+    named: &dyn Fn(&ObjectName) -> Result<()>,
+    feed: &mut dyn FnMut(&mut dyn RunSink) -> Result<()>,
+) -> Result<EncodedLayer> {
     let (staged, file) = store.create_staged("layer")?;
-    let outcome = write_staged(&staged, &file, virtual_size, compression, feed);
+    let outcome = write_staged(store, &staged, &file, virtual_size, compression, feed);
     drop(file);
     let written = match outcome {
         Ok(written) => written,
@@ -241,6 +272,7 @@ pub(crate) fn write_layer(
             Naming::Content => ObjectName::Content(hash_file(&path)?),
             Naming::Assigned(tenant) => ObjectName::Assigned(AssignedName::new_v7(tenant)),
         };
+        named(&name)?;
         store.commit(&path, &name, size)?;
         METRICS.layers_encoded_total.inc();
         Ok(EncodedLayer {
@@ -267,6 +299,7 @@ struct Written {
 }
 
 fn write_staged(
+    store: &PublicationStore,
     staged: &Path,
     file: &File,
     virtual_size: u64,
@@ -294,10 +327,11 @@ fn write_staged(
             (summary, summary.layer_size)
         }
         Compression::Lz4 | Compression::Zstd(_) => {
-            let Some(compressor) = compression.compressor()? else {
+            let Some(compressor) = compressor_of(compression)? else {
                 return refused("a compressed layer of no compressor");
             };
-            let zfile = ZFileEncoder::with_compressor(sink, ZFILE_BLOCK, compressor, u64::MAX)
+            let zfile = store
+                .zfile(sink, ZFILE_BLOCK, compressor)
                 .context(LayerSnafu { what })?;
             let mut encoder =
                 LayerEncoder::new(zfile, virtual_size).context(LayerSnafu { what })?;
@@ -430,62 +464,75 @@ pub(crate) fn hash_file(path: &Path) -> Result<ObjectDigest> {
     Ok(ObjectDigest::from_bytes(hasher.finalize().into()))
 }
 
-/// Reads the layer back through a chain reader: each data run must hash as it was given, and
-/// each owned zero must be a `zeroed` mapping.
+/// Reads the layer back through a chain reader: each data run must be mapped and read as it was
+/// given, each owned zero must be a `zeroed` mapping, and the layer must map nothing else: a block
+/// it owned too much would hide the data of the layers beneath it.
 fn verify_layer(path: &Path, payload: Extent, virtual_size: u64, checks: &[Checked]) -> Result<()> {
     let what = "a layer read back";
     let layer =
         OpenLayer::open_payload(FileSource::open(path)?, payload).context(LayerSnafu { what })?;
     let reader =
         ChainReader::from_layers(virtual_size, vec![layer]).context(LayerSnafu { what })?;
+    let differs = |what: &str, offset: u64| {
+        VerifySnafu {
+            what: format!("the layer's {what} at {offset}"),
+        }
+        .fail()
+    };
     let mut scratch = ReadScratch::new();
     let mut buf = Vec::new();
+    let mut end = 0u64;
     for check in checks {
-        match *check {
-            Checked::Data {
-                offset,
-                length,
-                digest,
-            } => {
-                buf.resize(length as usize, 0);
-                reader
-                    .read(offset, &mut buf, &mut scratch)
-                    .context(LayerSnafu { what })?;
-                let back: [u8; 32] = Sha256::digest(&buf).into();
-                if back != digest {
-                    return VerifySnafu {
-                        what: format!("the layer's data at {offset}"),
-                    }
-                    .fail();
-                }
-            }
-            Checked::Zero { offset, length } => {
-                if !zeroed(reader.view(), offset / SECTOR, (offset + length) / SECTOR) {
-                    return VerifySnafu {
-                        what: format!("the layer's zero at {offset}"),
-                    }
-                    .fail();
-                }
-            }
+        let Checked {
+            offset,
+            length,
+            data,
+        } = *check;
+        if maps_any(reader.view(), end / SECTOR, offset / SECTOR) {
+            return differs("absent range", end);
         }
+        end = offset + length;
+        let mapped = maps_all(reader.view(), offset / SECTOR, end / SECTOR, data.is_none());
+        let Some(crc) = data else {
+            if !mapped {
+                return differs("zero", offset);
+            }
+            continue;
+        };
+        buf.resize(length as usize, 0);
+        reader
+            .read(offset, &mut buf, &mut scratch)
+            .context(LayerSnafu { what })?;
+        if !mapped || agentrun_artifact_format::crc32c(&buf) != crc {
+            return differs("data", offset);
+        }
+    }
+    if maps_any(reader.view(), end / SECTOR, virtual_size.div_ceil(SECTOR)) {
+        return differs("absent range", end);
     }
     Ok(())
 }
 
-/// Whether the view maps every sector of `first..end` as zeroed.
-fn zeroed(view: &[agentrun_layer_codec::SegmentMapping], first: u64, end: u64) -> bool {
+/// Whether the view maps every sector of `first..end`, each as zeroed or each as data.
+fn maps_all(view: &[SegmentMapping], first: u64, end: u64, zeroed: bool) -> bool {
     let mut at = first;
     let start = view.partition_point(|m| m.end() <= first);
     for m in view.iter().skip(start) {
         if at >= end {
             break;
         }
-        if m.offset() > at || !m.zeroed() {
+        if m.offset() > at || m.zeroed() != zeroed {
             return false;
         }
         at = m.end();
     }
     at >= end
+}
+
+/// Whether the view maps a sector of `first..end`.
+fn maps_any(view: &[SegmentMapping], first: u64, end: u64) -> bool {
+    let start = view.partition_point(|m| m.end() <= first);
+    first < end && view.get(start).is_some_and(|m| m.offset() < end)
 }
 
 /// The extents of the layer object a node holds before a guest's first read: the archive's
@@ -567,8 +614,7 @@ fn feed_image(
 ) -> Result<()> {
     let mut buf = vec![0u8; PIECE as usize];
     let mut next = 0u64;
-    for run in DataExtents::new(file, 0..size) {
-        let run = run.context(ExtentsSnafu { path })?;
+    for run in FileMapping::data(file, 0..size).context(ExtentsSnafu { path })? {
         let start = (run.start / BLOCK * BLOCK).max(next);
         let end = run.end.next_multiple_of(BLOCK).min(size);
         let mut at = start;
@@ -581,14 +627,14 @@ fn feed_image(
             let mut i = 0usize;
             while i < n {
                 let block = (BLOCK as usize).min(n - i);
-                if piece[i..i + block].iter().all(|&b| b == 0) {
+                if is_zero(&piece[i..i + block]) {
                     i += block;
                     continue;
                 }
                 let first = i;
                 while i < n {
                     let block = (BLOCK as usize).min(n - i);
-                    if piece[i..i + block].iter().all(|&b| b == 0) {
+                    if is_zero(&piece[i..i + block]) {
                         break;
                     }
                     i += block;
@@ -611,8 +657,8 @@ struct OpenedDelta {
 }
 
 impl OpenedDelta {
-    fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).context(IoSnafu { op: "open", path })?;
+    /// The sealed delta that `file`, opened at `path`, is.
+    fn of(file: File, path: &Path) -> Result<Self> {
         let io = PositionalIo::new(file.try_clone().context(IoSnafu {
             op: "duplicate a descriptor of",
             path,
@@ -679,18 +725,29 @@ impl OpenedDelta {
     }
 }
 
-fn index_path(store: &PublicationStore, compression: Compression, key: &str) -> PathBuf {
+fn index_path(
+    store: &PublicationStore,
+    index: &str,
+    compression: Compression,
+    key: &str,
+) -> PathBuf {
     store
         .objects()
-        .join(DELTA_LAYERS)
-        .join(format!("lsmt-{}-{ENCODER_BUILD}", compression.as_str()))
+        .join(index)
+        .join(format!("lsmt-{}-{ENCODER_BUILD}", compression))
         .join(key)
 }
 
-/// The layer the index names for `key`, where the store still holds its object.
+/// The layer the index names at `path`, where the store still holds its object. The entry lives
+/// on from this use.
 fn indexed(store: &PublicationStore, path: &Path) -> Option<EncodedLayer> {
     match PublicationStore::read_record::<EncodedLayer>(path) {
-        Ok(Some(layer)) if store.holds(&layer.name, layer.encoded_size) => Some(layer),
+        Ok(Some(layer)) if store.holds(&layer.name, layer.encoded_size) => {
+            if let Err(error) = renew(path) {
+                tracing::debug!(path = %path.display(), %error, "an index entry keeps its age");
+            }
+            Some(layer)
+        }
         Ok(_) => None,
         Err(error) => {
             // A lost or damaged entry costs one encode again.
@@ -700,37 +757,61 @@ fn indexed(store: &PublicationStore, path: &Path) -> Option<EncodedLayer> {
     }
 }
 
+/// Renews the time of the index entry at `path`, where it is old enough to be worth a write.
+fn renew(path: &Path) -> io::Result<()> {
+    let entry = File::open(path)?;
+    let now = SystemTime::now();
+    let written = entry.metadata()?.modified()?;
+    match now.duration_since(written) {
+        Ok(age) if age >= RENEW_AFTER => entry.set_modified(now),
+        _ => Ok(()),
+    }
+}
+
 /// One entry of the store's encode cache: where it is, the object it names (none where it does
-/// not read: a lost entry costs one encode again) and when it was written.
+/// not read: a lost entry costs one encode again) and when it was last used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheEntry {
     /// The entry's file.
     pub path: PathBuf,
     /// The layer object it names.
     pub name: Option<ObjectName>,
-    /// When it was written.
-    pub written: std::time::SystemTime,
+    /// Whether the store holds the object whole: an entry whose object is gone serves nobody.
+    pub held: bool,
+    /// When it was written, or used since to within [`RENEW_AFTER`].
+    pub used: SystemTime,
 }
 
-/// Every entry of the store's encode cache, of every compression and encoder build. A store
-/// with no cache has none.
+/// Every entry of the store's encode cache (the layers of deltas and images, and the folded
+/// tails), of every compression and encoder build. A store with no cache has none.
 pub fn cache_entries(store: &PublicationStore) -> Result<Vec<CacheEntry>> {
-    let root = store.objects().join(DELTA_LAYERS);
     let mut entries = Vec::new();
-    let builds = match std::fs::read_dir(&root) {
+    for index in [DELTA_LAYERS, DISK_FOLDS] {
+        index_entries(store, &store.objects().join(index), &mut entries)?;
+    }
+    Ok(entries)
+}
+
+/// Adds every entry of the index at `root` to `entries`.
+fn index_entries(
+    store: &PublicationStore,
+    root: &Path,
+    entries: &mut Vec<CacheEntry>,
+) -> Result<()> {
+    let builds = match std::fs::read_dir(root) {
         Ok(builds) => builds,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(entries),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(error).context(IoSnafu {
                 op: "list",
-                path: &root,
+                path: root,
             });
         }
     };
     for build in builds {
         let build = build.context(IoSnafu {
             op: "list",
-            path: &root,
+            path: root,
         })?;
         let dir = build.path();
         if !dir.is_dir() {
@@ -751,28 +832,42 @@ pub fn cache_entries(store: &PublicationStore) -> Result<Vec<CacheEntry>> {
             if !meta.is_file() {
                 continue;
             }
-            let name = PublicationStore::read_record::<EncodedLayer>(&path)
-                .ok()
-                .flatten()
-                .map(|layer| layer.name);
+            let layer = PublicationStore::read_record::<EncodedLayer>(&path);
+            let layer = layer.ok().flatten();
+            let is_held = |layer: &EncodedLayer| store.holds(&layer.name, layer.encoded_size);
             entries.push(CacheEntry {
                 path,
-                name,
-                written: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                name: layer.as_ref().map(|layer| layer.name),
+                held: layer.as_ref().is_some_and(is_held),
+                used: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             });
         }
     }
-    Ok(entries)
+    Ok(())
 }
 
-fn remember(path: &Path, layer: &EncodedLayer) -> Result<()> {
+/// Writes the index entry at `path` that names `layer`, whose note goes then.
+fn remember(store: &PublicationStore, path: &Path, layer: &EncodedLayer) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).context(IoSnafu {
             op: "make the directory",
             path: parent,
         })?;
     }
-    PublicationStore::write_record(path, layer)
+    PublicationStore::write_record(path, layer)?;
+    store.forget_new_layer(&layer.name)
+}
+
+/// Refuses an encode of the file at `path`, whose key was `key`, where the file was written
+/// since: the layer holds bytes of two states.
+fn check_unchanged(file: &File, path: &Path, key: &str) -> Result<()> {
+    if file_key(file, path)? == key {
+        return Ok(());
+    }
+    refused(format!(
+        "{} was written while it was encoded",
+        path.display()
+    ))
 }
 
 /// The layer of the image at `path`, named by its content: from the index where an earlier
@@ -783,20 +878,22 @@ pub fn image_layer(
     compression: Compression,
     stop: &Stop,
 ) -> Result<EncodedLayer> {
-    let index = index_path(store, compression, &file_key(path)?);
+    let file = File::open(path).context(IoSnafu { op: "open", path })?;
+    let key = file_key(&file, path)?;
+    let index = index_path(store, DELTA_LAYERS, compression, &key);
     if let Some(layer) = indexed(store, &index) {
         METRICS.layers_reused_total.inc();
         return Ok(layer);
     }
-    let file = File::open(path).context(IoSnafu { op: "open", path })?;
     let size = file.metadata().context(IoSnafu { op: "stat", path })?.len();
     if size == 0 || !size.is_multiple_of(SECTOR) {
         return refused(format!("an image of {size} bytes, not whole sectors"));
     }
-    let layer = write_layer(store, size, compression, Naming::Content, &mut |sink| {
-        feed_image(&file, path, size, stop, sink)
+    let layer = write_noted_layer(store, size, compression, Naming::Content, &mut |sink| {
+        feed_image(&file, path, size, stop, sink)?;
+        check_unchanged(&file, path, &key)
     })?;
-    remember(&index, &layer)?;
+    remember(store, &index, &layer)?;
     Ok(layer)
 }
 
@@ -820,21 +917,24 @@ fn named_delta_layer(
     naming: Naming,
     stop: &Stop,
 ) -> Result<EncodedLayer> {
+    let file = File::open(path).context(IoSnafu { op: "open", path })?;
+    let state = file_key(&file, path)?;
     let key = match naming {
-        Naming::Assigned(_) => file_key(path)?,
-        Naming::Content => format!("{}.content", file_key(path)?),
+        Naming::Assigned(_) => state.clone(),
+        Naming::Content => format!("{state}.content"),
     };
-    let index = index_path(store, compression, &key);
+    let index = index_path(store, DELTA_LAYERS, compression, &key);
     if let Some(layer) = indexed(store, &index) {
         METRICS.layers_reused_total.inc();
         return Ok(layer);
     }
-    let delta = OpenedDelta::open(path)?;
+    let delta = OpenedDelta::of(file, path)?;
     let size = delta.header.size;
-    let layer = write_layer(store, size, compression, naming, &mut |sink| {
-        delta.feed(stop, sink)
+    let layer = write_noted_layer(store, size, compression, naming, &mut |sink| {
+        delta.feed(stop, sink)?;
+        check_unchanged(&delta.file, path, &state)
     })?;
-    remember(&index, &layer)?;
+    remember(store, &index, &layer)?;
     Ok(layer)
 }
 
@@ -861,35 +961,53 @@ fn open_held(store: &PublicationStore, layer: &DiskLayer) -> Result<OpenLayer<Fi
     })
 }
 
-/// Rewrites `layers` (base first, each an object the store holds whole) into one layer under an
-/// assigned name of `tenant`: each sector from the newest layer that maps it, absences kept
+/// Rewrites `layers` (base first, each an object the store holds whole) into one layer under
+/// `naming`: each sector from the newest layer that maps it, absences kept
 /// absent and explicit zeros kept as zeros, so the layer stands in their place over the same
 /// layers below.
-pub fn fold_layers(
+fn fold_layers(
     store: &PublicationStore,
     layers: &[DiskLayer],
     virtual_size: u64,
     compression: Compression,
-    tenant: TenantId,
+    naming: Naming,
     stop: &Stop,
 ) -> Result<EncodedLayer> {
     if layers.is_empty() {
         return refused("a fold of no layer");
     }
+    let blocks = PassBlocks::for_a_pass();
     let opened = layers
         .iter()
-        .map(|layer| open_held(store, layer))
+        .map(|layer| {
+            let opened = open_held(store, layer)?;
+            Ok(opened.with_blocks(Arc::clone(&blocks), layer.name))
+        })
         .collect::<Result<Vec<_>>>()?;
     let reader = ChainReader::from_layers(virtual_size, opened).context(LayerSnafu {
         what: "the layers a fold reads",
     })?;
-    write_layer(
-        store,
-        virtual_size,
-        compression,
-        Naming::Assigned(tenant),
-        &mut |sink| feed_view(&reader, stop, sink),
-    )
+    write_noted_layer(store, virtual_size, compression, naming, &mut |sink| {
+        feed_view(&reader, stop, sink)
+    })
+}
+
+/// The key of the fold of `tail` (base first) under `naming`: a digest of the layers' names, in
+/// their order, and of who the fold is named for.
+fn fold_key(tail: &[DiskLayer], naming: Naming) -> String {
+    let mut names = String::new();
+    for layer in tail {
+        names.push_str(&layer.name.to_string());
+        names.push('\n');
+    }
+    let named_for = match naming {
+        Naming::Assigned(tenant) => tenant.to_string(),
+        Naming::Content => "content".to_owned(),
+    };
+    let digest = ObjectDigest::of_bytes(names.as_bytes());
+    let digest = digest.to_string();
+    let hex = digest.rsplit(':').next().unwrap_or(&digest);
+    format!("{hex}.{named_for}")
 }
 
 /// Feeds what the merged view of `reader` maps, in disk order: data read through the view in
@@ -930,6 +1048,23 @@ pub struct EncodedDisk {
     /// The layers the closure carries, base first: a held base's too; a referenced registered
     /// layer is left out.
     pub layers: Vec<StoredObject>,
+    /// The layers the document names that the closure does not carry, base first.
+    pub referenced: Vec<StoredObject>,
+}
+
+/// Whether a chain over `document` may reference every one of its layers, however many are added
+/// above: one near its depth ceiling folds its tail, which takes in layers of the base and needs
+/// their bytes.
+pub fn stays_whole_below(document: &DiskChainDocument) -> bool {
+    document.lowers.len() + 2 <= depth_ceiling(document.max_layer_depth)
+}
+
+fn layer_object(layer: &DiskLayer) -> StoredObject {
+    StoredObject {
+        name: layer.name,
+        size: layer.encoded_size,
+        media_type: layer.media_type.clone(),
+    }
 }
 
 /// The base of a local chain.
@@ -942,6 +1077,41 @@ pub enum LocalBase<'a> {
     Held(&'a Frozen<DiskChainDocument>),
     /// A raw image, encoded as the chain's first layer.
     Image(&'a Path),
+    /// A raw image that is the realization of a known chain, encoded as [`LocalBase::Image`] is:
+    /// the disk keeps the filesystem, the role and the block size of the chain's document, and
+    /// no superblock is read. A guest that owns its whole disk has none to read.
+    Realized(&'a Path, &'a Frozen<DiskChainDocument>),
+}
+
+impl<'a> LocalBase<'a> {
+    /// The raw image to encode, where the base is one.
+    fn image(&self) -> Option<&'a Path> {
+        match *self {
+            LocalBase::Image(image) | LocalBase::Realized(image, _) => Some(image),
+            LocalBase::Chain(_) | LocalBase::Held(_) => None,
+        }
+    }
+}
+
+/// What a chain that references no other says of its disk.
+struct Kind {
+    filesystem: FilesystemProfile,
+    root: RootRole,
+    subject: ObjectDigest,
+    /// The logical block size; none takes the largest the disk's size allows.
+    block: Option<u32>,
+}
+
+impl Kind {
+    /// What `document` says, for a disk derived from its chain.
+    fn of(document: &Frozen<DiskChainDocument>) -> Kind {
+        Kind {
+            filesystem: document.filesystem,
+            root: document.root.clone(),
+            subject: ObjectDigest::from_bytes(*document.identity().as_bytes()),
+            block: Some(document.logical_block_size),
+        }
+    }
 }
 
 /// A backing's recorded first reads of a disk as `document`'s prefetch list: each extent widened
@@ -1003,6 +1173,46 @@ pub fn chain_ext4_profile(image: &Path, deltas: &[PathBuf]) -> Result<Filesystem
     ext4_of(&block[1024..2048], head)
 }
 
+/// What the first mount reads of the filesystem on the disk of `size` bytes that the sealed
+/// `deltas` (newest first) make over the raw `image`. None where that cannot be said: it is a hint.
+fn mount_reads(image: &Path, deltas: &[PathBuf], size: u64) -> Option<Vec<Extent>> {
+    let ranges = match deltas.first() {
+        None => File::open(image)
+            .context(IoSnafu {
+                op: "open",
+                path: image,
+            })
+            .and_then(|file| {
+                let read = |offset: u64, buf: &mut [u8]| {
+                    file.read_exact_at(buf, offset).context(IoSnafu {
+                        op: "read",
+                        path: image,
+                    })
+                };
+                crate::mount_reads::of_ext4(read, size)
+            }),
+        Some(head) => {
+            let dir = head.parent()?;
+            let name = head.file_name()?.to_string_lossy();
+            DiskChain::from_head(dir, &name)
+                .and_then(|chain| agentrun_chains::chain::ChainReader::open(&chain, image))
+                .context(ChainSnafu)
+                .and_then(|reader| {
+                    let read =
+                        |offset: u64, buf: &mut [u8]| reader.read(offset, buf).context(ChainSnafu);
+                    crate::mount_reads::of_ext4(read, size)
+                })
+        }
+    };
+    match ranges {
+        Ok(ranges) => ranges,
+        Err(error) => {
+            tracing::debug!(image = %image.display(), %error, "what a first mount reads of a disk was not found out");
+            None
+        }
+    }
+}
+
 /// The ext4 profile a superblock `sb` (its first 1024 bytes) states; `path` names the disk.
 fn ext4_of(sb: &[u8], path: &Path) -> Result<FilesystemProfile> {
     if sb.len() < 1024 {
@@ -1039,6 +1249,9 @@ pub struct DiskEncoder<'a> {
     pub producer: &'a str,
     /// The step's stop.
     pub stop: &'a Stop,
+    /// The layers that a later encode is to add to the chain: it keeps as many places below its
+    /// ceiling, so that the later one, which may keep a guest waiting, folds nothing.
+    pub reserve: usize,
 }
 
 impl DiskEncoder<'_> {
@@ -1050,15 +1263,20 @@ impl DiskEncoder<'_> {
         base: Option<&Frozen<DiskChainDocument>>,
     ) -> Result<EncodedDisk> {
         let layer = image_layer(self.store, image, self.compression, self.stop)?;
-        let (filesystem, root, subject) = match base {
-            Some(base) => (
-                base.filesystem,
-                base.root.clone(),
-                ObjectDigest::from_bytes(*base.identity().as_bytes()),
-            ),
-            None => (ext4_profile(image)?, RootRole::Disk, content_of(&layer)?),
+        let kind = match base {
+            Some(base) => Kind::of(base),
+            None => Kind {
+                filesystem: ext4_profile(image)?,
+                root: RootRole::Disk,
+                subject: content_of(&layer)?,
+                block: None,
+            },
         };
-        self.standalone(vec![layer], filesystem, root, subject, None)
+        let mounts = match base {
+            Some(base) => Some(base.prefetch.clone()),
+            None => mount_reads(image, &[], layer.virtual_size),
+        };
+        self.standalone(vec![layer], kind, mounts.as_deref())
     }
 
     /// The chain of the sealed `deltas` (newest first, each in the directory of the first) over
@@ -1080,7 +1298,8 @@ impl DiskEncoder<'_> {
 
     /// [`DiskEncoder::local_named`] whose document names `recorded` as its prefetch list, where
     /// given: the first reads a backing recorded of the disk, normalized as
-    /// [`recorded_prefetch`] normalizes them. None keeps the base's hint.
+    /// [`recorded_prefetch`] normalizes them. None keeps the base's hint; a disk over a plain image,
+    /// which has none, gets what a first mount reads of its filesystem.
     pub fn local_recorded(
         &self,
         base: LocalBase<'_>,
@@ -1096,7 +1315,7 @@ impl DiskEncoder<'_> {
         let size = check_chain(deltas, &base)?;
         let mut layers = Vec::with_capacity(deltas.len() + 1);
         let mut derived = None;
-        if let LocalBase::Image(image) = base {
+        if let Some(image) = base.image() {
             let layer = image_layer(self.store, image, self.compression, self.stop)?;
             if layer.virtual_size != size {
                 return refused("a base image of another size than its deltas");
@@ -1117,14 +1336,30 @@ impl DiskEncoder<'_> {
             }
         }
         match base {
-            LocalBase::Chain(document) => self.over(document, layers, recorded, false),
-            LocalBase::Held(document) => self.over(document, layers, recorded, true),
+            LocalBase::Chain(document) => self.over(document, layers, recorded, false, naming),
+            LocalBase::Held(document) => self.over(document, layers, recorded, true, naming),
             LocalBase::Image(image) => {
                 let Some(subject) = derived else {
                     return refused("a chain with no layer");
                 };
-                let profile = chain_ext4_profile(image, deltas)?;
-                self.standalone(layers, profile, RootRole::Disk, subject, recorded)
+                let kind = Kind {
+                    filesystem: chain_ext4_profile(image, deltas)?,
+                    root: RootRole::Disk,
+                    subject,
+                    block: None,
+                };
+                let mounts = match recorded {
+                    Some(_) => None,
+                    None => mount_reads(image, deltas, size),
+                };
+                self.standalone(layers, kind, recorded.or(mounts.as_deref()))
+            }
+            LocalBase::Realized(_, document) => {
+                if document.virtual_size != size {
+                    return refused("a base of another size than the disk of its deltas");
+                }
+                let recorded = recorded.or(Some(&document.prefetch));
+                self.standalone(layers, Kind::of(document), recorded)
             }
         }
     }
@@ -1132,19 +1367,24 @@ impl DiskEncoder<'_> {
     fn standalone(
         &self,
         layers: Vec<EncodedLayer>,
-        filesystem: FilesystemProfile,
-        root: RootRole,
-        subject: ObjectDigest,
+        kind: Kind,
         recorded: Option<&[Extent]>,
     ) -> Result<EncodedDisk> {
         let Some(virtual_size) = layers.first().map(|l| l.virtual_size) else {
             return refused("a chain with no layer");
         };
-        let block: u32 = if virtual_size.is_multiple_of(4096) {
+        let Kind {
+            filesystem,
+            root,
+            subject,
+            block,
+        } = kind;
+        let largest = if virtual_size.is_multiple_of(4096) {
             4096
         } else {
             512
         };
+        let block = block.unwrap_or(largest);
         let bootstrap = self.bootstrap(&[], &layers, inline_allowed(&root))?;
         let document = DiskChainDocument {
             minimum_reader_major: CHAIN_MAJOR,
@@ -1176,12 +1416,13 @@ impl DiskEncoder<'_> {
         layers: Vec<EncodedLayer>,
         recorded: Option<&[Extent]>,
         carried: bool,
+        naming: Naming,
     ) -> Result<EncodedDisk> {
         if layers.iter().any(|l| l.virtual_size != base.virtual_size) {
             return refused("a delta of another size than its base's disk");
         }
         let ceiling = depth_ceiling(base.max_layer_depth);
-        let (kept, layers) = self.fold_tail(base, layers, ceiling)?;
+        let (kept, layers) = self.fold_tail(base, layers, ceiling, naming)?;
         let mut lowers = base.lowers[..kept].to_vec();
         let below = if carried {
             self.held_layers(&lowers)?
@@ -1233,28 +1474,24 @@ impl DiskEncoder<'_> {
                 layer.name
             ));
         }
-        Ok(lowers
-            .iter()
-            .map(|layer| StoredObject {
-                name: layer.name,
-                size: layer.encoded_size,
-                media_type: layer.media_type.clone(),
-            })
-            .collect())
+        Ok(lowers.iter().map(layer_object).collect())
     }
 
     /// Folds the tail of a chain that would pass `ceiling`: the layers from position
     /// `ceiling - 2` to the end (the base's lowers then `layers`) are rewritten into one, so the
     /// chain is `ceiling - 1` deep and keeps one slot. Answers how many of the base's lowers stay
-    /// and the layers that stand above them. The lowers below the fold never change.
+    /// and the layers that stand above them. The lowers below the fold never change. A fold is
+    /// remembered by the names of what it folded, and one of all but the newest layer serves too:
+    /// the slot that it kept is the newest one's.
     fn fold_tail(
         &self,
         base: &Frozen<DiskChainDocument>,
         layers: Vec<EncodedLayer>,
         ceiling: usize,
+        naming: Naming,
     ) -> Result<(usize, Vec<EncodedLayer>)> {
         let total = base.lowers.len() + layers.len();
-        if total <= ceiling {
+        if total + self.reserve <= ceiling {
             return Ok((base.lowers.len(), layers));
         }
         if ceiling < 2 {
@@ -1268,21 +1505,49 @@ impl DiskEncoder<'_> {
         let mut tail: Vec<DiskLayer> = base.lowers[kept..].to_vec();
         let stay = from.saturating_sub(base.lowers.len());
         tail.extend(layers[stay..].iter().map(EncodedLayer::disk_layer));
-        let folded = fold_layers(
-            self.store,
-            &tail,
-            base.virtual_size,
-            self.compression,
-            self.tenant,
-            self.stop,
-        )?;
-        tracing::info!(
-            folded = tail.len(),
-            ceiling,
-            "a publication at its depth ceiling folded its tail"
-        );
+        let index = |tail: &[DiskLayer]| {
+            let key = fold_key(tail, naming);
+            index_path(self.store, DISK_FOLDS, self.compression, &key)
+        };
+        let whole = index(&tail);
+        let mut newest = None;
+        let mut found = indexed(self.store, &whole);
+        if found.is_none()
+            && self.reserve == 0
+            && let ([below @ .., _], Some(last)) = (&tail[..], layers.last())
+            && below.len() > 1
+        {
+            found = indexed(self.store, &index(below));
+            newest = found.is_some().then(|| last.clone());
+        }
+        let folded = match found {
+            Some(folded) => {
+                METRICS.tail_folds_reused_total.inc();
+                folded
+            }
+            None => {
+                let folded = fold_layers(
+                    self.store,
+                    &tail,
+                    base.virtual_size,
+                    self.compression,
+                    naming,
+                    self.stop,
+                )?;
+                remember(self.store, &whole, &folded)?;
+                METRICS.tail_folds_total.inc();
+                METRICS.tail_folded_bytes_total.add(folded.encoded_size);
+                tracing::info!(
+                    folded = tail.len(),
+                    ceiling,
+                    "a publication at its depth ceiling folded its tail"
+                );
+                folded
+            }
+        };
         let mut above: Vec<EncodedLayer> = layers.into_iter().take(stay).collect();
         above.push(folded);
+        above.extend(newest);
         Ok((kept, above))
     }
 
@@ -1303,7 +1568,7 @@ impl DiskEncoder<'_> {
             &document.lowers[window.clone()],
             document.virtual_size,
             self.compression,
-            self.tenant,
+            Naming::Assigned(self.tenant),
             self.stop,
         )?;
         let mut lowers = document.lowers[..window.start].to_vec();
@@ -1414,13 +1679,19 @@ impl DiskEncoder<'_> {
             size: document.bytes().len() as u64,
             media_type: DISK_CHAIN_MEDIA_TYPE.to_owned(),
         };
+        let layers: Vec<StoredObject> = below
+            .into_iter()
+            .chain(layers.iter().map(EncodedLayer::object))
+            .collect();
+        let referenced = (document.lowers.iter())
+            .filter(|lower| !layers.iter().any(|carried| carried.name == lower.name))
+            .map(layer_object)
+            .collect();
         Ok(EncodedDisk {
             document,
             document_object,
-            layers: below
-                .into_iter()
-                .chain(layers.iter().map(EncodedLayer::object))
-                .collect(),
+            layers,
+            referenced,
         })
     }
 }
@@ -1454,7 +1725,7 @@ fn check_chain(deltas: &[PathBuf], base: &LocalBase<'_>) -> Result<u64> {
         return refused("the plan's deltas are not the chain its head walks");
     }
     let (kind, _) = chain.base();
-    if matches!(base, LocalBase::Image(_)) && kind != ParentKind::RawFile {
+    if base.image().is_some() && kind != ParentKind::RawFile {
         return refused("an image base under deltas whose base is not a raw file");
     }
     Ok(chain.size())

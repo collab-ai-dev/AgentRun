@@ -26,6 +26,8 @@ pub const DEFAULT_BURST_RESTORES_AT: u32 = 10;
 pub const REQUIRED_FLAGS: [&str; 3] = ["--enable-pci", "--create-vm-ahead", "--threads-ahead"];
 /// The process flag of direct I/O on host block devices.
 pub const DIRECT_IO_FLAG: &str = "--direct-io-block-devices";
+/// The flag that leaves the host's huge pages whole in what a guest gives back.
+pub const GIVEN_BACK_HUGE_PAGES_FLAG: &str = "--given-back-huge-pages";
 
 /// How a capture writes the guest's memory (`vmm.capture_writes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -219,6 +221,9 @@ pub struct FirecrackerConfig {
     pub facts: BinaryFacts,
     /// The host's KVM ABI class.
     pub kvm_abi: KvmAbiClass,
+    /// What the state of the node's guests is marked with beside the VMM's format; none for
+    /// Linux guests.
+    pub guest_mark: Option<String>,
     pub features: NodeFeatures,
     /// The node's dirty-page tracking (`snapshot.mode = soft-dirty`); a layered memory always
     /// tracks.

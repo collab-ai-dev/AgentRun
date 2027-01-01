@@ -1,15 +1,17 @@
 use std::sync::Arc;
 
-use agentrun_artifact_format::ObjectName;
-use agentrun_identity::{ContentDigest, OperationId};
-use agentrun_remote_reads::{Engine, EngineSettings};
+use agentrun_artifact_format::{ChainRef, ObjectName, SizedObject};
+use agentrun_identity::{ChainIdentity, ContentDigest, ObjectDigest, OperationId};
+use agentrun_remote_reads::{Engine, EngineSettings, RequestClass};
 
-use super::{CANCELLED, ORDER, PeerImports, link_held};
+use super::{
+    CANCELLED, Gather, ORDER, PeerImports, Placed, agrees, copy_whole, link_held, objects_of,
+};
 use crate::clock::unix_millis;
-use crate::peer::client::PeerFailure;
+use crate::fill::StoreDirs;
 use crate::peer::{ClientSettings, PeerClient, RangeIdentity};
 use crate::records::peer::{CancelPeerImport, ImportLimits, NamedPeer, PeerImport, SizedDigest};
-use crate::testkit::{artifact, content};
+use crate::testkit::{artifact, content, memory_chain};
 
 fn imports(root: &std::path::Path, held: Vec<std::path::PathBuf>) -> Arc<PeerImports> {
     PeerImports::new(
@@ -20,6 +22,7 @@ fn imports(root: &std::path::Path, held: Vec<std::path::PathBuf>) -> Arc<PeerImp
         ),
         root.to_path_buf(),
         held,
+        None,
         Engine::new(EngineSettings::default()).scheduler().clone(),
     )
 }
@@ -142,58 +145,115 @@ async fn imports_of_one_closure_take_turns_and_wait_no_longer_than_their_deadlin
     assert_eq!(imports.turns(), 1);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_busy_source_is_waited_out_until_the_deadline_and_a_refusal_is_not() {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
+#[test]
+fn an_import_waits_with_the_starts_and_a_round_with_the_fills() {
+    assert_eq!(Gather::Import.class(), RequestClass::Startup);
+    assert_eq!(Gather::Ahead.class(), RequestClass::MemoryFill);
+}
 
-    use tokio::time::Instant;
-
-    let asked = AtomicU32::new(0);
-    // Busy `times` times, then `last`.
-    let ask = |times: u32, last: fn() -> std::result::Result<u32, PeerFailure>| {
-        let asked = &asked;
-        asked.store(0, Ordering::SeqCst);
-        move || async move {
-            if asked.fetch_add(1, Ordering::SeqCst) < times {
-                Err(PeerFailure::Busy)
-            } else {
-                last()
-            }
-        }
+/// An import that fails later loses nothing it fetched: the store has it, and the next attempt
+/// links it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_s_objects_are_in_the_store_too_and_the_next_attempt_links_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = b"an object of a closure".repeat(1_000);
+    let ObjectName::Content(digest) = content(&bytes) else {
+        unreachable!()
     };
-    let served = || Ok(7);
-
-    // The provider's view of the members trails the cell: 50, 100, 200 and 400 ms of pauses.
-    let started = Instant::now();
-    let until = started + Duration::from_secs(20);
-    let answer = super::while_busy(until, "a document", ask(4, served)).await;
-    assert!(matches!(answer, Ok(7)));
-    assert_eq!(asked.load(Ordering::SeqCst), 5);
-    assert_eq!(started.elapsed(), Duration::from_millis(750));
-
-    // Busy past the deadline: the pauses go no higher than 500 ms, and no ask starts after it.
-    let started = Instant::now();
-    let until = started + Duration::from_secs(2);
-    let answer = super::while_busy(until, "a document", ask(u32::MAX, served)).await;
-    assert!(matches!(answer, Err(PeerFailure::Busy)));
-    assert_eq!(asked.load(Ordering::SeqCst), 7);
-    assert_eq!(started.elapsed(), Duration::from_millis(1_750));
-
-    // An instant already past asks once.
-    let answer = super::while_busy(Instant::now(), "a document", ask(u32::MAX, served)).await;
-    assert!(matches!(answer, Err(PeerFailure::Busy)));
-    assert_eq!(asked.load(Ordering::SeqCst), 1);
-
-    // Any other answer is the read's.
-    let refused = || {
-        Err(PeerFailure::Refused {
-            reason: "no".into(),
-            retryable: false,
-        })
+    let object = SizedDigest {
+        digest,
+        size: bytes.len() as u64,
     };
-    let until = Instant::now() + Duration::from_secs(20);
-    let answer = super::while_busy(until, "a document", ask(1, refused)).await;
-    assert!(matches!(answer, Err(PeerFailure::Refused { .. })));
-    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    let store_dir = dir.path().join("hydrated");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let store = Arc::new(StoreDirs::new(vec![store_dir.clone()], 95));
+    let imports = PeerImports::new(
+        PeerClient::new(
+            RangeIdentity::from_secret(&[1; 32]).unwrap(),
+            "node/1".into(),
+            ClientSettings::default(),
+        ),
+        dir.path().join("imports"),
+        vec![store_dir.clone()],
+        Some(store),
+        Engine::new(EngineSettings::default()).scheduler().clone(),
+    );
+    let into = |attempt: &str| {
+        let attempt = dir.path().join("imports/attempts").join(attempt);
+        let objects = attempt.join("objects");
+        let placed = imports
+            .link_or_place(&[object], &attempt, &objects)
+            .unwrap();
+        (placed, objects.join(content(&bytes).to_string()))
+    };
+    let (placed, target) = into("first");
+    let [
+        (
+            _,
+            Placed::Import {
+                store: Some(at),
+                own,
+            },
+        ),
+    ] = placed.as_slice()
+    else {
+        panic!("{placed:?}");
+    };
+    assert_eq!(own.target, target);
+    assert!(at.target.starts_with(&store_dir) && !target.exists());
+
+    // As a fetch leaves it.
+    std::fs::write(&at.target, &bytes).unwrap();
+    let (placed, target) = into("second");
+    assert!(placed.is_empty(), "{placed:?}");
+    assert_eq!(std::fs::read(target).unwrap(), bytes);
+}
+
+/// A root whose list of a chain lacks an object that the chain's document names, or gives it another
+/// size, describes no closure that a guest could start from.
+#[test]
+fn a_root_s_list_names_what_its_chain_needs() {
+    let chain = memory_chain(4);
+    let document = chain.text.as_bytes();
+    let named = objects_of(document).unwrap();
+    assert!(named.len() > 3);
+    let listed = |objects: &[(ObjectName, u64)]| ChainRef {
+        document: ChainIdentity::from_bytes(*ObjectDigest::of_bytes(document).as_bytes()),
+        objects: (objects.iter())
+            .map(|&(name, size)| SizedObject { name, size })
+            .collect(),
+    };
+    agrees(&listed(&named), document).unwrap();
+    // More than the chain needs is no harm.
+    let mut more = named.clone();
+    more.push((content(b"of another chain"), 16));
+    agrees(&listed(&more), document).unwrap();
+
+    let error = agrees(&listed(&named[1..]), document).unwrap_err();
+    assert!(!error.refusal().1, "{error}");
+    let mut other = named.clone();
+    other[0].1 += 1;
+    assert!(agrees(&listed(&other), document).is_err());
+    assert!(agrees(&listed(&named), b"{}").is_err());
+}
+
+/// A copy across filesystems is one only where its bytes are the object's.
+#[test]
+fn a_copy_that_is_not_the_object_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, target) = (dir.path().join("held"), dir.path().join("copy"));
+    let bytes = vec![7u8; (2 << 20) + 5];
+    let object = SizedDigest {
+        digest: ObjectDigest::of_bytes(&bytes),
+        size: bytes.len() as u64,
+    };
+    std::fs::write(&source, &bytes).unwrap();
+    assert!(copy_whole(&source, &object, &target).unwrap());
+    assert_eq!(std::fs::read(&target).unwrap(), bytes);
+
+    let mut bad = bytes;
+    bad[1 << 20] ^= 1;
+    std::fs::write(&source, &bad).unwrap();
+    assert!(!copy_whole(&source, &object, &target).unwrap());
+    assert!(!target.exists());
 }

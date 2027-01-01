@@ -37,15 +37,15 @@ delta root ([roots.md](roots.md#data-directories)):
 | `merging/` | A fold while it is written, and the directory in which the resume of an archive stages its import |
 | `versions/<sandbox>/` | The store of one sandbox's disk versions: links of the sealed deltas its versions stand on, and their records ([versions.md](versions.md#the-version-store)) |
 | `imports/<import>/` | A disk version that came from the origin or from another data directory: one sealed file, its index and its base by a link ([versions.md](versions.md#a-start-where-the-files-are-not)) |
-| `retained-bases/` of the VM's data directory | The file bases that pins retain: a hard link where the base is on that filesystem, else a copy of the base's data and holes ([roots.md](roots.md#copies-across-disks)); a pin holds a symlink to it |
+| `retained-bases/<pin>/` of the base's data directory | The file bases that the pin retains: a hard link where the base is on that filesystem, else a copy of the base's data and holes ([roots.md](roots.md#copies-across-disks)); the pin holds a symlink to each, made first, and the directory goes with the pin, at its release or at the next start |
 
 A hold's name is its checkpoint directory's name, or a cut's name. A sealed delta is `<hold>.d<i>.cow`; a second sealing attempt of
 one capture is `<hold>.d<i>.<attempt>.cow`, and a memory layer `<hold>.m.cow` or `<hold>.m.<attempt>.cow`. A writer generation `<g>` is
 one more than the largest generation that has a name in the VM's directory. The generations have gaps: a cut removes the name of the
 writer that it sealed, so the newest writer is the one of the largest generation and not the last of an unbroken count.
 
-Only the node lists or passes through `holds/`, `pins/`, `merging/`, `versions/` and `imports/` (mode `0700`). A VMM passes
-through `vms/` to its own directory and lists none. No chain directory changes under a reader's feet, so none takes a lock: a VM's directory gains names while its VMM runs (the deltas its
+The delta root and `vms/` are mode `0711`, mended at each open: a VMM passes through them to its own directory and lists none. Only the node lists or passes through `holds/`, `pins/`, `merging/`, `versions/` and `imports/` (mode `0700`).
+No chain directory changes under a reader's feet, so none takes a lock: a VM's directory gains names while its VMM runs (the deltas its
 captures seal, their indexes and folds) and loses a name only in two ways: an index that the next one replaces, or a delta that a fold replaced
 (the rebase below), removed only after the index naming the fold is written. The VMM opens only the files its current index names and never lists
 the directory. A hold
@@ -84,17 +84,24 @@ checkpoint's hold, whose `.owner` names the checkpoint directory.
 
 4. It links the base into the checkpoint directory as `drive-<i>.img`, keeping the base's mode.
 
-5. Once the guest runs again or has ended, and before the checkpoint is published, it writes the
-chain's index into the VM's directory and into the hold, and folds the hold as the tiers say
-([Fold](#fold)).
+5. Before the VM is ended, it folds the hold as the tiers say ([Fold](#fold)) and writes the chain's
+index into the hold. The VM is ended only once every writable disk has its links in the hold: a hold that lacks
+one of them is refused, and the guest runs on.
 
-A held VM (a running handoff) keeps its sealed writer; a resume of the held VM gives it back unsealed
-only when no other chain links it. A capture that fails before its guest ends gives each writer it
-sealed back, unsealed. An **unseal** rewrites the header with `sealed = 0` and its CRC, and zeroes the
-map CRC table; it keeps the complete map, which is a valid writer's map.
+### Off a seal
 
-**The node takes the writer's lock** (`flock`, exclusive) before it seals or folds a writer no engine
-holds, retrying for at most 1 s, backing off from 100 us to 10 ms: `io_uring` drops its file references
+A VM stays paused over its sealed writers until its checkpoint is recorded. Where it runs on instead (the checkpoint could not be
+retained or recorded, a running handoff rolled back, or a node that died left the guest stopped in a capture), each drive **moves
+off its seal** before the guest runs. The sealed file gets the name `<checkpoint>.d<i>.<attempt>.cow`, attempts counted from 1, a new
+writer is created over it and the VMM is told to serve it, as in a cut. An engine never writes into a file after it sealed it: a hold
+may link that file. A drive whose writer is still open is left as it is. The move takes one layer of the chain, which a restore
+leaves room for ([Depth limit](#depth-limit)). A drive that cannot be moved keeps the guest paused, because it would write into a sealed file or fail its writes.
+
+A sealed writer that no engine holds and no other chain links may be **unsealed** instead: the header is written with `sealed = 0` and
+its CRC, and the map CRC table is zeroed; the complete map stays, which is a valid writer's map.
+
+**The node takes the writer's lock** (`flock`, exclusive) before it seals, folds or writes to a writer no engine
+holds (each step of an import opens its delta anew), retrying for at most 1 s, backing off from 100 us to 10 ms: `io_uring` drops its file references
 only after its last completion, and a child forked between `open` and `exec` holds the descriptor until it
 executes, so a lock taken at once right after a VMM exits can still be held. A switch locks the child
 writer when it opens it, so two engines never write one delta.
@@ -127,13 +134,15 @@ the child.
 5. It links the chain into the checkpoint's hold.
 
 A disk cut pins its base as well as its sealed deltas: a device base keeps its descriptor link in
-the pin; a file base keeps a hard link, or across disks a copy, in `retained-bases/` of the VM's data directory.
+the pin; a file base keeps a hard link, or across disks a copy, in the pin's own directory of `retained-bases/`, so the disk
+guard takes a decoded image once the last publication that reads it has ended.
 
 ### Bounded drain
 
 A cut of a running guest's drive waits at most 150 ms for the requests the drive holds. The bound is chosen under the
 200 ms a user may notice; design goal, not measured. On Cloud Hypervisor it is `local_cow.settle_wait_ms`, sent with each
-cut of a running drive (`settle_ms`); on Firecracker it is a constant of the VMM. A capture of a stopped Cloud Hypervisor
+cut of a running drive (`settle_ms`); on Firecracker it is a constant of the VMM. The seal of a stopped guest's drive waits
+longer, since nobody but the capture does: up to 10 s on Firecracker. A capture of a stopped Cloud Hypervisor
 guest names no bound, so upstream's holds there: up to 30 s for the requests and 10 s for the update's join
 ([vmm/cloud-hypervisor.md](../../vmm/cloud-hypervisor.md)). So does it for the stop of the vCPUs around a cut of two disks,
 which waits for every device's requests.
@@ -194,13 +203,28 @@ are linked too, on the stores' filesystem.
 5. Record the complete capture (`captured`) and answer `202` with the operation, the owned block count and the reserved head
 revision. The answer means the node owns the capture and has recovered the guest, not that the encode or upload ended.
 
-6. On a maintenance pass, encode the held chain and publish its canonical manifest document. Encoding and upload hold no
-sandbox lock, so a kill waits for neither.
+6. On a maintenance pass, encode the held chain and its canonical manifest document. Encoding and upload hold no
+sandbox lock, so a kill waits for neither. **The answer of step 5 is a promise**: the hold has all that the encode needs, so a
+sandbox that was paused, resumed or removed since loses no checkpoint. The cuts of one sandbox go in their order, and one that
+waits ends the sandbox's turn, not another's.
 
-7. In one transaction, install the publication head and record the obligation to release the hold (`releasing`). Heads
-install in reserved-revision order by compare-and-set: an older execution never replaces a newer execution's head.
+7. In one transaction, write the result into the cut's row (its document, its objects) with the obligation to release the
+hold (`releasing`), and install the publication head where the sandbox is still at the captured execution. A head names the
+current disk of an execution, so a result of an execution that ended becomes none, and its row says why. An older execution
+never replaces a newer execution's head.
 
-8. Remove the hold and its owner, then record the end (`sealed`). A failed removal stays retryable.
+8. Remove the hold and its owner (`encoded`). A failed removal stays retryable.
+
+9. Store the result's objects in the origin, the document last, and record where it is (`sealed`). The copy of each object is
+chosen and on record before the first upload, and each upload's end is recorded, so a stop between two of them costs the one
+that ran. An object that the origin has from another checkpoint of the sandbox is not sent again. Until then the row owns the
+result's objects in the publication store; from then on they are reclamation candidates. An origin that does not answer holds
+no delta and refuses no further capture. A node with no origin keeps its results `encoded`.
+
+A capture that was accepted ends `lost`, with the reason, only where its files are gone: the hold does not read as what was
+captured, an object left the store, or the host was started again before step 9. A disk that does not answer proves no damage,
+and the export is tried again. Its disposition is then `failed` and `applied`: it never says that nothing happened. The row of
+a cut that ended is kept for `lifecycle.terminal_retention_secs`; the head of a sandbox that the node has no row of is dropped.
 
 Each capture includes every local delta above its base, so reconstruction needs no earlier export. Recovery thaws an
 attempt that was not accepted, removes its partial hold and records it `abandoned`; it never infers acceptance from files,
@@ -217,18 +241,27 @@ file (device and inode) counted once, bases not counted. **A replay** of an oper
 request digest or compression is invalid; guest recovery not complete is capacity; not accepted is invalid ("a new checkpoint
 needs a new operation identity"); otherwise the stored result. The answer's block count is the newest sealed delta's owned bytes
 (data and explicit zeros) over 4,096. The backing's read record becomes the manifest's prefetch, normalized to the manifest's
-bound in its logical blocks; with no record the parent's hint stays. **The head** is installed in one transaction with the cut's
-move to `releasing`, only while the sandbox is still at the cut's execution: revision 1 inserts the row or replaces one of a lower
-execution; revision r above 1 updates only where (sandbox, execution, r − 1) matches; the cut row must still be `captured` at
-that execution; any miss is a capacity error, tried again. The head's objects are the lowers whose digest is not in the capture's
-referenced (template) set; the origin document and the produced objects are recorded in `rootfs_objects` first.
+bound in its logical blocks; with no record the parent's hint stays. The record is the shared base's: what all its executions
+read first, each read that was answered, so a cut of an execution that joined the base carries it as its founder's does. **The head** is installed in one transaction with the cut's
+move to `releasing`, only while the sandbox is still at the cut's execution, and only over a head of a lower execution or of a
+lower revision of the same one: no earlier cut is unfinished then, and one that was lost leaves a gap that stops nobody. The
+cut row must still be `captured`; a miss is tried again. The result's objects are the lowers whose digest is not in the capture's
+referenced (template) set, and the row keeps the copies that the origin has of those it references. The document and the produced
+objects are recorded in `rootfs_objects` first, and so are those of a head that is replaced.
+
+**Who reads a result.** No caller of the verb exists yet, and no record of the control plane names its copies, so the
+origin's collection takes them after its guard. The record, and a verb that deletes a checkpoint, come with the first caller.
 
 ## Holds
 
 A **hold** keeps a checkpoint's sealed deltas alive: a link of each, the chain index of the newest,
 the device record of a chain that stands on a device, and `.owner`. A checkpoint has one hold for
-all its chains (its disks and its memory layer). A restore lays out a hold of at most `HOLD_MOST`
-(16) sealed deltas and a writer over them, maps the hold's index, and merges nothing.
+all its chains (its disks and its memory layer). A chain is linked into a hold oldest first and its
+head last, so a head that stands in a hold says that the chain below it is whole; a seal taken
+again after a stop passes over each link that stands, and writes the index again where it is
+missing or names other files. A restore does the same for a hold whose index is missing. The folds of a capture leave at most `HOLD_MOST`
+(16) sealed deltas in it. A restore lays out a hold of at most 30 sealed deltas (`LAY_OUT_MOST`, two below `MAX_LAYERS`) and a
+writer over them, maps the hold's index, and merges nothing: a hold is deeper than 16 only where a fold of its capture failed.
 
 A file can have at most 65,000 hard links on ext4. A checkpoint links its template's base once, so
 about 65,000 checkpoints of one template on one node reach the limit; the next capture then fails
@@ -248,9 +281,13 @@ each older entry moves up by 1 at each switch (except base and zero), and a shif
 owner pages first and, where they leave a block to the index, the index's owner plus the shift. So a cut costs the pages the
 writer wrote, not the disk's size, and the VMM thread's stall at a cut stays short. It refuses a chain with no index
 or with another chain's. So an attach costs the same at any depth, and every writer over one hold
-reads one copy of the index from the page cache. A capture builds its chain's index once the guest
+reads one copy of the index from the page cache: an engine keeps no page of it, only one bit for each page it checked. The
+first lookup in a page reads the page by a read call and checks its CRC, so a page that cannot be read or does not match
+fails the requests that reach it, and never the VMM by a fault of the mapping. A capture builds its chain's index once the guest
 runs again: from the index of the chain below, which the VM's directory keeps, and the map of the
-delta it sealed. The index is written under a temporary name and renamed in place.
+delta it sealed. Both the build and the write touch only the owner pages of blocks that a file of the chain owns, so
+they cost what the chain owns and not what the disk holds. The index is written under a temporary name and renamed in place, and never written or cut
+short afterwards: a mapping of it stays whole.
 
 ## Fold
 
@@ -259,8 +296,19 @@ Each chain has a bound that its creator checks; nothing merges in the background
 | Chain | Bound | Who checks it, and when |
 |---|---|---|
 | A hold | Tiers of `fold_fanin` (4), and `hold_most` (16) sealed deltas | The capture, before it publishes the checkpoint: it folds the deltas of the lowest level that has `fold_fanin` of them into one of the next level, and a hold deeper than `hold_most` its oldest deltas; failing that, past `hold_most` it folds the oldest deltas into one so that 16 remain (a hold 17 deep folds 2) |
-| A handoff stop's hold | What a writer over it can stand on: `MAX_LAYERS - 1` sealed deltas | The stop folds nothing: a fold would lengthen the stop, and the chain it publishes would no longer be the one its rounds sent. Only a hold a writer could not stand on folds its oldest two deltas. |
-| A running VM's own chain | `MAX_LAYERS` layers over the base, its writer counted (31 sealed deltas) | The driver, before it pauses the guest for a capture after which the guest runs on, or before a cut |
+| A handoff stop's hold | What a restore lays out: `MAX_LAYERS - 2` (30) sealed deltas | The stop folds nothing: a fold would lengthen the stop, and the chain it publishes would no longer be the one its rounds sent. Only a deeper hold folds, its oldest deltas into one. A guest whose move did not commit runs on over the same deltas and one more; its next capture folds them, and so does the start of its next move ([Depth limit](#depth-limit)) |
+| A running VM's own chain | `MAX_LAYERS` layers over the base, its writer counted (31 sealed deltas) | The driver, before it pauses the guest for a capture after which the guest runs on or may (the stop of a move), or before a cut |
+
+**A fold that fails does not fail its capture.** It saves reads and depth, and holds no data that the chain does not hold: the
+capture keeps the chain as it is, counts it (`agentrun_node_chain_folds_failed_total`) and logs it, and the next capture folds
+again. Only a chain deeper than `LAY_OUT_MOST` after a failed fold is refused `chain_full`, with the guest running on.
+
+**A kill waits for no fold.** A pause and a snapshot seal and fold under the sandbox's lock, which a kill needs too, and the
+time of a fold grows with what the guest wrote. So a kill that comes says so before it waits for the lock; the capture under way
+asks before each piece that a fold copies (1 MiB at most), gives up the fold it is making, and starts no other. The chain stays as it is, the
+capture succeeds, and the kill follows it. A checkpoint may outlive its sandbox, so a fold that its restore needs is made
+all the same: that of a disk's chain deeper than `LAY_OUT_MOST`, and that of a memory chain at `MAX_LAYERS`. A fold that is
+given up is no failed fold, and is not counted as one.
 
 A **fold** copies each block once from its newest owner and writes the map that the folded files'
 maps make. The capture folds window after window until no window is left, so one fold may cascade into the next level;
@@ -307,7 +355,8 @@ owners of the chain index beside the newest of them, which must name them by ino
 
 3. At a switch to a child without the rebase mark, the engine stands on the sealed writer and on each
 ancestor it read before, from a map in its own memory. An engine that cannot stand on the files the names give
-(no index, an index that names other files, a file it may not open) does the same and says nothing: the node
+(no index, an index that names other files, a file it may not open, another file under the base's name) does the same and
+says nothing: the node
 looks at the VMM's open files after the cut, counts such a cut
 (`agentrun_node_drive_rebases_missed_total`) and names the files the engine did not take. Each of them brings
 the chain nearer to the depth limit, and the folds free nothing while the VM runs.
@@ -325,14 +374,20 @@ add to it; the guest is refused only after `MAX_LAYERS - hold_most - 1` (15) cut
 captures. The refusal is deterministic at that count. A running handoff's rounds end once the disk's
 chain has room only for the stop's seal.
 
+A move that does not commit adds a sealed delta to each chain and folds none, so moves that fail one after
+another would fill a chain. Before its first round a move folds each chain of more than 24 sealed deltas, as a
+capture would, in a hold made for this alone, while the guest runs; the engine stands on the folds from its next
+writer. A fold that fails here is a warning, and a chain that is full refuses the move before the stop.
+
 **A publication never refuses at the portable depth ceiling** (64 layers, or the manifest's
 `max_layer_depth` when lower). A publication whose chain would pass it **folds its tail**: the layers
 from position `ceiling - 2` to its end are rewritten into one layer, keeping absences and explicit
 zeros, so the chain is `ceiling - 1` deep and keeps one slot. The base's inherited layers never
 change. A running handoff's round prepares this fold with one slot reserved for the stop's delta, and
 the stop reuses the rewritten layer from the publication store instead of rewriting it: one lookup a
-layer, no directory scan. Each later publication at the ceiling rewrites that tail layer again, so its
-cost grows with what the tail holds. A rewrite costs about 21 ms a MiB of decoded source, and merging
+layer, no directory scan. A fold is remembered in `.disk-folds` by the names of the layers it folded, for the form of name that
+its destination needs, so a chain that did not change, or that has one layer more, is not folded again. The next layer after
+that rewrites the tail, so its cost grows with what the tail holds. A rewrite costs about 21 ms a MiB of decoded source, and merging
 a chain's index at depth 32 costs 28.7 ms (M-35). A background compaction keeps a running chain from reaching the ceiling
 ([Chain compaction](#chain-compaction)).
 
@@ -388,7 +443,10 @@ and the chain stored at the origin. Inherited checkpoint layers are sent; a regi
 |---|---|---|
 | A writer (VMM death) | The writer's allocations and recorded zeros | A reopen, or a seal of the writer by the node, rebuilds the map from them |
 | A seal (before the sealed byte) | A writer with some map pages written | The node seals again what the writer holds then; map pages are idempotent |
-| A seal (after the sealed byte, before the hold links) | A sealed writer linked in the VM's directory only | The capture is retried; it links the sealed writer into a new hold |
+| A hold's links (some deltas linked, the head not yet) | The older deltas in the hold, no head | The seal runs again: it passes over each link that stands and links the head last, then folds and writes the index |
+| A hold's index (the head linked, the index not written) | A whole chain in the hold, no index | The seal taken again writes the index before it goes on; a restore of the hold writes it before it links it |
+| A seal (after the sealed byte, before the hold links), the VMM alive | A sealed writer linked in the VM's directory only | Where the checkpoint is whole, the node links the sealed writer into its hold. Else the drive moves off its seal ([Off a seal](#off-a-seal)), the guest runs, and the capture is taken again |
+| The same, the VMM gone | The only link of the sealed writer is in the VM's directory | The driver's start keeps the directory of every VM whose row is `pausing` or `quarantined`; the node links the writer into the hold of the whole checkpoint and records it, and only then removes the directory |
 | A cut (child created, update not sent) | Two writers, the newer on the older; the VMM serves the older | The move is settled (below): the node points the symlink back and removes the child and the sealed name |
 | A cut (update sent, answer lost or late) | Two writers, the newer on the older; the older sealed or not | The move is settled (below) by what the VMM serves, never by the `sealed` byte alone: a VMM whose answer timed out may still go on to the child |
 | A fold (in `merging/`) | A partial file in `merging/` | The fold that failed removes it; after a process death, the driver's start sweeps `merging/`; the hold is unchanged |
@@ -432,6 +490,6 @@ writer stands for the VMM's answer. Each settled move counts in `agentrun_node_d
 | The node removes a checkpoint directory | The checkpoint's hold |
 | A cut is dropped | The cut's pin |
 | The lifecycle sweep | Each hold whose `.owner` is gone, once older than `orphan_age_guard_secs` (a capture holds its deltas before it publishes its directory) |
-| The driver starts | The directory of each VM with no run directory, each hold whose owner is gone, every pin, and everything in `merging/`, files and directories alike. The sweep goes on past a name that it cannot remove or a directory that it cannot list, and logs each: one name that stays must not keep the holds, pins and VM directories of every later start |
+| The driver starts | The directory of each VM with no run directory, but those of a `pausing` or `quarantined` row; each hold whose owner is gone, every pin, and everything in `merging/`, files and directories alike. The sweep goes on past a name that it cannot remove or a directory that it cannot list, and logs each: one name that stays must not keep the holds, pins and VM directories of every later start |
 
 Each remover frees only what it linked. A delta's bytes go when its last link goes.

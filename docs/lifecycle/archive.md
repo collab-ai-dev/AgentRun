@@ -22,8 +22,9 @@ answer: the archive may have committed since the caller first asked, and the san
 owner to answer a repeat. One that is open is sent again, under the same operation.
 
 2. Without one it finds the owner first. A sandbox that is absent, over or archived already is
-refused, and nothing is written. Then it writes the operation with a deadline
-(`pause_operation_ttl_secs`, 3600).
+refused, and nothing is written. So is one whose guest's profile takes no archive, where the request
+asks for the archive; where only the tenant's policy does, the pause becomes a local one with no
+archive to come. Then it writes the operation with a deadline (`pause_operation_ttl_secs`, 3600).
 
 3. It forwards the pause to the owner node and answers `202` once the node has journaled it. A
 refusal that is final (decoded, not retryable) ends the operation with its code. Any other failure
@@ -53,6 +54,11 @@ One loop hands the archives out. It sleeps until the next one is due, at most 60
 a seal, the end of a publication, an archive brought forward and the end of the sandbox. A turn goes on while the stage
 changes, at most 4 steps, so an answer leads to the next call with no pause. A restart names every archive once. The 60 s are
 a fallback: an archive that finds its publication ended at its own look counts as `archive_wakes_total{by="missed"}`.
+
+A step holds the sandbox's lock, but not over a call to the control store: a handoff's commit lasts as long as the target's
+import, and a kill does not wait for it. Once the answer is there the step takes the lock again and reads the rows again. An
+answer for an archive whose row changed, or whose sandbox ended meanwhile, changes nothing: it is treated as one that was lost,
+and the next step ends what is left of the archive.
 
 | Stage | Meaning | Next |
 |---|---|---|

@@ -4,7 +4,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::HashSet;
 use std::ffi::CStr;
 use std::io::{Read as _, Write as _};
 use std::os::fd::{AsFd as _, OwnedFd};
@@ -142,8 +141,6 @@ pub(super) fn drill(binary: PathBuf, tenant_root: bool) -> Drill {
         real: KernelHost {
             binary,
             tree: TENANT_TREE.into(),
-            children: Arc::new(Mutex::new(HashSet::new())),
-            reaped: Arc::new(tokio::sync::Notify::new()),
         },
         controls: Arc::clone(&controls),
     };

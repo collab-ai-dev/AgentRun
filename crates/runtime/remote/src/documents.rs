@@ -13,6 +13,9 @@
 //! 5. A fetch leaves the table before it answers, and with its last reader under the table's
 //!    lock: a reader joins a fetch that is still to end, or starts its own. It never takes the
 //!    failure of a fetch that ended before it came.
+//! 6. A fetch goes on until the latest deadline of its readers ([`Until`]), which each that joins
+//!    may move. A reader that joined one which failed for a reason that may pass, and has time
+//!    left, reads once more: it joins the next or starts it.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -26,6 +29,7 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::error::{RemoteError, Result};
+use crate::metrics::METRICS;
 
 /// Bytes of budget documents in flight hold, in KiB.
 pub const DOCUMENT_BUDGET_KIB: usize = 2 << 20;
@@ -72,8 +76,36 @@ impl HeldDocument {
 
 type Outcome = Option<std::result::Result<HeldDocument, (String, bool)>>;
 
+/// Until when a fetch may go on: the latest deadline of its readers, `None` where one of them has
+/// none.
+#[derive(Clone, Debug)]
+pub struct Until(Arc<Mutex<Option<Instant>>>);
+
+impl Until {
+    /// Until `deadline`.
+    pub fn new(deadline: Option<Instant>) -> Self {
+        Until(Arc::new(Mutex::new(deadline)))
+    }
+
+    /// The deadline now; a later reader may move it.
+    pub fn get(&self) -> Option<Instant> {
+        *self.0.lock()
+    }
+
+    /// Whether `wait` from now is still before it.
+    pub fn has(&self, wait: std::time::Duration) -> bool {
+        self.get().is_none_or(|end| Instant::now() + wait < end)
+    }
+
+    fn join(&self, deadline: Option<Instant>) {
+        let mut until = self.0.lock();
+        *until = until.zip(deadline).map(|(own, other)| own.max(other));
+    }
+}
+
 struct Flight {
     outcome: watch::Receiver<Outcome>,
+    until: Until,
     readers: AtomicUsize,
     abort: Mutex<Option<AbortHandle>>,
 }
@@ -148,6 +180,26 @@ impl Drop for Leave<'_> {
     }
 }
 
+/// Takes a fetch out of the table as its task ends, however it ends: one that panicked is joined
+/// by nobody.
+struct Leaves {
+    inner: Arc<Inner>,
+    key: String,
+    flight: Arc<Flight>,
+}
+
+impl Drop for Leaves {
+    fn drop(&mut self) {
+        let mut flights = self.inner.flights.lock();
+        if flights
+            .get(&self.key)
+            .is_some_and(|flight| Arc::ptr_eq(flight, &self.flight))
+        {
+            flights.remove(&self.key);
+        }
+    }
+}
+
 impl DocumentFetches {
     /// A table whose documents hold at most `budget_kib` KiB in flight.
     pub fn new(budget_kib: usize) -> Self {
@@ -172,7 +224,7 @@ impl DocumentFetches {
     }
 
     /// Reads the document `key` of `kind`, joining the fetch in flight or starting one with
-    /// `fetch`; gives up at `deadline`.
+    /// `fetch`, which is told until when it may go on; gives up at `deadline`.
     pub async fn read<F, Fut>(
         &self,
         key: &str,
@@ -181,23 +233,61 @@ impl DocumentFetches {
         fetch: F,
     ) -> Result<HeldDocument>
     where
-        F: FnOnce() -> Fut,
+        F: FnOnce(Until) -> Fut,
         Fut: Future<Output = Result<Bytes>> + Send + 'static,
     {
-        let flight = {
+        let mut fetch = Some(fetch);
+        let mut joined_before = false;
+        loop {
+            let (outcome, joined) = self.read_once(key, kind, deadline, &mut fetch).await;
+            let (reason, retryable) = match outcome {
+                Ok(document) => return Ok(document),
+                Err(failure) => failure,
+            };
+            let has_time = deadline.is_none_or(|end| Instant::now() < end);
+            if joined && !joined_before && retryable && has_time {
+                joined_before = true;
+                continue;
+            }
+            return Err(RemoteError::refused(reason, retryable));
+        }
+    }
+
+    /// One read: the outcome of the fetch in flight, joined (`true`), or of the one that `fetch`
+    /// starts.
+    async fn read_once<F, Fut>(
+        &self,
+        key: &str,
+        kind: DocumentKind,
+        deadline: Option<Instant>,
+        fetch: &mut Option<F>,
+    ) -> (std::result::Result<HeldDocument, (String, bool)>, bool)
+    where
+        F: FnOnce(Until) -> Fut,
+        Fut: Future<Output = Result<Bytes>> + Send + 'static,
+    {
+        let (flight, joined) = {
             let mut flights = self.inner.flights.lock();
-            match flights.get(key) {
-                Some(flight) => {
+            match (flights.get(key), fetch.take()) {
+                (Some(flight), unused) => {
+                    *fetch = unused;
                     flight.readers.fetch_add(1, Ordering::AcqRel);
-                    Arc::clone(flight)
+                    flight.until.join(deadline);
+                    (Arc::clone(flight), true)
                 }
-                None => {
-                    let flight = self.start(key, kind, fetch());
+                (None, Some(fetch)) => {
+                    let until = Until::new(deadline);
+                    let flight = self.start(key, kind, until.clone(), fetch(until));
                     flights.insert(key.to_string(), Arc::clone(&flight));
-                    flight
+                    (flight, false)
                 }
+                (None, None) => return (Err(("the document was read once".into(), true)), false),
             }
         };
+        match joined {
+            true => METRICS.documents_joined_total.inc(),
+            false => METRICS.documents_fetched_total.inc(),
+        }
         let leave = Leave {
             fetches: self,
             key,
@@ -222,22 +312,28 @@ impl DocumentFetches {
             None => waited.await,
         };
         drop(leave);
-        result.map_err(|(reason, retryable)| RemoteError::refused(reason, retryable))
+        (result, joined)
     }
 
-    fn start<Fut>(&self, key: &str, kind: DocumentKind, fetch: Fut) -> Arc<Flight>
+    /// Starts `fetch`; the caller holds the table's lock and enters the flight.
+    fn start<Fut>(&self, key: &str, kind: DocumentKind, until: Until, fetch: Fut) -> Arc<Flight>
     where
         Fut: Future<Output = Result<Bytes>> + Send + 'static,
     {
         let (sender, receiver) = watch::channel(None);
         let flight = Arc::new(Flight {
             outcome: receiver,
+            until,
             readers: AtomicUsize::new(1),
             abort: Mutex::new(None),
         });
         let inner = Arc::clone(&self.inner);
         let key = key.to_string();
-        let ours = Arc::clone(&flight);
+        let leaves = Leaves {
+            inner: Arc::clone(&inner),
+            key: key.clone(),
+            flight: Arc::clone(&flight),
+        };
         let task = tokio::spawn(async move {
             let places = match kind {
                 DocumentKind::Root => Arc::clone(&inner.roots),
@@ -249,6 +345,9 @@ impl DocumentFetches {
                     .await
                     .map_err(|_| ("the document table closed".to_string(), true))?;
                 let needed = u32::try_from(kib(kind.max_bytes())).unwrap_or(u32::MAX);
+                if inner.budget.available_permits() < needed as usize {
+                    METRICS.documents_waited_total.inc();
+                }
                 let mut budget = Arc::clone(&inner.budget)
                     .acquire_many_owned(needed)
                     .await
@@ -276,12 +375,7 @@ impl DocumentFetches {
                 })
             }
             .await;
-            {
-                let mut flights = inner.flights.lock();
-                if flights.get(&key).is_some_and(|f| Arc::ptr_eq(f, &ours)) {
-                    flights.remove(&key);
-                }
-            }
+            drop(leaves);
             // Out of the lock: a woken reader that reads on would wait for it at once.
             sender.send_replace(Some(outcome));
         });

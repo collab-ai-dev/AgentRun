@@ -12,6 +12,7 @@
 pub mod backing;
 pub mod jobs;
 pub mod peer;
+pub mod shared;
 
 use std::fs;
 use std::io::{self, Write};
@@ -77,6 +78,18 @@ pub fn load<T: DeserializeOwned>(path: &Path) -> Loaded<T> {
         },
         Err(error) => Loaded::Unreadable(error.to_string()),
     }
+}
+
+/// Whether the owner's record at `path` says that its backing ended. `version` and `ended` keep
+/// their names and places in every major; where `ended` is not to be read the backing counts as
+/// live.
+pub fn has_ended(path: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Ended {
+        ended: bool,
+    }
+    let bytes = read_bounded(path).ok().flatten().unwrap_or_default();
+    serde_json::from_slice::<Ended>(&bytes).is_ok_and(|owner| owner.ended)
 }
 
 fn read_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {

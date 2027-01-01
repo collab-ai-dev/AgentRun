@@ -12,7 +12,6 @@ fn every_capability_is_listed_once_in_label_order() {
 fn names_are_the_matrix_names() {
     let expected = [
         (C::Kvm, "kvm"),
-        (C::VhostVsock, "vhost_vsock"),
         (C::VmmAccounts, "vmm_accounts"),
         (C::CloudHypervisor, "cloud_hypervisor"),
         (C::FirecrackerTapQueue, "firecracker_tap_queue"),

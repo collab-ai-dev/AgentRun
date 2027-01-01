@@ -40,7 +40,41 @@ impl FileMapping {
     ///
     /// Linux only; elsewhere [`crate::BlockError::Unsupported`].
     pub fn extents(file: &impl AsFd, range: Range<u64>) -> Result<Vec<Extent>> {
-        platform::extents(file, range)
+        platform::extents(file, range, platform::State::OnDisk)
+    }
+
+    /// The data runs of `file` within `range`, in offset order and apart, as [`DataExtents`]
+    /// finds them, with one call for many extents where the filesystem maps them: a file of many
+    /// short runs costs two seeks for each otherwise. Every byte outside the runs reads as zero.
+    /// Nothing is written to the disk for it: an extent allocated and not written there yet may
+    /// have its bytes in the page cache alone, and is seeked through.
+    pub fn data(file: &impl AsFd, range: Range<u64>) -> Result<Vec<Range<u64>>> {
+        let mapped = platform::FIEMAP
+            .then(|| platform::extents(file, range.clone(), platform::State::AsItIs).ok());
+        let Some(extents) = mapped.flatten() else {
+            return DataExtents::collect(file, range);
+        };
+        let length = rustix::fs::fstat(file)
+            .map_err(crate::error::os)
+            .context(IoSnafu { op: "fstat" })?
+            .st_size;
+        let end = range.end.min(u64::try_from(length).unwrap_or(0));
+        let mut runs = Vec::with_capacity(extents.len());
+        for extent in extents {
+            let found = extent.range();
+            let part = found.start.max(range.start)..found.end.min(end);
+            if part.is_empty() {
+                continue;
+            }
+            if !extent.unwritten {
+                push_joined(&mut runs, part);
+                continue;
+            }
+            for run in DataExtents::new(file, part) {
+                push_joined(&mut runs, run?);
+            }
+        }
+        Ok(runs)
     }
 
     /// Whether files made in `dir` map their extents: `Ok` where `FS_IOC_FIEMAP` answers there,
@@ -66,7 +100,7 @@ impl FileMapping {
             .context(IoSnafu {
                 op: "make an extent probe",
             });
-        let answer = made.and_then(|file| platform::extents(&file, 0..4096).map(drop));
+        let answer = made.and_then(|file| FileMapping::extents(&file, 0..4096).map(drop));
         let _ = std::fs::remove_file(&probe);
         answer
     }
@@ -83,7 +117,7 @@ impl FileMapping {
         for run in DataExtents::new(file, range) {
             let run = run?;
             if platform::FIEMAP {
-                let extents = platform::extents(file, run.clone())?;
+                let extents = FileMapping::extents(file, run.clone())?;
                 subtract_unwritten(&run, &extents, &mut written);
             } else {
                 push_joined(&mut written, run);
@@ -144,10 +178,19 @@ mod platform {
 
     pub(super) const FIEMAP: bool = true;
 
+    /// Which state of the extents is asked.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum State {
+        /// The one on the disk, once the filesystem has written its delayed allocations.
+        OnDisk,
+        /// The one of now: an extent whose bytes wait in the page cache is reported too.
+        AsItIs,
+    }
+
     const FIEMAP_FLAG_SYNC: u32 = 0x1;
     const FIEMAP_EXTENT_LAST: u32 = 0x1;
     const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x800;
-    const EXTENTS: usize = 64;
+    const EXTENTS: usize = 256;
 
     /// `struct fiemap` without its trailing extents.
     #[repr(C)]
@@ -210,7 +253,11 @@ mod platform {
     }
 
     #[allow(unsafe_code)]
-    pub(super) fn extents(file: &impl AsFd, range: Range<u64>) -> Result<Vec<Extent>> {
+    pub(super) fn extents(
+        file: &impl AsFd,
+        range: Range<u64>,
+        state: State,
+    ) -> Result<Vec<Extent>> {
         let mut out = Vec::new();
         let mut request = Box::new(Request {
             header: Header::default(),
@@ -221,7 +268,10 @@ mod platform {
             request.header = Header {
                 fm_start: at,
                 fm_length: range.end - at,
-                fm_flags: FIEMAP_FLAG_SYNC,
+                fm_flags: match state {
+                    State::OnDisk => FIEMAP_FLAG_SYNC,
+                    State::AsItIs => 0,
+                },
                 fm_mapped_extents: 0,
                 fm_extent_count: EXTENTS as u32,
                 fm_reserved: 0,
@@ -266,7 +316,18 @@ mod platform {
 
     pub(super) const FIEMAP: bool = false;
 
-    pub(super) fn extents(_file: &impl AsFd, _range: Range<u64>) -> Result<Vec<Extent>> {
+    /// Which state of the extents is asked, where there is a call to ask by.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum State {
+        OnDisk,
+        AsItIs,
+    }
+
+    pub(super) fn extents(
+        _file: &impl AsFd,
+        _range: Range<u64>,
+        _state: State,
+    ) -> Result<Vec<Extent>> {
         UnsupportedSnafu {
             what: "FS_IOC_FIEMAP",
         }

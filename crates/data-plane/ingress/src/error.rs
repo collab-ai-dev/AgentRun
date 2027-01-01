@@ -209,6 +209,7 @@ impl RequestError {
             sandbox_ids: None,
             retry_after_ms: retry_after_secs.map(|s| s * 1000),
             replicated_at_ms: None,
+            reason: None,
         };
         let bytes = serde_json::to_vec(&body).unwrap_or_default();
         let mut response = Response::new(Full::new(Bytes::from(bytes)));
@@ -241,6 +242,7 @@ impl ErrorExt for RequestError {
                 PublicCode::ExplicitResumeRequired.answer()
             }
             DataPlaneCode::Unsupported => PublicCode::UnsupportedCombination.answer(),
+            DataPlaneCode::GuestRefused => PublicCode::LifecycleConflict.answer(),
             DataPlaneCode::Gone => PublicCode::Gone.answer(),
             DataPlaneCode::ConnectionLimit => PublicCode::RateLimited.answer(),
             DataPlaneCode::OwnerUnavailable | DataPlaneCode::RouteClosed => {

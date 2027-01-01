@@ -199,7 +199,7 @@ impl State {
         let key = || self.key_of(id);
         if node.is_dir() {
             let marker = key().and_then(|key| self.markers.get(&key));
-            let from = marker.and_then(|marker| marker.from.clone());
+            let from = marker.and_then(|marker| marker.from().map(str::to_owned));
             // Whether one that is not listed has a marker is not known.
             return from
                 .or_else(|| key().filter(|_| node.stored || !node.is_listed()))
@@ -227,8 +227,8 @@ impl State {
         node.learn(&Stated::of(metadata), modified, mode, now);
         let mut is_owed = node.owed != 0;
         if let Some(key) = key {
-            if let Some(marker) = self.markers.get_mut(&key).filter(|_| node.is_dir()) {
-                marker.from = None;
+            if node.is_dir() && self.markers.contains_key(&key) {
+                self.markers.was_read(&key);
                 is_owed = true;
             }
             if is_owed {

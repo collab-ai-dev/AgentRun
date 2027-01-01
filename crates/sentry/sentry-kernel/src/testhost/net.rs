@@ -68,7 +68,11 @@ struct Sock {
     opts: HashMap<(i32, i32), Vec<u8>>,
     name: Option<Vec<u8>>,
     listening: bool,
+    /// The connections a Unix listener's queue holds beside one, as `listen` was told.
+    longest: usize,
     backlog: VecDeque<u64>,
+    /// The place of the urgent byte in the bytes that wait.
+    urgent: Option<usize>,
     peer: Option<u64>,
     rx: VecDeque<Message>,
     shut_rd: bool,
@@ -76,6 +80,9 @@ struct Sock {
     hung_up: bool,
     /// The bytes the socket's sends still take; `None` takes every send whole.
     room: Option<usize>,
+    /// The datagrams that may wait here; one more answers its sender `EAGAIN`, unless the two are
+    /// connected to each other.
+    queue: Option<usize>,
     /// The error the next send, or the next receive that finds no byte, answers once, shown as
     /// `POLLERR` until then.
     error: Option<Errno>,
@@ -332,6 +339,15 @@ impl World {
             .collect()
     }
 
+    /// Whether the socket `to` takes no datagram of the socket `from` now.
+    fn full(&self, to: u64, from: u64) -> bool {
+        matches!(
+            self.objs.get(&to),
+            Some(Obj { kind: Kind::Sock(s), .. })
+                if s.peer != Some(from) && s.queue.is_some_and(|most| s.rx.len() >= most)
+        )
+    }
+
     /// The readiness of every number of a socket.
     fn readiness(&self, o: u64) -> Vec<(i32, i16)> {
         let Some(Obj {
@@ -341,8 +357,20 @@ impl World {
         else {
             return Vec::new();
         };
-        let mut r = if s.room == Some(0) { 0 } else { POLLOUT };
-        if !s.rx.is_empty() || !s.backlog.is_empty() || s.hung_up || s.shut_rd {
+        let peer_full = s.ty == 2 && s.peer.is_some_and(|p| self.full(p, o));
+        let mut r = if s.room == Some(0) || peer_full {
+            0
+        } else {
+            POLLOUT
+        };
+        // A TCP stream shows bytes from its low mark on.
+        let low = match (s.family, s.ty, s.opts.get(&(1, 18))) {
+            (2 | 10, 1, Some(mark)) => usize::from(mark[0]),
+            _ => 0,
+        };
+        let waiting: usize = s.rx.iter().map(|m| m.data.len()).sum();
+        let readable = !s.rx.is_empty() && waiting >= low;
+        if readable || !s.backlog.is_empty() || s.hung_up || s.shut_rd {
             r |= POLLIN;
         }
         if s.hung_up {
@@ -414,6 +442,28 @@ impl TestHost {
     pub fn set_room(&self, fd: i32, room: Option<usize>) -> SysResult<()> {
         self.with_world(|w| {
             w.sock(fd)?.room = room;
+            Ok(())
+        })
+    }
+
+    /// The type of socket number `fd`.
+    pub fn socket_type(&self, fd: i32) -> Option<i32> {
+        self.with_world(|w| w.sock(fd).map(|s| s.ty)).ok()
+    }
+
+    /// Puts the urgent byte of socket number `fd` behind `at` of the bytes that wait.
+    pub fn set_urgent(&self, fd: i32, at: usize) -> SysResult<()> {
+        self.with_world(|w| {
+            w.sock(fd)?.urgent = Some(at);
+            Ok(())
+        })
+    }
+
+    /// Lets at most `queue` datagrams wait at socket number `fd`. A sender that names it finds it
+    /// full (`EAGAIN`) and stays writable itself; a socket connected to it does not.
+    pub fn set_queue(&self, fd: i32, queue: Option<usize>) -> SysResult<()> {
+        self.with_world(|w| {
+            w.sock(fd)?.queue = queue;
             Ok(())
         })
     }
@@ -570,18 +620,28 @@ impl HostNet for TestHost {
         self.net.failing("bind")?;
         self.with_world(|w| {
             let o = *w.fds.get(&fd).ok_or(Errno::EBADF)?;
-            let s = w.sock_obj(o)?;
+            let family = w.sock_obj(o)?.family;
             let mut name = addr.to_vec();
-            if s.family == 1 && name.len() == 2 {
+            if family == 1 && name.len() == 2 {
                 w.autobind += 1;
                 name = vec![1, 0, 0];
                 name.extend_from_slice(format!("{:05x}", w.autobind).as_bytes());
             }
+            if matches!(family, 2 | 10) && name.len() >= 4 && name[2..4] == [0, 0] {
+                w.autobind += 1;
+                name[2..4].copy_from_slice(&(40_000 + w.autobind as u16).to_be_bytes());
+            }
             let s = w.sock_obj(o)?;
-            if s.name.is_some() && s.family != 16 {
+            if s.name.is_some() && family != 16 {
                 return Err(Errno::EINVAL);
             }
-            if s.family != 16 && w.names.contains_key(&name) {
+            // The guest sees one owner of every socket: two that share a port may both have it.
+            let shares = |s: &Sock| s.opts.get(&(1, 15)).is_some_and(|v| v[0] != 0);
+            let sharing = shares(s);
+            if family != 16
+                && let Some(&held) = w.names.get(&name)
+                && !(sharing && shares(w.sock_obj(held)?))
+            {
                 return Err(Errno::EADDRINUSE);
             }
             w.sock_obj(o)?.name = Some(name.clone());
@@ -594,10 +654,11 @@ impl HostNet for TestHost {
         Ok(())
     }
 
-    fn net_listen(&self, fd: i32, _backlog: i32) -> SysResult<()> {
+    fn net_listen(&self, fd: i32, backlog: i32) -> SysResult<()> {
         self.net.call(NetCall::Listen(fd));
         self.with_world(|w| {
-            w.sock(fd)?.listening = true;
+            let s = w.sock(fd)?;
+            (s.listening, s.longest) = (true, backlog.max(0) as usize);
             Ok(())
         })
     }
@@ -646,8 +707,12 @@ impl HostNet for TestHost {
             if connected {
                 return Err(Errno::EISCONN);
             }
-            if !w.sock_obj(target)?.listening {
+            let listener = w.sock_obj(target)?;
+            if !listener.listening || listener.shut_rd {
                 return Err(Errno::ECONNREFUSED);
+            }
+            if family == 1 && listener.backlog.len() > listener.longest {
+                return Err(Errno::EAGAIN);
             }
             let listener_name = w.sock_obj(target)?.name.clone();
             let server = w.new_obj(Kind::Sock(Box::new(Sock {
@@ -709,6 +774,9 @@ impl HostNet for TestHost {
             if w.sock_obj(me)?.hung_up && ty != 2 {
                 return Err(Errno::EPIPE);
             }
+            if ty == 2 && w.full(to, me) {
+                return Err(Errno::EAGAIN);
+            }
             let fds = rights_of(msg.control);
             let mut objs = Vec::with_capacity(fds.len());
             for f in fds {
@@ -766,7 +834,10 @@ impl HostNet for TestHost {
                 ..InMsg::default()
             };
             let (count, data, rest) = if stream {
-                let n = front.data.len().min(len);
+                // A receive ends before the urgent byte, and one that starts there passes it.
+                let mark = s.urgent.take().filter(|&at| at > 0);
+                let n = front.data.len().min(len).min(mark.unwrap_or(len));
+                s.urgent = mark.map(|at| at - n);
                 (n, front.data[..n].to_vec(), front.data[n..].to_vec())
             } else {
                 let n = front.data.len().min(len);
@@ -836,7 +907,7 @@ impl HostNet for TestHost {
                 s.shut_wr = true;
             }
             let (peer, ty) = (s.peer, s.ty);
-            if peer.is_none() {
+            if peer.is_none() && s.family != 1 {
                 return Err(Errno::ENOTCONN);
             }
             if (how == 1 || how == 2)
@@ -1011,6 +1082,10 @@ impl HostNet for TestHost {
     /// arguments as they came; each is recorded.
     fn net_ioctl(&self, fd: i32, request: u32, arg: &mut [u8]) -> SysResult<()> {
         self.net.call(NetCall::Ioctl(fd, request));
+        if request == 0x8905 {
+            let at = self.with_world(|w| Ok(w.sock(fd)?.urgent == Some(0)))?;
+            arg[..4].copy_from_slice(&i32::from(at).to_ne_bytes());
+        }
         if request == 0x8933 && arg.len() >= 20 {
             arg[16..20].copy_from_slice(&1i32.to_ne_bytes());
         }

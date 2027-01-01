@@ -172,6 +172,12 @@ pub struct OverheadSettings {
     pub memory_remote_mib: u64,
     /// CPU millicores beside the guest's vCPUs.
     pub cpu_millicores: u64,
+    /// MiB for each GiB of guest memory that a VMM's limit leaves on a PVM host for the shadow
+    /// page tables of its guest: a page and its translations for each, of which KVM keeps a
+    /// fiftieth of the guest's pages.
+    pub pvm_shadow_limit_per_guest_gib_mib: u64,
+    /// MiB for each GiB of guest memory that a sandbox is charged on a PVM host for them.
+    pub pvm_shadow_charge_per_guest_gib_mib: u64,
 }
 
 impl Default for OverheadSettings {
@@ -182,6 +188,8 @@ impl Default for OverheadSettings {
             memory_per_vcpu_mib: 4,
             memory_remote_mib: 15,
             cpu_millicores: 0,
+            pvm_shadow_limit_per_guest_gib_mib: 41,
+            pvm_shadow_charge_per_guest_gib_mib: 21,
         }
     }
 }
@@ -368,6 +376,12 @@ pub const MACHINE_VCPUS_LIMIT: u32 = 1_024;
 /// The fewest MiB a sandbox's memory may be.
 pub const MACHINE_MEM_MIB_FLOOR: u64 = 128;
 
+/// The orders of a guest's free blocks: up to the largest that its kernel hands out.
+pub const PAGE_REPORTING_ORDERS: std::ops::RangeInclusive<u32> = 1..=10;
+
+/// The longest that a guest leaves its CPUs' free lists alone, in seconds: an hour.
+const TRIM_FREE_LISTS_SECS_MAX: u32 = 3_600;
+
 /// The `[machine]` section: a sandbox's default and bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -387,6 +401,16 @@ pub struct MachineSettings {
     /// The balloon's free page reporting: memory overcommit above 1 and Cloud Hypervisor's
     /// startup reclaim need it.
     pub balloon_free_page_reporting: bool,
+    /// The order of the free blocks that every guest reports: 4 KiB times 2 to its power. Unset,
+    /// each guest's size and the host's `vm.max_map_count` pick it.
+    pub page_reporting_order: Option<u32>,
+    /// Leaves the host's huge pages whole in the memory that guests give back: faster to fill
+    /// again, and held by the host until it runs short.
+    pub given_back_huge_pages: bool,
+    /// How often a Linux guest gives back what its CPUs' free lists hold, in seconds; 0 is never.
+    /// A guest is told at its start, so another value reaches a sandbox at its next resume and
+    /// an adopted guest at the restart of the node's process.
+    pub trim_free_lists_secs: u32,
 }
 
 impl Default for MachineSettings {
@@ -399,6 +423,9 @@ impl Default for MachineSettings {
             min_mem_mib: 128,
             max_mem_mib: 32_768,
             balloon_free_page_reporting: true,
+            page_reporting_order: None,
+            given_back_huge_pages: false,
+            trim_free_lists_secs: 10,
         }
     }
 }
@@ -424,6 +451,13 @@ impl MachineSettings {
                 "machine",
                 "128 <= min_mem_mib <= default_mem_mib <= max_mem_mib <= 262144",
             );
+        }
+        if (self.page_reporting_order).is_some_and(|order| !PAGE_REPORTING_ORDERS.contains(&order))
+        {
+            check.fail("machine.page_reporting_order", "1 to 10");
+        }
+        if self.trim_free_lists_secs > TRIM_FREE_LISTS_SECS_MAX {
+            check.fail("machine.trim_free_lists_secs", "0 to 3600");
         }
     }
 

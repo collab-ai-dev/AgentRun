@@ -75,6 +75,6 @@ pub use proxy::{CAPABILITY_HEADER, IngressSettings, ProxyBody, PublicIngress};
 pub use reload::{Live, Reloader};
 pub use route::{Domains, IngressOrigin, Route};
 pub use server::{
-    CLIENT_KEEPALIVE_IDLE, CLIENT_KEEPALIVE_INTERVAL, CLIENT_KEEPALIVE_PROBES, HEAD_TIMEOUT,
-    MAX_HEADERS, READ_BUFFER_BYTES, serve,
+    BACKLOG, CLIENT_KEEPALIVE_IDLE, CLIENT_KEEPALIVE_INTERVAL, CLIENT_KEEPALIVE_PROBES,
+    HEAD_TIMEOUT, MAX_HEADERS, READ_BUFFER_BYTES, listen, serve,
 };

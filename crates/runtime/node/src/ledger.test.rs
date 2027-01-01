@@ -32,6 +32,7 @@ fn ledger(meter: &Arc<Meter>) -> MaintenanceLedger {
     MaintenanceLedger::new(
         Arc::clone(meter) as Arc<dyn DiskMeter>,
         DiskWatermarks::default(),
+        950_000,
     )
 }
 
@@ -97,6 +98,7 @@ fn the_available_bytes_must_cover_what_is_held() {
             evict_above_ppm: 1_000_000,
             evict_to_ppm: 750_000,
         },
+        1_000_000,
     );
     let dir = dir();
     assert_eq!(
@@ -263,4 +265,105 @@ fn the_rule_fits_bytes_under_the_ceiling_and_within_the_available() {
     assert!(fits(Some(reading), 15 * GIB, marks));
     assert!(!fits(Some(reading), 15 * GIB + 1, marks));
     assert!(fits(None, u64::MAX, marks));
+}
+
+/// The writes of a capture of `gib` in `dir`, of which one GiB may still come after the large
+/// files.
+fn writes(dir: &Path, gib: u64) -> Writes {
+    Writes {
+        dir: dir.to_path_buf(),
+        bytes: gib * GIB,
+        rest: GIB,
+    }
+}
+
+#[test]
+fn a_capture_holds_its_bytes_until_they_are_written_and_the_rest_until_it_ends() {
+    // 95 GiB is the ceiling of a capture, 85 GiB that of a job.
+    let meter = Meter::used(70);
+    let ledger = ledger(&meter);
+    let dir = dir();
+    let mut first = ledger.reserve(&[writes(dir.path(), 15)]).unwrap();
+    assert_eq!(first.bytes(), 15 * GIB);
+    assert_eq!(ledger.held(dir.path()), 15 * GIB);
+    // Two that fit alone and not together: the second has none of it.
+    let short = ledger.reserve(&[writes(dir.path(), 12)]).unwrap_err();
+    assert_eq!(short.len(), 1);
+    assert_eq!((short[0].asked, short[0].missing), (12 * GIB, 2 * GIB));
+    assert_eq!(ledger.held(dir.path()), 15 * GIB);
+    // A job of the maintenance finds the capture's bytes taken.
+    assert_eq!(
+        ledger.background(dir.path(), &output(1)).unwrap_err(),
+        Refused::Room
+    );
+    first.written();
+    first.written();
+    assert_eq!(ledger.held(dir.path()), GIB);
+    let second = ledger.reserve(&[writes(dir.path(), 12)]).unwrap();
+    drop(first);
+    assert_eq!(ledger.held(dir.path()), 12 * GIB);
+    drop(second);
+    assert_eq!(ledger.held(dir.path()), 0);
+}
+
+#[test]
+fn a_capture_holds_room_on_all_its_filesystems_or_on_none() {
+    /// Two filesystems, of which the second is nearly full.
+    struct Two(PathBuf);
+    impl DiskMeter for Two {
+        fn measure(&self, dir: &Path) -> Option<DiskReading> {
+            Some(DiskReading {
+                size: 100 * GIB,
+                available: if dir.starts_with(&self.0) {
+                    6 * GIB
+                } else {
+                    50 * GIB
+                },
+            })
+        }
+    }
+    let (roomy, full) = (dir(), other_filesystem());
+    let Some(full) = full else {
+        return;
+    };
+    let ledger = MaintenanceLedger::new(
+        Arc::new(Two(full.path().to_path_buf())),
+        DiskWatermarks::default(),
+        950_000,
+    );
+    let both = [writes(roomy.path(), 10), writes(full.path(), 4)];
+    let short = ledger.reserve(&both).unwrap_err();
+    assert_eq!(short.len(), 1);
+    assert!(short[0].dir.starts_with(full.path()));
+    assert_eq!(short[0].missing, 3 * GIB);
+    assert_eq!(ledger.held(roomy.path()), 0, "nothing is held");
+    let held = ledger
+        .reserve(&[writes(roomy.path(), 10), writes(full.path(), 1)])
+        .unwrap();
+    assert_eq!(ledger.held(roomy.path()), 10 * GIB);
+    assert_eq!(ledger.held(full.path()), GIB);
+    drop(held);
+}
+
+/// A directory on another filesystem than the temporary ones, where the host has one.
+fn other_filesystem() -> Option<tempfile::TempDir> {
+    use std::os::unix::fs::MetadataExt;
+    let here = std::fs::metadata(std::env::temp_dir()).ok()?.dev();
+    let other = Path::new("/dev/shm");
+    let elsewhere = std::fs::metadata(other).is_ok_and(|meta| meta.dev() != here);
+    elsewhere.then(|| tempfile::tempdir_in(other).ok())?
+}
+
+#[test]
+fn the_writes_of_a_capture_in_two_directories_of_one_filesystem_are_one_need() {
+    let meter = Meter::used(70);
+    let ledger = ledger(&meter);
+    let dir = dir();
+    // The second directory is still to be made.
+    let writes = [writes(dir.path(), 13), writes(&dir.path().join("a/b"), 13)];
+    let short = ledger.reserve(&writes).unwrap_err();
+    assert_eq!((short[0].asked, short[0].missing), (26 * GIB, GIB));
+    *meter.0.lock() = None;
+    let held = ledger.reserve(&writes).unwrap();
+    assert_eq!(held.bytes(), 26 * GIB, "what is not measured has room");
 }

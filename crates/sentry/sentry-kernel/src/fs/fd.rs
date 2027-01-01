@@ -1427,16 +1427,20 @@ pub fn replace_table(ctx: &mut ThreadContext, table: Arc<FdTable>) -> Arc<FdTabl
     ctx.fs.cache.clear();
     let old = ctx.thread.fs.files.replace(table);
     if old.left() {
-        end_table(&ctx.kernel, &ctx.process, &old);
+        end_table(&ctx.kernel, &ctx.process, &old, false);
     }
     old
 }
 
 /// The end of a table its last user left, whatever other references remain (a cache, a `/proc`
 /// reader, the cache of a thread ended in its place): every entry ends with no lock held, then
-/// the table's POSIX locks go.
-pub fn end_table(kernel: &Kernel, process: &Process, table: &FdTable) {
+/// the table's POSIX locks go. The close of a socket waits for the bytes it still has to send
+/// where the program asked for that, but not at the end of a thread (`ending`).
+pub fn end_table(kernel: &Kernel, process: &Process, table: &FdTable, ending: bool) {
     for (_, entry) in table.take_all() {
+        if ending && entry.file.kind == FileKind::Socket && Arc::strong_count(&entry.file) == 1 {
+            crate::net::closes_at_once(kernel, &entry.file);
+        }
         release_locks(kernel, table.owner(), &entry.file);
         end_dropped(kernel, process, entry.file);
     }

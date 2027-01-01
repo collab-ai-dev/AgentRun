@@ -20,7 +20,7 @@ use crate::engine::{Core, Engine, ObjectRead};
 use crate::entry::disk_versions::store_error;
 use crate::entry::versioned::section_of;
 use crate::error::{EngineError, Result};
-use crate::subsystems::RemoteFile;
+use crate::subsystems::{FetchPurpose, RemoteFile};
 use crate::versions::imports::origin_head;
 use crate::versions::record::{DurableChain, DurableLayer, document_name};
 use crate::versions::{Shared, Uploaded};
@@ -147,6 +147,7 @@ impl<D: Driver + 'static> Core<D> {
             digest: key,
             size: bytes,
             name: document_name(document),
+            source: None,
         };
         let deadline_ms = self.wall_ms().saturating_add(DOCUMENT_BOUND_MS);
         let tenant = store.lock().sandbox().tenant();
@@ -156,6 +157,7 @@ impl<D: Driver + 'static> Core<D> {
                 &staging,
                 deadline_ms,
                 Some(tenant),
+                &FetchPurpose::start_waits(),
             )
             .map_err(|error| Self::subsystem("remote process", "fetch a document", error))?;
         let bytes =

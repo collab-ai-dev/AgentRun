@@ -20,6 +20,7 @@ fn element(pid: i32, indexes: Vec<u32>) -> Element {
             indexes,
             role: "AXButton".to_string(),
         },
+        identifier: Some("confirm".to_string()),
         subrole: None,
         title: Some("OK".to_string()),
         description: None,
@@ -41,16 +42,32 @@ fn element(pid: i32, indexes: Vec<u32>) -> Element {
 fn every_request_round_trips() {
     for json in [
         r#"{"operation":"tree","application":42,"depth":64,"elements":4096}"#,
-        r#"{"operation":"tree","application":null,"depth":0,"elements":0}"#,
+        r#"{"operation":"tree","application":null,"depth":0,"elements":1}"#,
         r#"{"operation":"element_at","x":10.5,"y":20.0}"#,
         r#"{"operation":"press","element":{"application":42,"indexes":[0,3],"role":"AXButton"}}"#,
         r#"{"operation":"set_value","element":{"application":42,"indexes":[],"role":"AXTextField"},"value":"hello"}"#,
         r#"{"operation":"focus","element":{"application":-1,"indexes":[4294967295],"role":"AXWindow"}}"#,
         r#"{"operation":"keys","text":"héllo","chords":[{"key":"return","modifiers":[]},{"key":{"character":"c"},"modifiers":["command","shift"]}]}"#,
+        r#"{"operation":"scroll","up":-1000,"right":0}"#,
     ] {
         let decoded = request(json).unwrap();
         assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+        // What reads may be asked again when its answer is lost.
+        let reads = ["tree", "element_at"].contains(&decoded.operation());
+        assert_eq!(decoded.is_read(), reads, "{json}");
     }
+}
+
+#[test]
+fn a_scroll_turns_and_stays_within_its_bound() {
+    let scroll = |up: i32, right: i32| {
+        request(&format!(
+            r#"{{"operation":"scroll","up":{up},"right":{right}}}"#
+        ))
+        .is_ok()
+    };
+    assert!(scroll(50, 0) && scroll(0, -1_000) && scroll(1_000, 1_000));
+    assert!(!scroll(0, 0) && !scroll(1_001, 0) && !scroll(1, i32::MIN));
 }
 
 #[test]
@@ -266,4 +283,21 @@ fn an_answer_must_fit_its_request() {
     })
     .unwrap();
     assert!(at.check_answer(&AccessibilityAnswer::Done {}).is_err());
+}
+
+#[test]
+fn a_tree_read_asks_for_one_element_at_least() {
+    for (elements, is_taken) in [
+        (0, false),
+        (1, true),
+        (MAX_TREE_ELEMENTS, true),
+        (MAX_TREE_ELEMENTS + 1, false),
+    ] {
+        let request = AccessibilityRequest::Tree {
+            application: None,
+            depth: 1,
+            elements,
+        };
+        assert_eq!(request.check().is_ok(), is_taken, "{elements}");
+    }
 }

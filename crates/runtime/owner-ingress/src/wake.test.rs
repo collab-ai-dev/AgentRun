@@ -77,11 +77,11 @@ async fn a_refused_resume_answers_its_mapped_code() {
         (
             wire::ResumeRefused {
                 reason: "gone".into(),
-                retry_after_ms: None,
+                retry_after_ms: Some(0),
                 explicit_resume_required: false,
             },
-            DataPlaneCode::Gone,
-            None,
+            DataPlaneCode::OwnerUnavailable,
+            Some(1),
         ),
         (
             wire::ResumeRefused {

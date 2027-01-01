@@ -5,7 +5,7 @@
 //! VMMs change under a version that does not. Whether a node restores a checkpoint is asked of the
 //! rule that places a create of it, so a read never promises what a create is refused.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use agentrun_api::models as public;
@@ -105,6 +105,7 @@ impl Class {
                     NodeKind::Hardware => internal::Virt::Hardware,
                     NodeKind::Pvm => internal::Virt::Pvm,
                 }),
+                guest_link: None,
             },
             cpu_template: self.cpu_template.clone(),
         }
@@ -175,6 +176,18 @@ impl Census {
         needs.constraints(allowed).ok()
     }
 
+    /// What a create that boots `record` asks of its node; none where no node the caller may use
+    /// has a kernel of the version.
+    fn boots(&self, record: &internal::StoreTemplateRecord) -> Option<PlacementConstraints> {
+        let allowed = Allowed {
+            virt: self.virt,
+            remote_memory: &[],
+            rootfs: &[],
+        };
+        let needs = crate::create::boot_needs(record).ok()?;
+        needs.constraints(allowed).ok()
+    }
+
     /// Whether some node class restores none of the ready checkpoints of `record`: a create of its
     /// startup checkpoint is refused on every node of the class.
     fn leaves_a_class(&self, record: &internal::StoreTemplateRecord) -> bool {
@@ -196,7 +209,8 @@ impl Census {
     }
 
     /// How many nodes restore each of the checkpoints `ready` of `record`, which are none where the
-    /// checkpoint is not ready, and for each class whether some node of it restores one.
+    /// checkpoint is not ready, and for each class whether some node of it restores one. A class
+    /// whose nodes neither restore one nor boot the version is left out: none is ever built there.
     pub fn count(
         &self,
         record: &internal::StoreTemplateRecord,
@@ -204,10 +218,13 @@ impl Census {
     ) -> (Vec<u64>, Vec<public::TemplateCoverage>) {
         let mut restoring = vec![0; ready.len()];
         let mut classes: BTreeMap<&Class, (u64, bool)> = BTreeMap::new();
+        // The classes that restore one, or build one.
+        let mut served: BTreeSet<&Class> = BTreeSet::new();
         let asked: Vec<_> = ready
             .iter()
             .map(|ready| self.asks(record, ready.as_ref()?))
             .collect();
+        let boots = self.boots(record);
         for ((class, traits), alike) in &self.alike {
             let mut covered = false;
             for (nodes, asked) in restoring.iter_mut().zip(&asked) {
@@ -223,10 +240,16 @@ impl Census {
                 let of = classes.entry(class).or_default();
                 of.0 += alike;
                 of.1 |= covered;
+                let is_built_there =
+                    |boot: &PlacementConstraints| unmet_trait(traits, boot).is_none();
+                if covered || boots.as_ref().is_some_and(is_built_there) {
+                    served.insert(class);
+                }
             }
         }
         let coverage = classes
             .into_iter()
+            .filter(|(class, _)| served.contains(class))
             .map(|(class, (nodes, covered))| public::TemplateCoverage {
                 class: class.public(),
                 nodes,

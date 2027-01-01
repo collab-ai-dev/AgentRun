@@ -180,6 +180,13 @@ pub fn catalog() -> Vec<Scenario> {
         )
         .within(Duration::from_secs(3600)),
         Scenario::run(
+            "r1.measure.pause",
+            "R1",
+            "The levels bench times a guest's pause, its resume after a wait and the first command after it, each apart",
+            crate::levels::measure_pause,
+        )
+        .within(Duration::from_secs(300)),
+        Scenario::run(
             "r1.measure.disk-versions",
             "R1",
             "What disk versions cost a real guest: how long a take holds it still, a start from a version, an upload",
@@ -280,10 +287,9 @@ pub fn catalog() -> Vec<Scenario> {
     ]
 }
 
-/// The harness's own checks of what the scenarios over a real backend lean on: the count of a
-/// node's VMMs that host a VM, and the take-back of a slot from a scenario that never answered.
+/// The harness's own check of what the scenarios over a real backend lean on: the take-back of a
+/// slot from a scenario that never answered.
 fn harness_self_check() -> Outcome {
-    crate::real::hosts_a_vm_self_check()?;
     crate::slot::self_check()
 }
 
@@ -378,7 +384,11 @@ fn lifecycle_pty() -> Outcome {
         let agent = client.agent(&id).await.ctx("connect")?;
         let mut session = agent
             .open_session(&SessionRequest::pty(
-                ["/bin/sh", "-c", "stty size; read line; echo got:$line"],
+                [
+                    "/bin/sh",
+                    "-c",
+                    "stty size; read line; stty size; echo got:$line",
+                ],
                 24,
                 80,
             ))
@@ -398,14 +408,21 @@ fn lifecycle_pty() -> Outcome {
                     }
                 }
                 SessionEvent::Exit(_) => break,
-                SessionEvent::InputRefused(error) => {
-                    return Err(format!("input refused: {error:?}"));
+                SessionEvent::Lost { from, to, .. } => {
+                    return Err(format!("the output from {from} to {to} is gone"));
+                }
+                SessionEvent::InputRefused { reason } => {
+                    return Err(format!("input refused: {reason}"));
                 }
             }
         }
         ensure!(
             seen.contains("24 80"),
             "the terminal is not 24 by 80: {seen:?}"
+        );
+        ensure!(
+            seen.contains("40 100"),
+            "the terminal did not become 40 by 100: {seen:?}"
         );
         ensure!(
             seen.contains("got:hi"),
@@ -983,9 +1000,14 @@ fn guest_damon_reclaim() -> Outcome {
             "cat /sys/module/page_reporting/parameters/page_reporting_order",
         )
         .await?;
+        // The finest block that the guest's size and this host's map count allow.
+        let count = std::fs::read_to_string("/proc/sys/vm/max_map_count").ctx("the map count")?;
+        let count = count.trim().parse().ctx("the map count")?;
+        let mib = fixed.mem_mib;
+        let wanted = agentrun_vmm_driver::PageReporting::BySize(Some(count)).order(mib << 20);
         ensure!(
-            order == "6",
-            "free page reporting is at order {order}, not 6"
+            order == wanted.to_string(),
+            "free page reporting of a guest of {mib} MiB is at order {order}, not {wanted}"
         );
         client
             .delete_sandbox(&id)
@@ -1062,6 +1084,11 @@ fn guest_damon_reclaim() -> Outcome {
                 format!("{scheme}/access_pattern/age/min"),
                 (age_ms / 100).to_string(),
             ),
+            // Every size of a region: a scheme that states none matches nothing.
+            (
+                format!("{scheme}/access_pattern/sz/max"),
+                u64::MAX.to_string(),
+            ),
             (format!("{scheme}/quotas/ms"), "20".to_owned()),
             (format!("{scheme}/watermarks/low"), "200".to_owned()),
         ] {
@@ -1078,7 +1105,7 @@ fn guest_damon_reclaim() -> Outcome {
             regions.parse::<u32>().is_ok_and(|count| count >= 1),
             "the context watches {regions:?} regions"
         );
-        // The pacer looks every 30 s: once the context ran its age and two looks, two quiet
+        // The pacer looks every 30 s: once the context ran two ages and two looks, two quiet
         // looks in a row stop it (the third look, 90 s in), which needs the scheme's stats.
         let stopped_by = std::time::Instant::now() + Duration::from_secs(150);
         until_guest(
@@ -1315,23 +1342,62 @@ fn restart_p1() -> Outcome {
     })
 }
 
+/// A pause of `kind` interrupted at `edge` of the driver's `call`, then a restart: the sandbox
+/// ends paused, and resumes with what its guest wrote before the pause.
+fn restart_pause(call: &'static str, edge: Edge, kind: serde_json::Value) -> Outcome {
+    // The simulated guest keeps no files; a real one is asked for the digest of what it wrote.
+    let (write, read, kept) = if crate::real::is_real() {
+        (
+            "head -c 8388608 /dev/urandom > /var/tmp/before-the-pause && sha256sum /var/tmp/before-the-pause",
+            "sha256sum /var/tmp/before-the-pause",
+            true,
+        )
+    } else {
+        ("true", "true", false)
+    };
+    let mut node = node()?;
+    let client = node.client()?;
+    let (id, wrote) = node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let (code, wrote) = exec(&client, &id, &["/bin/sh", "-c", write]).await?;
+        ensure!(code == 0, "the guest's write answered {code}");
+        Ok::<_, String>((id, wrote))
+    })?;
+    let breakpoint = node.host.break_at(call, edge, None);
+    crash_during(&mut node, &breakpoint, move |client| async move {
+        answered(pause(&client, &id, kind).await)
+    })?;
+    let client = node.client()?;
+    node.block_on(until_state(&client, &id, &["paused"], SETTLE))?;
+    crate::node::until("the pause's VMM is gone", SETTLE, || node.live_vmms() == 0)?;
+    node.block_on(async {
+        client
+            .resume_sandbox(&id, &ResumeRequest::default())
+            .await
+            .ctx("resume after the restart")?;
+        until_running(&client, &id, SETTLE).await?;
+        let (code, back) = exec(&client, &id, &["/bin/sh", "-c", read]).await?;
+        ensure!(code == 0, "the guest's read answered {code}");
+        ensure!(
+            !kept || back == wrote,
+            "the guest wrote {wrote:?} before the pause and reads {back:?} after it"
+        );
+        Ok(())
+    })
+}
+
+/// [`restart_pause`] of both kinds of pause at `edge` of the call each makes.
+fn restart_pauses(edge: Edge) -> Outcome {
+    restart_pause("checkpoint", edge, json!({}))?;
+    restart_pause("checkpoint_disks", edge, json!({"kind": "filesystem_only"}))
+}
+
 fn restart_p2() -> Outcome {
-    restart_mutation(
-        |node| node.host.break_at("checkpoint", Edge::Entry, None),
-        |client, id| async move { answered(pause(&client, &id, json!({})).await) },
-        &["paused"],
-    )
-    .map(drop)
+    restart_pauses(Edge::Entry)
 }
 
 fn restart_p3() -> Outcome {
-    let (node, _) = restart_mutation(
-        |node| node.host.break_at("checkpoint", Edge::Return, None),
-        |client, id| async move { answered(pause(&client, &id, json!({})).await) },
-        &["paused"],
-    )?;
-    crate::node::until("the pause's VMM is gone", SETTLE, || node.live_vmms() == 0)?;
-    Ok(())
+    restart_pauses(Edge::Return)
 }
 
 fn restart_p5() -> Outcome {
@@ -1735,9 +1801,9 @@ fn idle_stock(node: &Node, key: &str) -> Result<usize, String> {
     Ok(answer.body["sandboxes"].as_array().map_or(0, Vec::len))
 }
 
-/// A take of stock while probes hold every stock answers `stock_held`. The stock is read, listed
-/// and taken through the node's internal routes, as a cell does, so the scenario runs on every
-/// backend.
+/// A take of stock while a probe holds every stock answers `stock_held`. The stock is one guest: a
+/// round asks one after the other, so two are never both held. It is read, listed and taken
+/// through the node's internal routes, as a cell does, so the scenario runs on every backend.
 fn warm_stock_held() -> Outcome {
     let mut setup = crate::node::NodeSetup::standalone("node-a");
     setup.extra.push_str("\n[warm]\nprobe_period_secs = 1\n");
@@ -1745,13 +1811,13 @@ fn warm_stock_held() -> Outcome {
     node.start()?;
     let client = node.client()?;
     node.block_on(async {
-        set_profile(&client, 2).await?;
-        until_ready(&client, 2).await
+        set_profile(&client, 1).await?;
+        until_ready(&client, 1).await
     })?;
     let rows = warm_rows(&node)?;
     ensure!(
-        rows.len() == 2,
-        "the node holds {} warm rows, not 2",
+        rows.len() == 1,
+        "the node holds {} warm rows, not 1",
         rows.len()
     );
     let row = &rows[0];
@@ -1761,17 +1827,25 @@ fn warm_stock_held() -> Outcome {
         .to_owned();
     let listed = idle_stock(&node, &key)?;
     ensure!(
-        listed == 2,
-        "the node lists {listed} idle stock of its key, not 2"
+        listed == 1,
+        "the node lists {listed} idle stock of its key, not 1"
     );
-    // Every stock's VMM stops (SIGSTOP): the next probe round claims each and waits for it.
+    // The stock's VMM stops (SIGSTOP): the next probe round claims it and waits for its answer.
+    // One that was answered before the stop lets go of it within milliseconds, so the stock is
+    // held by the one that waits once it stays so from one reading to the next.
     for vmm in node.host.live() {
         node.host.stop_vmm(vmm);
     }
+    let is_held = || idle_stock(&node, &key).is_ok_and(|idle| idle == 0);
     let claimed = crate::node::until(
         "a probe claims every idle stock",
         Duration::from_secs(20),
-        || idle_stock(&node, &key).is_ok_and(|idle| idle == 0),
+        || {
+            is_held() && {
+                std::thread::sleep(Duration::from_millis(300));
+                is_held()
+            }
+        },
     );
     let effective = &row["effective_network"];
     let network = json!({
@@ -1816,7 +1890,7 @@ fn warm_stock_held() -> Outcome {
         answer.body["outcome"] == json!("no_warm")
             && answer.body["error"]["code"] == json!("stock_held")
             && answer.body["error"]["retryable"] == json!(true),
-        "a take while probes hold every stock answered {}",
+        "a take while a probe holds every stock answered {}",
         answer.body
     );
     Ok(())

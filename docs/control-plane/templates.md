@@ -32,7 +32,7 @@ document, never taken from the caller: a version never changes, so what is wrong
 4. Check the `start`: argv; readiness period 100 to 60,000 ms, timeout 1 to 1,800 s, probe target; `dev_shm_mib` 1 to 1,048,576;
 a liveness needs a restart of `on_failure` or `always`, a period of 1,000 to 600,000 ms, a timeout of 100 ms to the period, 1 to
 100 failures, an initial delay of at most an hour; hooks follow their points' rules (a `before_checkpoint` is sync, at most
-600 s; an `after_restore` at most 60 s); `disk_atime` `relatime` or absent (the node's default, `noatime`); `sentry_options`
+600 s; an `after_restore` at most 60 s); 1 to 32 `prime` commands of 100 to 600,000 ms each and at most 600,000 ms together; `disk_atime` `relatime` or absent (the node's default, `noatime`); `sentry_options`
 (seven options, [contracts/api/templates.md](../contracts/api/templates.md#templates)) only with `sentry: true`, and
 `indirect_branch_barrier` only with `cpu_mitigations` (`invalid_request` otherwise). Registration does not check the start's user
 against `tenant_root`: the guest's agent refuses an execution of root in a tenant with no root
@@ -44,9 +44,9 @@ to or nested in another (`invalid_request`). The store checks them again: a vers
 6. Mint a root artifact ID for the owner, public when `published`.
 
 7. In the store's transaction: resolve the version's **tools pin** (the release the registration names, else the latest active
-release, its one image for the runtime's system, architecture and flavor, and, for a Linux guest of Firecracker or Cloud Hypervisor,
-its kernel for that backend and architecture: a release with no such kernel answers `409`, and so does a sentry start whose
-kernel's switcher revision is not the drive's sentry revision), register the content as the name's next
+release, its one image for the runtime's system, architecture and flavor (an Android guest takes Linux's), and, for a Linux guest of Firecracker or Cloud Hypervisor,
+its kernel for that backend and architecture for each kind of node: a release with no such kernel answers `409`, and so does a sentry start
+where no such kernel's switcher revision is the drive's sentry revision), register the content as the name's next
 version, or answer the version that already holds the same manifest, backend, origin, start, slots, audience and pin; refuse an
 audience the owner's sharing policy does not allow, and a manifest that names an object which only artifacts the owner may not read
 hold, unless the owner [showed its bytes](#an-object-another-tenant-holds). It binds the
@@ -173,6 +173,13 @@ fill makes no progress for `template.build_fill_stall_secs` (600). Builds over o
    2. **Boot and readiness.** A create of the template under its owner and the default network boots the guest, starts the application
 and waits until its readiness probe passes. The node waits for no service the probe does not cover
 ([contracts/api/templates.md](../contracts/api/templates.md)).
+Then it runs the commands of the start's `prime`, in their order: a probe says that the services answer, not that they did their first
+work, and what these commands leave (workers, caches, open files) is in the checkpoint of every sandbox. They run as the application does:
+its user, its directory and the sandbox's environment. A command that does not exit with 0 within its `timeout_ms`, or whose end the node
+did not see, fails the build with its last words on standard error, because the checkpoint would hold a half of their work. No other start
+runs them, and what they leave is in every sandbox of the version: they must make nothing that has to differ between sandboxes.
+Last it runs the start's `before_checkpoint` hook, where the start declares one: an abort fails the build. The hook runs before the
+settle, so what it writes is settled and trimmed with the rest. The build sandbox is told of no resume, since it ends at its capture.
 
    3. **The SDK's command, then settle.** Where the template's start sets `envd: true`, the node runs `/bin/bash -l -c true` through the SDK daemon
 as the SDK does, with the daemon's default user, within 10 s. One that does not end with 0 fails the build with what is wrong: the first of
@@ -180,10 +187,16 @@ as the SDK does, with the daemon's default user, within 10 s. One that does not 
 know, a directory that does not exist; [contracts/e2b-facade.md](../contracts/e2b-facade.md#what-the-daemon-needs-from-an-image)). What the command
 read stays in the page cache the checkpoint keeps, so the first command of each sandbox finds the shell, its libraries and its profile in memory.
 Then the agent runs the read-only commands of `template.startup_settle` (`ls -al /` by default, each within 5,000 ms), then
-the node waits a fixed 3,000 ms. A settle command that the guest refuses, that fails or that runs past its time is logged and the
+the node waits a fixed 3,000 ms, and logs what the guest's VMM used of the CPUs over the last second of it, in thousandths of a CPU: what a
+guest does at rest, every sandbox of the version does for as long as it lives
+([artifacts/template-images.md](../artifacts/template-images.md#what-an-image-does-at-rest)). A settle command that the guest refuses, that fails or that runs past its time is logged and the
 build goes on (a sentry guest whose tenant has no root refuses these commands, which run as root); a command whose end the node did
 not see fails the build, because the checkpoint could hold it running. Measured (M-60): a restored agent's wait 4.2-7.4 ms to
 3.7-4.0 ms with the wait, and a first command after a restore 45.8-53.5 ms to 32.6-37.7 ms with the commands.
+
+   An Android guest is then asked once more for its services, within 15 s ([guest/linux-agent.md](../guest/linux-agent.md#android-mode)): it
+may have lost one since it was ready, and says "booted" all the same. Whatever is not a clean yes fails the build with a retryable
+`capacity_unavailable`; no wait follows for them to come back, because the guest would be captured in the middle of its second start.
 
    4. **Trim.** The guest trims its disks within `reclaim.trim_budget_ms` (1,000), as before every capture
 ([node/memory/capture.md](../node/memory/capture.md)); the trim comes before the shed, so the shed drops the block bitmaps the
@@ -193,7 +206,8 @@ trim read.
 plan names no step (the default), it carries `stop_reclaim` alone. Each step, the stop included, has
 `template.startup_reclaim.step_budget_ms` (5,000). A step or a stop that does not answer `ran` fails the build; a stop that
 answers `unsupported` (a guest that runs no reclaim) does not. Where the plan names steps, the backend then sheds the guest's free
-pages ([node/memory/README.md](../node/memory/README.md#guest-reclaim)).
+pages ([node/memory/README.md](../node/memory/README.md#guest-reclaim)); one that gives back fewer than asked leaves a larger
+checkpoint. `agentrun_startup_builds_short_total{short}` counts both: `no_reclaim` and `pages_kept`.
 
    6. **Capture.** The node checkpoints the sandbox into the staged artifact as a fork source with no children, whose memory is
 the template's base: an Image the VMM writes directly ([node/memory/README.md](../node/memory/README.md#memory-forms-of-a-checkpoint)).
@@ -204,10 +218,12 @@ the template's owner that restores the checkpoint from the device of that chain,
 The recorder is admitted as a create is (a ledger charge, a slot, a place of the starts lane), and a refusal ends the record. It
 runs under the build's network input and egress policy, so its application's connections are new connections of the owner's
 sandbox, as those of every later start of the checkpoint are; no ticket names it and no route lists it. It runs until the readiness
-probe passes again and the guest's reads settle: the record has grown by
-no more than 1/64 in the last 2 s, read every 250 ms, and 30 s at most after the probe. That order becomes the chain's recorded
+probe passes again, the commands of `prime` ran again (under keys of their own, since the restored guest has seen those of the build)
+and the guest's reads settle: the record has grown by
+no more than 1/64 in the last 2 s, read every 250 ms, and 30 s at most after those first calls. That order becomes the chain's recorded
 order ([artifacts/remote-reads.md](../artifacts/remote-reads.md)). A recording that fails costs the checkpoint its order and nothing
-else. Then the node ends it. Measured (M-294): an AIO guest's record held 82-103 MiB at the probe and 235-268 MiB settled. The
+else, except where the start names a `prime`: then it fails the build, because without the order each sandbox would read page by page what
+those calls touch. Either end is counted, and so is a record that never settled (`agentrun_startup_builds_short_total`). Then the node ends it. Measured (M-294): an AIO guest's record held 82-103 MiB at the probe and 235-268 MiB settled. The
 recorder restores over the checkpoint's own disks and records only its memory: **a startup checkpoint's writable disk carries no
 recorded order**, since the restored guest finds what it read of the overlay's writable disk, which holds next to nothing but the
 upper and work directories, in the captured page cache, and reads its files from the images
@@ -223,8 +239,9 @@ finds its files in the captured page cache, so the record would hold next to not
 
    **Build sandboxes.** The build sandbox and the recorder carry the role `build` on their rows, and their IDs derive from the
 operation ([contracts/identity.md](../contracts/identity.md#how-a-sandbox-id-is-born)). Each lives at most the build's budget (the
-create budget plus the start's readiness timeout) plus 300 s (a constant), whatever lifecycle the request names; the node ends each
-as soon as the build is done with it, and a kill that fails leaves the row to that bound. A start of the control process forgets
+create budget plus the start's readiness timeout), the time limits of its `prime` and of its `before_checkpoint` hook, and 300 s (a
+constant), whatever lifecycle the request names; the operation stays open for the readiness timeout and the `prime` twice more, once for
+each of the two guests, and for the hook once; the node ends each as soon as the build is done with it, and a kill that fails leaves the row to that bound. A start of the control process forgets
 every build, so its inventory ends every sandbox of role `build` before the node serves. No build sandbox pauses, is archived, is
 taken or is moved ([D-58](../decisions/register.md#deviations-from-sandbox-lab)).
 
@@ -235,7 +252,7 @@ the caller asks again. `hydrate: false` fills nothing for the build's guests, it
 first: the guests read their origins while the build lasts. Measured (M-292): 20 builds fetched 1,978-2,006 MiB against 5,957 MiB,
 each later build about 0.6 s longer.
 
-   **Limits.** A startup build captures its guest after the readiness probe and the settle, whatever its services still do. A first
+   **Limits.** A startup build captures its guest after the readiness probe, the `prime` and the settle, whatever its services still do. A first
 start on a node that has not decoded an overlay root's images reads each of their pages from the origin as the guest faults, except
 what a `hot` fill warmed of a build's image record; a build on a node whose VMM maps images as drives records none. A start that
 pulls the template first decodes every image whole, so the record helps only a node that serves the images. A startup checkpoint's writable disk carries no recorded order (step 7): of its disk chain, a `hot` node
@@ -259,8 +276,17 @@ the operation with `publication_failed`, and the name keeps its newest version. 
 checkpoint is of no other: one that publishes unchanged content every night adds a version every night, which its owner deletes.
 
 A publication registers its version with a startup checkpoint for the publishing node's class: `memory: none` boots the version on the
-publishing node with its start and cuts it once the application is ready (600 s for the boot, and the readiness timeout the start declares); `memory: source` captures the source with its disk in one pause. A version whose
+publishing node with its start and cuts it once the application is ready and the commands of its `prime` ran (600 s for the boot, and the
+readiness timeout and the time limits the start declares; no recorder runs); `memory: source` captures the source with its disk in one pause. A version whose
 checkpoint carries its source's memory has no other; a prepare of it, a `boot` of it and warm stock of it are refused.
+
+**With `memory: source` whoever may create from the version reads the source's disk block for block**, and a filesystem that deletes a
+file leaves its bytes in the freed blocks. So while the source still runs, its guest discards every free extent once, however small (at
+most 10 minutes, in turns of the trim's budget), and the capture follows. What the publisher deletes after that sweep passed it stays in
+the version: delete first, publish then. Where the guest did not end the sweep, or its filesystem discards nothing, a version that every
+tenant may create from is refused (`unsupported_combination`) with nothing captured; any other is published, and the node's answer, its
+log and `agentrun_capture_sweeps_unfinished_total` say so. The guest's memory goes with such a version by definition: what a process holds
+and what freed pages still hold is in it, and no sweep takes it out.
 
 ### Which version and checkpoint a start uses
 
@@ -303,10 +329,10 @@ told it.
 ## Tools releases
 
 A **tools release** is a row of the control store: `staged` → `active` → `retired`, with one image per system, architecture and flavor (`plain`,
-`envd` for the SDK, `agent` for a guest that is not Linux), their digests, the agent wire and the SDK daemon version, and at most one guest kernel per backend and architecture
+`envd` for the SDK, `agent` for Windows and macOS), their digests, the agent wire and the SDK daemon version, and at most one guest kernel per backend, architecture and kind of node
 ([guest/boot-contract.md](../guest/boot-contract.md#tools-releases-and-pins)). Staging is idempotent only when both images and kernels are equal,
-refuses two images of one key and two kernels of one backend and architecture, and refuses a kernel whose switcher revision is not the sentry revision of each sentry drive
-of its architecture. The operator stages a release, activates it once the cell's nodes boot it, and
+refuses two images of one key and two kernels of one backend, architecture and kind of node, a kernel for PVM nodes that is not Firecracker's for x86_64, and a kernel for
+hardware nodes whose switcher revision is not the sentry revision of each sentry drive of its architecture. The operator stages a release, activates it once the cell's nodes boot it, and
 retires it once nothing runs it. A template version pins one image of a release for its life; every boot of the version takes it, and the
 collector's roots include every image and kernel of every release, retired ones too.
 
@@ -315,10 +341,15 @@ The pin follows from the root and the start, and a registration no release serve
 | Part of the pin | Taken from |
 |---|---|
 | Release | The one the registration names, staged or active; else the one last activated. A cell with no active release registers no template |
-| Image | The system and architecture of the root's runtime; `envd` where the start runs the SDK daemon, `plain` where it does not, `agent` for a guest that is not Linux. A root that names no runtime takes the release's only architecture |
-| Kernel | The release's kernel for the backend and the image's architecture, for a guest that boots one |
-| Guest sentry | A start under the sentry needs an image that holds one; a release's kernels are checked against its sentries when it is staged |
+| Image | The system and architecture of the root's runtime; `envd` where the start runs the SDK daemon, `plain` where it does not, `agent` for Windows and macOS. An Android guest runs the Linux agent and takes the `plain` drive of `linux`. A root that names no runtime takes the release's only architecture |
+| Kernels | For a Linux guest that boots one: the release's kernels for the backend and the image's architecture, one for each kind of node it serves. An Android version pins none: its guests boot their node's own `vmm.firecracker.kernel`, whose configuration the node checks at its start, and a node refuses such a version that names a kernel |
+| Guest sentry | A start under the sentry needs an image that holds one, and pins only the kernels with that sentry's switcher; a release's hardware kernels are checked against its sentries when it is staged, and no PVM kernel has a switcher |
 | A version of a running guest | The release that holds the drive the guest booted: its memory holds that drive's root. An older active release is found by the drive's digest |
+
+**A boot runs only on a node whose kind the version pins a kernel for** ([vmm/pvm.md](../vmm/pvm.md)): a node takes the kernel of its own kind, fetches no other, and refuses a
+pushed template with none for it (`kernel_not_pinned`). A tenant whose policy asks for a kind the version has no kernel for is refused with
+`unsupported_combination`, a version with a kernel of one kind is placed on nodes of that kind alone, and its coverage names no class of the other. A restore boots
+no kernel and is not held to the pin.
 
 A startup checkpoint of a guest that booted another drive than the version's is refused. Placement keeps a boot of a pinned version to nodes of its image's
 wire major; a node that does not boot the image's layout or qualify its SDK daemon refuses the start, and placement tries another node.
@@ -347,7 +378,8 @@ pinned is asked for again after 15 minutes, because an older version can be dele
 
 **No time ends what a replica holds, only a higher generation.** So creates of registered templates go on through an outage of the store and of
 Redis, however long it lasts. That there is no such template only the store says, and that answer is not kept, so a template registered a
-moment ago is found at once.
+moment ago is found at once. That a version has no startup checkpoint for a create is final for its caller (`409 snapshot_not_ready`, or the wrong guest network),
+so the store says that too: a create that would be refused by what the replica holds asks for the version once more. A create that finds its checkpoint asks for nothing.
 
 ### Read-back of a write
 

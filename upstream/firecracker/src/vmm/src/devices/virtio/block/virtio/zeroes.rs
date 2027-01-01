@@ -108,9 +108,7 @@ impl FileEngine {
                 .map_err(|e| BlockIoError::Sync(SyncIoError::Discard(e))),
             FileEngine::Vmdk(_) => Err(BlockIoError::Vmdk(VmdkIoError::WriteNotSupported)),
             #[cfg(feature = "local-cow")]
-            FileEngine::LocalCow(engine) => engine
-                .zero(range.0, range.1, false)
-                .map_err(BlockIoError::LocalCow),
+            FileEngine::LocalCow(engine) => return engine.push_zero(range, req),
         };
         match result {
             Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),

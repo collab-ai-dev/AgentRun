@@ -14,6 +14,9 @@ pub struct ArtifactProgress {
     pub ready_revision: Option<u64>,
     #[serde(rename = "error", deserialize_with = "Option::deserialize")]
     pub error: Option<String>,
+    /// Of a fork: when its coordinator recorded the seal, Unix milliseconds. Its children have their time from then on.
+    #[serde(rename = "sealed_at", skip_serializing_if = "Option::is_none")]
+    pub sealed_at: Option<i64>,
 }
 
 impl ArtifactProgress {
@@ -28,6 +31,7 @@ impl ArtifactProgress {
             manifest_digest,
             ready_revision,
             error,
+            sealed_at: None,
         }
     }
 }

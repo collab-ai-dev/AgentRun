@@ -58,6 +58,15 @@ impl PageSet {
         });
     }
 
+    /// Adds the pages of `range` that `other`, a set over the same image, does not hold.
+    pub fn insert_unless(&self, range: Range<u64>, other: &PageSet) {
+        PageSet::each_word(self.clip(range), |w, mask| {
+            if let (Some(word), Some(held)) = (self.words.get(w), other.words.get(w)) {
+                word.fetch_or(mask & !held.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        });
+    }
+
     /// Removes `range`.
     pub fn remove(&self, range: Range<u64>) {
         PageSet::each_word(self.clip(range), |w, mask| {
@@ -110,7 +119,17 @@ impl PageSet {
     /// The pages of the set from `page` on, one after another, at most `limit`.
     pub fn run_from(&self, page: u64, limit: u64) -> u64 {
         let end = page.saturating_add(limit).min(self.pages);
-        (page..end).take_while(|&p| self.contains(p)).count() as u64
+        let mut at = page;
+        while at < end {
+            let word = self.words.get((at / 64) as usize);
+            let set = word.map_or(0, |w| w.load(Ordering::Relaxed)) >> (at % 64);
+            let run = u64::from(set.trailing_ones());
+            at += run;
+            if !at.is_multiple_of(64) || run == 0 {
+                break;
+            }
+        }
+        at.min(end).saturating_sub(page)
     }
 
     /// The pages in the set.
@@ -129,23 +148,16 @@ impl PageSet {
                 format!("{} pages for an image of {}", bitmap.pages(), self.pages),
             ));
         }
-        for page in bitmap.iter_ones() {
-            self.insert(page..page + 1);
+        for (w, word) in self.words.iter().enumerate() {
+            word.fetch_or(bitmap.word(w), Ordering::Relaxed);
         }
         Ok(())
     }
 
     /// The set as a bitmap.
     pub fn to_bitmap(&self) -> GenerationBitmap {
-        let mut bitmap = GenerationBitmap::new(self.pages);
-        for (w, word) in self.words.iter().enumerate() {
-            let mut bits = word.load(Ordering::Relaxed);
-            while bits != 0 {
-                bitmap.set(w as u64 * 64 + u64::from(bits.trailing_zeros()));
-                bits &= bits - 1;
-            }
-        }
-        bitmap
+        let words = self.words.iter().map(|word| word.load(Ordering::Relaxed));
+        GenerationBitmap::from_words(self.pages, words)
     }
 }
 

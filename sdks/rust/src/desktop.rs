@@ -1,6 +1,9 @@
-//! Windows desktops. A desktop opens on demand: the client saves a [`DesktopGrant`], the guest's
-//! one-shot helper sets up the account and the RDP listener that the grant names, and answers with
-//! the certificate's digest, which every client compares before it sends the password.
+//! What a Windows guest's one-shot programs answer, run through authenticated exec.
+//!
+//! - **Windows desktops** open on demand: the client saves a [`DesktopGrant`], the guest's helper
+//!   sets up the account and the RDP listener that the grant names, and answers with the
+//!   certificate's digest, which every client compares before it sends the password.
+//! - **Windows diagnostics** are collected on request, for a login or a service that failed.
 
 use std::time::Duration;
 
@@ -8,11 +11,11 @@ use agentrun_desktop_protocol::bounds::MAX_HELPER_ANSWER_BYTES;
 use agentrun_desktop_protocol::{
     BrowserDesktop, BrowserOrigin, CertificateDescriptor, DesktopGrant, DesktopPassword,
     DesktopProxyAccess, DesktopRequest, GrantId, Helper, HelperAnswer, HelperExit, HelperRequest,
-    Secret,
+    Secret, WindowsDiagnostics,
 };
 use agentrun_identity::SandboxId;
 use snafu::ResultExt;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
 
 use crate::client::Client;
 use crate::data_plane::{ExecEvent, ExecRequest, Execution, OutputStream, parse_sandbox_id};
@@ -22,8 +25,11 @@ use crate::error::{DesktopSnafu, Error, HelperSnafu, Result, TimeoutSnafu, TlsSn
 /// for the user's programs.
 pub const HELPER_TIMEOUT: Duration = Duration::from_secs(180);
 
-/// How long a helper that ran out of time may take to be ended.
-const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+/// The bound of the Windows diagnostics, where the client's bound of a helper is not shorter.
+pub const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// What an error calls the Windows diagnostics.
+const DIAGNOSTICS: &str = "the Windows diagnostics";
 
 /// What is kept of a helper's words on a refusal.
 const REFUSAL_BYTES: usize = 1 << 10;
@@ -108,7 +114,7 @@ impl Client {
         let descriptor = self.desktop_open(grant).await?;
         let pin = descriptor.certificate_sha256.ok_or_else(|| {
             HelperSnafu {
-                helper: Helper::Windows,
+                helper: Helper::Windows.name(),
                 exit: Some(HelperExit::Answered),
                 message: "an open desktop has no certificate".to_string(),
             }
@@ -137,17 +143,37 @@ impl Client {
         })
     }
 
+    /// Collects what a Windows guest says of its services, sessions, network, devices and last
+    /// events. It holds the tenant's data: keep it where only its reader can read it.
+    pub async fn windows_diagnostics(&self, sandbox: &SandboxId) -> Result<WindowsDiagnostics> {
+        let output = self
+            .one_shot(
+                sandbox,
+                DIAGNOSTICS,
+                &ExecRequest::new(WindowsDiagnostics::COMMAND),
+                WindowsDiagnostics::input(),
+                self.inner.helper_timeout.min(DIAGNOSTICS_TIMEOUT),
+            )
+            .await?;
+        WindowsDiagnostics::decode(&output).context(DesktopSnafu)
+    }
+
     async fn windows_helper(
         &self,
         sandbox: &SandboxId,
         request: DesktopRequest,
     ) -> Result<CertificateDescriptor> {
         let request = HelperRequest::Windows(request);
-        let output = self.helper(sandbox, &request).await?;
+        let input = request.encode().context(DesktopSnafu)?;
+        let program = ExecRequest::new([Helper::Windows.path()]);
+        let bound = self.inner.helper_timeout;
+        let output = self
+            .one_shot(sandbox, Helper::Windows.name(), &program, input, bound)
+            .await?;
         match request.decode_answer(&output).context(DesktopSnafu)? {
             HelperAnswer::Descriptor(descriptor) => Ok(descriptor),
             HelperAnswer::Accessibility(_) => HelperSnafu {
-                helper: Helper::Windows,
+                helper: Helper::Windows.name(),
                 exit: Some(HelperExit::Answered),
                 message: "it answered for another system".to_string(),
             }
@@ -155,19 +181,23 @@ impl Client {
         }
     }
 
-    /// Runs a one-shot helper through authenticated exec, its request on standard input: no
-    /// argument of a process holds it. Every wait together has the client's
-    /// bound of a helper.
-    async fn helper(&self, sandbox: &SandboxId, request: &HelperRequest) -> Result<Vec<u8>> {
-        let helper = request.helper();
-        let mut input = request.encode().context(DesktopSnafu)?;
-        let bound = self.inner.helper_timeout;
+    /// Runs a program of the guest through authenticated exec to its end, `input` on its standard
+    /// input: no argument of a process holds a secret. Every wait together has `bound`.
+    async fn one_shot(
+        &self,
+        sandbox: &SandboxId,
+        name: &'static str,
+        program: &ExecRequest,
+        mut input: Vec<u8>,
+        bound: Duration,
+    ) -> Result<Vec<u8>> {
         let deadline = Instant::now() + bound;
         let expired = || TimeoutSnafu { timeout: bound }.build();
         let start = async {
             let agent = self.agent(sandbox).await?;
-            let execution = agent.exec(&ExecRequest::new([helper.path()])).await?;
-            Ok::<_, Error>((agent, execution))
+            let execution = agent.exec(program).await?;
+            // Without a reader it would go on, and hold the lock that the next helper waits for.
+            Ok::<_, Error>((agent, execution.kill_on_drop(Duration::ZERO)))
         };
         // The connection carries the execution: it stays open as long.
         let (_agent, mut execution) =
@@ -175,17 +205,17 @@ impl Client {
         let work = async {
             let sent = execution.write_stdin(&input).await;
             input.fill(0);
-            sent?;
-            execution.close_stdin().await?;
+            match sent {
+                Ok(()) => execution.close_stdin().await?,
+                // It ended without its input, and says why.
+                Err(Error::InputEnded { .. }) => {}
+                Err(error) => return Err(error),
+            }
             Outcome::of(&mut execution).await
         };
         match timeout_at(deadline, work).await {
-            Ok(outcome) => outcome?.answer(helper),
-            Err(_) => {
-                // It would go on without a reader, and hold the lock the next helper waits for.
-                let _ = timeout(KILL_TIMEOUT, execution.kill(None)).await;
-                Err(expired())
-            }
+            Ok(outcome) => outcome?.answer(name),
+            Err(_) => Err(expired()),
         }
     }
 }
@@ -220,11 +250,11 @@ impl Outcome {
                 ExecEvent::Output { data, .. } => {
                     stdout.extend_from_slice(&data);
                     if stdout.len() > MAX_HELPER_ANSWER_BYTES {
-                        execution.kill(None).await?;
+                        execution.kill(None);
                         break;
                     }
                 }
-                ExecEvent::InputRefused { .. } => {}
+                ExecEvent::Lost { .. } | ExecEvent::InputRefused { .. } => {}
                 ExecEvent::Exit(exit) => result = Some(exit),
             }
         }
@@ -239,7 +269,7 @@ impl Outcome {
     }
 
     /// The helper's answer, or its refusal in its own words.
-    fn answer(self, helper: Helper) -> Result<Vec<u8>> {
+    fn answer(self, helper: &'static str) -> Result<Vec<u8>> {
         let (exit, message) = match &self.setup {
             Some(setup) => (
                 None,

@@ -192,6 +192,8 @@ const FLOW_BURST_SECS: u32 = 4;
 /// A live binding, as the seal at start writes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveBinding {
+    /// Its admission, whose gates stay open.
+    pub admission: AdmissionMark,
     /// The generation of the slot its run holds.
     pub generation: GenerationMark,
     /// Whether it is inspected.
@@ -211,7 +213,7 @@ pub struct HubTables {
 /// A base chain's type, hook, priority and whether its policy drops.
 type ChainSpec = (ChainType, Hook, i32, bool);
 
-const SLOT_MAPS: [(&str, bool); 10] = [
+const SLOT_MAPS: [(&str, bool); 12] = [
     ("slot_mark", true),
     ("slot_zone", true),
     ("snat4", true),
@@ -221,6 +223,8 @@ const SLOT_MAPS: [(&str, bool); 10] = [
     ("intercept_inspected", false),
     (OWN_RATES[0], false),
     (OWN_RATES[1], false),
+    ("guest_open", false),
+    ("open", false),
     ("steer", true),
 ];
 
@@ -1144,26 +1148,23 @@ impl HubTables {
     /// A binding's interception element: `intercept_inspected` for an inspecting binding,
     /// `intercept_dns` otherwise.
     pub fn bind(&self, generation: GenerationMark, inspected: bool) -> Transaction {
-        let set = if inspected {
-            "intercept_inspected"
-        } else {
-            "intercept_dns"
-        };
         transaction(vec![Command::AddElements {
             table: self.hub.clone(),
-            set: set.into(),
+            set: interception_of(inspected).into(),
             items: vec![Item::key(Value::mark(generation.get()))],
         }])
     }
 
-    /// The release of a binding: both interception elements destroyed.
-    pub fn unbind(&self, generation: GenerationMark) -> Transaction {
-        transaction(
-            ["intercept_dns", "intercept_inspected"]
-                .into_iter()
-                .map(|set| self.destroy(set, Value::mark(generation.get())))
-                .collect(),
-        )
+    /// The binding of a generation that is bound already: its element moves to the other set where
+    /// the new binding inspects and the old one did not, or the other way round, and stays else.
+    pub fn rebind(&self, generation: GenerationMark, from: bool, to: bool) -> Transaction {
+        if from == to {
+            return Transaction::new();
+        }
+        let old = self.destroy(interception_of(from), Value::mark(generation.get()));
+        let mut moved = transaction(vec![old]);
+        moved.append(self.bind(generation, to));
+        moved
     }
 
     fn destroy(&self, set: &str, key: Value) -> Command {
@@ -1287,6 +1288,12 @@ impl HubTables {
         transaction(commands)
     }
 
+    /// The close of an admission whose slot no run holds any more: its mark alone, since what is
+    /// keyed by the slot's generation went with the slot.
+    pub fn close_mark(&self, admission: AdmissionMark) -> Transaction {
+        transaction(vec![self.destroy("open", Value::mark(admission.get()))])
+    }
+
     /// The hub's transfer of a live update: the old admission mark destroyed, the new added.
     pub fn transfer(&self, old: AdmissionMark, new: AdmissionMark) -> Transaction {
         transaction(vec![
@@ -1299,11 +1306,11 @@ impl HubTables {
         ])
     }
 
-    /// The seal at start, one batch: the slot maps, the interception sets and the rates of single
-    /// guests flushed, then the build of every live and stocked slot and the binding of every
-    /// bound one with its rate, the elements of one set in one command. `guest_open` and `open`
-    /// are left alone. A rate that a run left behind which ended meanwhile would hold the next
-    /// one of its generation.
+    /// The seal at start, one batch: the slot maps, the interception sets, the gates and the rates
+    /// of single guests flushed, then the build of every live and stocked slot, and the binding of
+    /// every bound one with its rate and its gates, the elements of one set in one command. What a
+    /// run left behind that ended meanwhile would be the next one's of its generation: its rate,
+    /// and a gate that is open before the policy stands.
     pub fn seal(&self, slots: &[SlotElements], bound: &[LiveBinding]) -> Transaction {
         let mut tx = Transaction::new();
         for (name, map) in SLOT_MAPS {
@@ -1324,9 +1331,8 @@ impl HubTables {
                 .bind(live.generation, live.inspected)
                 .commands()
                 .to_vec();
-            if let Some(rate) = live.new_flows_per_sec {
-                commands.extend(self.own_rate(live.generation, rate));
-            }
+            let open = self.open(live.admission, live.generation, live.new_flows_per_sec);
+            commands.extend_from_slice(open.commands());
             commands
         });
         for command in join_elements(builds.chain(binds)) {
@@ -1417,6 +1423,27 @@ pub fn claim_install(names: &HostNames, claim: &crate::marks::Claim) -> Transact
     tx
 }
 
+/// The host gates as the seal at start leaves them, one transaction: those of `open` stand, and
+/// every other mark of the claim table's `open` set goes.
+pub fn seal_host_gates(names: &HostNames, open: &[AdmissionMark]) -> Transaction {
+    let table = TableRef::inet(names.claim_table());
+    let mut tx = Transaction::new();
+    tx.push(Command::FlushSet {
+        table: table.clone(),
+        name: "open".into(),
+        map: false,
+    });
+    if !open.is_empty() {
+        let item = |mark: &AdmissionMark| Item::key(Value::mark(mark.get()));
+        tx.push(Command::AddElements {
+            table,
+            set: "open".into(),
+            items: open.iter().map(item).collect(),
+        });
+    }
+    tx
+}
+
 /// The host gate: an admission's mark in the claim table's `open` set, or out of it.
 pub fn host_gate(names: &HostNames, mark: AdmissionMark, open: bool) -> Transaction {
     let table = TableRef::inet(names.claim_table());
@@ -1434,6 +1461,15 @@ pub fn host_gate(names: &HostNames, mark: AdmissionMark, open: bool) -> Transact
             items,
         }
     }])
+}
+
+/// The set of the interception of a binding whose policy is `inspected`, or is not.
+const fn interception_of(inspected: bool) -> &'static str {
+    if inspected {
+        "intercept_inspected"
+    } else {
+        "intercept_dns"
+    }
 }
 
 fn transaction(commands: Vec<Command>) -> Transaction {

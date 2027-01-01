@@ -60,6 +60,8 @@ pub enum InternalErrorCode {
     AttemptCancelled,
     #[serde(rename = "attempt_expired")]
     AttemptExpired,
+    #[serde(rename = "sandbox_not_ready")]
+    SandboxNotReady,
     #[serde(rename = "snapshot_not_ready")]
     SnapshotNotReady,
     #[serde(rename = "snapshot_not_restorable")]
@@ -107,6 +109,7 @@ impl std::fmt::Display for InternalErrorCode {
             Self::NotHere => write!(f, "not_here"),
             Self::AttemptCancelled => write!(f, "attempt_cancelled"),
             Self::AttemptExpired => write!(f, "attempt_expired"),
+            Self::SandboxNotReady => write!(f, "sandbox_not_ready"),
             Self::SnapshotNotReady => write!(f, "snapshot_not_ready"),
             Self::SnapshotNotRestorable => write!(f, "snapshot_not_restorable"),
             Self::NoWarm => write!(f, "no_warm"),

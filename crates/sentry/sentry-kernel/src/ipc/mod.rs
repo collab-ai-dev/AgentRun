@@ -114,6 +114,12 @@ pub fn set_namespace(thread: &Thread, ns: Arc<IpcNamespace>) -> Option<Arc<IpcNa
     thread.ipc.ns.swap(Some(ns))
 }
 
+/// Takes a thread that ended out of its IPC namespace; answers the reference it held, to drop with
+/// no lock held.
+pub fn leave_namespace(thread: &Thread) -> Option<Arc<IpcNamespace>> {
+    thread.ipc.ns.swap(None)
+}
+
 /// A new namespace made by a process whose filesystem uid is `creator_uid`: `ENOSPC` while
 /// 1,024 made namespaces live.
 pub fn new_namespace(

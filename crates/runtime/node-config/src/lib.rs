@@ -25,6 +25,7 @@ mod storage;
 mod values;
 mod vmm;
 
+pub use agentrun_artifact_format::Compression;
 pub use capacity::{
     CapacityComponents, CapacitySettings, ComponentRequest, CpuSettings, DISK_FORMAT_MAX_MIB,
     DiagnosticsSettings, DiskSettings, MACHINE_MEM_MIB_FLOOR, MACHINE_VCPUS_LIMIT, MachineSettings,
@@ -37,10 +38,10 @@ pub use config::{
 pub use cpu::{CPU_TEMPLATES_MAX, CpuTemplateSettings};
 pub use error::{NodeConfigError, Result, Violation, Violations};
 pub use lifecycle::{
-    BEST_EFFORT_RECLAIM_MIN_AGE_MS, ClassLimits, ClassSettings, ClassesSettings, Compression,
-    DAY_SECS, HydrationSettings, LATENCY_SENSITIVE_RECLAIM_MIN_AGE_MS, LifecycleSettings,
-    LocalCowSettings, PublicationSettings, RECLAIM_MIN_AGE_MAX_MS, ReclaimSettings, SnapshotMode,
-    SnapshotSettings, WarmSettings,
+    BEST_EFFORT_RECLAIM_MIN_AGE_MS, ClassLimits, ClassSettings, ClassesSettings, DAY_SECS,
+    HydrationSettings, LATENCY_SENSITIVE_RECLAIM_MIN_AGE_MS, LifecycleSettings, LocalCowSettings,
+    PublicationSettings, RECLAIM_MIN_AGE_MAX_MS, ReclaimSettings, SnapshotMode, SnapshotSettings,
+    WarmSettings,
 };
 pub use metrics::{METRICS_INTERVAL_MIN_SECS, MetricsSettings, PeriodicMetricsSettings};
 pub use network::{
@@ -56,9 +57,9 @@ pub use node::{
 };
 pub use remote::{
     BlockDeviceSettings, CHUNK_BYTES, ENDPOINT_ID_LEN, HedgeSettings, LowerDeviceSettings,
-    MEMORY_READ_AHEAD_MAX_KIB, Playback, REMOTE_THREADS_MAX, RangeProviderLimits,
-    RangeProviderSettings, Realization, RemoteBlockSettings, RemoteMemorySettings,
-    RemoteReadSettings, RemoteSettings, StreamSettings, Switch,
+    Playback, READ_AHEAD_MAX_KIB, REMOTE_THREADS_MAX, RangeProviderLimits, RangeProviderSettings,
+    Realization, RemoteBlockSettings, RemoteMemorySettings, RemoteReadSettings, RemoteSettings,
+    StreamSettings, Switch,
 };
 pub use storage::{
     Addressing, ArtifactStorageSettings, ConditionalCreate, ConfiguredTemplate, Credentials,
@@ -68,9 +69,9 @@ pub use storage::{
 };
 pub use values::{Choice, Listen, TextDuration, Transport};
 pub use vmm::{
-    ACCOUNT_BASE_MAX, Backend, BootSettings, CaptureWrites, CloudHvSettings, DEFAULT_ACCOUNT_BASE,
-    DEFAULT_ACCOUNT_GROUP, DISK_QUEUES_MAX, FirecrackerSettings, FirmwareSettings, GuestOs,
-    HOST_ARCHITECTURE, KernelFeatures, MACOS_MEMORY_MIB_MAX, MACOS_MEMORY_MIB_MIN, MACOS_VCPUS_MAX,
-    PID_MAX, PlatformSettings, RuntimeSettings, SectorSettings, VmShapeSettings, VmmAccount,
-    VmmSettings,
+    ACCOUNT_BASE_MAX, Backend, BootSettings, CLOUD_HV_DISK_QUEUES_MAX, CaptureWrites,
+    CloudHvSettings, DEFAULT_ACCOUNT_BASE, DEFAULT_ACCOUNT_GROUP, DISK_QUEUES_MAX,
+    FirecrackerSettings, FirmwareSettings, GuestOs, HOST_ARCHITECTURE, KernelFeatures,
+    MACOS_MEMORY_MIB_MAX, MACOS_MEMORY_MIB_MIN, MACOS_VCPUS_MAX, PID_MAX, PlatformSettings,
+    RuntimeSettings, SectorSettings, VmShapeSettings, VmmAccount, VmmSettings,
 };

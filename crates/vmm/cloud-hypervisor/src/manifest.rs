@@ -15,11 +15,13 @@ use agentrun_error::Disposition;
 use agentrun_identity::ObjectDigest;
 use agentrun_vmm_driver::{DriverError, MemoryForm, Result};
 use agentrun_vmm_ir::{
-    BlockSize, DiskAtime, GuestRuntime, OverlayTransport, RestoreFormatKey, Root, RootBacking,
-    RootLayout, VmDescription,
+    BlockSize, DiskAtime, GuestRuntime, NicLink, OverlayTransport, RestoreFormatKey, Root,
+    RootBacking, RootLayout, VmDescription,
 };
 use serde::{Deserialize, Serialize};
 
+use crate::api::model::InputKind;
+use crate::desktop::POINTERS;
 use crate::restore::{SANDBOX_MANIFEST_FILE, write_atomically};
 
 /// The manifest's schema.
@@ -83,6 +85,9 @@ pub struct DiskShape {
 pub struct NicShape {
     pub mac: String,
     pub queue_pairs: u16,
+    /// What the guest configured it with, where it keeps that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<NicLink>,
 }
 
 /// A filesystem device, without its socket.
@@ -101,6 +106,15 @@ pub struct ToolsShape {
     pub digest: ObjectDigest,
     pub size_bytes: u64,
     pub agent_wire: String,
+}
+
+/// The devices of a desktop, without their paths. The display's size and format are the product's
+/// and never differ.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopShape {
+    /// The pointers in the order of their slots.
+    pub inputs: Vec<InputKind>,
 }
 
 /// A checkpoint's compatibility shape: what a restoring VM must equal, with no host path.
@@ -122,6 +136,9 @@ pub struct CompatibilityShape {
     pub filesystems: Vec<FsShape>,
     pub tools: ToolsShape,
     pub disk_atime: DiskAtime,
+    /// Absent for a VM with no display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop: Option<DesktopShape>,
 }
 
 fn block(size: BlockSize) -> u32 {
@@ -193,6 +210,7 @@ impl CompatibilityShape {
                 .map(|nic| NicShape {
                     mac: nic.mac.to_string(),
                     queue_pairs: nic.queue_pairs,
+                    link: nic.link,
                 })
                 .collect(),
             filesystems: spec
@@ -210,13 +228,16 @@ impl CompatibilityShape {
                 agent_wire: spec.tools.agent_wire.to_string(),
             },
             disk_atime: spec.disk_atime,
+            desktop: spec.runtime.profile().desktop.then(|| DesktopShape {
+                inputs: POINTERS.iter().map(|pointer| pointer.kind).collect(),
+            }),
         }
     }
 
     /// The first axis on which `other` differs from this shape, where one does. The filesystems
     /// are not compared: a restore attaches its own after the load.
     pub fn first_difference(&self, other: &CompatibilityShape) -> Option<&'static str> {
-        let axes: [(&'static str, bool); 10] = [
+        let axes: [(&'static str, bool); 11] = [
             ("runtime", self.runtime == other.runtime),
             ("cpu_template", self.cpu_template == other.cpu_template),
             ("boot", self.boot == other.boot),
@@ -230,6 +251,7 @@ impl CompatibilityShape {
             ("nics", self.nics == other.nics),
             ("tools", self.tools == other.tools),
             ("disk_atime", self.disk_atime == other.disk_atime),
+            ("desktop", self.desktop == other.desktop),
         ];
         axes.into_iter()
             .find(|(_, same)| !same)

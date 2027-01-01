@@ -99,50 +99,76 @@ each time; the source's own report and the admin worker's look at its deadline e
 ### 4. Rounds while the guest runs
 
 Before the stop, the source copies the guest's memory in rounds while the vCPUs run
-([node/memory/capture.md](../node/memory/capture.md#rounds)):
+([node/memory/capture.md](../node/memory/capture.md#rounds)). The rounds may last for minutes, and the sandbox is an ordinary
+running one all that time: the node keeps its VM filed, so it is measured and probed; its deadline, labels and network policy
+may change ([README.md](README.md), rule 3); and its application works, for the guest's `before_checkpoint` hook runs only after the
+last round, when nothing that takes long is left before the stop. A move that ends in its rounds never asked the guest for
+anything, so it does not run `after_restore` either. A hook that aborts gives the rounds back and ends the move
+`source_failed`, `running_on_source`.
 
 1. Each round harvests the pages the guest wrote since the round before, with the vCPUs running,
 and encodes them as one more generation of a chain named for the handoff's checkpoint.
 
 2. Each round also cuts the guest's disk while the guest runs: the local writer is sealed and the
 guest moves to a new writer over it, with no freeze and no stop ([node/disks/chains.md](../node/disks/chains.md#cut)).
-The chain the disk is at the cut is published, each layer encoded once.
+The chain the disk is at the cut is encoded in the form the stop's has: over the same base, with layers named by their
+content and stored the same way. Each sealed file is therefore encoded once, by the round that cut it, and the stop encodes
+only what the guest wrote since the last round. A guest over a served disk has its chain extended the same way.
 
 3. After each round the source calls `archives:handoff-round`. The API server checks that the
 caller is the plan's source and the migration has not ended, and asks the target to fetch the
 round (`artifacts/{id}:prefetch`) with the source's range endpoint as the holder. The target
-fills the objects it lacks into its hydration store; with the first round it fetches the layers
-of the disk's base. At most 2 rounds are fetched at once on the target, on blocking threads of their own; a round's
-call waits at most 20 s within the budget, and the source first waits up to 500 ms for its remote process. The target
+fills the objects it lacks into its hydration store. Of the disk it asks for the layers above the registered template's: the
+source does not hold those, and the round says how many they are and which image they make (`rootfs_base`). A round whose
+lowest layers are not that image is refused, and a layer that has no content name is left for the restore, with a warning.
+Where the target holds that image, the round's call also imports the layers into one delta over it, which the restore
+completes with the stop's layer and takes as the guest's disk
+([node/disks/roots.md](../node/disks/roots.md#handoff-assembly)).
+At most 2 rounds are fetched at once on the target, on blocking threads of their own; a round's
+call waits at most 20 s within the budget (it is not bounded by `node.control_request_timeout_secs`), and the source first waits up to 500 ms for its remote process. The target
 refuses a chain not named for the checkpoint, takes only memory generations above a pushed template, and asks for disk
-layers in a request of their own. The target fetches each round once: a refusal of the round's documents fails that
-round, and a target that restarted seconds before can fail the move this way while the sandbox runs on at the source
-([decisions/open-questions.md](../decisions/open-questions.md#round-fetch-after-a-target-restart)).
+layers in a request of their own. A holder that sends a part of what it was asked for has failed: what came stays in the
+store, the next holder brings the rest, and with no other holder the round was not taken.
+**A round that the target did not take is not lost.** The target fetches each round once, and it may refuse one: it restarted
+seconds before ([decisions/open-questions.md](../decisions/open-questions.md#round-fetch-after-a-target-restart)), or it is
+busy. The round stays on the source, and the chain that the next round names has it, so the next fetch brings both. After a
+refusal the source waits 250 ms before it takes the next round. Only the last round decides the move. Such a round never
+counts as converged or stalled, and the time that the target was waited for is no estimate of the next round's: the rounds end
+after it only at `rounds`, at a root's chain with no more room, or where the budget has no time left for another copy.
 **The part.** Placement passes the source's `memory_base`, so a target that holds that base decoded (a template
 image, or the empty base) maps it under the rounds' part, and any other target restores over a device (after the
 commit, 36 ms against 65 ms at the median, M-31). The first round makes an empty layer in the part store's staging and
 has the remote process flatten into it; each later round places what it adds, then copies the base pages that the run
 cap's merges need and merges runs of up to 4 pages below it; the hold places the stop's generation with no join and
-seals the filled part. The hold waits at most 1 s for a round still being placed. A placement that fails, finds no room
+seals the filled part. The round's call waits for its placement until 1 s before its deadline, so the source stops the
+guest by how long a round takes whole, and answers then with the placement still running. The hold waits at most 1 s for a round still being placed. A placement that fails, finds no room
 under `evict_above`, or goes unheard removes the part, and the restore takes the device; a part past its deadline is
 swept. A target that holds the template at `full` but has not decoded it asks for the decode first.
 **Guests that take no rounds** and are captured whole at the stop: a guest with shared RAM (a virtiofs mount), a
 layered guest with no lineage (over the empty base, or resumed from a checkpoint no publication carries), a guest
 not running, and a backend without rounds.
 
-4. A round of at most `round_residual_mib` that took at most `round_residual_ms` is the last. The
-rounds end at `rounds` or `rounds_secs`.
+4. A round of at most `round_residual_mib` that took at most `round_residual_ms` is the last. A round is as large as the pages
+that it copied and the blocks of the root that its cut sealed: a guest that writes little memory and much to its disk does not
+converge. The rounds end at `rounds` or `rounds_secs`.
 
 5. Rounds that do not converge: with `on_timeout: abort`, the source gives every round back before
 any stop and reports `not_converging`, `running_on_source`. With `force_complete`, the guest stops
-all the same. The evacuation sweep asks for `force_complete`, unless the evacuation's caller said `abort`.
+all the same. The evacuation sweep asks for `force_complete`, unless the evacuation's caller said `abort`. A target that was
+still at work on the last round when its time was over did not fail: the same policy decides, and a stop that comes lies over
+the rounds.
 
-6. A round that fails gives every round back, so the stop captures every page.
+6. A target that refused the last round, or that could not be asked, fails the move before any stop, whatever the policy:
+`target_failed`, `running_on_source`. The caller tries another target.
 
-7. A memory chain with no room for a round and the stop over it folds its newest 32 generations into
+7. A round that the source cannot take or encode gives every round back. With `on_timeout: abort` the move ends there
+(`source_failed`, `running_on_source`): its caller did not ask for a stop as long as the whole memory takes. With
+`force_complete` the stop captures every page.
+
+8. A memory chain with no room for a round and the stop over it folds its newest 32 generations into
 that round's. The fold runs while the guest does; the target fetches the folded pages with the round.
 
-8. The rounds and the disk's preparation run while the row is `running` with the handoff's pause journaled; the `pausing`
+9. The rounds and the disk's preparation run while the row is `running` with the handoff's pause journaled; the `pausing`
 commit comes after the last round, just before the stop. The source records where its rounds stand after each round. A
 control process restart during the rounds ends that delivery; recovery runs the handoff's pause again, alone, from the
 journal; a record of the rounds that disagrees with the VMM refuses the capture and the guest runs on, and the migration
@@ -181,8 +207,9 @@ over the chain is not to be had, the publication is refused before the commit, a
 
 ### 6. The commit
 
-1. The source calls `archives:handoff` with `source_ms`, the time from the VMM pause to the commit
-on its monotonic clock.
+1. The source calls `archives:handoff` with `source_ms`, the time from the call that pauses the VMM to the commit
+on its monotonic clock. The rounds before that call are no part of it. A source that started again since holds no
+VM and states none. `handoff_phase_seconds` splits this time: the capture with its seal, the encode, the layout and the commit's call.
 
 2. Before the store is asked, the API server has the target **hold the closure**
 (`artifacts/{id}:hold`): the target imports it from the source while the source's guest is
@@ -255,14 +282,18 @@ resume and a waking request get `409`; every mutation but a kill is refused whil
 |---|---|
 | The pause is refused (not running, an operation in flight) | The migration fails with that reason; the sandbox is untouched |
 | The source cannot commit before its stop timeout | The source runs its held VM again, or restores the guest where no VM is held, and reports; `stop_timeout`, `running_on_source` |
-| The held VM's resume is not answered and its VMM is still there | The guest may have written the disks its checkpoint shares: the node ends the VM and quarantines the sandbox |
+| The held VM's resume is not answered, or its VMM is gone by then | The guest may have written the disks its checkpoint shares: the sandbox is quarantined with the VM it has, and its checkpoint is never restored |
+| The held VM surely did not run | The node ends it and restores the guest from the checkpoint; `running_on_source` |
+| The source's store refuses the row of the way back | The guest stays stopped in its VM, over a whole checkpoint. The source tries again every second, and a resume of the sandbox, which the settled handoff lets through, is another try; the migration hears of the outcome once there is one |
 | The target did not take the last round before the stop | The source gives the rounds back before any stop; `target_failed`, `running_on_source` |
 | The export plans a file the source no longer holds | The publication is terminal and the handoff rolls back at once |
 | The encode of the stop's last pages over the rounds' chain is lost or fails | The publication is refused; `source_failed`, `running_on_source` |
 | The migrator aborts before the commit | `aborted`; the commit answers `superseded`; the source runs its guest again |
 | A tenant kills the sandbox | The anchor is deleted; the operation ends `ended` |
 | A control process of the source restarts with a VM held | It ends the held VM; the handoff goes on, or rolls back by a restore of the checkpoint |
+| It restarts while the held VM is on its way back (the row is `running` with `runs_again`) | It adopts the VM and finishes the way: the guest runs on with what it wrote meanwhile. With no VMM left the sandbox is quarantined |
 
+A round that nobody waits for any more (its sandbox ends) is not encoded to its end: the node cancels the encode.
 A rollback cancels the publication and reclaims what the handoff linked for the peers before the
 held VM runs again. The rollback gives the sandbox the deadline it had running, and does not start
 a sandbox whose deadline passed while it was stopped.
@@ -277,17 +308,19 @@ paused handoff that fails, which stopped nothing. Running a held VM again goes i
 2. The row is read again: a row `quarantined` (a disk lost writes the guest was told were done) or `ended` (no worker serves its
 disk) ends the VM, which never runs.
 
-3. Resume the held VM; a failure ends it, and quarantines the row only where the outcome is indeterminate. The VMM takes the
+3. Write the row: `running`, with the running deadline and the mark `runs_again`, still over its checkpoint. It takes the charge
+the seal kept for the VM. From here the checkpoint may be older than the guest's disks, so no start of the node goes back to it.
+
+4. Resume the held VM. One that surely did not run gets its row `paused` again, then ends, and the checkpoint is restored; any
+other failure quarantines the row and keeps the VM. The VMM takes the
 capture's pages back into the guest's written set, so the memory writer the stop sealed is replaced by an empty one over the same
 parent: the guest's next capture (a snapshot, a pause or another move) is one layer over the memory it maps. Where no writer can be
 made the guest runs on and its captures are refused.
 
-4. Reattach the filesystems, reopen egress, remount scratch.
+5. Reopen egress, reattach the filesystems, remount scratch, file the handle.
 
-5. File the handle and restore the row: its snapshot, resume mode, checkpoint and pause kind put back; `running`; the expiry the
-running deadline.
-
-6. Settle the charge the seal kept.
+6. Write the row without the mark and without the checkpoint. A store that refuses it leaves the mark, which the next pause or
+the next start of the node takes away.
 
 7. Only then remove the checkpoint's artifact row; a failure here is left to the sweep.
 
@@ -317,7 +350,7 @@ paused plan on a sandbox that is neither `paused` nor `archiving`.
 |---|---|
 | The commit's answer is lost | The source sends it again; the store answers by the attempt. The source runs its guest again only when the store says the commit did not apply. |
 | The control store is down at the commit | The source stays stopped and sends the commit again until its deadline, then asks to abandon every second **with the guest still stopped**: the stop lasts as long as the store's outage, because the source never runs again on `refused` alone. This is a deliberate cost to availability: a running copy on each side would be two owners |
-| A seal fails after the stop | The row stays `pausing`; the migration ends `outcome_ambiguous` at its deadline, and the held VM stays held until a kill or a restart of the node |
+| A seal fails after the stop | The checkpoint is taken back and the guest runs on at the source; the migration ends `source_failed`. A guest that cannot be given back stays paused with its files, and its row is quarantined |
 | The node crashes between the end of an archive and the guest's restart | The sandbox is left paused with no journal; a tenant's resume starts it |
 | The target's restore answer is lost | `advance` reads the target's status; a run it proves is confirmed |
 | A late restore reaches a target after a revert | The target's fence refuses every restore at that tenancy or below ([archive.md](archive.md#the-target-node)); a restore names its target instance, so a request for an old instance is refused |

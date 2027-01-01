@@ -197,6 +197,31 @@ fn ageing_releases_what_no_read_touched_and_sets_the_gauges() {
 }
 
 #[test]
+fn reads_and_doubled_decodes_are_told_once() {
+    let cache = DecodedCache::new(MIN_SHARD_BYTES);
+    let metrics = crate::metrics::RemoteMetrics::new();
+    let known = key(1, 0, 4096);
+    assert!(cache.get(&known).is_none());
+    assert!(cache.get(&known).is_none());
+    // Two readers missed the block and both decoded it.
+    cache.insert(&known, &block(4096, 1));
+    cache.insert(&known, &block(4096, 1));
+    assert!(cache.get(&known).is_some());
+    let told = || {
+        cache.publish(&metrics, Released::default());
+        [
+            metrics.decoded_cache_hits_total.value(),
+            metrics.decoded_cache_misses_total.value(),
+            metrics.decoded_cache_duplicate_decodes_total.value(),
+        ]
+    };
+    assert_eq!(told(), [1, 2, 1]);
+    assert_eq!(told(), [1, 2, 1], "what was told is not told again");
+    assert!(cache.get(&known).is_some());
+    assert_eq!(told(), [2, 2, 1]);
+}
+
+#[test]
 fn a_check_of_what_it_holds_counts_no_read() {
     let cache = DecodedCache::new(MIN_SHARD_BYTES);
     cache.insert(&key(1, 0, 4096), &block(4096, 1));

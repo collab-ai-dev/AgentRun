@@ -46,6 +46,8 @@ pub const PROCESSES_SCANNED: usize = 4096;
 pub const CMDLINE_MOST: usize = 256;
 /// The largest answer, in bytes.
 pub const ANSWER_MOST: usize = 512 << 10;
+/// The time between two looks that a kill asks for: kills one after the other fill no ring.
+pub const KILL_LOOKS_APART: Duration = Duration::from_secs(1);
 /// The offers open at once.
 const OFFERS_OPEN: usize = 8;
 /// The answer's room kept for its frame and counts.
@@ -100,6 +102,8 @@ struct State {
     lease_until: Option<Instant>,
     /// Whether the looking thread runs.
     looking: bool,
+    /// Whether a kill was recorded since the last look.
+    killed: bool,
     /// Counts restores: a thread of an earlier one ends.
     epoch: u64,
     ring: VecDeque<DiagnosticSample>,
@@ -276,17 +280,27 @@ fn random_offset(period: Duration) -> Duration {
 impl Recorder {
     /// A recorder over `paths`, reading the guard's counts and the OOM record.
     pub fn new(paths: DiagnosticsPaths, guard: Arc<GuardShared>, oom: Arc<OomRecord>) -> Recorder {
-        Recorder {
-            shared: Arc::new(Shared {
-                state: Mutex::new(State::default()),
-                wake: Condvar::new(),
-                paths,
-                guard,
-                oom,
-                cursors: Mutex::new(Cursors::default()),
-                own: OnceLock::new(),
-            }),
-        }
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+            paths,
+            guard,
+            oom,
+            cursors: Mutex::new(Cursors::default()),
+            own: OnceLock::new(),
+        });
+        // A look a period later finds the victim gone and the memory free.
+        let told = Arc::downgrade(&shared);
+        shared.oom.on_kill(move || {
+            if let Some(shared) = told.upgrade() {
+                let mut state = shared.state.lock();
+                if state.looking {
+                    state.killed = true;
+                    shared.wake.notify_all();
+                }
+            }
+        });
+        Recorder { shared }
     }
 
     /// Attaches the agent's own sentry: it is drained and dumped first, and each look asks its
@@ -347,10 +361,16 @@ impl Recorder {
             state.looking = true;
             let shared = Arc::clone(&self.shared);
             let epoch = state.epoch;
+            // The kills before the lease are no news to it; those from here on are, also where one
+            // asks for the thread's first look.
+            let sampler = Sampler {
+                kills_seen: Some(self.shared.oom.snapshot().0),
+                ..Sampler::default()
+            };
             let started = std::thread::Builder::new()
                 .name("agentrun-diagnostics".to_string())
                 .stack_size(256 << 10)
-                .spawn(move || look_while_leased(&shared, epoch));
+                .spawn(move || look_while_leased(&shared, epoch, sampler));
             if let Err(error) = started {
                 state.looking = false;
                 crate::log::line(&format!("the diagnostics thread did not start: {error}"));
@@ -383,6 +403,7 @@ impl Recorder {
         state.ring.clear();
         state.offers.clear();
         state.looking = false;
+        state.killed = false;
         self.shared.wake.notify_all();
     }
 
@@ -398,10 +419,11 @@ impl Recorder {
     }
 }
 
-/// Looks every period from a random point until the lease ends or a restore forgets it.
-fn look_while_leased(shared: &Arc<Shared>, epoch: u64) {
-    let mut sampler = Sampler::default();
+/// Looks every period from a random point, and at once where a process was killed for memory, until
+/// the lease ends or a restore forgets it.
+fn look_while_leased(shared: &Arc<Shared>, epoch: u64, mut sampler: Sampler) {
     let mut next: Option<Instant> = None;
+    let mut last: Option<Instant> = None;
     loop {
         let settings = {
             let mut state = shared.state.lock();
@@ -429,10 +451,19 @@ fn look_while_leased(shared: &Arc<Shared>, epoch: u64) {
                     });
                     break settings;
                 }
-                let until = state.lease_until.map_or(at, |lease| lease.min(at));
+                let mut until = state.lease_until.map_or(at, |lease| lease.min(at));
+                if state.killed {
+                    let due = last.map_or(now, |last| last + KILL_LOOKS_APART);
+                    if now >= due {
+                        break settings;
+                    }
+                    until = until.min(due);
+                }
                 shared.wake.wait_until(&mut state, until);
             }
         };
+        last = Some(Instant::now());
+        shared.state.lock().killed = false;
         let sample = sampler.look(shared, settings);
         if let Some(sample) = sample {
             let mut state = shared.state.lock();
@@ -743,7 +774,7 @@ impl Sampler {
                 .map(|stat| stat.f_blocks.saturating_mul(stat.f_frsize)),
             top,
             kills,
-            kernel_tasks: None,
+            kernel_tasks: event.then(|| shared.oom.take_tasks()).flatten(),
         })
     }
 

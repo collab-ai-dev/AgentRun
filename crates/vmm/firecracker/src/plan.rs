@@ -138,17 +138,18 @@ pub fn drive_path(slot: &DriveSlot) -> String {
 }
 
 /// The engine of a drive: a writable delta writer runs on the local COW engine, every other drive
-/// on the node's raw engine. `is_delta` reads whether a file holds a delta header.
+/// on the node's raw engine. `is_delta` reads whether a file is a delta; one that it cannot tell
+/// starts no VM.
 pub fn drive_engine(
     slot: &DriveSlot,
     raw: DriveEngine,
-    is_delta: &dyn Fn(&std::path::Path) -> bool,
-) -> DriveEngine {
-    if !slot.read_only && is_delta(slot.path.as_path()) {
+    is_delta: &dyn Fn(&std::path::Path) -> Result<bool>,
+) -> Result<DriveEngine> {
+    Ok(if !slot.read_only && is_delta(slot.path.as_path())? {
         DriveEngine::LocalCow
     } else {
         raw
-    }
+    })
 }
 
 /// The request of one drive.
@@ -261,7 +262,7 @@ pub struct BootInputs<'a> {
 /// The requests of a boot, in order.
 pub fn boot_calls(
     inputs: BootInputs<'_>,
-    is_delta: &dyn Fn(&std::path::Path) -> bool,
+    is_delta: &dyn Fn(&std::path::Path) -> Result<bool>,
 ) -> Result<Vec<ApiCall>> {
     let description = inputs.description;
     let spec = description.spec();
@@ -290,7 +291,7 @@ pub fn boot_calls(
         boot_args: kernel_command_line(description, inputs.boot_args, &inputs.boot_line)?,
     }));
     for slot in layout.drives() {
-        let engine = drive_engine(slot, inputs.drives.raw_engine, is_delta);
+        let engine = drive_engine(slot, inputs.drives.raw_engine, is_delta)?;
         calls.push(ApiCall::Drive(drive_request(
             slot,
             engine,

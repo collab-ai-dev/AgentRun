@@ -39,6 +39,10 @@ pub trait PublicationSteps: Send + Sync + std::fmt::Debug {
 impl<O: PublicationOrigin, R: CopyRegistry> PublicationSteps for Publisher<O, R> {
     fn publish(&self, fence: u64, step: PublicationStep) -> BoxFuture<'_, Result<StepRecord>> {
         Box::pin(async move {
+            Publisher::store(self)
+                .make_dirs()
+                .and_then(|()| self.journal().make_dir())
+                .context(PublicationSnafu)?;
             Publisher::publish(self, fence, step)
                 .await
                 .context(PublicationSnafu)

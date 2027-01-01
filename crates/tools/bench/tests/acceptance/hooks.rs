@@ -6,10 +6,15 @@
 //! - `before_checkpoint` appends its point to `/var/tmp/hook.runs`;
 //! - `after_restore` appends its reason; it exits 7 while `/var/tmp/hook.fail` exists, else, while
 //!   `/var/tmp/hook.hold` exists, removes it and holds [`HOOK_HOLD_SECS`].
+//!
+//! further.23-hooks-that-abort: a second template whose hooks abort what asked them. Its
+//! `before_checkpoint` exits 9 while `/var/tmp/before.refuse` exists and outlives its limit, deaf
+//! to `SIGTERM`, while `/var/tmp/before.hang` does; its `after_restore` exits 9 while
+//! `/var/tmp/after.refuse` exists.
 
 use std::time::{Duration, Instant};
 
-use agentrun_sdk::models::SnapshotRequest;
+use agentrun_sdk::models::{PauseRequest, ResumeRequest, SnapshotRequest};
 use agentrun_sdk::{Client, SandboxId, SnapshotOutcome};
 use serde_json::{Value, json};
 
@@ -18,7 +23,7 @@ use crate::ensure;
 use crate::further::sh;
 use crate::node::{Node, NodeSetup};
 use crate::runner::Outcome;
-use crate::steps::{Ctx, id_of, model, state};
+use crate::steps::{Ctx, code_of, id_of, model, state};
 
 /// The hooked template.
 pub const HOOKED: &str = "hooked";
@@ -106,6 +111,147 @@ timeout_ms = 30000
         backend = crate::real::backend().node_file_name(),
         manifest = kit.root_manifest.display(),
     ))
+}
+
+/// The template whose hooks abort.
+const STRICT: &str = "strict";
+/// How long its `before_checkpoint` may run.
+const STRICT_LIMIT: Duration = Duration::from_secs(3);
+
+const STRICT_BEFORE: &str = "if [ -e /var/tmp/before.hang ]; then trap '' TERM; while :; do sleep 1; done; fi; \
+     test ! -e /var/tmp/before.refuse || exit 9";
+const STRICT_AFTER: &str = "test ! -e /var/tmp/after.refuse || exit 9";
+
+fn strict_lines() -> Result<String, String> {
+    let kit = crate::real::kit()?;
+    Ok(format!(
+        r#"
+[template.artifacts.{STRICT}]
+backend = "{backend}"
+remote_rootfs = {{ manifest_path = "{manifest}" }}
+
+[template.artifacts.{STRICT}.start]
+argv = ["/bin/sleep", "2147483647"]
+env = {{}}
+readiness = {{ probe = {{ kind = "exec", argv = ["true"] }}, period_ms = 200, timeout_secs = 120 }}
+
+[template.artifacts.{STRICT}.start.hooks.before_checkpoint]
+action = {{ kind = "exec", argv = ["/bin/sh", "-c", {STRICT_BEFORE:?}] }}
+mode = "sync"
+on_failure = "abort"
+timeout_ms = {limit}
+
+[template.artifacts.{STRICT}.start.hooks.after_restore]
+action = {{ kind = "exec", argv = ["/bin/sh", "-c", {STRICT_AFTER:?}] }}
+mode = "sync"
+on_failure = "abort"
+timeout_ms = 10000
+"#,
+        backend = crate::real::backend().node_file_name(),
+        manifest = kit.root_manifest.display(),
+        limit = STRICT_LIMIT.as_millis(),
+    ))
+}
+
+/// A guest whose hooks abort: a pause that its application refuses, or answers too late, leaves it
+/// running, and a resume that it refuses leaves it paused.
+pub fn hooks_that_abort() -> Outcome {
+    crate::real::needs_real("the hooks are commands of a guest")?;
+    let mut setup = NodeSetup::standalone("node-a");
+    setup.extra = strict_lines()?;
+    let mut node = Node::new(setup)?;
+    node.start()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let created = client
+            .create_sandbox(&model(
+                json!({"source": {"kind": "boot", "template": STRICT}}),
+            )?)
+            .await
+            .ctx("a create of the strict template")?;
+        let id = id_of(&created)?;
+        // One command from the first pause on: it runs until its sandbox ends.
+        let (code, before) = sh(
+            &client,
+            &id,
+            "(while :; do sleep 1; done) > /dev/null 2>&1 & echo $!",
+        )
+        .await?;
+        ensure!(code == 0, "the background command answered {code}");
+        let local = || model::<PauseRequest>(json!({"retention": "node_local"}));
+        for (flag, least) in [
+            ("before.refuse", Duration::ZERO),
+            ("before.hang", STRICT_LIMIT),
+        ] {
+            let (code, _) = sh(&client, &id, &format!("touch /var/tmp/{flag}")).await?;
+            ensure!(code == 0, "the flag {flag} answered {code}");
+            let began = Instant::now();
+            let refused = client.pause_sandbox(&id, &local()?).await;
+            let took = began.elapsed();
+            let code = match &refused {
+                Ok(outcome) => format!("{outcome:?}"),
+                Err(error) => code_of(error),
+            };
+            ensure!(
+                code == "invalid_request",
+                "{flag}: the pause answered {code}"
+            );
+            ensure!(took >= least, "{flag}: it answered after {took:?}");
+            ensure!(
+                took < least + Duration::from_secs(20),
+                "{flag}: it took {took:?}"
+            );
+            let read = client.get_sandbox(&id).await.ctx("get")?;
+            ensure!(
+                state(&read) == "running",
+                "{flag}: it reads `{}`",
+                state(&read)
+            );
+            let alive = format!("kill -0 {} && rm /var/tmp/{flag}", before.trim());
+            let (code, _) = sh(&client, &id, &alive).await?;
+            ensure!(code == 0, "{flag}: what ran before the pause is gone");
+            // A hook that outlived its limit is ended with all that it started.
+            let (_, left) = sh(
+                &client,
+                &id,
+                "grep -l 'before[.]hang' /proc/[0-9]*/cmdline 2>/dev/null | wc -l",
+            )
+            .await?;
+            ensure!(
+                left.trim() == "0",
+                "{flag}: {} of the hook's processes are left",
+                left.trim()
+            );
+        }
+
+        let (code, _) = sh(&client, &id, "touch /var/tmp/after.refuse").await?;
+        ensure!(code == 0, "the flag after.refuse answered {code}");
+        client
+            .pause_sandbox(&id, &local()?)
+            .await
+            .ctx("a pause that the guest takes")?;
+        for again in [false, true] {
+            let refused = client
+                .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+                .await;
+            ensure!(
+                refused.is_err(),
+                "a resume (again: {again}) answered {refused:?}"
+            );
+            let read = client.get_sandbox(&id).await.ctx("get")?;
+            ensure!(
+                state(&read) == "paused",
+                "after the resume (again: {again}) it reads `{}`",
+                state(&read)
+            );
+            ensure!(
+                !runs(&node, &id.to_string()),
+                "a refused resume left its VMM (again: {again})"
+            );
+        }
+        client.delete_sandbox(&id).await.ctx("delete")?;
+        Ok(())
+    })
 }
 
 /// The node's rows of `tenant` in `states`.

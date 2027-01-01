@@ -216,7 +216,8 @@ async fn serve_in(
     let mark = admission.mark();
     let addresses = admission.listeners.clone();
     let interface = admission.interface.clone();
-    let solicited = shared.settings.dns_resolver.is_ipv6();
+    let settings = &shared.settings;
+    let solicited = settings.guests_solicit && settings.dns_resolver.is_ipv6();
     let make = move || sys::listeners(&addresses, &interface, mark, solicited);
     let made = hub.make(&admission.tasks, make);
     let listeners = made.await?;
@@ -279,6 +280,14 @@ async fn accept_loop(listener: tokio::net::TcpListener, shared: Shared) {
         };
         let stream = match accepted {
             Ok((stream, _)) => stream,
+            // The kernel says so of a listener that was destroyed: it accepts nothing again, and
+            // its port is another admission's from here.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                tracing::warn!(
+                    "a listener was destroyed under its admission, whose new flows end here"
+                );
+                return;
+            }
             Err(error) => {
                 tracing::warn!(%error, "an accept failed");
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;

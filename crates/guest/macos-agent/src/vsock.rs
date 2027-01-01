@@ -1,6 +1,7 @@
 //! The vsock listeners: port 1024 (the wire), 1025 (forwards) and 1026 (the service's binding).
 //! The agent serves only peer CID 2, the host: a connection from any other CID is closed. A
-//! failed accept is retried after a pause from 10 ms to 1 s.
+//! failed accept is retried after a pause from 10 ms to 1 s. What it turns away is counted in the
+//! log.
 
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ mod macos {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     use tokio::io::unix::AsyncFd;
+
+    use agentrun_agent_core::Tally;
 
     use super::{HOST_CID, accept_pause};
     use crate::spawn::SpawnGate;
@@ -130,22 +133,43 @@ mod macos {
     }
 
     /// Accepts connections forever: one from the host goes to `serve`, any other is closed; a
-    /// failed accept is retried after a pause.
+    /// failed accept is retried after a pause, and at once where it says nothing of the listener.
     pub async fn accept_loop<F, Fut>(listener: VsockListener, serve: F)
     where
         F: Fn(FdStream) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
+        let port = listener.port();
         let mut failures = 0u32;
+        let (strangers, failed) = (Tally::default(), Tally::default());
         loop {
             match listener.accept().await {
                 Ok((stream, cid)) => {
                     failures = 0;
                     if cid == HOST_CID {
                         tokio::spawn(serve(stream));
+                        continue;
+                    }
+                    if let Some(count) = strangers.count() {
+                        crate::log::line(&format!(
+                            "vsock port {port}: closed a connection of CID {cid}, which is not \
+                             the host ({count} so far)"
+                        ));
                     }
                 }
-                Err(_) => {
+                // The peer is gone, or a signal came.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                    ) => {}
+                Err(error) => {
+                    if let Some(count) = failed.count() {
+                        crate::log::line(&format!(
+                            "vsock port {port}: cannot accept a connection: {error} \
+                             ({count} so far)"
+                        ));
+                    }
                     failures = failures.saturating_add(1);
                     tokio::time::sleep(accept_pause(failures)).await;
                 }

@@ -165,6 +165,19 @@ impl DriveUpdater for SealOnSwitch {
     }
 }
 
+/// Seals the writer of `drive` where it is, as a VMM's engine does for a capture after which the
+/// VM stays paused.
+pub(crate) fn seal(drive: &Drive) -> agentrun_chains::Result<()> {
+    let writer = drive.vm().file(&drive.writer_name()?);
+    drive.seal_in_place(&mut SealOnSwitch { writer }).map(drop)
+}
+
+/// Moves `drive` off the writer that the capture into `hold` sealed; one it did not reach stays.
+pub(crate) fn move_on(drive: &Drive, hold: &str) -> agentrun_chains::Result<()> {
+    let writer = drive.vm().file(&drive.writer_name()?);
+    Cut::move_on(drive, hold, &mut SealOnSwitch { writer }).map(drop)
+}
+
 /// The name a root cut seals its writer under: `cut-<stamp>`.
 pub(crate) fn root_cut_name(drive: &Drive, stamp: &str) -> String {
     sealed_name(&format!("cut-{stamp}"), drive.index(), None)
@@ -176,7 +189,7 @@ pub(crate) fn root_cut_name(drive: &Drive, stamp: &str) -> String {
 pub(crate) fn cut(drive: &Drive, name: &str) -> agentrun_chains::Result<(PathBuf, PathBuf)> {
     ensure_parent_index(drive)?;
     let writer = drive.vm().file(&drive.writer_name()?);
-    let cut = Cut::run(drive, name, false, &mut SealOnSwitch { writer })?;
+    let cut = Cut::run(drive, name, true, &mut SealOnSwitch { writer })?;
     Ok((drive.vm().file(&cut.sealed), drive.vm().file(&cut.child)))
 }
 

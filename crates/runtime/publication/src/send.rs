@@ -10,8 +10,15 @@
 //!    root a commit refused, for copies a condemnation took meanwhile, plans once more: a new copy
 //!    of the root and of each object named, whatever the refused plan chose, and the other copies
 //!    as they are.
+//!
+//!    A layer the closure references is not in the publication store: its copy is the cell's
+//!    answer and nothing else. No answer ends the step for a later try, and a layer the origin
+//!    no longer holds ends it as [`PublicationError::Unreferenced`]: the closure is encoded again
+//!    with its base in it. A root that named a layer without a copy would be accepted, and no
+//!    other node could read it.
 //! 3. Each new copy is stored, four objects at a time; a stopped multipart upload is kept in the
-//!    outcome's `open` map for the next attempt to resume.
+//!    outcome's `open` map for the next attempt to resume. The attempt that made the plan asks the
+//!    origin for none of its copies first: nothing can stand under a name made a moment ago.
 //! 4. The root, the commit, is stored last: a reader that finds it finds every object it names.
 //!    The store keeps it where the node's range provider finds roots, for the node's peers.
 //!
@@ -26,22 +33,25 @@ use std::fs::File;
 use std::sync::Arc;
 
 use agentrun_artifact_format::{
-    ChainRef, CopyEntry, MAX_ROOT_BYTES, ObjectName, PublicationRoot, RawJson, Refusal,
+    ChainRef, CopyEntry, MAX_ROOT_BYTES, ObjectName, PublicationRoot, RawJson, Refusal, RootfsBase,
     SizedObject, root_name,
 };
-use agentrun_identity::{ArtifactId, ChainIdentity, ContentDigest, CopyId};
-use agentrun_origin::{DurableLocation, PhysicalCopy, RootCopy, UploadOutcome};
+use agentrun_identity::{ArtifactId, ChainIdentity, ContentDigest, CopyId, ObjectDigest};
+use agentrun_origin::{
+    DurableLocation, OpenUpload, OriginError, PhysicalCopy, RootCopy, UploadOutcome,
+};
 use bytes::Bytes;
-use snafu::ResultExt;
+use snafu::{IntoError, ResultExt};
 use tokio::task::JoinSet;
 
 use crate::encode::{EncodedChain, EncodedPublication};
 use crate::error::{
     FormatSnafu, GoneSnafu, IoSnafu, OriginSnafu, PublicationError, RefusedSnafu, Result,
-    TaskSnafu, TooLargeSnafu,
+    StoppedSnafu, TaskSnafu, TooLargeSnafu, UnansweredSnafu, UnreferencedSnafu,
 };
 use crate::journal::{SendPlan, StepJournal};
-use crate::metrics::METRICS;
+use crate::metrics::{METRICS, PublicationPhase};
+use crate::phases::Phases;
 use crate::record::{CopyRepair, SendOrder, SentCopy};
 use crate::stop::Stop;
 use crate::store::{PublicationStore, StoredObject};
@@ -102,6 +112,9 @@ pub async fn send<O: PublicationOrigin, R: CopyRegistry>(
     order: &SendOrder,
 ) -> std::result::Result<Sent, SendFailed> {
     let artifact = order.artifact_id;
+    ctx.origin.configured().context(OriginSnafu {
+        what: "a publication",
+    })?;
     let Some(encoded) = EncodedPublication::read(ctx.store, &artifact)? else {
         return Err(GoneSnafu {
             what: format!("the laid-out publication of {artifact}"),
@@ -127,9 +140,14 @@ pub async fn send<O: PublicationOrigin, R: CopyRegistry>(
         .build()
         .into());
     }
-    let plan = plan(ctx, &artifact, order, &objects).await?;
+    let mut phases = Phases::begin();
+    let bound = Bound::of(ctx.store, objects, encoded.referenced());
+    let (plan, minted) = plan(ctx, &artifact, order, &bound).await?;
+    phases.ended(PublicationPhase::Plan);
     let stored = ctx.journal.sent(&artifact)?;
-    let (sent_bytes, mut present_bytes) = upload(ctx, &artifact, order, &plan, &stored).await?;
+    let (sent_bytes, mut present_bytes) =
+        upload(ctx, &artifact, order, &plan, minted, &stored).await?;
+    phases.ended(PublicationPhase::Objects);
     present_bytes += plan
         .copies
         .iter()
@@ -146,7 +164,7 @@ pub async fn send<O: PublicationOrigin, R: CopyRegistry>(
     let root = Bytes::from(root);
     let outcome = ctx
         .origin
-        .store_root(root_copy, root.clone())
+        .store_root(root_copy, root.clone(), minted)
         .await
         .context(OriginSnafu {
             what: root_copy.key(),
@@ -160,6 +178,8 @@ pub async fn send<O: PublicationOrigin, R: CopyRegistry>(
         UploadOutcome::AlreadyPresent => (sent_bytes, present_bytes + length),
     };
     METRICS.roots_total.inc();
+    phases.ended(PublicationPhase::Root);
+    tracing::info!(%artifact, objects = plan.copies.len(), sent_bytes, present_bytes, total_ms = phases.total_ms(), %phases, "a publication is stored");
     let location = DurableLocation::new(ctx.origin.id(), root_copy).context(OriginSnafu {
         what: "the root's location",
     })?;
@@ -204,11 +224,25 @@ pub fn hold_for_peers(
         }
         .fail();
     }
+    let referenced = encoded.referenced();
+    let granted: BTreeMap<ObjectName, CopyId> = order
+        .granted
+        .iter()
+        .map(|granted| (granted.name, granted.copy))
+        .collect();
+    // No peer serves what this node does not hold: the target reads it by its copy.
+    let lost: Vec<ObjectName> = (referenced.iter().map(|object| object.name))
+        .filter(|name| !granted.contains_key(name))
+        .collect();
+    if !lost.is_empty() {
+        return UnreferencedSnafu { names: lost }.fail();
+    }
     // A peer serves an object only by its digest: one named otherwise reaches a target from the
     // origin alone, so a root that names no copy there would commit a guest nobody can read.
-    if let Some(unread) = objects.iter().find(|object| {
-        object.name.content().is_none() && !order.granted.iter().any(|g| g.name == object.name)
-    }) {
+    if let Some(unread) = objects
+        .iter()
+        .find(|object| object.name.content().is_none() && !granted.contains_key(&object.name))
+    {
         return RefusedSnafu {
             reason: format!(
                 "no peer serves {} by its content and no copy of it is known at the origin",
@@ -217,7 +251,8 @@ pub fn hold_for_peers(
         }
         .fail();
     }
-    let names: BTreeSet<ObjectName> = objects.iter().map(|o| o.name).collect();
+    let bound: Vec<&StoredObject> = objects.iter().chain(&referenced).collect();
+    let names: BTreeSet<ObjectName> = bound.iter().map(|o| o.name).collect();
     let plan = match journal.read_plan(&artifact)? {
         Some(kept)
             if kept.manifest_digest == order.manifest_digest
@@ -226,12 +261,7 @@ pub fn hold_for_peers(
             kept
         }
         _ => {
-            let granted: BTreeMap<ObjectName, CopyId> = order
-                .granted
-                .iter()
-                .map(|granted| (granted.name, granted.copy))
-                .collect();
-            let mut copies: Vec<SentCopy> = objects
+            let mut copies: Vec<SentCopy> = bound
                 .iter()
                 .map(|object| {
                     let granted = granted.get(&object.name).copied();
@@ -258,15 +288,107 @@ pub fn hold_for_peers(
     Ok((kept, plan.copies))
 }
 
+/// What the root of a send binds a copy of.
+struct Bound {
+    /// Each object once, with whether the publication store holds it: a send stores a new copy of
+    /// one that it holds, and reads no other.
+    objects: Vec<(StoredObject, bool)>,
+}
+
+impl Bound {
+    /// `stored`, which the store holds, then `referenced`, of which it may hold any.
+    fn of(
+        store: &PublicationStore,
+        stored: Vec<StoredObject>,
+        referenced: Vec<StoredObject>,
+    ) -> Self {
+        let stored = stored.into_iter().map(|object| (object, true));
+        let referenced = referenced.into_iter().map(|object| {
+            let held = store.holds(&object.name, object.size);
+            (object, held)
+        });
+        Bound {
+            objects: stored.chain(referenced).collect(),
+        }
+    }
+
+    fn names(&self) -> BTreeSet<ObjectName> {
+        self.objects.iter().map(|(object, _)| object.name).collect()
+    }
+
+    fn holds(&self, name: &ObjectName) -> bool {
+        (self.objects.iter()).any(|(object, held)| *held && object.name == *name)
+    }
+}
+
+/// What the cell said of an object's copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Copies {
+    /// The origin holds this one.
+    Present(CopyId),
+    /// It holds none.
+    Absent,
+    /// The cell did not say.
+    Unanswered,
+}
+
+/// The copy of each of `asked` as the cell answers now: what it holds present, else a new one of
+/// an object the store holds, as after a lookup that was not answered. A layer the store does not
+/// hold has the cell's copy or the step ends. A copy of `refused`, which a commit was refused for,
+/// is none to bind: the answer is older than that commit, or its tenant may not name the copy.
+async fn settle_copies<'c, O: PublicationOrigin, R: CopyRegistry>(
+    ctx: &SendContext<'_, O, R>,
+    bound: &Bound,
+    refused: &BTreeSet<(ObjectName, CopyId)>,
+    asked: impl IntoIterator<Item = &'c mut SentCopy>,
+) -> Result<bool> {
+    let asked: Vec<&mut SentCopy> = asked.into_iter().collect();
+    let names: Vec<ObjectName> = asked.iter().map(|copy| copy.name).collect();
+    let answers = present(ctx, &names).await?;
+    let (mut changed, mut lost, mut unanswered) = (false, Vec::new(), 0usize);
+    for copy in asked {
+        let answer = match answers.get(&copy.name).copied() {
+            Some(Copies::Present(present)) if refused.contains(&(copy.name, present)) => {
+                Copies::Absent
+            }
+            answer => answer.unwrap_or(Copies::Unanswered),
+        };
+        let settled = match answer {
+            Copies::Present(present) => (present, false),
+            _ if bound.holds(&copy.name) => (CopyId::new_v7(), true),
+            Copies::Absent => {
+                lost.push(copy.name);
+                continue;
+            }
+            Copies::Unanswered => {
+                unanswered += 1;
+                continue;
+            }
+        };
+        if settled != (copy.copy, copy.new) {
+            (copy.copy, copy.new) = settled;
+            changed = true;
+        }
+    }
+    if !lost.is_empty() {
+        return UnreferencedSnafu { names: lost }.fail();
+    }
+    if unanswered > 0 {
+        return UnansweredSnafu { names: unanswered }.fail();
+    }
+    Ok(changed)
+}
+
 /// The send's plan: the kept one where it publishes this manifest, its reused copies asked
-/// again; else a new one, kept before any upload.
+/// again; else a new one, kept before any upload. With whether every new copy it names was minted
+/// here and now, so that the origin can hold none of them.
 async fn plan<O: PublicationOrigin, R: CopyRegistry>(
     ctx: &SendContext<'_, O, R>,
     artifact: &ArtifactId,
     order: &SendOrder,
-    objects: &[StoredObject],
-) -> Result<SendPlan> {
-    let names: BTreeSet<ObjectName> = objects.iter().map(|o| o.name).collect();
+    bound: &Bound,
+) -> Result<(SendPlan, bool)> {
+    let names = bound.names();
     let names_all =
         |copies: &[SentCopy]| copies.iter().map(|c| c.name).collect::<BTreeSet<_>>() == names;
     let repair = order.repair.as_ref().filter(|r| names_all(&r.copies));
@@ -274,6 +396,13 @@ async fn plan<O: PublicationOrigin, R: CopyRegistry>(
     let refused = refused.transpose().context(OriginSnafu {
         what: "a refused root's location",
     })?;
+    let taken: BTreeSet<(ObjectName, CopyId)> = (repair.iter())
+        .flat_map(|repair| {
+            (repair.copies.iter())
+                .filter(|copy| repair.stale.contains(&copy.name))
+                .map(|copy| (copy.name, copy.copy))
+        })
+        .collect();
     let kept = ctx.journal.read_plan(artifact)?.filter(|kept| {
         kept.manifest_digest == order.manifest_digest
             && names_all(&kept.copies)
@@ -284,53 +413,24 @@ async fn plan<O: PublicationOrigin, R: CopyRegistry>(
     let fresh = kept.is_none();
     let kept = kept.or_else(|| repair.map(|repair| repaired(repair, order.manifest_digest)));
     if let Some(mut kept) = kept {
-        let reused: Vec<ObjectName> = kept
-            .copies
-            .iter()
-            .filter(|c| !c.new)
-            .map(|c| c.name)
-            .collect();
-        let answers = present(ctx, &reused).await?;
-        let mut changed = fresh;
-        for copy in kept.copies.iter_mut().filter(|c| !c.new) {
-            let answer = answers.get(&copy.name).copied().flatten();
-            if answer != Some(copy.copy) {
-                changed = true;
-                match answer {
-                    Some(present) => copy.copy = present,
-                    None => {
-                        copy.copy = CopyId::new_v7();
-                        copy.new = true;
-                    }
-                }
-            }
-        }
-        if changed {
+        // A copy to reuse may have gone since, and a layer that the store does not hold has no
+        // other copy than one the origin has.
+        let asked = (kept.copies.iter_mut()).filter(|copy| !copy.new || !bound.holds(&copy.name));
+        let changed = settle_copies(ctx, bound, &taken, asked).await?;
+        if changed || fresh {
             ctx.journal.write_plan(artifact, &kept, fresh)?;
         }
-        return Ok(kept);
+        return Ok((kept, false));
     }
-    let all: Vec<ObjectName> = objects.iter().map(|o| o.name).collect();
-    let answers = present(ctx, &all).await?;
-    let mut copies: Vec<SentCopy> = objects
-        .iter()
-        .map(
-            |object| match answers.get(&object.name).copied().flatten() {
-                Some(copy) => SentCopy {
-                    name: object.name,
-                    copy,
-                    size: object.size,
-                    new: false,
-                },
-                None => SentCopy {
-                    name: object.name,
-                    copy: CopyId::new_v7(),
-                    size: object.size,
-                    new: true,
-                },
-            },
-        )
+    let mut copies: Vec<SentCopy> = (bound.objects.iter())
+        .map(|(object, _)| SentCopy {
+            name: object.name,
+            copy: CopyId::new_v7(),
+            size: object.size,
+            new: true,
+        })
         .collect();
+    settle_copies(ctx, bound, &taken, &mut copies).await?;
     copies.sort_by_key(|a| a.name);
     let plan = SendPlan {
         manifest_digest: order.manifest_digest,
@@ -338,7 +438,7 @@ async fn plan<O: PublicationOrigin, R: CopyRegistry>(
         copies,
     };
     ctx.journal.write_plan(artifact, &plan, true)?;
-    Ok(plan)
+    Ok((plan, true))
 }
 
 /// The plan after a refused commit: what an earlier attempt stored under a copy that stays
@@ -362,36 +462,38 @@ fn repaired(repair: &CopyRepair, manifest_digest: ContentDigest) -> SendPlan {
     }
 }
 
-/// The present copy of each of `names`, asked 4,096 names a call. A lookup that fails, or that
-/// answers another number of names than it was asked, counts each of its names as having none:
-/// a new copy is always correct, so a lookup never fails the publication and only its
-/// deduplication is given up.
+/// What the cell says of the copies of `names`, asked 4,096 names a call. A lookup that fails, or
+/// that answers another number of names than it was asked, says nothing of its names and never
+/// fails the publication here: a new copy of an object the store holds is always correct, and
+/// only its deduplication is given up.
 async fn present<O: PublicationOrigin, R: CopyRegistry>(
     ctx: &SendContext<'_, O, R>,
     names: &[ObjectName],
-) -> Result<BTreeMap<ObjectName, Option<CopyId>>> {
+) -> Result<BTreeMap<ObjectName, Copies>> {
     let mut out = BTreeMap::new();
     for batch in names.chunks(PRESENT_BATCH) {
         ctx.stop.check()?;
         let answers = match ctx.registry.present(ctx.origin.id(), batch).await {
-            Ok(answers) if answers.len() == batch.len() => answers,
+            Ok(answers) if answers.len() == batch.len() => (answers.into_iter())
+                .map(|copy| copy.map_or(Copies::Absent, Copies::Present))
+                .collect(),
             Ok(answers) => {
                 METRICS.present_lookups_failed_total.inc();
                 tracing::warn!(
                     answered = answers.len(),
                     asked = batch.len(),
-                    "the cell answered another number of names: each is stored as a new copy"
+                    "the cell answered another number of names: each object the node holds is stored as a new copy"
                 );
-                vec![None; batch.len()]
+                vec![Copies::Unanswered; batch.len()]
             }
             Err(error) => {
                 METRICS.present_lookups_failed_total.inc();
                 tracing::warn!(
                     %error,
                     names = batch.len(),
-                    "the cell could not say which copies are present: each is stored as a new copy"
+                    "the cell could not say which copies are present: each object the node holds is stored as a new copy"
                 );
-                vec![None; batch.len()]
+                vec![Copies::Unanswered; batch.len()]
             }
         };
         out.extend(batch.iter().copied().zip(answers));
@@ -399,13 +501,23 @@ async fn present<O: PublicationOrigin, R: CopyRegistry>(
     Ok(out)
 }
 
+/// How the store of one copy ended.
+struct Transfer {
+    copy: SentCopy,
+    key: String,
+    outcome: agentrun_origin::Result<UploadOutcome>,
+    /// Whether the publication store had other bytes under the object's name.
+    damaged: bool,
+}
+
 /// Stores each new copy the plan names and the log does not, four at a time; answers the bytes
-/// stored and found present.
+/// stored and found present. `minted` where the plan was made by this attempt.
 async fn upload<O: PublicationOrigin, R: CopyRegistry>(
     ctx: &SendContext<'_, O, R>,
     artifact: &ArtifactId,
     order: &SendOrder,
     plan: &SendPlan,
+    minted: bool,
     stored: &BTreeSet<(ObjectName, CopyId)>,
 ) -> std::result::Result<(u64, u64), SendFailed> {
     let mut open = order.uploads.clone();
@@ -414,8 +526,7 @@ async fn upload<O: PublicationOrigin, R: CopyRegistry>(
         .iter()
         .filter(|c| c.new && !stored.contains(&(c.name, c.copy)))
         .copied();
-    let mut in_flight: JoinSet<(SentCopy, String, agentrun_origin::Result<UploadOutcome>)> =
-        JoinSet::new();
+    let mut in_flight: JoinSet<Transfer> = JoinSet::new();
     let mut first_error: Option<PublicationError> = None;
     let (mut sent_bytes, mut present_bytes) = (0u64, 0u64);
     loop {
@@ -438,20 +549,48 @@ async fn upload<O: PublicationOrigin, R: CopyRegistry>(
                     break;
                 }
             };
-            let resume = open.get(&key).cloned();
+            let resume = match open
+                .get(&key)
+                .map(|kept| kept.parse::<OpenUpload>())
+                .transpose()
+            {
+                Ok(resume) => resume,
+                Err(error) => {
+                    first_error = Some(OriginSnafu { what: key }.into_error(error));
+                    break;
+                }
+            };
             let origin = Arc::clone(ctx.origin);
+            let stop = ctx.stop.clone();
+            let store = ctx.store.clone();
             in_flight.spawn(async move {
                 let outcome = origin
-                    .store_copy(physical, copy.size, resume, body)
+                    .store_copy(physical, copy.size, resume, body, stop, minted)
                     .await
                     .map(|report| report.outcome);
-                (copy, key, outcome)
+                let mut damaged = false;
+                if matches!(outcome, Err(OriginError::Integrity { .. })) {
+                    let look = move || store.has_its_content(&copy.name);
+                    let whole = tokio::task::spawn_blocking(look).await;
+                    damaged = matches!(whole, Ok(Ok(false)));
+                }
+                Transfer {
+                    copy,
+                    key,
+                    outcome,
+                    damaged,
+                }
             });
         }
         let Some(joined) = in_flight.join_next().await else {
             break;
         };
-        let (copy, key, outcome) = match joined.context(TaskSnafu) {
+        let Transfer {
+            copy,
+            key,
+            outcome,
+            damaged,
+        } = match joined.context(TaskSnafu) {
             Ok(done) => done,
             Err(error) => {
                 first_error.get_or_insert(error);
@@ -477,24 +616,63 @@ async fn upload<O: PublicationOrigin, R: CopyRegistry>(
             }
             Err(error) => {
                 if let Some(upload) = error.resumable_upload() {
-                    open.insert(key.clone(), upload.to_owned());
+                    open.insert(key.clone(), upload.to_string());
                 }
-                let error = Err::<(), _>(error).context(OriginSnafu { what: key });
-                if let Err(error) = error {
-                    first_error.get_or_insert(error);
-                }
+                let error = if damaged {
+                    damaged_object(&copy.name)
+                } else {
+                    OriginSnafu { what: key }.into_error(error)
+                };
+                first_error.get_or_insert(error);
             }
         }
     }
     match first_error {
+        // The transfers that a stop ended are no failures of the origin.
+        Some(_) if ctx.stop.is_stopped() => Err(SendFailed {
+            error: StoppedSnafu.build(),
+            open,
+        }),
         Some(error) => Err(SendFailed { error, open }),
-        None => Ok((sent_bytes, present_bytes)),
+        None => {
+            // Uploads of an earlier attempt that no copy of this plan went on with.
+            give_up(ctx.origin.as_ref(), &open).await;
+            Ok((sent_bytes, present_bytes))
+        }
     }
 }
 
+/// An object whose bytes in the publication store are not those that its name says. It was moved
+/// aside, so the closure is encoded once more.
+fn damaged_object(name: &ObjectName) -> PublicationError {
+    GoneSnafu {
+        what: format!("the bytes of {name}: the publication store had others under its name"),
+    }
+    .build()
+}
+
+/// Ends the open `uploads` at the origin, by key; answers those that it could not.
+pub(crate) async fn give_up<O: PublicationOrigin>(
+    origin: &O,
+    uploads: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut left = BTreeMap::new();
+    for (key, upload) in uploads {
+        let ended = match upload.parse::<OpenUpload>() {
+            Ok(open) => origin.abort_upload(key, &open.id).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = ended {
+            tracing::warn!(key, upload, %error, "an open upload was not aborted: the origin's own rule for uploads that were never completed ends it");
+            left.insert(key.clone(), upload.clone());
+        }
+    }
+    left
+}
+
 /// The root: its body, then the bundle, filled group by group in the order a restore reads
-/// them, each group whole, while the root fits in 4 MiB. A body that does not fit alone refuses
-/// the publication.
+/// them, each group whole where the root still fits in 4 MiB with it. A body that does not fit
+/// alone refuses the publication.
 pub fn build_root(
     store: &PublicationStore,
     encoded: &EncodedPublication,
@@ -535,7 +713,13 @@ pub fn build_root(
         closure: encoded.closure(),
         memory_chain: chain(&encoded.memory_chain),
         rootfs_chain: chain(&encoded.rootfs_chain),
-        rootfs_base: None,
+        rootfs_base: encoded.rootfs_base.map(|base| RootfsBase {
+            layers: base.layers,
+            image: SizedObject {
+                name: ObjectName::Content(base.image),
+                size: base.size,
+            },
+        }),
         tools: encoded.tools.as_ref().map(|t| SizedObject {
             name: ObjectName::Content(t.digest),
             size: t.size,
@@ -555,27 +739,37 @@ pub fn build_root(
             .fail();
         }
     };
-    for group in bundle_groups(encoded) {
+    for mut group in bundle_groups(encoded) {
+        // Two files of the same bytes, and two bitmaps of no page, are one object.
+        let mut held: BTreeSet<ObjectName> = root.bundle.iter().map(|o| o.name).collect();
+        group.retain(|object| held.insert(object.name));
         let extra: u64 = group.iter().map(|o| o.size + 160).sum();
+        // One large file keeps its own group out, and none after it.
         if group.is_empty() || stored.len() as u64 + extra > MAX_ROOT_BYTES as u64 {
-            break;
+            continue;
         }
-        let mut bytes = Vec::with_capacity(group.len());
+        let mut carried_now = Vec::with_capacity(group.len());
         for object in &group {
             let path = store.object_path(&object.name);
-            bytes.push(std::fs::read(&path).context(IoSnafu {
+            let bytes = std::fs::read(&path).context(IoSnafu {
                 op: "read",
                 path: &path,
-            })?);
+            })?;
+            // A reader checks the root by its digest and trusts what it carries.
+            let named = object.name.content();
+            if named.is_some_and(|digest| digest != ObjectDigest::of_bytes(&bytes)) {
+                store.move_aside(&path)?;
+                return Err(damaged_object(&object.name));
+            }
+            carried_now.push(bytes);
         }
         root.bundle.extend(group.iter().map(StoredObject::sized));
-        carried.extend(bytes);
+        carried.extend(carried_now);
         match encode_root(&root, &carried)? {
             Some(bytes) => stored = bytes,
             None => {
                 root.bundle.truncate(root.bundle.len() - group.len());
                 carried.truncate(carried.len() - group.len());
-                break;
             }
         }
     }

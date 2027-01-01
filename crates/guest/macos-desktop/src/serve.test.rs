@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use agentrun_desktop_protocol::{CharacterKey, Chord, Key, Modifier, NamedKey};
 
@@ -15,6 +15,8 @@ struct FakeElement {
     children: Vec<usize>,
     parent: Option<usize>,
     busy: bool,
+    /// Whether only its actions fail.
+    has_no_actions: bool,
 }
 
 /// A scripted accessibility tree; node 0 is the application of process 42.
@@ -24,6 +26,29 @@ struct FakeTree {
     elements: Vec<FakeElement>,
     at_point: Option<usize>,
     log: RefCell<Vec<String>>,
+    windows: Vec<Window>,
+    locked: bool,
+    /// The time served, and what each read adds to it.
+    elapsed: Cell<Duration>,
+    read_takes: Duration,
+}
+
+/// The child of a scripted element that is no element.
+const NO_ELEMENT: usize = usize::MAX;
+
+fn window(pid: i32, layer: i64, owner: &str) -> Window {
+    Window {
+        pid,
+        layer,
+        owner: Some(owner.to_string()),
+    }
+}
+
+fn entries(children: &[usize]) -> Vec<Option<usize>> {
+    children
+        .iter()
+        .map(|child| (*child != NO_ELEMENT).then_some(*child))
+        .collect()
 }
 
 fn node(pid: i32, role: &'static str, title: &str, children: Vec<usize>) -> FakeElement {
@@ -34,6 +59,7 @@ fn node(pid: i32, role: &'static str, title: &str, children: Vec<usize>) -> Fake
         children,
         parent: None,
         busy: false,
+        has_no_actions: false,
     }
 }
 
@@ -62,6 +88,16 @@ impl FakeTree {
             elements,
             at_point: Some(4),
             log: RefCell::new(Vec::new()),
+            // The menu bar and the Dock are in front of every application.
+            windows: vec![
+                window(7, 25, "Control Center"),
+                window(8, 20, "Dock"),
+                window(42, 0, "The Finder"),
+                window(9, 0, "Terminal"),
+            ],
+            locked: false,
+            elapsed: Cell::default(),
+            read_takes: Duration::ZERO,
         }
     }
 
@@ -94,17 +130,27 @@ impl Accessibility for FakeTree {
         }
     }
 
-    fn frontmost(&self) -> Result<(i32, usize), Error> {
-        Ok((42, 0))
+    fn windows(&self) -> Result<Vec<Window>, Error> {
+        Ok(self.windows.clone())
+    }
+
+    fn locked(&self) -> bool {
+        self.locked
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.elapsed.get()
     }
 
     fn read(&self, node: &usize) -> Result<Attributes<usize>, Error> {
+        self.elapsed.set(self.elapsed.get() + self.read_takes);
         self.busy(*node)?;
         self.log.borrow_mut().push(format!("read {node}"));
         let element = &self.elements[*node];
         Ok(Attributes {
-            role: Some(element.role.to_string()),
+            role: (!element.role.is_empty()).then(|| element.role.to_string()),
             title: element.title.clone(),
+            identifier: element.title.as_ref().map(|title| format!("id-{title}")),
             enabled: (element.role == "AXButton").then_some(false),
             frame: Some(Frame {
                 x: 1.0,
@@ -112,12 +158,18 @@ impl Accessibility for FakeTree {
                 width: 3.0,
                 height: 4.0,
             }),
-            children: element.children.clone(),
+            children: entries(&element.children),
             ..Attributes::default()
         })
     }
 
     fn actions(&self, node: &usize) -> Result<Vec<String>, Error> {
+        if self.elements[*node].has_no_actions {
+            return BusySnafu {
+                action: "read an element's actions",
+            }
+            .fail();
+        }
         Ok(if self.elements[*node].role == "AXButton" {
             vec!["AXPress".to_string()]
         } else {
@@ -125,13 +177,14 @@ impl Accessibility for FakeTree {
         })
     }
 
-    fn children(&self, node: &usize) -> Result<Vec<usize>, Error> {
+    fn children(&self, node: &usize) -> Result<Vec<Option<usize>>, Error> {
         self.busy(*node)?;
-        Ok(self.elements[*node].children.clone())
+        Ok(entries(&self.elements[*node].children))
     }
 
     fn role(&self, node: &usize) -> Result<Option<String>, Error> {
-        Ok(Some(self.elements[*node].role.to_string()))
+        let role = self.elements[*node].role;
+        Ok((!role.is_empty()).then(|| role.to_string()))
     }
 
     fn parent(&self, node: &usize) -> Result<Option<usize>, Error> {
@@ -182,6 +235,7 @@ impl Accessibility for FakeTree {
 struct FakeKeyboard {
     denied: bool,
     strokes: RefCell<Vec<Stroke>>,
+    turns: RefCell<Vec<(i32, i32)>>,
     pauses: RefCell<Vec<Duration>>,
 }
 
@@ -192,6 +246,11 @@ impl Keyboard for FakeKeyboard {
 
     fn post(&self, stroke: &Stroke) -> Result<(), Error> {
         self.strokes.borrow_mut().push(stroke.clone());
+        Ok(())
+    }
+
+    fn scroll(&self, up: i32, right: i32) -> Result<(), Error> {
+        self.turns.borrow_mut().push((up, right));
         Ok(())
     }
 
@@ -300,18 +359,162 @@ fn a_tree_read_stops_at_its_depth_and_count_and_says_so() {
         tree_of(serve(&tree_request(None, 64, 4), &tree, &FakeKeyboard::default()).unwrap());
     assert_eq!(elements.len(), 4);
     assert!(truncated);
+}
 
-    let (application, elements, truncated) =
-        tree_of(serve(&tree_request(None, 64, 0), &tree, &FakeKeyboard::default()).unwrap());
-    assert!(elements.is_empty());
+fn paths_of(elements: &[Element]) -> Vec<Vec<u32>> {
+    elements
+        .iter()
+        .map(|element| element.path.indexes.clone())
+        .collect()
+}
+
+#[test]
+fn a_read_of_no_named_application_reads_the_one_in_front() {
+    let mut tree = FakeTree::new();
+    let request = tree_request(None, 0, 1);
+    let keyboard = FakeKeyboard::default();
+    let (application, ..) = tree_of(serve(&request, &tree, &keyboard).unwrap());
+    assert_eq!(application.pid, 42);
+    assert_eq!(application.name.as_deref(), Some("The Finder"));
+    let (_, elements, _) = tree_of(serve(&request, &tree, &keyboard).unwrap());
+    assert_eq!(elements[0].identifier.as_deref(), Some("id-Finder"));
+
+    // A desktop that has just started draws its background and has no window yet.
+    tree.windows.truncate(2);
+    tree.windows.push(window(42, -2_147_483_603, "Finder"));
+    let error = serve(&request, &tree, &keyboard).unwrap_err();
+    assert!(
+        error.to_string().contains("no application has a window"),
+        "{error}"
+    );
+    assert_eq!(error.exit(), HelperExitAlias::Refused, "not to be retried");
+
+    // A locked session has none either, and says so.
+    tree.locked = true;
+    let error = serve(&request, &tree, &keyboard).unwrap_err();
+    assert!(error.to_string().contains("is locked"), "{error}");
+    assert_eq!(error.exit(), HelperExitAlias::Refused, "not to be retried");
+    // Whoever knows the password can still type it.
+    let keys = AccessibilityRequest::Keys {
+        text: "password".to_string(),
+        chords: Vec::new(),
+    };
+    serve(&keys, &tree, &keyboard).unwrap();
+}
+
+/// A page that redraws, or a menu that closes, while it is read.
+#[test]
+fn an_element_that_went_away_is_left_out_with_what_is_below_it() {
+    let mut tree = FakeTree::new();
+    tree.elements[1].busy = true;
+    tree.elements[5].has_no_actions = true;
+    let (_, elements, truncated) = tree_of(
+        serve(
+            &tree_request(Some(42), 64, 4096),
+            &tree,
+            &FakeKeyboard::default(),
+        )
+        .unwrap(),
+    );
+    // Those that stay keep the places by which an action finds them.
+    assert_eq!(paths_of(&elements), [vec![], vec![1], vec![1, 0]]);
+    assert!(!truncated);
+}
+
+#[test]
+fn a_child_that_is_no_element_keeps_its_place() {
+    let mut tree = FakeTree::new();
+    tree.elements[1].children = vec![NO_ELEMENT, 3, 4];
+    let keyboard = FakeKeyboard::default();
+    let request = tree_request(Some(42), 2, 4);
+    let (_, elements, _) = tree_of(serve(&request, &tree, &keyboard).unwrap());
+    assert_eq!(
+        paths_of(&elements),
+        [vec![], vec![0], vec![0, 1], vec![0, 2]]
+    );
+    let press = |indexes| AccessibilityRequest::Press {
+        element: path(indexes, "AXButton"),
+    };
+    serve(&press(vec![0, 1]), &tree, &keyboard).unwrap();
+    assert_eq!(
+        tree.log.borrow().last().map(String::as_str),
+        Some("press 3")
+    );
+    assert!(serve(&press(vec![0, 0]), &tree, &keyboard).is_err());
+    let at_point = AccessibilityRequest::ElementAt { x: 1.0, y: 1.0 };
+    let AccessibilityAnswer::Element { element } = serve(&at_point, &tree, &keyboard).unwrap()
+    else {
+        panic!("not an element");
+    };
+    assert_eq!(element.path.indexes, [0, 2]);
+}
+
+/// Each element of an application that hangs costs one messaging timeout.
+#[test]
+fn a_tree_read_ends_at_its_deadline_with_what_it_has() {
+    let mut tree = FakeTree::new();
+    tree.read_takes = TREE_DEADLINE / 3;
+    let (_, elements, truncated) = tree_of(
+        serve(
+            &tree_request(Some(42), 64, 4096),
+            &tree,
+            &FakeKeyboard::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(elements.len(), 3);
     assert!(truncated);
-    assert_eq!(application.name.as_deref(), Some("Finder"));
+}
+
+#[test]
+fn an_element_without_a_role_is_unknown_in_its_path_and_its_action() {
+    let mut tree = FakeTree::new();
+    tree.elements[3].role = "";
+    let keyboard = FakeKeyboard::default();
+    let request = tree_request(Some(42), 2, 3);
+    let (_, elements, _) = tree_of(serve(&request, &tree, &keyboard).unwrap());
+    assert_eq!(elements[2].path, path(vec![0, 0], "AXUnknown"));
+    let press = AccessibilityRequest::Press {
+        element: elements[2].path.clone(),
+    };
+    serve(&press, &tree, &keyboard).unwrap();
+}
+
+#[test]
+fn an_element_deeper_than_a_path_goes_is_not_named() {
+    let chain = |levels: usize| {
+        let mut tree = FakeTree::new();
+        tree.elements = (0..=levels)
+            .map(|level| {
+                let role = if level == 0 {
+                    APPLICATION_ROLE
+                } else {
+                    "AXGroup"
+                };
+                let mut element = node(42, role, "", vec![]);
+                if level < levels {
+                    element.children = vec![level + 1];
+                }
+                element.parent = level.checked_sub(1);
+                element
+            })
+            .collect();
+        tree.at_point = Some(levels);
+        let request = AccessibilityRequest::ElementAt { x: 1.0, y: 1.0 };
+        serve(&request, &tree, &FakeKeyboard::default())
+    };
+    let deepest = usize::from(MAX_TREE_DEPTH);
+    let AccessibilityAnswer::Element { element } = chain(deepest).unwrap() else {
+        panic!("not an element");
+    };
+    assert_eq!(element.path.indexes.len(), deepest);
+    assert!(chain(deepest + 1).is_err());
 }
 
 #[test]
 fn an_application_that_does_not_answer_is_busy() {
     let mut tree = FakeTree::new();
-    tree.elements[3].busy = true;
+    tree.elements[0].busy = true;
     let error = serve(
         &tree_request(Some(42), 64, 4096),
         &tree,
@@ -423,13 +626,42 @@ fn keys_post_the_text_then_each_chord_one_stroke_per_interval() {
     );
     let strokes = keyboard.strokes.borrow();
     assert_eq!(strokes.len(), 4);
-    assert_eq!(strokes[0].key, StrokeKey::Text(vec![u16::from(b'h')]));
-    assert_eq!(strokes[1].key, StrokeKey::Text(vec![0xE9]));
+    let typed = |code, unit| StrokeKey::Text {
+        code,
+        units: vec![unit],
+    };
+    assert_eq!(strokes[0].key, typed(0x04, u16::from(b'h')));
+    assert_eq!(strokes[1].key, typed(0, 0xE9));
     assert_eq!(strokes[2].key, StrokeKey::Code(0x24));
     assert_eq!(strokes[3].key, StrokeKey::Code(0x08));
     assert!(strokes[3].modifiers.command);
-    assert_eq!(*keyboard.pauses.borrow(), vec![KEY_INTERVAL; 3]);
+    // The last one too: a click that follows the answer must find the text typed.
+    assert_eq!(*keyboard.pauses.borrow(), vec![KEY_INTERVAL; 4]);
     assert!(tree.log.borrow().is_empty(), "keys read no element");
+}
+
+#[test]
+fn a_scroll_is_one_turn_of_the_wheel_and_its_pause() {
+    // The wheel asks no application, and needs no grant for it.
+    let mut tree = FakeTree::new();
+    tree.trusted = false;
+    let keyboard = FakeKeyboard::default();
+    let request = AccessibilityRequest::Scroll {
+        up: 50,
+        right: -100,
+    };
+    assert_eq!(
+        serve(&request, &tree, &keyboard).unwrap(),
+        AccessibilityAnswer::Done {}
+    );
+    assert_eq!(*keyboard.turns.borrow(), [(50, -100)]);
+    assert_eq!(*keyboard.pauses.borrow(), [KEY_INTERVAL]);
+    let denied = FakeKeyboard {
+        denied: true,
+        ..FakeKeyboard::default()
+    };
+    assert!(serve(&request, &tree, &denied).is_err());
+    assert!(denied.turns.borrow().is_empty());
 }
 
 #[test]

@@ -3,6 +3,7 @@
 # name that carries the digest of the recipe's inputs and of its own bytes.
 #
 #   scripts/guest/build-kernel.sh --recipe <recipe> --source <linux tree> --out <dir> [options]
+#   scripts/guest/build-kernel.sh --recipe pvm-x86_64 --out <dir> [options]
 #   scripts/guest/build-kernel.sh --recipe <recipe> [pin options] --recipe-digest
 #   scripts/guest/build-kernel.sh --recipe <recipe> [pin options] --out <dir> --no-build
 #
@@ -12,9 +13,12 @@
 # (microvm-kernel-ci-<arch>-<version>.config, then ci.config, then nvme.config), the recipe's
 # fragment from scripts/guest/kernel, `make olddefconfig`, the configuration check, and the
 # targets of the architecture (`vmlinux bzImage` on x86_64, `Image` on aarch64).
+# The PVM recipe takes a tree of its own at its own pin (scripts/guest/pvm-source.sh); without
+# --source it fetches that commit once into <out>/pvm-x86_64.source.
 #
 # Output in <out>/<recipe>/: each kernel with its attestation `<kernel>.manifest` (schema_version,
-# kernel_sha256, kernel_release, recipe_sha256, config_sha256, switcher_revision), `config` (the
+# kernel_sha256, kernel_release, recipe_sha256, config_sha256, switcher_revision, and virt: the
+# kind of node it boots on, `pvm` for the PVM recipe and `hardware` for any other), `config` (the
 # resolved configuration), `inputs` (the recipe's inputs, whose digest is recipe_sha256) and
 # `build-record` (compiler, source and time; informational). Then the publication, under one lock
 # per recipe digest, never replacing other bytes:
@@ -70,13 +74,10 @@ export LC_ALL=C
 AL_TAG=kernel6.18-6.18.48-109.150.amzn2023
 AL_COMMIT=fb0c2f9564186d5d5facfbaf8ea01286b52d76d5
 AL_VERSION=6.18
-PVM_URL=https://github.com/virt-pvm/linux
-PVM_BRANCH=pvm-612
-# The branch moves; its head on the day of the pin (6.12.33), fetched by itself.
-PVM_COMMIT=9a5f15e83e894eeb4f8e56dbb146d325d405e754
-PVM_VERSION=6.12
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=scripts/guest/pvm-source.sh
+. "$here/pvm-source.sh"
 repo=$(cd "$here/../.." && pwd)
 
 die() {
@@ -163,7 +164,13 @@ if [ "$recipe_digest" = 1 ] || [ "$no_build" = 1 ]; then
         || die "--config-only and --attest-only build; they take no --recipe-digest or --no-build"
     [ "$no_build" = 0 ] || [ -n "$out" ] || die "--no-build needs the --out the kernel was published in"
 else
-    [ -n "$source" ] && [ -n "$out" ] || die "--recipe, --source and --out are required"
+    [ -n "$out" ] || die "--recipe, --source and --out are required"
+    if [ -z "$source" ] && [ "$recipe" = pvm-x86_64 ]; then
+        mkdir -p "$out"
+        source=$out/$recipe.source
+        fetch_pvm_source "$source"
+    fi
+    [ -n "$source" ] || die "--recipe, --source and --out are required"
 fi
 if [ -n "$source_commit" ] && ! [[ "$source_commit" =~ ^[0-9a-f]{40}$ ]]; then
     die "--source-commit takes 40 hex digits, not $source_commit"
@@ -370,9 +377,24 @@ check_config() {
                 ;;
         esac
     done < <(cat ${fragment_files[@]+"${fragment_files[@]}"})
-    for option in CONFIG_VMGENID CONFIG_CGROUP_BPF CONFIG_PTP_1588_CLOCK CONFIG_NET_PTP_CLASSIFY; do
+    # The last five give a guest's unused memory back to its host: without one of them a guest boots
+    # and runs, and keeps every page it ever read.
+    for option in CONFIG_VMGENID CONFIG_CGROUP_BPF CONFIG_PTP_1588_CLOCK CONFIG_NET_PTP_CLASSIFY \
+        CONFIG_VSOCKETS CONFIG_VIRTIO_VSOCKETS CONFIG_DAMON CONFIG_DAMON_PADDR \
+        CONFIG_DAMON_SYSFS CONFIG_DAMON_RECLAIM CONFIG_PAGE_REPORTING; do
         grep -qx "$option=y" "$config" || check_failures+=("$option is not built in")
     done
+    # With either, a process of the guest reaches the agent's port without the host.
+    for option in CONFIG_VSOCKETS_LOOPBACK CONFIG_VHOST_VSOCK; do
+        ! grep -q "^$option=" "$config" || check_failures+=("$option is not off")
+    done
+    # A PVM guest relocates itself as it boots, by a table that the uncompressed kernel holds only
+    # with this option, where its tree has it.
+    option=CONFIG_RELOCATABLE_UNCOMPRESSED_KERNEL
+    if [ "$recipe" = pvm-x86_64 ] && [ -n "$source" ] \
+        && grep -qx "config ${option#CONFIG_}" "$source/arch/x86/Kconfig"; then
+        grep -qx "$option=y" "$config" || check_failures+=("$option is not built in")
+    fi
     [ "${#check_failures[@]}" -eq 0 ]
 }
 
@@ -520,6 +542,8 @@ fi
 cp "$build/.config" "$dest/config"
 config_sha256=$(sha256 "$dest/config")
 
+virt=hardware
+[ "$recipe" != pvm-x86_64 ] || virt=pvm
 shipped=()
 case "$arch" in
     aarch64)
@@ -545,6 +569,7 @@ for kernel in ${shipped[@]+"${shipped[@]}"}; do
         echo "recipe_sha256=$recipe_sha256"
         echo "config_sha256=$config_sha256"
         echo "switcher_revision=$switcher_revision"
+        echo "virt=$virt"
     } >"$dest/$kernel.manifest.tmp"
     mv -f "$dest/$kernel.manifest.tmp" "$dest/$kernel.manifest"
 done

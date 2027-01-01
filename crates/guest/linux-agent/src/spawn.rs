@@ -1,15 +1,16 @@
 //! Starting a process: one launcher turns a request into a command before anything starts.
 //!
 //! - Every child is born on one of four birth threads that live as long as the agent: a child
-//!   belongs to the thread that forked it.
+//!   belongs to the thread that forked it, so the orphan collector, on another thread, never
+//!   sees one. Births run beside each other; at most [`BIRTHS_QUEUED`] wait for a thread, and
+//!   one more is refused as busy before anything is written for it.
 //! - Pipes put the child in a process group of its own; a PTY puts it in a session of its own
-//!   with the PTY as its terminal. A kill reaches the group or session.
+//!   with the PTY as its terminal. A kill reaches the group, or every process of the session.
 //! - The hook between fork and exec makes a fixed list of system calls and allocates nothing:
 //!   the session or group, the terminal, the OOM score, the groups and the IDs.
 //! - On Linux, each child's pidfd tells when the leader ended, with a wait that does not consume
 //!   the status: the leader stays unreaped until its output drains.
 
-use std::collections::HashSet;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt as _;
 use std::pin::Pin;
@@ -21,7 +22,7 @@ use std::time::Instant;
 
 use agentrun_agent_core::{
     BoxFuture, ExitInfo, LaunchKind, LaunchSpec, ProcessControl, ProcessInput, ProcessOutput,
-    Signal, SpawnError, SpawnedProcess,
+    Signal, SpawnError, SpawnedProcess, WriteTries,
 };
 use agentrun_guest_wire::operations::{Confinement, OutputStream};
 use parking_lot::{Condvar, Mutex};
@@ -29,18 +30,44 @@ use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
+use crate::oom::OomRecord;
 use crate::users::{Identity, environment, resolve};
 
 /// The birth threads.
-const BIRTH_THREADS: usize = 4;
+pub(crate) const BIRTH_THREADS: usize = 4;
+/// The births that wait for a thread at most.
+pub const BIRTHS_QUEUED: usize = 256;
 
 type Job = Box<dyn FnOnce() + Send>;
 
 /// The threads every child is born on. Cloning it shares them.
 #[derive(Clone, Debug)]
 pub struct Births {
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::SyncSender<Job>,
     gate: Arc<Gate>,
+}
+
+/// Why a birth gave no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoBirth {
+    /// Too many births wait: nothing was begun.
+    Busy,
+    /// The birth ended without an answer, so a child may exist.
+    Broken,
+}
+
+impl From<NoBirth> for SpawnError {
+    fn from(reason: NoBirth) -> Self {
+        match reason {
+            NoBirth::Busy => SpawnError::refused(agentrun_agent_core::exhausted(
+                "too many processes wait for their start",
+            )),
+            NoBirth::Broken => SpawnError {
+                error: agentrun_agent_core::internal("the start of the process broke off"),
+                indeterminate: true,
+            },
+        }
+    }
 }
 
 /// Whether births may begin, and how many run.
@@ -79,7 +106,7 @@ impl Drop for Birth<'_> {
 impl Births {
     /// Starts the birth threads.
     pub fn start() -> std::io::Result<Births> {
-        let (jobs, queue) = mpsc::channel::<Job>();
+        let (jobs, queue) = mpsc::sync_channel::<Job>(BIRTHS_QUEUED);
         let queue = Arc::new(Mutex::new(queue));
         let gate = Arc::new(Gate::default());
         for index in 0..BIRTH_THREADS {
@@ -93,7 +120,12 @@ impl Births {
                         match job {
                             Ok(job) => {
                                 let _birth = gate.begin();
-                                job();
+                                // The thread outlives a job that panics: a child that asked for a
+                                // signal at its parent's end would get it with the thread's.
+                                let job = std::panic::AssertUnwindSafe(job);
+                                if std::panic::catch_unwind(job).is_err() {
+                                    crate::log::line("the start of a process panicked");
+                                }
                             }
                             Err(_) => return,
                         }
@@ -132,23 +164,25 @@ impl Births {
         self.gate.changed.notify_all();
     }
 
-    /// Runs `work` on a birth thread; the answer borrows nothing.
+    /// Runs `work` on a birth thread; the answer borrows nothing. Refused at once where too many
+    /// wait.
     pub fn run<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
-    ) -> impl std::future::Future<Output = Option<T>> + Send + 'static {
+    ) -> impl std::future::Future<Output = Result<T, NoBirth>> + Send + 'static {
         let (done, result) = oneshot::channel();
         let sent = self
             .jobs
-            .send(Box::new(move || {
+            .try_send(Box::new(move || {
                 let _ = done.send(work());
             }))
-            .is_ok();
+            .map_err(|error| match error {
+                mpsc::TrySendError::Full(_) => NoBirth::Busy,
+                mpsc::TrySendError::Disconnected(_) => NoBirth::Broken,
+            });
         async move {
-            if !sent {
-                return None;
-            }
-            result.await.ok()
+            sent?;
+            result.await.map_err(|_| NoBirth::Broken)
         }
     }
 }
@@ -158,6 +192,7 @@ impl Births {
 pub struct FdStream {
     fd: AsyncFd<OwnedFd>,
     socket: bool,
+    tries: WriteTries,
 }
 
 /// Registers an owned descriptor with the runtime's reactor. Must run on the runtime.
@@ -179,6 +214,7 @@ impl FdStream {
                 tokio::io::Interest::READABLE | tokio::io::Interest::WRITABLE,
             )?,
             socket,
+            tries: WriteTries::default(),
         })
     }
 }
@@ -210,19 +246,46 @@ impl AsyncRead for FdStream {
     }
 }
 
+impl FdStream {
+    /// Writes what `write` writes, once there is room. A socket's write that waits is also tried
+    /// from time to time: one whose peer left may never be told that it can write.
+    fn poll_write_with(
+        &mut self,
+        cx: &mut Context<'_>,
+        write: impl Fn(&OwnedFd) -> rustix::io::Result<usize>,
+    ) -> Poll<std::io::Result<usize>> {
+        let write = |fd: &OwnedFd| rustix::io::retry_on_intr(|| write(fd));
+        loop {
+            let result = match self.fd.poll_write_ready(cx) {
+                Poll::Ready(guard) => {
+                    match guard?.try_io(|fd| write(fd.get_ref()).map_err(Into::into)) {
+                        Ok(result) => result,
+                        Err(_would_block) => continue,
+                    }
+                }
+                Poll::Pending if !self.socket => return Poll::Pending,
+                Poll::Pending => {
+                    ready!(self.tries.poll_due(cx));
+                    match write(self.fd.get_ref()) {
+                        Err(rustix::io::Errno::AGAIN) => continue,
+                        result => result.map_err(Into::into),
+                    }
+                }
+            };
+            self.tries.went();
+            return Poll::Ready(result);
+        }
+    }
+}
+
 impl AsyncWrite for FdStream {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        loop {
-            let mut guard = ready!(self.fd.poll_write_ready(cx))?;
-            match guard.try_io(|fd| rustix::io::write(fd.get_ref(), data).map_err(Into::into)) {
-                Ok(result) => return Poll::Ready(result),
-                Err(_would_block) => {}
-            }
-        }
+        self.get_mut()
+            .poll_write_with(cx, |fd| rustix::io::write(fd, data))
     }
 
     fn poll_write_vectored(
@@ -230,13 +293,8 @@ impl AsyncWrite for FdStream {
         cx: &mut Context<'_>,
         slices: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        loop {
-            let mut guard = ready!(self.fd.poll_write_ready(cx))?;
-            match guard.try_io(|fd| rustix::io::writev(fd.get_ref(), slices).map_err(Into::into)) {
-                Ok(result) => return Poll::Ready(result),
-                Err(_would_block) => {}
-            }
-        }
+        self.get_mut()
+            .poll_write_with(cx, |fd| rustix::io::writev(fd, slices))
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -255,22 +313,15 @@ impl AsyncWrite for FdStream {
     }
 }
 
-/// The children the agent tracks: the orphan collector leaves them to their owners.
-pub type Children = Arc<Mutex<HashSet<u32>>>;
-
 /// Everything a spawn needs that the request does not carry.
 #[derive(Clone, Debug)]
 pub struct Launcher {
-    /// The image's `/etc/passwd`, read at each start.
-    pub passwd_path: String,
-    /// The image's `/etc/group`.
-    pub group_path: String,
-    /// The tracked children.
-    pub children: Children,
+    /// The image's users and groups.
+    pub users: Arc<crate::users::UserFiles>,
     /// Whether the agent may change a child's IDs (it runs as root).
     pub privileged: bool,
-    /// Told after each reap, so the orphan collector looks again.
-    pub reaped: Arc<tokio::sync::Notify>,
+    /// The guest's OOM kills, which the end of a child asks for its own.
+    pub oom: Arc<OomRecord>,
 }
 
 /// The refusal of a start that failed before a child existed.
@@ -349,29 +400,33 @@ pub fn start(
     sentry: Option<&crate::sentry::AgentSentry>,
     spec: LaunchSpec,
 ) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {
-    let stopped =
-        || SpawnError::refused(agentrun_agent_core::internal("the birth threads stopped"));
     if let Some(sentry) = sentry {
         let sentry = sentry.clone();
         let asked = births.run(move || sentry.ask_start(&spec));
-        return Box::pin(async move {
-            match asked.await {
-                Some(Ok(asked)) => asked.started().await,
-                Some(Err(error)) => Err(error),
-                None => Err(stopped()),
-            }
-        });
+        return Box::pin(async move { asked.await??.started().await });
     }
     let launcher = launcher.clone();
-    let on_birth = launcher.clone();
-    let started = births.run(move || start_blocking(&on_birth, spec));
-    Box::pin(async move {
-        match started.await {
-            Some(Ok(started)) => drive(&launcher, started),
-            Some(Err(error)) => Err(error),
-            None => Err(stopped()),
+    let started = births.run(move || start_blocking(&launcher, spec));
+    Box::pin(async move { drive(started.await??) })
+}
+
+/// The file that a look for `program` in the directories of `path` finds first, as `execvp` would.
+/// None for a name with a slash, where none is found, and past a directory that is not absolute:
+/// that one is the child's to look in, from its own directory.
+fn on_path(program: &str, path: &str) -> Option<std::path::PathBuf> {
+    if program.is_empty() || program.contains('/') {
+        return None;
+    }
+    for dir in path.split(':') {
+        if !dir.starts_with('/') {
+            return None;
         }
-    })
+        let file = std::path::Path::new(dir).join(program);
+        if file.is_file() && rustix::fs::access(&file, rustix::fs::Access::EXEC_OK).is_ok() {
+            return Some(file);
+        }
+    }
+    None
 }
 
 /// Builds and starts a process, on a birth thread.
@@ -389,8 +444,8 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
             )));
         }
     }
-    let passwd = std::fs::read_to_string(&launcher.passwd_path).unwrap_or_default();
-    let group = std::fs::read_to_string(&launcher.group_path).unwrap_or_default();
+    // Two looks at the files' versions: their text is read again only once it changed.
+    let (passwd, group) = launcher.users.read();
     let identity: Identity =
         resolve(spec.run_as.as_ref(), &passwd, &group).map_err(SpawnError::refused)?;
     if !identity.is_root() && !launcher.privileged {
@@ -399,10 +454,25 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
         )));
     }
     let program = spec.argv[0].clone();
-    let mut command = Command::new(&program);
+    let environment = environment(std::env::vars(), &spec.env, &identity);
+    // Root's program is found here, by its path: the standard library starts a child of its own
+    // environment without a copy of the agent's page tables only where it has no name to look
+    // up. Another user's is looked up by the child, as that user.
+    let found = (identity.is_root())
+        .then(|| environment.iter().find(|(name, _)| name == "PATH"))
+        .flatten()
+        .and_then(|(_, path)| on_path(&program, path));
+    let mut command = match &found {
+        Some(path) => {
+            let mut command = Command::new(path);
+            command.arg0(&program);
+            command
+        }
+        None => Command::new(&program),
+    };
     command.args(&spec.argv[1..]);
     command.env_clear();
-    command.envs(environment(std::env::vars(), &spec.env, &identity));
+    command.envs(environment);
     // The home where the agent can enter it (the child changes directory before it takes the
     // identity's IDs), else the root.
     let cwd = spec.cwd.clone().unwrap_or_else(|| {
@@ -437,8 +507,11 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
             command.process_group(0);
         }
         LaunchKind::Pty { rows, columns } => {
+            // Root's terminal is root's already.
+            let owner = (launcher.privileged && !identity.is_root())
+                .then(|| rustix::process::Uid::from_raw(identity.uid));
             let (pty_master, slave) =
-                open_pty(rows, columns).map_err(|error| spawn_refusal(&error, &program))?;
+                open_pty(rows, columns, owner).map_err(|error| spawn_refusal(&error, &program))?;
             let clone = |fd: &OwnedFd| {
                 fd.try_clone()
                     .map_err(|error| spawn_refusal(&error, &program))
@@ -454,14 +527,12 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
     if needs_hook {
         install_hook(&mut command, hook);
     }
-    // The tracked set is held across the fork, so the orphan collector never takes this child.
-    let mut children = launcher.children.lock();
+    let born = Instant::now();
     let mut child = command
         .spawn()
         .map_err(|error| spawn_refusal(&error, &program))?;
     let pid = child.id();
-    children.insert(pid);
-    drop(children);
+    let watch = ExitWatch::new(pid);
     let streams = match master {
         None => Streams::Pipes {
             stdin: child.stdin.take().map(OwnedFd::from),
@@ -473,9 +544,44 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
     Ok(Started {
         pid,
         streams,
-        child,
-        watch: ExitWatch::new(pid),
+        child: Newborn(Some(child)),
+        watch: watch.map_err(undriven)?,
+        born,
+        oom: Arc::clone(&launcher.oom),
     })
+}
+
+/// A child that nobody drives yet. One that nobody comes to drive is ended with its group and
+/// reaped: it would run unseen, and nobody else waits for a child of the agent's own.
+struct Newborn(Option<std::process::Child>);
+
+impl Newborn {
+    /// The child, which is watched from now on.
+    fn taken(mut self) -> Option<std::process::Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for Newborn {
+    fn drop(&mut self) {
+        let Some(mut child) = self.0.take() else {
+            return;
+        };
+        if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        let _ = child.kill();
+        let reaped = std::thread::Builder::new()
+            .name("agentrun-reap".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+        if let Err(error) = reaped {
+            crate::log::line(&format!(
+                "nobody reaps a child that was not driven: {error}"
+            ));
+        }
+    }
 }
 
 /// A child's descriptors, as the birth thread hands them over.
@@ -494,8 +600,10 @@ enum Streams {
 pub struct Started {
     pid: u32,
     streams: Streams,
-    child: std::process::Child,
+    child: Newborn,
     watch: ExitWatch,
+    born: Instant,
+    oom: Arc<OomRecord>,
 }
 
 impl std::fmt::Debug for Started {
@@ -511,14 +619,18 @@ fn undriven(error: std::io::Error) -> SpawnError {
     }
 }
 
-/// Drives a started child on the runtime: its descriptors become streams.
-pub fn drive(launcher: &Launcher, started: Started) -> Result<SpawnedProcess, SpawnError> {
+/// Drives a started child on the runtime: its descriptors become streams, and its end is watched. One
+/// that cannot be driven is ended, and how far it came is not known.
+pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
     let Started {
         pid,
         streams,
         child,
         watch,
+        born,
+        oom,
     } = started;
+    let watched = watch.on_runtime().map_err(undriven)?;
     let mut pty = None;
     let (input, outputs): (Option<ProcessInput>, Vec<(OutputStream, ProcessOutput)>) = match streams
     {
@@ -562,11 +674,12 @@ pub fn drive(launcher: &Launcher, started: Started) -> Result<SpawnedProcess, Sp
         outputs,
         control: Box::new(LinuxProcess {
             pid,
-            child: Mutex::new(Some(child)),
-            watch: Mutex::new(Some(watch)),
+            child: Mutex::new(child.taken()),
+            watch: Mutex::new(Some(watched)),
             pty,
-            children: Arc::clone(&launcher.children),
-            reaped: Arc::clone(&launcher.reaped),
+            leader: Mutex::new(Leader::Held),
+            born,
+            oom,
         }),
     })
 }
@@ -582,9 +695,14 @@ fn install_hook(command: &mut Command, hook: Hook) {
     }
 }
 
-/// Opens a PTY of `rows` by `columns`: its master and its slave.
-fn open_pty(rows: u16, columns: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
-    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+/// Opens a PTY of `rows` by `columns`: its master and its slave, which is `owner`'s where one is
+/// named. A program that opens its terminal by its name needs it to be its user's own.
+fn open_pty(
+    rows: u16,
+    columns: u16,
+    owner: Option<rustix::process::Uid>,
+) -> std::io::Result<(OwnedFd, OwnedFd)> {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, unlockpt};
     #[cfg(target_os = "linux")]
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
     #[cfg(not(target_os = "linux"))]
@@ -592,14 +710,31 @@ fn open_pty(rows: u16, columns: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
     let master = openpt(flags)?;
     grantpt(&master)?;
     unlockpt(&master)?;
-    let name = ptsname(&master, Vec::new())?;
-    let slave = rustix::fs::open(
+    let slave = slave_of(&master)?;
+    if let Some(owner) = owner {
+        rustix::fs::fchown(&slave, Some(owner), None)?;
+    }
+    resize(&master, rows, columns)?;
+    Ok((master, slave))
+}
+
+/// The slave of `master`, from the master itself: what lies at its name in `/dev/pts` is whatever
+/// the guest mounted there.
+#[cfg(target_os = "linux")]
+fn slave_of(master: &OwnedFd) -> std::io::Result<OwnedFd> {
+    use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer};
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    Ok(ioctl_tiocgptpeer(master, flags)?)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn slave_of(master: &OwnedFd) -> std::io::Result<OwnedFd> {
+    let name = rustix::pty::ptsname(master, Vec::new())?;
+    Ok(rustix::fs::open(
         name.as_c_str(),
         rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOCTTY | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
-    )?;
-    resize(&master, rows, columns)?;
-    Ok((master, slave))
+    )?)
 }
 
 fn resize(fd: &OwnedFd, rows: u16, columns: u16) -> std::io::Result<()> {
@@ -628,40 +763,95 @@ pub fn exit_code(exited: Option<i32>, signal: Option<i32>) -> i64 {
 #[derive(Debug)]
 struct ExitWatch {
     #[cfg(target_os = "linux")]
-    pidfd: Option<OwnedFd>,
+    pidfd: OwnedFd,
 }
 
+/// A watch the runtime wakes: a start is answered only once its end is sure to be seen.
+#[cfg(target_os = "linux")]
+type Watched = AsyncFd<OwnedFd>;
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct Watched;
+
+#[cfg(target_os = "linux")]
 impl ExitWatch {
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-    fn new(pid: u32) -> ExitWatch {
-        ExitWatch {
-            #[cfg(target_os = "linux")]
-            pidfd: rustix::process::Pid::from_raw(pid as i32).and_then(|pid| {
-                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).ok()
-            }),
-        }
+    fn new(pid: u32) -> std::io::Result<ExitWatch> {
+        let pid = rustix::process::Pid::from_raw(pid as i32)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())?;
+        Ok(ExitWatch { pidfd })
     }
+
+    /// Must run on the runtime.
+    fn on_runtime(self) -> std::io::Result<Watched> {
+        register(self.pidfd, tokio::io::Interest::READABLE)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl ExitWatch {
+    fn new(_pid: u32) -> std::io::Result<ExitWatch> {
+        Ok(ExitWatch {})
+    }
+
+    fn on_runtime(self) -> std::io::Result<Watched> {
+        Ok(Watched)
+    }
+}
+
+/// What is known of a process's leader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leader {
+    /// It runs, or ended and was not reaped: its PID is its own.
+    Held,
+    /// Its PID may be another process's.
+    Reaped {
+        /// Whether something was left in its group or its session at that moment, and nobody
+        /// ended it since.
+        left: bool,
+    },
 }
 
 /// A started process's handle.
 struct LinuxProcess {
     pid: u32,
     child: Mutex<Option<std::process::Child>>,
-    watch: Mutex<Option<ExitWatch>>,
+    watch: Mutex<Option<Watched>>,
     pty: Option<OwnedFd>,
-    children: Children,
-    reaped: Arc<tokio::sync::Notify>,
+    /// Held over each signal: once the leader is reaped, its PID may be another process's.
+    leader: Mutex<Leader>,
+    /// Before the leader was forked.
+    born: Instant,
+    oom: Arc<OomRecord>,
+}
+
+impl LinuxProcess {
+    /// Signals the unreaped leader's group, and its session where it leads one.
+    fn signal_held(&self, signal: Signal) -> std::io::Result<()> {
+        let pid = rustix::process::Pid::from_raw(self.pid as i32)
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        let sent = rustix::process::kill_process_group(
+            pid,
+            match signal {
+                Signal::Terminate => rustix::process::Signal::TERM,
+                Signal::Kill => rustix::process::Signal::KILL,
+            },
+        );
+        // A PTY's leader leads a session, whose jobs have groups of their own.
+        if signal == Signal::Kill && self.pty.is_some() && crate::session::kill(pid) > 0 {
+            return Ok(());
+        }
+        sent.map_err(Into::into)
+    }
 }
 
 impl ProcessControl for LinuxProcess {
     fn signal(&self, signal: Signal) -> std::io::Result<()> {
-        let pid = rustix::process::Pid::from_raw(self.pid as i32)
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        let signal = match signal {
-            Signal::Terminate => rustix::process::Signal::TERM,
-            Signal::Kill => rustix::process::Signal::KILL,
-        };
-        rustix::process::kill_process_group(pid, signal).map_err(Into::into)
+        let leader = self.leader.lock();
+        match *leader {
+            Leader::Held => self.signal_held(signal),
+            Leader::Reaped { .. } => Err(rustix::io::Errno::SRCH.into()),
+        }
     }
 
     fn resize(&self, rows: u16, columns: u16) -> std::io::Result<()> {
@@ -682,38 +872,54 @@ impl ProcessControl for LinuxProcess {
         })
     }
 
+    fn oom_killed(&self, ended: &ExitInfo) -> bool {
+        // An end of its own, or by another signal, was not for memory.
+        if ended.code != exit_code(None, Some(libc::SIGKILL)) {
+            return false;
+        }
+        self.oom.catch_up();
+        self.oom.killed_since(self.pid, self.born)
+    }
+
     fn reap(&self) {
-        #[cfg(target_os = "linux")]
+        let mut leader = self.leader.lock();
+        let mut left = false;
         if let Some(pid) = rustix::process::Pid::from_raw(self.pid as i32) {
+            #[cfg(target_os = "linux")]
             let _ = rustix::process::waitid(
                 rustix::process::WaitId::Pid(pid),
                 rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOHANG,
             );
+            // One call for a command. The jobs of a terminal have groups of their own.
+            left = rustix::process::test_kill_process_group(pid).is_ok()
+                || (self.pty.is_some() && crate::session::has_left(pid));
         }
-        self.children.lock().remove(&self.pid);
-        // A zombie of ours may have hidden an orphan from the collector: it looks again.
-        self.reaped.notify_one();
+        *leader = Leader::Reaped { left };
+    }
+
+    fn end_left(&self) -> bool {
+        let mut leader = self.leader.lock();
+        match *leader {
+            Leader::Held => self.signal_held(Signal::Kill).is_ok(),
+            Leader::Reaped { left } => {
+                *leader = Leader::Reaped { left: false };
+                left && rustix::process::Pid::from_raw(self.pid as i32)
+                    .is_some_and(|pid| crate::session::kill_left(pid) > 0)
+            }
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn wait_leader(watch: ExitWatch, child: std::process::Child) -> ExitInfo {
+async fn wait_leader(readable: Watched, child: std::process::Child) -> ExitInfo {
     use rustix::process::{WaitId, WaitIdOptions, waitid};
 
     // The child's status is ours: std never reaps a child it is not asked to wait for.
     drop(child);
-    let Some(pidfd) = watch.pidfd else {
-        return ExitInfo {
-            code: -1,
-            setup_error: Some("the agent cannot watch the process".to_string()),
-        };
-    };
-    let Ok(readable) = register(pidfd, tokio::io::Interest::READABLE) else {
-        return ExitInfo::default();
-    };
     loop {
         let Ok(mut guard) = readable.readable().await else {
-            return ExitInfo::default();
+            // The runtime ends, and the agent with it: the process may still run.
+            return std::future::pending().await;
         };
         let looked = waitid(
             WaitId::PidFd(rustix::fd::AsFd::as_fd(readable.get_ref())),
@@ -721,19 +927,20 @@ async fn wait_leader(watch: ExitWatch, child: std::process::Child) -> ExitInfo {
         );
         match looked {
             Ok(Some(status)) => {
-                return ExitInfo {
-                    code: exit_code(status.exit_status(), status.terminating_signal()),
-                    setup_error: None,
-                };
+                let code = exit_code(status.exit_status(), status.terminating_signal());
+                return ExitInfo::ended(code);
             }
             Ok(None) => guard.clear_ready(),
-            Err(_) => return ExitInfo::default(),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => {
+                return ExitInfo::unknown(format!("the exit status is lost: {error}"));
+            }
         }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn wait_leader(_watch: ExitWatch, mut child: std::process::Child) -> ExitInfo {
+async fn wait_leader(_watch: Watched, mut child: std::process::Child) -> ExitInfo {
     // Without pidfds a thread waits for the child, which consumes its status at once.
     let (done, result) = oneshot::channel();
     let spawned = std::thread::Builder::new()
@@ -742,18 +949,15 @@ async fn wait_leader(_watch: ExitWatch, mut child: std::process::Child) -> ExitI
             let status = child.wait();
             let _ = done.send(status);
         });
-    if spawned.is_err() {
-        return ExitInfo::default();
+    if let Err(error) = spawned {
+        return ExitInfo::unknown(format!("nobody waits for the process: {error}"));
     }
     match result.await {
         Ok(Ok(status)) => {
             use std::os::unix::process::ExitStatusExt;
-            ExitInfo {
-                code: exit_code(status.code(), status.signal()),
-                setup_error: None,
-            }
+            ExitInfo::ended(exit_code(status.code(), status.signal()))
         }
-        _ => ExitInfo::default(),
+        _ => ExitInfo::unknown("the exit status is lost"),
     }
 }
 

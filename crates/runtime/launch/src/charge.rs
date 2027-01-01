@@ -529,6 +529,14 @@ impl ChargePolicy {
         }
     }
 
+    /// The policy of a PVM host, whose kernel keeps `mib_per_guest_gib` MiB of shadow page tables
+    /// for each GiB of a guest.
+    pub fn with_shadow_pages(mut self, mib_per_guest_gib: u64) -> Self {
+        let per_guest_gib = &mut self.overhead.memory_per_guest_gib_mib;
+        *per_guest_gib = per_guest_gib.saturating_add(mib_per_guest_gib);
+        self
+    }
+
     /// The overhead.
     pub const fn overhead(&self) -> &Overhead {
         &self.overhead
@@ -590,22 +598,6 @@ impl ChargePolicy {
             disk,
             u64::from(demand.native_network),
         ))
-    }
-
-    /// The memory limit the kernel holds a VMM to, in MiB: the guest's memory, the VMM's
-    /// resident overhead and the page cache allowance, which the ledger does not charge.
-    pub fn vmm_memory_max_mib(
-        &self,
-        vcpus: u32,
-        guest_mib: u64,
-        page_cache_mib: u64,
-    ) -> Result<u64> {
-        guest_mib
-            .checked_add(self.overhead.vmm_resident_mib(vcpus, guest_mib)?)
-            .and_then(|sum| sum.checked_add(page_cache_mib))
-            .context(OverflowSnafu {
-                what: "VMM memory limit",
-            })
     }
 }
 

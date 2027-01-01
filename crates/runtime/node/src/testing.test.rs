@@ -28,9 +28,9 @@ use agentrun_vmm_driver::discovery::{
     AdoptionExpectation, DiscoveredVm, Discovery, UnownedReason, UnownedVmm,
 };
 use agentrun_vmm_driver::{
-    Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed,
-    CreateRequest as DriverCreate, Driver, DriverError, Ended, ExitSignal, ExitStatus, ExitWatch,
-    HandleBack, ResizeRequest, Resized, RestoreRequest, SnapshotDescription, Vm, VmShape,
+    Capture, CaptureForm, CaptureRequest, CapturedDisk, CreateRequest as DriverCreate, Driver,
+    DriverError, Ended, ExitSignal, ExitStatus, ExitWatch, HandleBack, ResizeRequest, Resized,
+    RestoreRequest, SnapshotDescription, Vm, VmShape,
 };
 use agentrun_vmm_ir::test_support::linux_spec;
 use agentrun_vmm_ir::{
@@ -41,8 +41,8 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::subsystems::{
-    CancelFlag, GuestAgent, GuestError, GuestTarget, HookOutcome, HookPoint, LaidOutRestore,
-    ResolvedTemplate, RestoreHello, RestoreMemory, StartAssembly, TemplateHooks,
+    CancelFlag, GuestAgent, GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint,
+    LaidOutRestore, ResolvedTemplate, RestoreMemory, StartAssembly, TemplateHooks,
 };
 use crate::{
     CreateRequest, Engine, EngineParts, EngineSettings, LifecyclePolicy, ManualClock, Mutation,
@@ -114,6 +114,17 @@ pub enum FakeFault {
     CutFails(Disposition),
     /// The next call that runs a stopped guest again is not answered.
     ResumeFails,
+    /// The next adoption hears nothing of the VMM, which proves nothing. One that is to end is
+    /// bound all the same.
+    AdoptUnanswered,
+    /// The next adoption proves that the VMM is not the one expected.
+    AdoptRefused,
+    /// The next look at the run directories fails.
+    DiscoverFails,
+    /// The next held guest runs again, and the call that asked for it hears nothing.
+    ResumeUnheard,
+    /// The node dies once the next stopped guest runs again, before the call answers.
+    NodeDiesOnceResumed,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -131,9 +142,10 @@ struct Proc {
     template: String,
     description: VmDescription,
     state: ProcState,
+    stopped: bool,
     silent: bool,
     oom_kills: u64,
-    unowned: bool,
+    unowned: Option<UnownedReason>,
     exit: Arc<ExitSignal>,
     /// The VM was booted and never captured: the one VM an image of every page may capture.
     fresh: bool,
@@ -154,6 +166,10 @@ struct HostState {
     /// The memory layers each restore over layers was lent: its base, its layers (newest first)
     /// and its run table.
     restored_layers: Vec<(PathBuf, Vec<PathBuf>, Option<PathBuf>)>,
+    /// The captures that wrote a guest's memory.
+    memory_captures: u64,
+    /// A guest writes no page of its memory layer but those that the test writes.
+    guests_write_nothing: bool,
     calls: Vec<&'static str>,
     /// The CPU time every VMM reads, in microseconds past its 1 ms start.
     cpu_usec: u64,
@@ -175,8 +191,12 @@ struct HostState {
     returned_slots: Vec<u64>,
     /// The processes a start gave back.
     given_back: Vec<BackendId>,
+    /// The processes a start claimed for its VM.
+    started_in: Vec<BackendId>,
     /// The TAP queues each running VMM holds, which a restarted node takes back.
     tap_queues: usize,
+    /// The restore format the driver of the next start writes; none, the simulated one.
+    format_key: Option<RestoreFormatKey>,
 }
 
 /// What the fakes of a node were asked, in one order: the guest, the network, the VMM and the
@@ -224,9 +244,19 @@ impl FakeHost {
         self.state.lock().given_back.clone()
     }
 
+    /// The number that a guest last wrote into its memory's second page, before a capture of it.
+    pub fn memory_written(&self) -> u64 {
+        self.state.lock().memory_captures
+    }
+
     /// Every running VMM holds `queues` TAP queues, which a restarted node takes back.
     pub fn hold_tap_queues(&self, queues: usize) {
         self.state.lock().tap_queues = queues;
+    }
+
+    /// The next start's driver writes and reads `key`, as after another VMM or host kernel.
+    pub fn write_format(&self, key: RestoreFormatKey) {
+        self.state.lock().format_key = Some(key);
     }
 
     /// Runs `during` while no question to the host is answered.
@@ -271,6 +301,11 @@ impl FakeHost {
     /// Each read-ahead asked so far: the image and its runs.
     pub fn read_aheads(&self) -> Vec<(PathBuf, Vec<agentrun_vmm_driver::ByteRun>)> {
         self.state.lock().read_aheads.clone()
+    }
+
+    /// From here on a guest writes no page of its memory layer but those that the test writes.
+    pub fn guests_write_nothing(&self) {
+        self.state.lock().guests_write_nothing = true;
     }
 
     /// The memory layers each restore over layers was lent, in order.
@@ -336,6 +371,24 @@ impl FakeHost {
         exit.fire(status);
     }
 
+    /// Notes that a capture stopped a VM's guest, or that it runs again.
+    fn stop(&self, backend: BackendId, stopped: bool) {
+        if let Some(proc) = self.state.lock().procs.get_mut(&backend) {
+            proc.stopped = stopped;
+        }
+    }
+
+    /// The live VMMs whose guest a capture left stopped.
+    pub fn stopped(&self) -> Vec<BackendId> {
+        self.state
+            .lock()
+            .procs
+            .values()
+            .filter(|proc| proc.state != ProcState::Exited && proc.stopped)
+            .map(|proc| proc.backend_id)
+            .collect()
+    }
+
     /// Makes a VMM's guest silent or answering.
     pub fn set_silent(&self, backend: BackendId, silent: bool) {
         if let Some(proc) = self.state.lock().procs.get_mut(&backend) {
@@ -345,8 +398,13 @@ impl FakeHost {
 
     /// Marks a VMM's claim as one the node cannot verify.
     pub fn disown(&self, backend: BackendId) {
+        self.disown_for(backend, Some(UnownedReason::ClaimDoesNotVerify));
+    }
+
+    /// Has no trustworthy claim be found of a VMM for `reason`, or its own again.
+    pub fn disown_for(&self, backend: BackendId, reason: Option<UnownedReason>) {
         if let Some(proc) = self.state.lock().procs.get_mut(&backend) {
-            proc.unowned = true;
+            proc.unowned = reason;
         }
     }
 
@@ -423,7 +481,9 @@ impl agentrun_chains::DriveUpdater for Seal {
         &mut self,
         update: &agentrun_cow::DriveUpdate,
     ) -> std::result::Result<(), agentrun_error::BoxError> {
-        if matches!(update, agentrun_cow::DriveUpdate::Switch { .. }) {
+        let sealed =
+            agentrun_chains::writer::is_sealed(&self.0).map_err(agentrun_error::BoxError::new)?;
+        if matches!(update, agentrun_cow::DriveUpdate::Switch { .. }) && !sealed {
             agentrun_chains::writer::seal(&self.0)
                 .map(drop)
                 .map_err(agentrun_error::BoxError::new)?;
@@ -472,14 +532,15 @@ pub fn cut_drive(
         agentrun_vmm_ir::HostPath::from_path(&dir.join(name)).map_err(|e| e.to_string())
     };
     Ok(agentrun_vmm_driver::RootCut {
+        drive: drive.index(),
         sealed: path(&cut.sealed)?,
         writer: path(&cut.child)?,
     })
 }
 
 /// A cut of a fake VM's root: its chain under `fake-deltas/<backend id>/` of the system
-/// directory, over a sparse base of 1 GiB, made at its first cut; the writer is sealed as a
-/// VMM's engine seals it and the guest moves to a new writer.
+/// directory, over a sparse base of 1 GiB that states an ext4 filesystem, made at its first cut;
+/// the writer is sealed as a VMM's engine seals it and the guest moves to a new writer.
 pub fn fake_cut(
     system_dir: &Path,
     backend: BackendId,
@@ -497,8 +558,14 @@ pub fn fake_cut(
         // A test may lay the base out first: a disk of its own.
         let base = dir.join("base.img");
         if !base.exists() {
+            let mut superblock = [0u8; 1024];
+            superblock[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
+            superblock[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
             fs::File::create(&base)
-                .and_then(|file| file.set_len(1 << 30))
+                .and_then(|file| {
+                    file.set_len(1 << 30)?;
+                    std::os::unix::fs::FileExt::write_all_at(&file, &superblock, 1024)
+                })
                 .map_err(|error| error.to_string())?;
         }
         drive
@@ -561,12 +628,13 @@ impl FakeDriver {
     pub fn new(host: FakeHost, key: OwnerKey, system_dir: &Path) -> Self {
         let mut matrix = CapabilityMatrix::simulated();
         matrix.adoption = Adoption::OwnerClaim;
+        let format_key = host.state.lock().format_key.clone();
         FakeDriver {
             host,
             key,
             system_dir: system_dir.to_path_buf(),
             matrix,
-            format_key: RestoreFormatKey::simulated().unwrap(),
+            format_key: format_key.unwrap_or_else(|| RestoreFormatKey::simulated().unwrap()),
             templates: Mutex::new(derived_set(b"fake")),
             start: u64::from_be_bytes(Uuid::now_v7().as_bytes()[8..].try_into().unwrap()),
             sequence: AtomicU64::new(1),
@@ -608,9 +676,10 @@ impl FakeDriver {
                 template: template.to_owned(),
                 description,
                 state,
+                stopped: false,
                 silent,
                 oom_kills: 0,
-                unowned: false,
+                unowned: None,
                 exit: Arc::new(exit),
                 fresh: state == ProcState::Running,
                 stands_on_memory: false,
@@ -657,7 +726,24 @@ impl FakeDriver {
                             .parent()
                             .map(|dir| dir.join("memory.cow"))
                     });
-                if writer.is_some_and(|writer| writer.is_file()) {
+                if let Some(writer) = writer.filter(|writer| writer.is_file()) {
+                    if state.guests_write_nothing {
+                        return Ok(());
+                    }
+                    // The guest wrote its second page since the capture before.
+                    state.memory_captures += 1;
+                    let mut page = [0u8; 4096];
+                    page[..8].copy_from_slice(&state.memory_captures.to_le_bytes());
+                    let file = fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .open(&writer)
+                        .unwrap();
+                    let io = agentrun_cow::PositionalIo::new(file.try_clone().unwrap());
+                    let header = agentrun_cow::file::read_header(&io).unwrap();
+                    // A writer owns the blocks that its file has bytes for.
+                    let at = header.layout().block_offset(1);
+                    std::os::unix::fs::FileExt::write_all_at(&file, &page, at).unwrap();
                     Ok(())
                 } else {
                     Err(DriverError::failed(
@@ -690,14 +776,29 @@ impl FakeDriver {
         };
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join(MEMORY_FILE), b"memory").unwrap();
-        if self.host.state.lock().firecracker_memory {
-            // The guest's memory, holes past the bytes written: a base a layer lies over.
-            fs::OpenOptions::new()
+        let captures = {
+            let mut state = self.host.state.lock();
+            // A capture in layers wrote the guest's page into its layer before, and has no image
+            // of its own.
+            let layered = state.forms.last() == Some(&agentrun_vmm_driver::MemoryForm::Layered);
+            if !layered {
+                state.memory_captures += 1;
+            }
+            (state.firecracker_memory && !layered).then_some(state.memory_captures)
+        };
+        if let Some(captures) = captures {
+            // The guest's memory, holes past the bytes written: a base a layer lies over. It wrote
+            // its second page since the capture before.
+            use std::os::unix::fs::FileExt;
+            let memory = fs::OpenOptions::new()
                 .write(true)
                 .open(dir.join(MEMORY_FILE))
-                .unwrap()
-                .set_len(description.memory_bytes().div_ceil(4096) * 4096)
                 .unwrap();
+            let len = description.memory_bytes().div_ceil(4096) * 4096;
+            memory.set_len(len).unwrap();
+            if len > 4096 {
+                memory.write_all_at(&captures.to_le_bytes(), 4096).unwrap();
+            }
         }
         let bytes = serde_json::to_vec(&FakeCheckpoint {
             template,
@@ -723,6 +824,19 @@ impl FakeDriver {
         (capture, description)
     }
 
+    /// A stopped guest runs, then its capture's files go.
+    fn runs_again(&self, vm: &FakeVm, dir: &Path) {
+        self.host.stop(vm.backend_id, false);
+        if self
+            .host
+            .take(|fault| *fault == FakeFault::NodeDiesOnceResumed)
+            .is_some()
+        {
+            std::panic::resume_unwind(Box::new(crate::kp::Crash));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     fn read_checkpoint(dir: &Path) -> Option<FakeCheckpoint> {
         serde_json::from_slice(&fs::read(dir.join(CHECKPOINT_FILE)).ok()?).ok()
     }
@@ -742,6 +856,49 @@ impl FakeDriver {
     /// The VM a checkpoint the fake driver wrote in `dir` saved.
     pub fn saved_vm(dir: &Path) -> Option<VmDescription> {
         FakeDriver::read_checkpoint(dir).map(|checkpoint| checkpoint.description)
+    }
+
+    /// Moves each drive of the VM's chains that the capture into `dir` left on a sealed writer.
+    fn move_drives_on(
+        &self,
+        vm: &FakeVm,
+        dir: &Path,
+        operation: &'static str,
+    ) -> Result<(), DriverError> {
+        let refused = |error: String| {
+            agentrun_vmm_driver::DriverError::failed(operation, Disposition::NotApplied, error)
+        };
+        let hold = agentrun_chains::names::hold_of_checkpoint(dir)
+            .ok_or_else(|| refused(format!("{} names no hold", dir.display())))?;
+        let Some(description) = self.vm_description(vm) else {
+            return Ok(());
+        };
+        for slot in description.layout().drives() {
+            let (false, Some(dir), Ok(index)) = (
+                slot.read_only,
+                slot.path.as_path().parent(),
+                u32::try_from(slot.index),
+            ) else {
+                continue;
+            };
+            let vm_dir = agentrun_chains::VmDir::at(dir);
+            let drive = agentrun_chains::Drive::new(
+                vm_dir.clone(),
+                index,
+                &vm_dir.file(&format!("d{index}")),
+            );
+            // A layout with no chain has no writer to move.
+            let Ok(writer) = drive.writer_name() else {
+                continue;
+            };
+            let writer = dir.join(writer);
+            if agentrun_chains::writer::is_sealed(&writer).is_err() {
+                continue;
+            }
+            agentrun_chains::Cut::move_on(&drive, &hold, &mut Seal(writer))
+                .map_err(|error| refused(error.to_string()))?;
+        }
+        Ok(())
     }
 
     fn live(&self, vm: &FakeVm, operation: &'static str) -> Result<(), DriverError> {
@@ -819,8 +976,17 @@ impl Driver for FakeDriver {
         Some(backend_id)
     }
 
-    fn give_back_process(&self, _op: OperationId, backend_id: BackendId) {
-        self.host.state.lock().given_back.push(backend_id);
+    fn give_back_process(
+        &self,
+        _op: OperationId,
+        backend_id: BackendId,
+    ) -> agentrun_vmm_driver::GivenBack {
+        let mut state = self.host.state.lock();
+        if state.started_in.contains(&backend_id) {
+            return agentrun_vmm_driver::GivenBack::Claimed;
+        }
+        state.given_back.push(backend_id);
+        agentrun_vmm_driver::GivenBack::Ended
     }
 
     fn restore_format_key(&self) -> RestoreFormatKey {
@@ -887,6 +1053,17 @@ impl Driver for FakeDriver {
         }))
     }
 
+    fn usage_of_all(&self) -> Option<agentrun_vmm_driver::UsageRead> {
+        let host = self.host.clone();
+        Some(agentrun_vmm_driver::UsageRead::new(move || {
+            Some(agentrun_vmm_driver::VmUsage {
+                cpu_usec: 1_000 + host.state.lock().cpu_usec,
+                memory_bytes: 7 << 20,
+                ..agentrun_vmm_driver::VmUsage::default()
+            })
+        }))
+    }
+
     fn vm_description(&self, vm: &FakeVm) -> Option<VmDescription> {
         self.host
             .state
@@ -912,6 +1089,7 @@ impl Driver for FakeDriver {
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("create");
         self.host.note_start();
+        (self.host.state.lock().started_in).extend(request.start.process);
         self.host.state.lock().boot_lines.push(request.boot_line);
         if request.start.description.spec().cpu_template != self.templates.lock().pinned {
             return Err(DriverError::unsupported("create", "another CPU template"));
@@ -949,6 +1127,7 @@ impl Driver for FakeDriver {
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("restore");
         self.host.note_start();
+        (self.host.state.lock().started_in).extend(request.start.process);
         if matches!(
             request.memory,
             agentrun_vmm_driver::MemorySource::Device { .. }
@@ -1317,63 +1496,51 @@ impl Driver for FakeDriver {
     fn checkpoint(
         &self,
         _op: OperationId,
-        vm: FakeVm,
+        vm: &FakeVm,
         request: CaptureRequest<'_>,
-    ) -> std::result::Result<Checkpointed, HandleBack<FakeVm>> {
+    ) -> agentrun_vmm_driver::Result<Capture> {
         self.call("checkpoint");
-        if let Err(error) = self.live(&vm, "checkpoint") {
-            return Err(HandleBack::lost(error));
-        }
-        if let Err(error) = self.check_form(&vm, "checkpoint", request.memory) {
-            return Err(HandleBack::keep(vm, error));
-        }
+        self.live(vm, "checkpoint")?;
+        self.check_form(vm, "checkpoint", request.memory)?;
         if let Some(FakeFault::CaptureFails(disposition)) = self
             .host
             .take(|fault| matches!(fault, FakeFault::CaptureFails(_)))
         {
-            return match disposition {
-                Disposition::Gone => {
-                    self.host.exit(vm.backend_id);
-                    Err(HandleBack::lost(failed("checkpoint", disposition)))
-                }
+            match disposition {
+                Disposition::Gone => self.host.exit(vm.backend_id),
                 Disposition::Applied => {
-                    self.write_checkpoint(&vm, request.dir);
-                    Err(HandleBack::keep(vm, failed("checkpoint", disposition)))
+                    self.write_checkpoint(vm, request.dir);
                 }
-                _ => Err(HandleBack::keep(vm, failed("checkpoint", disposition))),
-            };
+                _ => {}
+            }
+            return Err(failed("checkpoint", disposition));
         }
-        let (mut capture, _) = self.write_checkpoint(&vm, request.dir);
+        let (mut capture, _) = self.write_checkpoint(vm, request.dir);
         capture.memory = request.memory;
-        self.captured(&vm, request.memory, false);
-        let exit = self.when_ended(&vm);
-        self.host.exit(vm.backend_id);
-        Ok(Checkpointed { capture, exit })
+        self.captured(vm, request.memory, false);
+        self.host.stop(vm.backend_id, true);
+        Ok(capture)
     }
 
-    fn end_keeping_disks(
+    fn checkpoint_disks(
         &self,
-        op: OperationId,
-        vm: FakeVm,
-    ) -> std::result::Result<Ended, HandleBack<FakeVm>> {
-        self.call("end_keeping_disks");
-        if let Err(error) = self.live(&vm, "end_keeping_disks") {
-            return Err(HandleBack::lost(error));
-        }
+        _op: OperationId,
+        vm: &FakeVm,
+        _dir: &Path,
+    ) -> agentrun_vmm_driver::Result<()> {
+        self.call("checkpoint_disks");
+        self.live(vm, "checkpoint_disks")?;
         if let Some(FakeFault::CaptureFails(disposition)) = self
             .host
             .take(|fault| matches!(fault, FakeFault::CaptureFails(_)))
         {
             if disposition == Disposition::Gone {
                 self.host.exit(vm.backend_id);
-                return Err(HandleBack::lost(failed("end_keeping_disks", disposition)));
             }
-            return Err(HandleBack::keep(
-                vm,
-                failed("end_keeping_disks", disposition),
-            ));
+            return Err(failed("checkpoint_disks", disposition));
         }
-        self.kill(op, vm)
+        self.host.stop(vm.backend_id, true);
+        Ok(())
     }
 
     fn checkpoint_held(
@@ -1409,6 +1576,7 @@ impl Driver for FakeDriver {
         capture.form = CaptureForm::Held;
         capture.memory = request.memory;
         self.captured(vm, request.memory, false);
+        self.host.stop(vm.backend_id, true);
         Ok(capture)
     }
 
@@ -1426,8 +1594,48 @@ impl Driver for FakeDriver {
         {
             return Err(failed("resume_held", disposition));
         }
-        let _ = std::fs::remove_dir_all(&capture.dir);
+        if self
+            .host
+            .take(|fault| matches!(fault, FakeFault::ResumeFails))
+            .is_some()
+        {
+            return Err(failed("resume_held", Disposition::NotApplied));
+        }
+        self.move_drives_on(vm, &capture.dir, "resume_held")?;
+        if self
+            .host
+            .take(|fault| *fault == FakeFault::ResumeUnheard)
+            .is_some()
+        {
+            self.host.stop(vm.backend_id, false);
+            return Err(failed("resume_held", Disposition::Indeterminate));
+        }
+        self.runs_again(vm, &capture.dir);
         Ok(())
+    }
+
+    fn resume_stopped(
+        &self,
+        _op: OperationId,
+        vm: &FakeVm,
+        dir: &Path,
+    ) -> agentrun_vmm_driver::Result<()> {
+        self.call("resume_stopped");
+        self.live(vm, "resume_stopped")?;
+        if self
+            .host
+            .take(|fault| matches!(fault, FakeFault::ResumeFails))
+            .is_some()
+        {
+            return Err(failed("resume_stopped", Disposition::NotApplied));
+        }
+        self.move_drives_on(vm, dir, "resume_stopped")?;
+        self.runs_again(vm, dir);
+        Ok(())
+    }
+
+    fn checkpoint_manifest_file(&self) -> Option<&'static str> {
+        Some(CHECKPOINT_FILE)
     }
 
     fn describe_snapshot(
@@ -1595,6 +1803,9 @@ impl Driver for FakeDriver {
 
     fn discover(&self) -> agentrun_vmm_driver::Result<Discovery> {
         self.call("discover");
+        if (self.host.take(|fault| *fault == FakeFault::DiscoverFails)).is_some() {
+            return Err(failed("discover", Disposition::NotApplied));
+        }
         let state = self.host.state.lock();
         let mut found = Discovery::default();
         let netns = HostPath::new("/run/netns/fake").unwrap();
@@ -1606,11 +1817,14 @@ impl Driver for FakeDriver {
                 .system_dir
                 .join("vms")
                 .join(proc.backend_id.to_string());
-            if proc.unowned || proc.claim.verify(&self.key).is_err() {
+            let verifies = proc.claim.verify(&self.key).is_ok();
+            let unowned =
+                (proc.unowned.clone()).or((!verifies).then_some(UnownedReason::ClaimDoesNotVerify));
+            if let Some(reason) = unowned {
                 found.unowned.push(UnownedVmm {
                     backend_id: proc.backend_id,
                     run_dir,
-                    reason: UnownedReason::ClaimDoesNotVerify,
+                    reason,
                 });
                 continue;
             }
@@ -1645,12 +1859,20 @@ impl Driver for FakeDriver {
         expect: &AdoptionExpectation,
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("adopt");
+        let unanswered = |fault: &FakeFault| *fault == FakeFault::AdoptUnanswered;
+        if !expect.to_end && self.host.take(unanswered).is_some() {
+            return Err(failed("adopt", Disposition::NotApplied));
+        }
+        let refused = self.host.take(|fault| *fault == FakeFault::AdoptRefused);
         let state = self.host.state.lock();
         let refuse = |reason: &str| DriverError::AdoptionRefused {
             backend_id: found.backend_id.to_string(),
             reason: reason.to_owned(),
             location: snafu::location!(),
         };
+        if refused.is_some() {
+            return Err(refuse("another process start time"));
+        }
         let proc = state
             .procs
             .get(&found.backend_id)
@@ -1669,24 +1891,101 @@ impl Driver for FakeDriver {
         })
     }
 
+    fn end_nameless(&self, backend_id: BackendId) -> agentrun_vmm_driver::Result<()> {
+        self.call("end_nameless");
+        let nameless = (self.host.state.lock().procs.get(&backend_id))
+            .is_some_and(|proc| proc.unowned == Some(UnownedReason::NoManifest));
+        let survives = self.host.take(|fault| *fault == FakeFault::KillSurvives);
+        if !nameless || survives.is_some() {
+            return Err(failed("end_nameless", Disposition::NotApplied));
+        }
+        self.host.exit(backend_id);
+        Ok(())
+    }
+
     fn reclaim_pool_leftovers(&self) -> agentrun_vmm_driver::Result<usize> {
         Ok(0)
     }
 }
 
-/// What the fake guest does with hooks, and what it was asked.
-/// A step of a test in the middle of a guest's write-back.
-#[derive(Clone)]
-pub struct WriteBackStep(pub Arc<dyn Fn() + Send + Sync>);
-
-impl std::fmt::Debug for WriteBackStep {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("WriteBackStep")
+/// What the VMs of a node whose guests are of `os` boot with: a firmware guest's, whose runtime
+/// names the one shape 2 vCPUs and 2,048 MiB where its system runs at one, or a kernel guest's.
+pub fn guest_base(os: agentrun_vmm_ir::GuestOs) -> crate::GuestBase {
+    use agentrun_artifact_format::{
+        Architecture, Boot, Firmware, Os, Platform, Runtime, SectorGeometry, VmShape,
+    };
+    use agentrun_vmm_ir::{GuestArch, GuestBoot, GuestOs, GuestRuntime};
+    let firmware = match os {
+        GuestOs::Windows => Some((Os::Windows, None)),
+        GuestOs::Macos => Some((
+            Os::Macos,
+            Some(VmShape {
+                vcpus: 2,
+                memory_mib: 2_048,
+            }),
+        )),
+        GuestOs::Linux | GuestOs::Android => None,
+    };
+    let root_runtime = firmware.map(|(os, vm_shape)| Runtime {
+        platform: Platform {
+            os,
+            architecture: Architecture::X86_64,
+        },
+        boot: Boot::Uefi {
+            firmware: Firmware {
+                sha256: agentrun_identity::ObjectDigest::of_bytes(b"firmware"),
+                size_bytes: 8,
+            },
+            disk: SectorGeometry {
+                logical_sector_bytes: 512,
+                physical_sector_bytes: 512,
+            },
+            vm_shape,
+        },
+    });
+    crate::GuestBase {
+        runtime: GuestRuntime {
+            os,
+            architecture: GuestArch::X86_64,
+            boot: match root_runtime {
+                Some(_) => GuestBoot::Uefi,
+                None => GuestBoot::LinuxKernel,
+            },
+        },
+        root_runtime,
+        kernel: None,
+        boot_args: String::new(),
+        kernel_features: agentrun_vmm_driver::KernelFeatures::default(),
+        default_size: Size::new(2, 2_048).unwrap(),
+        disk_atime: agentrun_vmm_ir::DiskAtime::Noatime,
+        free_page_hinting: false,
+        network_adapter_profile_version: 1,
     }
 }
 
+/// A step of a test in the middle of something that a guest does.
+#[derive(Clone)]
+pub struct GuestStep(pub Arc<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for GuestStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GuestStep")
+    }
+}
+
+/// What the fake guest does with hooks, and what it was asked.
 #[derive(Clone, Debug, Default)]
 pub struct Script {
+    /// How long each hook runs, but one that tells a guest that it runs on.
+    pub hook_lasts: Duration,
+    /// How long a hook runs that tells a guest that it runs on.
+    pub going_on_lasts: Duration,
+    /// The test's own step in the middle of each hook.
+    pub during_hook: Option<GuestStep>,
+    /// What each hook comes to that a capture or a start asks; it passes where a test says nothing.
+    pub hook_answer: Option<HookOutcome>,
+    /// The hooks that a restored guest says it holds; none where the link does not hear it.
+    pub says_hooks: Option<agentrun_guest_wire::operations::HookPoints>,
     /// Sandboxes whose `before_checkpoint` hook aborts.
     pub abort_before_checkpoint: Vec<SandboxId>,
     /// An abort of `before_checkpoint` asks for a pause of the disks alone at an expiry.
@@ -1697,8 +1996,22 @@ pub struct Script {
     pub sizes: Vec<(SandboxId, u32, u64)>,
     /// Every seed a restore's guest took.
     pub seeds: Vec<(SandboxId, String)>,
+    /// Every binding of a guest's service, in order.
+    pub bound: Vec<agentrun_agent_link::ServiceBinding>,
+    /// Guests whose service started again and lost its binding.
+    pub unbound: Vec<SandboxId>,
+    /// The guests' agents know no step of a capture: no freeze, no sync, no trim and no shed.
+    pub no_capture_steps: bool,
+    /// The restore that each `Ready` was to name.
+    pub named: Vec<(SandboxId, Option<String>)>,
     /// The reclaim age each restore's hello carried.
-    pub reclaim_ages: Vec<(SandboxId, Option<u64>)>,
+    pub reclaim_ages: Vec<(SandboxId, u64)>,
+    /// What the hello of each start, and of each ask of an adopted guest, said of a guest's rest.
+    pub settings: Vec<(SandboxId, crate::GuestSettings)>,
+    /// What running guests were told of it on a connection of its own.
+    pub told: Vec<(SandboxId, crate::GuestSettings)>,
+    /// The guests' kernels cannot give back what a hello asks.
+    pub refuses_settings: bool,
     /// Guests that disqualify themselves at their next answer.
     pub disqualify: Vec<SandboxId>,
     /// Every live mount a guest mounted: the sandbox and the mount's gateway port.
@@ -1722,7 +2035,7 @@ pub struct Script {
     pub write_back_answers: std::collections::VecDeque<&'static str>,
     /// What a guest's write-back runs before it answers: the test's own step in the middle of
     /// a take.
-    pub during_write_back: Option<WriteBackStep>,
+    pub during_write_back: Option<GuestStep>,
     /// Every live filesystem a guest mounted: the sandbox and the tag.
     pub filesystems: Vec<(SandboxId, String)>,
     /// Every live filesystem a guest unmounted strictly before a checkpoint, and every one it
@@ -1767,6 +2080,10 @@ pub struct Script {
     )>,
     /// Guests whose replaced application fails its readiness check.
     pub fail_readiness: Vec<SandboxId>,
+    /// How many of the next replacements of an application lose their answers.
+    pub lose_replacements: u32,
+    /// The outcome of each replacement, by its key.
+    pub replacements: BTreeMap<String, crate::subsystems::GuestApplication>,
     /// Every drain of diagnostics: the sandbox and the offer it confirmed.
     pub drains: Vec<(SandboxId, Option<u64>)>,
     /// Every application a boot launched: the sandbox and its argv.
@@ -1781,13 +2098,22 @@ pub struct Script {
     pub never_ready: Vec<String>,
     /// The readiness probes asked.
     pub probes: usize,
+    /// How many of the next probes do not pass.
+    pub unready_probes: usize,
+    /// Applications (by their command) that end right after their launch: why, and what each
+    /// wrote last.
+    pub ends_at_once: BTreeMap<String, (String, String)>,
     /// Every freeze and thaw of a guest's filesystems: the sandbox and whether it froze.
     pub freezes: Vec<(SandboxId, bool)>,
     /// Guests whose agent freezes no filesystem.
     pub no_freeze: Vec<SandboxId>,
     /// Every shed before a capture asked of a guest: the sandbox, whether it drops the page cache,
     /// and each step's bound.
-    pub sheds: Vec<(SandboxId, bool, Duration)>,
+    pub sheds: Vec<(
+        SandboxId,
+        Vec<agentrun_guest_wire::operations::ReclaimStep>,
+        Duration,
+    )>,
     /// Every hold of a workload: the sandbox, the paths written back, the budget, and whether the
     /// network still reached their servers.
     pub holds: Vec<(SandboxId, Vec<String>, Duration, bool)>,
@@ -1814,6 +2140,8 @@ pub struct Script {
         String,
         Vec<agentrun_guest_wire::operations::ReclaimStep>,
     )>,
+    /// The round that every reclaim request named.
+    pub trim_rounds: Vec<Option<String>>,
     /// What every reclaim step answers where it is named here; any other answers `ran`.
     pub reclaim_answers: BTreeMap<
         agentrun_guest_wire::operations::ReclaimStep,
@@ -1821,8 +2149,20 @@ pub struct Script {
     >,
     /// Every command the node ran: the sandbox and its argv.
     pub commands: Vec<(SandboxId, Vec<String>)>,
+    /// The same commands whole, with their keys.
+    pub execs: Vec<(
+        SandboxId,
+        String,
+        agentrun_guest_wire::operations::ExecRequest,
+    )>,
     /// How every command ends; none exits 0.
     pub command_end: Option<crate::subsystems::CommandEnd>,
+    /// How the commands of a program end, by the first argument of their argv.
+    pub program_ends: BTreeMap<String, crate::subsystems::CommandEnd>,
+    /// How the agent's checks of Android end, in their order; each after them finds it ready.
+    pub android_checks: VecDeque<crate::subsystems::CommandEnd>,
+    /// How the looks for Android's services before a capture end; each after them finds them.
+    pub android_looks: VecDeque<crate::subsystems::CommandEnd>,
     /// Every start of an SDK daemon: the sandbox, its key and the metadata document served.
     pub envd_launches: Vec<(SandboxId, String, String)>,
     /// Every initialization of an SDK daemon: the sandbox and its body.
@@ -2148,14 +2488,40 @@ impl crate::subsystems::EnvdSession for FakeEnvdSession {
 }
 
 impl GuestAgent for FakeGuest {
+    fn bind_service(
+        &self,
+        target: &GuestTarget,
+        binding: &agentrun_agent_link::ServiceBinding,
+        deadline: Instant,
+        cancel: &CancelFlag,
+    ) -> Result<agentrun_agent_link::ServiceBound, GuestError> {
+        while let Err(silent) = self.answers(target) {
+            if cancel.is_cancelled() || Instant::now() >= deadline {
+                return Err(silent);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut script = self.script.lock();
+        script.bound.push(binding.clone());
+        if script.unbound.contains(&target.sandbox_id) {
+            return Err(GuestError::Disqualified {
+                reason: "the service holds no binding to adopt".into(),
+            });
+        }
+        Ok(agentrun_agent_link::ServiceBound::default())
+    }
+
     fn wait_ready(
         &self,
         target: &GuestTarget,
-        restore: Option<RestoreHello<'_>>,
-        _expected: &agentrun_guest_wire::ReadyExpectation,
+        hello: GuestHello<'_>,
+        expected: &agentrun_guest_wire::ReadyExpectation,
         deadline: Instant,
         cancel: &CancelFlag,
     ) -> Result<HelloAck, GuestError> {
+        let restore = hello.restore;
+        let named = (target.sandbox_id, expected.restored.clone());
+        self.script.lock().named.push(named);
         if restore.is_none() {
             let booted = (target.sandbox_id, fake_epoch(target));
             self.script.lock().booted.insert(booted);
@@ -2171,6 +2537,8 @@ impl GuestAgent for FakeGuest {
                 });
             }
             if self.host.answers(target.backend_id) {
+                let said = (target.sandbox_id, hello.settings);
+                self.script.lock().settings.push(said);
                 if let Some(restore) = restore {
                     let mut script = self.script.lock();
                     script
@@ -2194,6 +2562,22 @@ impl GuestAgent for FakeGuest {
         }
     }
 
+    fn wait_ready_timed(
+        &self,
+        target: &GuestTarget,
+        hello: crate::subsystems::GuestHello<'_>,
+        expected: &agentrun_guest_wire::ReadyExpectation,
+        deadline: Instant,
+        cancel: &CancelFlag,
+    ) -> Result<(HelloAck, crate::subsystems::ReadyParts), GuestError> {
+        let ack = self.wait_ready(target, hello, expected, deadline, cancel)?;
+        let parts = crate::subsystems::ReadyParts {
+            hooks: self.script.lock().says_hooks,
+            ..Default::default()
+        };
+        Ok((ack, parts))
+    }
+
     fn probe(&self, target: &GuestTarget, _bound: Duration) -> Result<(), GuestError> {
         if self.host.answers(target.backend_id) {
             Ok(())
@@ -2209,8 +2593,17 @@ impl GuestAgent for FakeGuest {
         target: &GuestTarget,
         point: HookPoint,
         key: &str,
-        _bound: Duration,
+        bound: Duration,
     ) -> Result<HookOutcome, GuestError> {
+        let lasts = match point {
+            HookPoint::SourceResumed => self.script.lock().going_on_lasts,
+            _ => self.script.lock().hook_lasts,
+        };
+        std::thread::sleep(lasts.min(bound));
+        let step = self.script.lock().during_hook.clone();
+        if let Some(step) = step {
+            (step.0)();
+        }
         let mut script = self.script.lock();
         self.host.journal.push(match point {
             HookPoint::BeforeCheckpoint => "guest: before_checkpoint",
@@ -2222,6 +2615,11 @@ impl GuestAgent for FakeGuest {
         script
             .hooks
             .push((target.sandbox_id, point, key.to_owned()));
+        if point != HookPoint::SourceResumed
+            && let Some(answer) = &script.hook_answer
+        {
+            return Ok(answer.clone());
+        }
         if point == HookPoint::BeforeCheckpoint
             && script.abort_before_checkpoint.contains(&target.sandbox_id)
         {
@@ -2236,13 +2634,18 @@ impl GuestAgent for FakeGuest {
     fn prepare_capture(
         &self,
         target: &GuestTarget,
-        drop_page_cache: bool,
+        steps: &[agentrun_guest_wire::operations::ReclaimStep],
         bound: Duration,
     ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
+        if self.script.lock().no_capture_steps {
+            return Err(GuestError::Unsupported {
+                reason: "a step of a capture".into(),
+            });
+        }
         self.script
             .lock()
             .sheds
-            .push((target.sandbox_id, drop_page_cache, bound));
+            .push((target.sandbox_id, steps.to_vec(), bound));
         Ok(Vec::new())
     }
 
@@ -2295,10 +2698,16 @@ impl GuestAgent for FakeGuest {
         request: &agentrun_guest_wire::ReclaimGuestRequest,
         _bound: Duration,
     ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
+        if self.script.lock().no_capture_steps {
+            return Err(GuestError::Unsupported {
+                reason: "a step of a capture".into(),
+            });
+        }
         let mut script = self.script.lock();
         script
             .reclaims
             .push((target.sandbox_id, key.to_owned(), request.steps.clone()));
+        script.trim_rounds.push(request.trim_round.clone());
         Ok(request
             .steps
             .iter()
@@ -2315,19 +2724,31 @@ impl GuestAgent for FakeGuest {
             .collect())
     }
 
-    fn run_command(
+    fn run_exec(
         &self,
         target: &GuestTarget,
-        _key: &str,
-        argv: &[String],
+        key: &str,
+        exec: agentrun_guest_wire::operations::ExecRequest,
         _bound: Duration,
     ) -> Result<crate::subsystems::CommandEnd, GuestError> {
         let mut script = self.script.lock();
-        script.commands.push((target.sandbox_id, argv.to_vec()));
-        Ok(script
-            .command_end
-            .clone()
-            .unwrap_or(crate::subsystems::CommandEnd::Exited { exit_code: 0 }))
+        let checked = match exec.argv.get(1).map(String::as_str) {
+            Some("--android-ready") => script.android_checks.pop_front(),
+            Some("--android-serving") => script.android_looks.pop_front(),
+            _ => None,
+        };
+        let end = checked.or_else(|| {
+            (exec.argv.first())
+                .and_then(|program| script.program_ends.get(program))
+                .or(script.command_end.as_ref())
+                .cloned()
+        });
+        script.commands.push((target.sandbox_id, exec.argv.clone()));
+        script.execs.push((target.sandbox_id, key.to_owned(), exec));
+        Ok(end.unwrap_or(crate::subsystems::CommandEnd::Exited {
+            exit_code: 0,
+            stderr: String::new(),
+        }))
     }
 
     fn freeze_filesystems(
@@ -2336,6 +2757,11 @@ impl GuestAgent for FakeGuest {
         _key: &str,
         _bound: Duration,
     ) -> Result<(), GuestError> {
+        if self.script.lock().no_capture_steps {
+            return Err(GuestError::Unsupported {
+                reason: "a step of a capture".into(),
+            });
+        }
         let mut script = self.script.lock();
         if script.no_freeze.contains(&target.sandbox_id) {
             return Err(GuestError::Unanswered {
@@ -2666,6 +3092,9 @@ impl GuestAgent for FakeGuest {
                 reason: "the guest is silent".into(),
             });
         }
+        if *delivery != crate::subsystems::EnvironmentDelivery::read() {
+            self.host.journal.push("guest: environment");
+        }
         let epoch = fake_epoch(target);
         let mut script = self.script.lock();
         let booted = script.booted.contains(&(target.sandbox_id, epoch.clone()));
@@ -2753,12 +3182,19 @@ impl GuestAgent for FakeGuest {
             .map_or((fake_epoch(target), 0), |(epoch, revision, _)| {
                 (epoch.clone(), *revision)
             });
+        let ended = (script.launched.iter().rev())
+            .find(|(sandbox, _)| *sandbox == target.sandbox_id)
+            .and_then(|(_, argv)| script.ends_at_once.get(argv.first()?))
+            .cloned();
+        let phase = ended.as_ref().map_or(phase, |_| "failed".to_owned());
+        let (failure, last_output) = ended.unzip();
         Ok(crate::subsystems::GuestApplication {
             generation,
             phase,
             environment_epoch: epoch,
             environment_revision: revision,
-            failure: None,
+            failure,
+            last_output,
         })
     }
 
@@ -2805,17 +3241,22 @@ impl GuestAgent for FakeGuest {
             environment_epoch: epoch,
             environment_revision: revision,
             failure: None,
+            last_output: None,
         })
     }
 
     fn probe_application(
         &self,
         target: &GuestTarget,
-        _probe: &agentrun_guest_wire::operations::ApplicationProbe,
+        _application: &agentrun_guest_wire::operations::StartApplicationRequest,
         _bound: Duration,
     ) -> Result<bool, GuestError> {
         let mut script = self.script.lock();
         script.probes += 1;
+        if script.unready_probes > 0 {
+            script.unready_probes -= 1;
+            return Ok(false);
+        }
         let argv0 = script
             .launched
             .iter()
@@ -2823,7 +3264,7 @@ impl GuestAgent for FakeGuest {
             .find(|(sandbox, _)| *sandbox == target.sandbox_id)
             .and_then(|(_, argv)| argv.first().cloned())
             .unwrap_or_default();
-        Ok(!script.never_ready.contains(&argv0))
+        Ok(!script.never_ready.contains(&argv0) && !script.ends_at_once.contains_key(&argv0))
     }
 
     fn replace_application(
@@ -2838,6 +3279,9 @@ impl GuestAgent for FakeGuest {
                 reason: "the guest is silent".into(),
             });
         }
+        if let Some(outcome) = self.script.lock().replacements.get(key) {
+            return Ok(outcome.clone());
+        }
         let current = self.application(target, Duration::ZERO)?;
         let mut script = self.script.lock();
         if restart.expected_epoch != current.environment_epoch
@@ -2846,7 +3290,7 @@ impl GuestAgent for FakeGuest {
                 .expected_generation
                 .is_some_and(|generation| generation != current.generation)
         {
-            return Err(GuestError::Disqualified {
+            return Err(GuestError::Refused {
                 reason: "a restart of another version".into(),
             });
         }
@@ -2867,13 +3311,22 @@ impl GuestAgent for FakeGuest {
         script
             .restarts
             .push((target.sandbox_id, key.to_owned(), environment));
-        Ok(crate::subsystems::GuestApplication {
+        let outcome = crate::subsystems::GuestApplication {
             generation,
             phase: phase.to_owned(),
             environment_epoch: current.environment_epoch,
             environment_revision: current.environment_revision,
             failure: (phase == "failed").then(|| "the readiness check failed".to_owned()),
-        })
+            last_output: None,
+        };
+        script.replacements.insert(key.to_owned(), outcome.clone());
+        if script.lose_replacements > 0 {
+            script.lose_replacements -= 1;
+            return Err(GuestError::Unanswered {
+                reason: "the script loses the answer".into(),
+            });
+        }
+        Ok(outcome)
     }
 
     fn set_hooks(
@@ -2901,10 +3354,27 @@ impl GuestAgent for FakeGuest {
         early_kill: bool,
         _bound: Duration,
     ) -> Result<(), GuestError> {
+        self.host.journal.push("guest: memory guard");
         self.script
             .lock()
             .guards
             .push((target.sandbox_id, early_kill));
+        Ok(())
+    }
+
+    fn tell_settings(
+        &self,
+        target: &GuestTarget,
+        settings: crate::GuestSettings,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        let mut script = self.script.lock();
+        if script.refuses_settings {
+            return Err(GuestError::Unsupported {
+                reason: "the kernel reclaims from no cgroup".to_owned(),
+            });
+        }
+        script.told.push((target.sandbox_id, settings));
         Ok(())
     }
 
@@ -3142,10 +3612,13 @@ pub struct FakeNetwork {
     pub held_runs: Mutex<Vec<(&'static str, SandboxId)>>,
     /// Whether each run holds a slot, which its admission's record then names.
     pub lends_slots: std::sync::atomic::AtomicBool,
-    /// Whether every slot of an earlier process was lost with it.
-    pub lost_slots: std::sync::atomic::AtomicBool,
+    /// The last generation whose slot is gone; 0 where none is. The runs up to it are admitted
+    /// no more.
+    pub lost_slots: AtomicU64,
     /// The starts told of: begun and ended.
     pub starts: Mutex<(u64, u64)>,
+    /// The NIC the node gives its guests; none for a node with no native network.
+    pub guest: Mutex<Option<agentrun_vmm_ir::Nic>>,
 }
 
 impl FakeNetwork {
@@ -3181,6 +3654,18 @@ pub fn fake_slot(generation: u64) -> crate::subsystems::HeldSlot {
 }
 
 impl crate::subsystems::NetworkPlane for FakeNetwork {
+    fn native_guest(&self) -> Option<crate::subsystems::NativeGuest> {
+        let nic = self.guest.lock().clone()?;
+        let network = agentrun_vmm_driver::GuestNetwork {
+            mtu: nic.link.map_or(1500, |link| link.mtu),
+            gateway_mac: [2, 0, 0, 0, 0, 1],
+            ipv4: None,
+            ipv6: None,
+            dns: None,
+        };
+        Some(crate::subsystems::NativeGuest { nic, network })
+    }
+
     fn held_slot(
         &self,
         _sandbox: SandboxId,
@@ -3191,8 +3676,8 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
             .then(|| fake_slot(generation))
     }
 
-    fn lost_slot(&self, _sandbox: SandboxId, _generation: u64) -> bool {
-        self.lost_slots.load(Ordering::SeqCst)
+    fn lost_slot(&self, _sandbox: SandboxId, generation: u64) -> bool {
+        generation <= self.lost_slots.load(Ordering::SeqCst)
     }
 
     fn hold_run(&self, sandbox: SandboxId) {
@@ -3296,6 +3781,14 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         Ok(())
     }
 
+    fn hold_sessions(&self, _sandbox: SandboxId) {
+        self.journal.push("network: hold sessions");
+    }
+
+    fn let_sessions(&self, _sandbox: SandboxId) {
+        self.journal.push("network: let sessions");
+    }
+
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
         self.held.lock().remove(&sandbox);
         Ok(())
@@ -3341,6 +3834,11 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         if self.refuse_admit.load(Ordering::SeqCst) {
             return Err(BoxError::new(crate::error::EngineError::invalid(
                 "the kernel refused the binding",
+            )));
+        }
+        if self.lost_slot(admission.sandbox, admission.generation) {
+            return Err(BoxError::new(crate::error::EngineError::invalid(
+                "the run holds no slot",
             )));
         }
         self.journal.push("network: admit");
@@ -3506,6 +4004,10 @@ pub struct FakeAssembly {
     pub released: Mutex<Vec<(SandboxId, BackendId)>>,
     /// Every run told that its held VM runs again.
     pub ran_again: Mutex<Vec<(SandboxId, ExecutionGeneration)>>,
+    /// The kills that wait for a sandbox's lock.
+    pub hurries: Mutex<Vec<SandboxId>>,
+    /// A seal goes on until a kill waits for it.
+    pub seals_until_hurried: std::sync::atomic::AtomicBool,
     /// Every published disk laid out: its closure and its drive.
     pub published: Mutex<Vec<(PathBuf, u32)>>,
     /// The templates pulled, held beside the test template.
@@ -3575,12 +4077,34 @@ impl StartAssembly for FakeAssembly {
         })
     }
 
+    fn hurry(&self, sandbox: SandboxId) {
+        self.hurries.lock().push(sandbox);
+    }
+
+    fn hurried(&self, sandbox: SandboxId) {
+        let mut hurries = self.hurries.lock();
+        let at = hurries.iter().position(|waits| *waits == sandbox);
+        hurries.remove(at.expect("a hurry began"));
+    }
+
     fn seal(
         &self,
-        _sandbox: SandboxId,
+        sandbox: SandboxId,
         capture: &Capture,
     ) -> Result<Option<serde_json::Value>, BoxError> {
-        Ok(Some(serde_json::json!({ "disks": capture.disks.len() })))
+        while self.seals_until_hurried.load(Ordering::SeqCst)
+            && !self.hurries.lock().contains(&sandbox)
+        {
+            std::thread::yield_now();
+        }
+        // It keeps no chain: the disks lie in the checkpoint as they are.
+        let hold = capture.dir.file_name().unwrap_or_default();
+        let held = crate::subsystems::HeldChains {
+            hold: hold.to_string_lossy().into_owned(),
+            drives: Vec::new(),
+            memory: None,
+        };
+        Ok(Some(serde_json::to_value(held).unwrap()))
     }
 
     fn ran_again(
@@ -3612,6 +4136,7 @@ impl StartAssembly for FakeAssembly {
         &self,
         checkpoint: &Path,
         disk: &crate::subsystems::PublishedDisk,
+        _staged: Option<crate::subsystems::StagedDelta>,
     ) -> Result<(), BoxError> {
         for layer in &disk.layers {
             assert!(layer.is_file(), "a layer is a local file");
@@ -3626,6 +4151,11 @@ impl StartAssembly for FakeAssembly {
 /// The tenant of every test sandbox.
 pub fn tenant() -> TenantId {
     TenantId::from_value(1_234_567).unwrap()
+}
+
+/// Another tenant: the owner of templates that the test tenant may start from.
+pub fn other_tenant() -> TenantId {
+    TenantId::from_value(7_654_321).unwrap()
 }
 
 /// A new sandbox ID of the test tenant.
@@ -3714,11 +4244,11 @@ impl FakeDisk {
         *self.0.lock() = Some(crate::flat::DiskReading { size, available });
     }
 
-    /// The filesystem of `dir` reads `used` of 1,000,000 bytes.
+    /// The filesystem of `dir` reads `used` of 1,000,000 MiB.
     pub fn set_at(&self, dir: &std::path::Path, used: u64) {
         let reading = crate::flat::DiskReading {
-            size: 1_000_000,
-            available: 1_000_000 - used.min(1_000_000),
+            size: 1_000_000 << 20,
+            available: (1_000_000 - used.min(1_000_000)) << 20,
         };
         let mut at = self.1.lock();
         at.retain(|(of, _)| of != dir);
@@ -3763,6 +4293,8 @@ pub struct FakeBackings {
     pub roots: Mutex<Vec<agentrun_node_channel::records::backing::RootfsBackingSpec>>,
     /// Every close: the kind, the execution and the backing.
     pub closed: Mutex<Vec<(crate::subsystems::BackingKind, u64, Option<u64>)>>,
+    /// Closes are refused while this is set; each is noted all the same.
+    pub refuse_closes: std::sync::atomic::AtomicBool,
     /// Every backing ends once this is set.
     pub ended: Arc<std::sync::atomic::AtomicBool>,
     /// The next opens are refused.
@@ -3913,6 +4445,9 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         backing: Option<u64>,
     ) -> Result<(), BoxError> {
         self.closed.lock().push((kind, execution, backing));
+        if self.refuse_closes.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::EngineError::invalid("refused")));
+        }
         Ok(())
     }
 
@@ -4141,6 +4676,8 @@ pub struct PublisherState {
     /// one the guest's memory stands on), whether it names its cut, and whether its parent is
     /// another checkpoint's chain.
     pub round_encodes: Vec<(ArtifactId, u32, Option<ContentDigest>, bool, bool)>,
+    /// The root's chain that each of those rounds sends.
+    pub round_roots: Vec<Option<agentrun_publication::LocalDisk>>,
     /// The memory chains the publisher's store holds whole.
     pub held_chains: Vec<agentrun_identity::ChainIdentity>,
     /// The next round encodes fail.
@@ -4151,6 +4688,116 @@ pub struct PublisherState {
     pub stop_encodes: Vec<(ArtifactId, agentrun_identity::ChainIdentity)>,
     /// The chain a stop's encode over rounds answers, where set.
     pub stop_chain: Option<agentrun_identity::ChainIdentity>,
+    /// The step runner itself, which carries out every step.
+    pub real: Option<Arc<RealSteps>>,
+}
+
+/// A registry that knows no copy.
+#[derive(Clone, Copy, Debug)]
+pub struct NoCopies;
+
+impl agentrun_publication::target::CopyRegistry for NoCopies {
+    async fn present(
+        &self,
+        _origin: &str,
+        names: &[agentrun_artifact_format::ObjectName],
+    ) -> Result<Vec<Option<agentrun_identity::CopyId>>, BoxError> {
+        Ok(vec![None; names.len()])
+    }
+}
+
+/// The step runner of the remote process, in this one, over the node's publication store and a
+/// directory for an origin.
+#[derive(Debug)]
+pub struct RealSteps {
+    runtime: tokio::runtime::Runtime,
+    publisher: agentrun_publication::runner::Publisher<
+        agentrun_publication::target::OriginTarget,
+        NoCopies,
+    >,
+    origin: agentrun_origin::Origin,
+    /// Which answer from here on is lost, the step having run: 1 the next, 0 none.
+    pub lost: std::sync::atomic::AtomicU32,
+}
+
+impl RealSteps {
+    /// The runner of a node with `settings`, its journal and its origin in `dir`.
+    pub fn over(settings: &EngineSettings, dir: &Path) -> RealSteps {
+        let origin = agentrun_origin::DirectoryOrigin::new("o1", &dir.join("origin")).unwrap();
+        let origin = agentrun_origin::Origin::Directory(origin);
+        let publisher = agentrun_publication::runner::Publisher::new(
+            crate::entry::maintenance::publication_store(settings).unwrap(),
+            agentrun_publication::journal::StepJournal::open(&dir.join("steps")).unwrap(),
+            Arc::new(agentrun_publication::target::OriginTarget::new(
+                origin.clone(),
+            )),
+            NoCopies,
+            "agentrun-test 1",
+            agentrun_publication::runner::StepLanes::default(),
+        );
+        RealSteps {
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+            publisher,
+            origin,
+            lost: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// The answer of the `nth` step from here on is lost.
+    pub fn lose_answer_of(&self, nth: u32) {
+        self.lost.store(nth, Ordering::Relaxed);
+    }
+
+    fn publish(&self, fence: u64, step: PublicationStep) -> Result<serde_json::Value, BoxError> {
+        let ran = self.runtime.block_on(self.publisher.publish(fence, step));
+        let left = self.lost.load(Ordering::Relaxed);
+        self.lost.store(left.saturating_sub(1), Ordering::Relaxed);
+        if left == 1 {
+            return Err(BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a publication step".to_owned(),
+                reason: "the answer was lost".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            }));
+        }
+        let record = ran.map_err(BoxError::new)?;
+        Ok(serde_json::to_value(&record.outcome).unwrap())
+    }
+
+    /// The object under `key` of the origin.
+    pub fn fetch(&self, key: &str) -> Vec<u8> {
+        self.runtime.block_on(async {
+            let meta = self.origin.head(key).await.unwrap().expect(key);
+            let bounds = agentrun_origin::ReadBounds {
+                timeout: Duration::from_secs(5),
+                deadline: None,
+            };
+            let mut stream = (self.origin.read_range(key, 0, meta.size, bounds))
+                .await
+                .unwrap();
+            stream.collect().await.unwrap().to_vec()
+        })
+    }
+
+    /// How many objects the origin holds under `prefix`.
+    pub fn stored(&self, prefix: &str) -> usize {
+        self.runtime.block_on(async {
+            let mut stored = 0;
+            let mut token: Option<String> = None;
+            loop {
+                let page = self.origin.list(prefix, token.as_deref()).await.unwrap();
+                stored += page.objects.len();
+                match page.next {
+                    Some(next) => token = Some(next),
+                    None => return stored,
+                }
+            }
+        })
+    }
 }
 
 /// The fake remote process's publication steps: each outcome is recorded under its fence
@@ -4197,6 +4844,10 @@ impl crate::subsystems::Publication for FakePublisher {
                 retryable,
                 location: snafu::location!(),
             }));
+        }
+        if let Some(real) = state.real.clone() {
+            drop(state);
+            return real.publish(fence, step);
         }
         if let Some((kind, recorded, outcome)) = state.recorded.get(&artifact) {
             if *recorded == fence && *kind == step.kind() {
@@ -4245,8 +4896,12 @@ impl crate::subsystems::Publication for FakePublisher {
     }
 
     fn acknowledge(&self, artifact: ArtifactId, fence: u64) -> Result<(), BoxError> {
-        self.state.lock().acknowledged.push((artifact, fence));
-        Ok(())
+        let mut state = self.state.lock();
+        state.acknowledged.push((artifact, fence));
+        match &state.real {
+            Some(real) => (real.publisher.acknowledge(artifact, fence)).map_err(BoxError::new),
+            None => Ok(()),
+        }
     }
 
     fn cancel(&self, artifact: ArtifactId, fence: u64) -> Result<(), BoxError> {
@@ -4301,9 +4956,10 @@ impl crate::subsystems::Publication for FakePublisher {
             round.artifact,
             round.round,
             round.parent,
-            round.root_cut.is_some(),
+            round.root.is_some(),
             round.lineage,
         ));
+        state.round_roots.push(round.root.cloned());
         if state.round_encode_fails > 0 {
             state.round_encode_fails -= 1;
             return Err(BoxError::new(crate::EngineError::RemoteRefused {
@@ -4321,6 +4977,7 @@ impl crate::subsystems::Publication for FakePublisher {
                 format!("{}:{}", round.artifact, round.round).as_bytes(),
             ),
             rootfs_chain: None,
+            rootfs_base: None,
         })
     }
 }
@@ -4332,6 +4989,8 @@ pub struct FakeRemote {
     pub objects: Mutex<BTreeMap<String, PathBuf>>,
     /// The fetches asked.
     pub fetches: AtomicU64,
+    /// What each fetch asked is for, in the order asked.
+    pub purposes: Mutex<Vec<crate::subsystems::FetchPurpose>>,
     /// How long each fetch takes.
     pub delay: Mutex<Duration>,
     /// The fetches their callers gave up.
@@ -4340,6 +4999,8 @@ pub struct FakeRemote {
     pub peer_documents: Mutex<BTreeMap<String, Vec<u8>>>,
     /// Every peer fetch of objects asked.
     pub peer_fetches: Mutex<Vec<agentrun_node_channel::records::peer::PeerObjectsFetch>>,
+    /// The incarnations that send the first object they are asked for and no other.
+    pub peers_that_stop: Mutex<std::collections::HashSet<String>>,
     /// The objects the hydration store holds already, by digest.
     pub hydrated: Mutex<std::collections::BTreeSet<String>>,
     /// Every flatten asked.
@@ -4348,8 +5009,14 @@ pub struct FakeRemote {
     pub serves_flattens: std::sync::atomic::AtomicBool,
     /// Every flatten's cancel asked, by key.
     pub flatten_cancels: Mutex<Vec<String>>,
+    /// So many cancels of a flatten are refused, as while one still stops.
+    pub refuses_flatten_cancels: std::sync::atomic::AtomicUsize,
+    /// While set, a flatten gives no answer: whether it runs on is not known.
+    pub loses_flattens: std::sync::atomic::AtomicBool,
     /// Whether it serves the hydration's fills.
     pub serves_fills: std::sync::atomic::AtomicBool,
+    /// So many of the next fills and fetches panic.
+    pub panics: std::sync::atomic::AtomicUsize,
     /// Every fill asked.
     pub fills: Mutex<Vec<agentrun_node_channel::records::jobs::HydrationJob>>,
     /// Every fill's cancel asked, by key.
@@ -4361,10 +5028,10 @@ pub struct FakeRemote {
     /// Whether a fill waits, before it writes anything, until [`FakeRemote::release_fills`].
     pub fill_paused: Mutex<bool>,
     fill_released: parking_lot::Condvar,
-    /// The bytes the cache already holds of each hot fill's range, by key; none holds nothing.
-    pub hot_held: Mutex<BTreeMap<String, u64>>,
     /// Every set of ranges withdrawn.
     pub forgets: Mutex<Vec<agentrun_node_channel::records::jobs::ForgetRanges>>,
+    /// Whether it lets go of nothing.
+    pub refuses_forgets: std::sync::atomic::AtomicBool,
     /// The objects an import brings into its attempt, by name; none fails every import.
     pub import_objects: Mutex<Option<BTreeMap<String, Vec<u8>>>>,
     /// The imports root, where an import writes its attempt.
@@ -4378,6 +5045,12 @@ pub struct FakeRemote {
 }
 
 impl FakeRemote {
+    fn panics_now(&self) {
+        let one_less = |left: usize| left.checked_sub(1);
+        let left = (self.panics).fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_less);
+        assert!(left.is_err(), "a panic a test asked for");
+    }
+
     /// Lets the fills a pause holds go on, and the fills after them run at once.
     pub fn release_fills(&self) {
         *self.fill_paused.lock() = false;
@@ -4393,7 +5066,12 @@ impl FakeRemote {
             let digest = format!("{prefix}/{name}");
             let size = entry.metadata().unwrap().len();
             self.objects.lock().insert(digest.clone(), entry.path());
-            files.push(crate::subsystems::RemoteFile { digest, size, name });
+            files.push(crate::subsystems::RemoteFile {
+                digest,
+                size,
+                name,
+                source: None,
+            });
         }
         files.sort_by(|a, b| a.name.cmp(&b.name));
         files
@@ -4407,9 +5085,10 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         into: &Path,
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
+        purpose: &crate::subsystems::FetchPurpose,
     ) -> Result<u64, BoxError> {
         let never = crate::subsystems::CancelFlag::new();
-        self.fetch_unless(files, into, deadline_unix_ms, reader, &never)
+        self.fetch_unless(files, into, deadline_unix_ms, reader, purpose, &never)
     }
 
     fn fetch_unless(
@@ -4418,6 +5097,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         into: &Path,
         _deadline_unix_ms: u64,
         _reader: Option<TenantId>,
+        purpose: &crate::subsystems::FetchPurpose,
         cancel: &crate::subsystems::CancelFlag,
     ) -> Result<u64, BoxError> {
         let refused = |reason: String| {
@@ -4429,6 +5109,8 @@ impl crate::subsystems::RemoteStore for FakeRemote {
             })
         };
         self.fetches.fetch_add(1, Ordering::SeqCst);
+        self.purposes.lock().push(purpose.clone());
+        self.panics_now();
         // The delay ends with the caller's interest, as a real fetch does.
         let until = Instant::now() + *self.delay.lock();
         while Instant::now() < until {
@@ -4477,16 +5159,22 @@ impl crate::subsystems::RemoteStore for FakeRemote {
     ) -> Result<agentrun_node_channel::records::peer::PeerFetched, BoxError> {
         self.peer_fetches.lock().push(fetch.clone());
         let mut hydrated = self.hydrated.lock();
+        let stops = self.peers_that_stop.lock().contains(&fetch.source.instance);
         let mut fetched_bytes = 0;
-        for object in &fetch.objects {
-            if hydrated.insert(object.digest.to_string()) {
+        let mut held = Vec::new();
+        for (n, object) in fetch.objects.iter().enumerate() {
+            if !(stops && n > 0) && hydrated.insert(object.digest.to_string()) {
                 fetched_bytes += object.size;
+            }
+            if hydrated.contains(&object.digest.to_string()) {
+                held.push(*object);
             }
         }
         Ok(agentrun_node_channel::records::peer::PeerFetched {
-            objects: fetch.objects.iter().map(|object| object.digest).collect(),
-            bytes: fetch.objects.iter().map(|object| object.size).sum(),
+            objects: held.iter().map(|object| object.digest).collect(),
+            bytes: held.iter().map(|object| object.size).sum(),
             fetched_bytes,
+            failure: stops.then(|| "the peer went away".to_owned()),
         })
     }
 
@@ -4499,6 +5187,11 @@ impl crate::subsystems::RemoteStore for FakeRemote {
     ) -> Result<agentrun_node_channel::records::jobs::FlattenOutcome, BoxError> {
         use agentrun_node_channel::records::jobs::{FlattenEnd, FlattenOutcome};
         self.flattens.lock().push(job.clone());
+        if self.loses_flattens.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::EngineError::invalid(
+                "the connection was lost",
+            )));
+        }
         let document =
             agentrun_artifact_format::MemoryChainDocument::decode(job.manifest.as_bytes())
                 .map_err(BoxError::new)?;
@@ -4653,7 +5346,17 @@ impl crate::subsystems::RemoteStore for FakeRemote {
 
     fn cancel_flatten(&self, key: &str) -> Result<(), BoxError> {
         self.flatten_cancels.lock().push(key.to_owned());
-        Ok(())
+        let refused = (self.refuses_flatten_cancels).fetch_update(
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+            |left| left.checked_sub(1),
+        );
+        match refused {
+            Ok(_) => Err(BoxError::new(crate::EngineError::invalid(
+                "a flatten is still stopping",
+            ))),
+            Err(_) => Ok(()),
+        }
     }
 
     /// Writes each object the fill's sources hold into the hydration store's directory, as
@@ -4666,6 +5369,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         use agentrun_node_channel::records::RecordVersion;
         use agentrun_node_channel::records::jobs::{Fate, HydratorOutcome, ObjectFate};
         self.fills.lock().push(job.clone());
+        self.panics_now();
         {
             let mut paused = self.fill_paused.lock();
             while *paused {
@@ -4678,7 +5382,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
             .objects
             .iter()
             .map(|object| {
-                let name = agentrun_artifact_format::ObjectName::Content(object.digest).to_string();
+                let name = object.name.to_string();
                 let path = into.join(&name);
                 let fate = if path.exists() {
                     Fate::Held
@@ -4697,7 +5401,7 @@ impl crate::subsystems::RemoteStore for FakeRemote {
                     }
                 };
                 ObjectFate {
-                    digest: object.digest,
+                    name: object.name,
                     fate,
                 }
             })
@@ -4705,21 +5409,20 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         // A hot fill warms one range of 64 KiB, named by its key.
         let hot = job.hot.as_ref().map(|_| {
             let digest = agentrun_identity::ObjectDigest::of_bytes(job.key.as_bytes());
-            let held = self.hot_held.lock().get(&job.key).copied().unwrap_or(0);
             agentrun_node_channel::records::jobs::HotOutcome {
                 ranges: vec![agentrun_node_channel::records::jobs::HotRange {
                     kind: job.kind,
                     source: "manifest".to_owned(),
-                    blob: agentrun_artifact_format::ObjectName::Content(digest).to_string(),
-                    digest,
+                    name: agentrun_artifact_format::ObjectName::Content(digest),
                     size: 1 << 20,
                     extents: vec![agentrun_node_channel::records::backing::LogicalExtent {
                         offset: 0,
                         length: 64 << 10,
                     }],
                 }],
-                held_bytes: held,
-                fetched_bytes: (64 << 10) - held.min(64 << 10),
+                held_bytes: 0,
+                fetched_bytes: 64 << 10,
+                cut_bytes: 4 << 10,
                 failure: None,
             }
         });
@@ -4735,6 +5438,11 @@ impl crate::subsystems::RemoteStore for FakeRemote {
         ranges: &agentrun_node_channel::records::jobs::ForgetRanges,
     ) -> Result<u64, BoxError> {
         self.forgets.lock().push(ranges.clone());
+        if self.refuses_forgets.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::EngineError::invalid(
+                "the remote process is restarting",
+            )));
+        }
         Ok(ranges
             .ranges
             .iter()
@@ -4867,7 +5575,12 @@ impl FakeNode {
     /// only at a booted guest's first capture, layers after; the assembly stands each guest's
     /// memory writer.
     pub fn layered() -> FakeNode {
-        FakeNode::build_with(TemplateHooks::default(), |_| {}, true, None, false, true)
+        FakeNode::layered_with(|_| {})
+    }
+
+    /// [`FakeNode::layered`] with its settings changed by `tune`.
+    pub fn layered_with(tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
+        FakeNode::build_with(TemplateHooks::default(), tune, true, None, false, true)
     }
 
     /// [`FakeNode::local`] whose template's guest holds `hooks`.
@@ -4888,6 +5601,11 @@ impl FakeNode {
     /// [`FakeNode::local`] that runs the mount plane `mounts`.
     pub fn local_with_mounts(mounts: Arc<dyn crate::subsystems::MountPlane>) -> FakeNode {
         FakeNode::build(TemplateHooks::default(), |_| {}, true, Some(mounts))
+    }
+
+    /// [`FakeNode::local`] with its settings changed by `tune`.
+    pub fn local_tuned(tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
+        FakeNode::build(TemplateHooks::default(), tune, true, None)
     }
 
     /// [`FakeNode::local_with_mounts`] with its settings changed by `tune`.
@@ -5011,6 +5729,8 @@ impl FakeNode {
                 hooks,
                 released: Mutex::new(Vec::new()),
                 ran_again: Mutex::new(Vec::new()),
+                hurries: Mutex::new(Vec::new()),
+                seals_until_hurried: std::sync::atomic::AtomicBool::new(false),
                 published: Mutex::new(Vec::new()),
                 pulled: Mutex::new(Vec::new()),
             }),
@@ -5091,6 +5811,13 @@ impl FakeNode {
         self.engine.as_ref().unwrap()
     }
 
+    /// Waits until the guest of `sandbox` was told all that it is being told of its last capture.
+    pub fn heard(&self, sandbox: SandboxId) {
+        let until = Instant::now() + Duration::from_secs(60);
+        let counterparts = &self.engine().core.counterparts;
+        assert!(counterparts.wait(&sandbox, until, &|| false), "still told");
+    }
+
     /// The control process dies where it stands.
     pub fn crash(&mut self) {
         if let Some(engine) = self.engine.take() {
@@ -5161,8 +5888,12 @@ impl FakeNode {
     /// A checkpoint published to the fake origin from a snapshot of a sandbox of this node,
     /// under an artifact the node has never held.
     pub fn publish_remote(&self) -> crate::RemoteCheckpoint {
+        self.publish_remote_of(self.create())
+    }
+
+    /// [`FakeNode::publish_remote`] of a checkpoint of the running sandbox `source`.
+    pub fn publish_remote_of(&self, source: SandboxId) -> crate::RemoteCheckpoint {
         let engine = self.engine();
-        let source = self.create();
         let artifact = engine
             .snapshot(
                 source,
@@ -5227,7 +5958,7 @@ impl FakeNode {
     /// A disk chain of `size` bytes of two layers the layer codec wrote, its objects published to
     /// the fake origin: the base layer writes 64 KiB of `0x11` and a run of `0x22` that starts
     /// inside a block; the top writes `0x33` over the base and zeroes another piece of it. With
-    /// `base`, the base layer's flat image is published too and stands for the lowest layer.
+    /// `base`, the disk says that its lowest layer is a template's.
     /// Answers the disk and its first 2 MiB as the chain reads.
     pub fn publish_chain(&self, size: u64, drive: u32, base: bool) -> (crate::RemoteDisk, Vec<u8>) {
         use agentrun_artifact_format::{
@@ -5250,7 +5981,6 @@ impl FakeNode {
         lower.data((1 << 20) + 512, &twos).unwrap();
         write(&mut shown, (1 << 20) + 512, &twos);
         let lower = lower.finish().unwrap().0;
-        let image = shown.clone();
         let mut upper = LayerEncoder::new(Vec::new(), size).unwrap();
         let threes = vec![0x33u8; 4_096];
         upper.data(8_192, &threes).unwrap();
@@ -5310,28 +6040,34 @@ impl FakeNode {
             producer: "agentrun test".to_owned(),
             prefetch: Vec::new(),
         };
-        let base = base.then(|| {
-            let digest = ObjectName::Content(ObjectDigest::of_bytes(&image)).to_string();
-            let path = objects.join(format!("{}-image", Uuid::now_v7()));
-            let file = fs::File::create(&path).unwrap();
-            std::io::Write::write_all(&mut &file, &image).unwrap();
-            file.set_len(size).unwrap();
-            self.remote.objects.lock().insert(digest.clone(), path);
-            (
-                1,
-                crate::subsystems::RemoteFile {
-                    digest,
-                    size,
-                    name: "image".to_owned(),
-                },
-            )
-        });
+        let base = base.then(|| crate::ChainBase::of(&document, 1).unwrap());
         let disk = crate::RemoteDisk {
             drive,
             document: document.freeze().unwrap().bytes().to_vec(),
             base,
         };
         (disk, shown)
+    }
+
+    /// Has the node hold decoded, as a pull of its template would leave it, the image that the
+    /// lowest layer of `disk` is, which `disk` names no more; answers the image's file. `disk` is
+    /// one of [`FakeNode::publish_chain`] with its base.
+    pub fn hold_template_of(&self, disk: &mut crate::RemoteDisk) -> PathBuf {
+        let base = disk.base.take().unwrap();
+        let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+        let mut lowest = document.document().clone();
+        lowest.lowers.truncate(base.layers as usize);
+        let path = crate::subsystems::chain_documents::decoded_image(
+            &self.settings.data_dir,
+            base.image.as_bytes(),
+        );
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let objects = self.remote.objects.lock();
+        let layers: Vec<PathBuf> = (lowest.lowers.iter())
+            .map(|layer| objects[&layer.name.to_string()].clone())
+            .collect();
+        crate::entry::decode_chain(&lowest, &layers, &path).unwrap();
+        path
     }
 
     /// The pull of a template the node does not hold, `reference`, published to `origin` with
@@ -5829,6 +6565,8 @@ pub struct FakeArchives {
     pub handoff_rounds: Mutex<Vec<crate::subsystems::HandoffRound>>,
     /// The next round relays fail: the target did not take them.
     pub round_refusals: std::sync::atomic::AtomicU32,
+    /// Every round relayed fails after this long: the target was still at work on it.
+    pub round_lasts: Mutex<Option<std::time::Duration>>,
 }
 
 /// What becomes of a failure told to a [`FakeArchives`].
@@ -5962,7 +6700,11 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
             .round_refusals
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
-        if refused {
+        let lasts = *self.round_lasts.lock();
+        if let Some(lasts) = lasts {
+            std::thread::sleep(lasts);
+        }
+        if refused || lasts.is_some() {
             return Err(BoxError::new(crate::EngineError::RemoteRefused {
                 what: "a round's fetch".to_owned(),
                 reason: "the target refused the round".to_owned(),
@@ -6036,6 +6778,13 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
 /// What a perf line's subscriber writes, read back by the test.
 #[derive(Clone, Debug, Default)]
 pub struct PerfCapture(Arc<Mutex<Vec<u8>>>);
+
+impl PerfCapture {
+    /// What was logged so far.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock()).into_owned()
+    }
+}
 
 /// One write of a [`PerfCapture`].
 pub struct PerfWrite(Arc<Mutex<Vec<u8>>>);

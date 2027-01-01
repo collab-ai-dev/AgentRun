@@ -58,6 +58,17 @@ fn an_application_failure_is_never_retried() {
 }
 
 #[test]
+fn a_spoiled_build_may_be_asked_for_again() {
+    for kind in KINDS {
+        let answer = InternalCode::BuildSpoiled.public_answer(kind).unwrap();
+        assert!(answer.retryable);
+        assert_eq!(answer.status, HttpStatus::SERVICE_UNAVAILABLE);
+    }
+    // No create meets it.
+    assert!(!InternalCode::BuildSpoiled.create_retried_elsewhere());
+}
+
+#[test]
 fn an_ambiguous_outcome_names_its_operation() {
     assert_eq!(
         InternalCode::Ambiguous

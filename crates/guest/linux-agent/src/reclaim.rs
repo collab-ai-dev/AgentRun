@@ -10,8 +10,8 @@
 //!   `ran` once it swept the last range. Its answer counts the bytes the kernel discarded.
 //! - `stop_reclaim` stops the guest's DAMON reclaim (the agent's context, else the kernel's
 //!   module) and answers once its thread has ended; it sets the floor to the file pages at the
-//!   stop and holds the reclaim stopped until the next restore's seed. Where no reclaim runs it
-//!   answers `unsupported`.
+//!   stop and holds the reclaim stopped until the next restore's seed. One that is stopped
+//!   already is held all the same. Where the guest has none it answers `unsupported`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,8 +28,9 @@ use crate::mounts::{MountLine, parse_mountinfo};
 
 /// The bytes of a filesystem one trim call covers.
 pub const TRIM_RANGE: u64 = 128 << 20;
-/// The smallest free extent a trim outside a round discards.
-pub const TRIM_LARGE_EXTENT: u64 = 1 << 20;
+/// The smallest free extent a trim outside a round discards. What package managers and compilers
+/// leave behind is smaller than a MiB; a discard of less than this costs more than it gives back.
+pub const TRIM_LARGE_EXTENT: u64 = 64 << 10;
 /// How often a stop looks whether the reclaim's thread ended.
 const STOP_POLL: Duration = Duration::from_millis(1);
 
@@ -110,9 +111,12 @@ pub struct ReclaimHold {
     pub held: Arc<AtomicBool>,
     /// The file pages at the last stop, in bytes.
     pub floor: AtomicU64,
-    /// A `stop_reclaim` stopped the kernel's module: the pacer starts it again as a reclaim it
-    /// saw run, though a capture may have stopped it before the pacer's first look.
+    /// The kernel's module ran and was stopped, by a `stop_reclaim` or by the pacer: a reclaim
+    /// that the pacer goes on with, though a capture may have stopped it before its first look.
     pub module: AtomicBool,
+    /// Held over a whole look of the pacer, a whole `stop_reclaim` and the write of a growing
+    /// guest's ranges: each writes many files of one context.
+    pub switching: Mutex<()>,
 }
 
 /// The reclaim steps.
@@ -397,6 +401,7 @@ impl Reclaim {
 
     /// Stops the reclaim that runs and waits for its thread to end, at most `budget`.
     fn stop_reclaim(&self, budget: Duration) -> ReclaimResult {
+        let _switching = self.hold.switching.lock();
         let kdamonds = self.paths.damon.join("kdamonds");
         let read = |path: &Path| self.system.read(path).map(|text| text.trim().to_string());
         let context = read(&kdamonds.join("nr_kdamonds"))
@@ -410,6 +415,9 @@ impl Reclaim {
                 "N",
                 self.paths.module.join("kdamond_pid"),
             )
+        } else if self.hold.module.load(Ordering::Relaxed) {
+            self.hold_stopped();
+            return ReclaimResult::Ran;
         } else {
             return ReclaimResult::Unsupported;
         };
@@ -429,16 +437,21 @@ impl Reclaim {
             }
             std::thread::sleep(STOP_POLL);
         }
+        if !context {
+            self.hold.module.store(true, Ordering::Relaxed);
+        }
+        self.hold_stopped();
+        ReclaimResult::Ran
+    }
+
+    /// Holds the stopped reclaim until the next restore's seed, its floor the file pages now.
+    fn hold_stopped(&self) {
         let floor = self
             .system
             .read(&self.paths.meminfo)
             .map_or(0, |meminfo| file_pages(&meminfo));
         self.hold.floor.store(floor, Ordering::Relaxed);
-        if !context {
-            self.hold.module.store(true, Ordering::Relaxed);
-        }
         self.hold.held.store(true, Ordering::Relaxed);
-        ReclaimResult::Ran
     }
 }
 

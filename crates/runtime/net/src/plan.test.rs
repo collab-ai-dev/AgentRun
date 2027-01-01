@@ -29,11 +29,28 @@ fn plan(v6: bool) -> HubPlan {
         ipv6: v6.then(|| GuestLink::of(Cidr::parse("fd42:7362:6e62:ffff::/126").unwrap()).unwrap()),
         pools: if v6 { pools } else { vec![pools[0]] },
         fragments: FragmentLimits::default(),
+        solicited: false,
     }
 }
 
 fn has(list: &[Sysctl], path: &str, value: &str) -> bool {
     list.iter().any(|s| s.path == path && s.value == value)
+}
+
+#[test]
+fn a_tap_keeps_the_multicast_route_only_where_guests_solicit_a_router() {
+    let without = |plan: &HubPlan| {
+        let tap = plan.tap();
+        assert_eq!(tap.mtu, 1_500);
+        tap.without_multicast_route
+    };
+    assert!(without(&plan(true)));
+    // The kernel gives none to a link of a hub without IPv6.
+    assert!(!without(&plan(false)));
+    assert!(!without(&HubPlan {
+        solicited: true,
+        ..plan(true)
+    }));
 }
 
 #[test]

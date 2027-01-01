@@ -131,8 +131,8 @@ A replacement process's reopen joins the device another member already took back
 [artifacts/remote-reads.md](../artifacts/remote-reads.md#holders-a-restore-is-told) seeds the manifest's digest and each chain
 document's, while discovery answers holders by the digest of the object read. **Reading taken**: a backing's broker finds holders by its
 specification's `source` (the checkpoint's manifest digest, which the seed names) for every object of its chain, and reads them through
-the peer client after its local sources and origins; a broker of no backing finds each object by its own digest. Fills and the closure's
-file fetches still read no peer.
+the peer client after its local sources and origins; a broker of no backing finds each object by its own digest. The files a restore
+lays out are read the same way, by the manifest's digest. A template's files are read from the origin alone.
 
 ### Served memory beside a published disk the node does not serve
 
@@ -140,8 +140,9 @@ The table of [node/disks/roots.md](../node/disks/roots.md#laying-out-a-published
 start allows, which the authorized descriptor does not name yet. **Reading taken**: a node whose remote process serves devices (its
 `Hello` names a device recovery and it serves) serves every published disk chain and every memory chain of a closure it does not hold
 (`served.json` in the closure, holes for the files the chains stand for); a node that serves none lays disks out as before and refuses a
-chained memory as unsupported. The keepers run in the control process with the judgment of the remote crate; they read no kernel count
-of requests in flight yet, so a hung backing is ended only when the remote process records it ended.
+chained memory as unsupported. The keepers run in the control process with the judgment of the remote crate; they read the kernel's count
+of requests in flight of each device a backing reads through, beside the count of answered requests that its
+`List` answer names ([node/remote-process.md](../node/remote-process.md#the-keepers)).
 
 ### The selected result outside a handoff
 
@@ -207,30 +208,27 @@ version's identity, times of the guest's `/`); a host whose `mkfs.ext4` reads no
 **Reading taken**: the row is a `rootfs_cuts` row of kind `template_publish` in phase `guest_pending` (the backend and generation of the
 run); a start mends every such row after its inventory and before it asks its guests (a guest whose vCPUs are paused answers no settling
 ask): the vCPUs resume, the guest thaws, the row goes. The node's kill points are `TP1` (row written), `TP2` (frozen and paused), `TP3`
-(cut), `TP4` (row discharged, chain pinned) and `TP5` (uploaded). **Meanwhile**: maintenance does not mend a row between starts; the free
-extent sweep the page asks before the cut is not asked (the guest wire offers no trim of its own); a build sandbox carries no `build`
-role on its row and a start's inventory does not end one, the node ending it at once after its capture; `memory: source` is refused
-`unsupported_combination`.
+(cut), `TP4` (row discharged, chain pinned) and `TP5` (uploaded). **Meanwhile**: maintenance does not mend a row between starts.
 
 ## Found while building the encode of a layered checkpoint's memory
 
-### A lineage over a published base is encoded as a seed
+### A checkpoint records no chain of the base its layers lie over
 
 [artifacts/encode.md](../artifacts/encode.md#what-is-encoded-and-when) encodes a layered checkpoint's memory as one
-generation over the chain of its lineage. A checkpoint keeps only the base its oldest layer stands on (`memory.base`). It
-does not record the published chain, if any, that the base was laid out from. **Reading taken**: the node encodes the
-lineage when it builds the publication's encode order, into the publication store the remote process reads. It reads the
-hold's layers over the base, each page from the layer that holds it, and encodes one generation that owns every page: a
-seed under `snapshot.memory_object_compression`. Its objects are named by content, so an encode after a restart names
-the same chain. The order then carries the chain as sealed, standing for `memory.base`, and the artifact row it
-carries names the chain. A base laid out from a template's published chain is therefore sent again rather than
-referenced, until a checkpoint records its base's chain. A layer chain that stands on a remote part, whose pages only the
-part's device serves, is refused, and its memory stays a blob of the closure, as before.
+generation over the chain of its lineage. A checkpoint keeps the base its oldest layer stands on (`memory.base`), and its row
+names no chain of it. **Reading taken**: the node asks what the base file is the image of when it builds the publication's encode
+order. The base is a link, so its device and inode are those of the file it came from: the image of a checkpoint that this node
+published or that came with a chain, or an image it decoded. Where none is found the base is encoded as a seed, whose objects have the names
+that any other encode of the file gives them. The record of a pair in the row would answer the same question after the checkpoint that
+owns the image was released; a seed answers it then, at the cost of one read of the image.
+
+The order carries the chain as sealed, standing for `memory.base`, and the artifact row it carries names the chain. **A checkpoint whose
+layers no plan takes is refused**: its base alone is a valid image of an older memory, and a restore of it would look whole.
 
 ### Smaller readings of the lineage encode
 
-- The backend states a layered checkpoint's regions through a new driver call, `memory_layers_layout`. Firecracker answers
-  it from its manifest. Cloud Hypervisor answers neither this call nor `memory_image` yet.
+- The backend states a layered checkpoint's regions through a driver call, `memory_layers_layout`. Both VMMs answer it from
+  their manifests, as they answer `memory_image` for a full image.
 - The encode runs in the publication's ensure, once per artifact. A second ensure waits for it and finds the job the
   first one wrote. A failure that can clear (a disk or a store) refuses the ensure as `artifact_unavailable`, so the
   caller tries again.

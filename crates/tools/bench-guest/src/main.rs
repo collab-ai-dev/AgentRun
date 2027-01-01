@@ -32,6 +32,7 @@ use snafu::ResultExt;
 
 mod disk;
 mod error;
+mod outage;
 mod probe;
 mod reach;
 mod report;
@@ -187,6 +188,19 @@ enum Command {
         #[arg(long, default_value_t = 20)]
         seconds: u64,
     },
+    /// Write a file and read the image with direct I/O until `<dir>/stop` exists, then say what
+    /// failed, what waited and what was wrong.
+    Outage {
+        #[command(flatten)]
+        plan: OutageArgs,
+    },
+    /// Read the slots of an ended `outage` back: each must hold its last round.
+    OutageCheck {
+        #[command(flatten)]
+        plan: OutageArgs,
+        #[arg(long)]
+        round: u64,
+    },
     /// Time the first successful TCP connect.
     FirstPacket {
         /// The listener to reach.
@@ -199,6 +213,42 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         interval_ms: u64,
     },
+}
+
+/// Where a guest writes and reads through an outage.
+#[derive(Clone, Debug, clap::Args)]
+struct OutageArgs {
+    /// Where its stop file is.
+    #[arg(long)]
+    dir: std::path::PathBuf,
+    /// The file it writes.
+    #[arg(long)]
+    file: std::path::PathBuf,
+    /// The slots of the file, 64 KiB each.
+    #[arg(long, default_value_t = 128)]
+    slots: usize,
+    /// Tells this guest's slots from another's.
+    #[arg(long)]
+    guest: u8,
+    /// The part of the image that it reads.
+    #[arg(long, default_value = "/usr")]
+    image: std::path::PathBuf,
+    /// The disk that it reads through.
+    #[arg(long, default_value = "/dev/vda")]
+    disk: std::path::PathBuf,
+}
+
+impl From<&OutageArgs> for outage::Plan {
+    fn from(args: &OutageArgs) -> outage::Plan {
+        outage::Plan {
+            dir: args.dir.clone(),
+            file: args.file.clone(),
+            slots: args.slots,
+            guest: args.guest,
+            image: args.image.clone(),
+            disk: args.disk.clone(),
+        }
+    }
 }
 
 fn cpus() -> usize {
@@ -309,6 +359,10 @@ fn one_line(command: &Command, stop: &Arc<AtomicBool>) -> Option<Result<()>> {
             load,
             seconds,
         } => disk::run(file, *load, Duration::from_secs(*seconds)).and_then(|report| line(&report)),
+        Command::Outage { plan } => outage::run(&plan.into()).and_then(|report| line(&report)),
+        Command::OutageCheck { plan, round } => {
+            outage::check(&plan.into(), *round).and_then(|report| line(&report))
+        }
         _ => return None,
     })
 }
@@ -416,7 +470,9 @@ fn run(args: Args) -> Result<()> {
         | Command::Listen { .. }
         | Command::Selfcheck { .. }
         | Command::DiskFill { .. }
-        | Command::Disk { .. } => {
+        | Command::Disk { .. }
+        | Command::Outage { .. }
+        | Command::OutageCheck { .. } => {
             return error::ArgumentsSnafu {
                 reason: "the command answers on its own",
             }

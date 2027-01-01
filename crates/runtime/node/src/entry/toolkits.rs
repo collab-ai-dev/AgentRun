@@ -22,7 +22,9 @@ use crate::entry::reads::{ExportEntry, ExportsView};
 use crate::entry::toolkit_flights::{self, Ended, Turn};
 use crate::error::{EngineError, Result};
 use crate::metrics::{ImageFetch, ImageLoss, METRICS};
-use crate::subsystems::{ExportTableEntry, ExportTree, RemoteFile, RemoteStore, StatedObject};
+use crate::subsystems::{
+    ExportTableEntry, ExportTree, FetchPurpose, RemoteFile, RemoteStore, StatedObject,
+};
 
 /// The port of the export server on the guest's gateway.
 pub const EXPORT_PORT: u16 = 2048;
@@ -446,7 +448,7 @@ fn digest_hex(digest: &str) -> Result<&str> {
 }
 
 /// The SHA-256 of a file, `sha256:<hex>`.
-fn file_digest(path: &Path) -> Result<String> {
+pub(crate) fn file_digest(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path).map_err(io("open a toolkit image", path))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
@@ -664,10 +666,13 @@ fn fetch(
                     digest: name.clone(),
                     size: image.size_bytes,
                     name: "image".to_owned(),
+                    source: None,
                 }],
                 &staging,
                 deadline_unix_ms,
                 None,
+                // A start may join a push's fetch of an image, and would wait behind the fills.
+                &FetchPurpose::start_waits(),
             )
             .map_err(|error| not_fetched(remote, image, &name, &error, deadline_unix_ms))?;
         let read = file_digest(&fetched)?;
@@ -683,7 +688,7 @@ fn fetch(
             return Ok(());
         };
         tracing::warn!(image = %image.digest, %read, "a toolkit image was read as other bytes: it is read again");
-        forget(remote, image, &name);
+        forget(remote, image);
         let Some(read) = read_once()? else {
             return Ok(());
         };
@@ -741,7 +746,7 @@ fn not_fetched(
 }
 
 /// Has the remote process give up what it holds of the image.
-fn forget(remote: &dyn RemoteStore, image: &ToolkitImageRef, name: &str) {
+fn forget(remote: &dyn RemoteStore, image: &ToolkitImageRef) {
     use agentrun_node_channel::records::RecordVersion;
     use agentrun_node_channel::records::backing::LogicalExtent;
     use agentrun_node_channel::records::jobs::{ForgetRanges, HotRange, JobKind};
@@ -753,8 +758,7 @@ fn forget(remote: &dyn RemoteStore, image: &ToolkitImageRef, name: &str) {
         ranges: vec![HotRange {
             kind: JobKind::Rootfs,
             source: String::new(),
-            blob: name.to_owned(),
-            digest,
+            name: agentrun_artifact_format::ObjectName::Content(digest),
             size: image.size_bytes,
             extents: vec![LogicalExtent {
                 offset: 0,

@@ -67,7 +67,7 @@ mark epoch retires ([enforcement.md](enforcement.md)).
 |---|---|---|
 | Ingress hot upgrade (`SIGUSR2`) | Agent streams reconnect at the handoff; other sessions end after a bounded grace | The candidate inherits the listeners (the metrics listener with them: the predecessor answers no scrape after the handoff, and its counters end with it), receives control state, and becomes the unit's main process; egress workers keep their flows |
 | Ingress restart | Owner ingress sessions | systemd keeps the data, management and metrics listeners; requests answer a retryable 503 until the control state is replayed; egress workers continue. A metrics listener that cannot be bound is logged and the process serves without one: a scrape never holds the data plane down |
-| Ingress hang | Owner ingress until the watchdog restarts it | Egress workers |
+| Ingress hang | Owner ingress until the watchdog restarts it: what feeds it takes every lock of the route table first. A link to the control process that stays open and says nothing for 30 s is ended and dialled again | Egress workers |
 | Egress worker crash | The TCP and UDP flows of its execution group | systemd restarts the retained version; the control process replays admissions, each with the TAP's counters read again, and the worker counts its usage from them; other groups continue |
 | Control process restart | Transparent resumes; unconfirmed slot reuse | Ingress keeps routes and workers keep admissions and their usage baselines; recovery adopts worker ownership before replay and recovers the TAP queues, after a kill as after a stop ([topology.md](topology.md#restart)) |
 | Remote process restart | Nothing on the network path | Everything |
@@ -138,9 +138,9 @@ the whole table. The ones that shape every page:
 |---|---|---|
 | `network.native.enabled` | `false` | Required with Firecracker (a node that runs Firecracker without it refuses to start); optional with Cloud Hypervisor and simulated |
 | `network.native.guest_profile` | `dual-stack` | `dual-stack`, `ipv4-only`, `ipv6-only` |
-| `network.native.ipv4_cidr`, `ipv6_cidr` | `10.240.0.0/16`, `fd42:7362:6e61::/48` | Transit pools; they never leave the host, so every node may use the same |
-| `network.native.guest_ipv4_cidr`, `guest_ipv6_cidr` | `169.254.0.20/30`, `fd42:7362:6e62:ffff::/126` | The fixed guest link, part of the snapshot ABI |
-| `network.native.dns_resolver` | `1.1.1.1:53` | The upstream resolver of a network that names no DNS servers |
+| `network.native.ipv4_cidr`, `ipv6_cidr` | `10.240.0.0/16`, `fd42:7362:6e61::/48` | Transit pools; they never leave the host, so nodes of different hosts may use the same; two nodes of one host may not ([topology.md](topology.md#host-requirements)) |
+| `network.native.guest_ipv4_cidr`, `guest_ipv6_cidr` | `169.254.0.20/30`, `fd42:7362:6e62:ffff::/126` | The fixed guest link, part of the snapshot ABI. Android guests without IPv4 need a `/126` of the operator's own global addresses: Android does not take a unique local address as global, and the node file is refused |
+| `network.native.dns_resolver` | `1.1.1.1:53` | The upstream resolver of a network that names no DNS servers. IPv6 for Android guests without IPv4, which learn it from a router's advertisement alone; the node file is refused otherwise |
 | `network.native.net_uid`, `control_uid`, `marks`, `claim_directory` | — | Accounts, mark range, host lock directory; two nodes on one host need distinct accounts and ranges |
 | `network.serving_threads` | 16 | Workers of the network process's runtime |
 | `network.metrics_listen` | `127.0.0.1:2676` | The network process's metrics |

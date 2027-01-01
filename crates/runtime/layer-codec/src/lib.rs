@@ -14,6 +14,7 @@ mod chain;
 mod crc;
 mod decoded;
 mod error;
+mod frames;
 mod lsmt;
 mod source;
 mod tar;
@@ -26,14 +27,15 @@ mod fuzz;
 pub use buffers::{BufferPool, DECODE_POOL_BYTES, Decoded, Encoded};
 pub use chain::{ChainReader, OpenLayer};
 pub use crc::{BLOCK_SALT, crc32c_raw};
-pub use decoded::{BlockKey, CHECKSUMMED, DecodedBlocks, KeptBlocks};
+pub use decoded::{BlockKey, CHECKSUMMED, DecodedBlocks, KeptBlocks, PassBlocks};
 pub use error::{LayerError, Refusal, Result};
+pub use frames::FramePool;
 pub use lsmt::{
     FLAG_DATA, FLAG_HEADER, FLAG_SEALED, LSMT_RECORD_SIZE, LSMT_SLOT, LayerEncoder, LayerSummary,
     LsmtLayer, LsmtRecord, MAPPING_BYTES, MAX_MAPPING_SECTORS, SECTOR, SegmentMapping,
 };
 pub use source::{ByteSource, SliceError, Window, WindowError};
-pub use tar::{PAX_SIZE_FROM, TAR_BLOCK, tar_headers, tar_payload, tar_trailer};
+pub use tar::{PAX_SIZE_FROM, TAR_BLOCK, tar_headers, tar_trailer};
 pub use zfile::{
     BlockCompressor, CODEC_LZ4, CODEC_ZSTD, FLAG_DIGEST, FLAG_HEADER_AUTHORITATIVE,
     FLAG_INDEX_COMPRESSED, Lz4Compressor, MAX_BLOCK_SIZE, MAX_BLOCKS, MIN_BLOCK_SIZE, ReadScratch,

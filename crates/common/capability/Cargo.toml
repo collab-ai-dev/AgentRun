@@ -20,8 +20,5 @@ io-uring.workspace = true
 libc.workspace = true
 rustix = { workspace = true, features = ["fs", "mount", "process", "system"] }
 
-[dev-dependencies]
-tempfile.workspace = true
-
 [lints]
 workspace = true

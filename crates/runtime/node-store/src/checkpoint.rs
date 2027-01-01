@@ -1,7 +1,7 @@
 //! The checkpoint connection of each database.
 //!
-//! A second connection of each database runs `wal_checkpoint(PASSIVE)` every 5 s and whenever a
-//! writer, every 256 holds, finds the log at 4 MiB or more. A log the pass emptied that is still
+//! A second connection of each database runs `wal_checkpoint(PASSIVE)` every 5 s, and before that
+//! where a log is at 4 MiB or more when a writer, every 256 holds, has its thread look. A log the pass emptied that is still
 //! above 16 MiB is truncated once no start has run for a second. The connection has no busy
 //! handler, and a pass syncs nothing: it runs at the writer's `synchronous` level.
 
@@ -19,6 +19,7 @@ use crate::activity::StartActivity;
 use crate::backend;
 use crate::error::{Result, SqliteSnafu, StoreError};
 use crate::metrics::METRICS;
+use crate::writer::WAL_WAKE_BYTES;
 
 /// The period of the checkpoint passes.
 pub const CHECKPOINT_PERIOD: Duration = Duration::from_secs(5);
@@ -30,22 +31,45 @@ pub const TRUNCATE_QUIET: Duration = Duration::from_secs(1);
 /// What wakes the checkpoint thread before its period.
 #[derive(Debug, Default)]
 pub(crate) struct CheckpointSignal {
-    woken: Mutex<bool>,
+    woken: Mutex<Woken>,
     cond: Condvar,
 }
 
+/// Why the checkpoint thread wakes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Woken {
+    /// Its period ended.
+    #[default]
+    Period,
+    /// A log may have grown past what a period may leave: the thread looks.
+    Look,
+    /// A pass is asked for.
+    Pass,
+}
+
 impl CheckpointSignal {
-    /// Wakes the checkpoint thread.
+    /// Wakes the checkpoint thread for a pass.
     pub(crate) fn wake(&self) {
-        *self.woken.lock() = true;
+        self.raise(Woken::Pass);
+    }
+
+    /// Has the checkpoint thread look at the size of each log.
+    pub(crate) fn look(&self) {
+        self.raise(Woken::Look);
+    }
+
+    fn raise(&self, why: Woken) {
+        let mut woken = self.woken.lock();
+        *woken = (*woken).max(why);
+        drop(woken);
         self.cond.notify_all();
     }
 
-    /// Waits for a wake or the timeout; true when woken.
-    fn wait(&self, timeout: Duration) -> bool {
+    /// Waits for a wake, or until `until`; answers which it was.
+    fn wait(&self, until: Instant) -> Woken {
         let mut woken = self.woken.lock();
-        if !*woken {
-            let _ = self.cond.wait_for(&mut woken, timeout);
+        if *woken == Woken::Period {
+            let _ = self.cond.wait_until(&mut woken, until);
         }
         std::mem::take(&mut *woken)
     }
@@ -82,6 +106,7 @@ pub struct CheckpointOutcome {
 /// The checkpoint connection of one database.
 pub(crate) struct DatabaseCheckpointer {
     name: Arc<str>,
+    path: PathBuf,
     wal_path: PathBuf,
     conn: Mutex<Connection>,
 }
@@ -107,6 +132,7 @@ impl DatabaseCheckpointer {
             .map_err(|error| sql_error(&name, "open the checkpoint connection", error))?;
         Ok(DatabaseCheckpointer {
             name,
+            path: path.to_path_buf(),
             wal_path: wal_path.to_path_buf(),
             conn: Mutex::new(conn),
         })
@@ -121,6 +147,10 @@ impl DatabaseCheckpointer {
     pub(crate) fn synchronous(&self) -> Result<i64> {
         backend::synchronous(&self.conn.lock())
             .map_err(|error| sql_error(&self.name, "read the synchronous level", error))
+    }
+
+    fn bytes(&self) -> u64 {
+        std::fs::metadata(&self.path).map_or(0, |meta| meta.len())
     }
 
     fn wal_bytes(&self) -> u64 {
@@ -175,6 +205,13 @@ pub(crate) struct Checkpoints {
 }
 
 impl Checkpoints {
+    /// Whether a log is larger than what waits for the period.
+    fn any_log_grew(&self) -> bool {
+        self.databases
+            .iter()
+            .any(|database| database.wal_bytes() >= WAL_WAKE_BYTES)
+    }
+
     /// One pass over every database.
     pub(crate) fn pass(&self) -> Result<Vec<CheckpointOutcome>> {
         let truncate_allowed = self.activity.quiet_for(TRUNCATE_QUIET, Instant::now());
@@ -193,6 +230,10 @@ impl Checkpoints {
         METRICS
             .wal_bytes
             .set(i64::try_from(total).unwrap_or(i64::MAX));
+        let databases: u64 = self.databases.iter().map(DatabaseCheckpointer::bytes).sum();
+        METRICS
+            .database_bytes
+            .set(i64::try_from(databases).unwrap_or(i64::MAX));
         match first_error {
             Some(error) if outcomes.is_empty() => Err(error),
             _ => Ok(outcomes),
@@ -216,11 +257,17 @@ impl CheckpointerHandle {
         let thread = std::thread::Builder::new()
             .name("store-checkpoint".to_owned())
             .spawn(move || {
+                let mut due = Instant::now() + CHECKPOINT_PERIOD;
                 while !thread_stop.load(Ordering::Acquire) {
-                    checkpoints.signal.wait(CHECKPOINT_PERIOD);
+                    let woken = checkpoints.signal.wait(due);
                     if thread_stop.load(Ordering::Acquire) {
                         break;
                     }
+                    // A look that finds nothing puts no pass off.
+                    if woken == Woken::Look && Instant::now() < due && !checkpoints.any_log_grew() {
+                        continue;
+                    }
+                    due = Instant::now() + CHECKPOINT_PERIOD;
                     if let Err(error) = checkpoints.pass() {
                         tracing::warn!(%error, "the checkpoint pass failed");
                     }

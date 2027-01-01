@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use super::super::listing::tests::names;
 use super::super::tests::{Fixture, SMALL, at, make, read_all, set, settled};
-use super::super::{Caller, SetAttributes, Sizes, VolumeSettings};
+use super::super::{Caller, CreateHow, SetAttributes, Sizes, VolumeSettings};
 use super::*;
 
 const CALLER: Caller = Caller { uid: 0, gid: 0 };
@@ -210,5 +210,86 @@ async fn the_lines_of_what_went_go_once_its_directory_is_listed() {
     assert_ne!(file, z);
     assert_eq!(volume.resolve(&z).await, Err(Status::Stale));
     settled(&volume).await;
+    volume.check();
+}
+
+/// A rename waits for the store to tell what is below the directory that moves, and the volume may
+/// forget what has the new name meanwhile. It is there still, so nothing takes its place.
+#[tokio::test]
+async fn a_name_forgotten_during_a_rename_is_not_free() {
+    for (taken, refused) in [
+        ("to/there", Status::NotDir),
+        ("to/there/x", Status::NotEmpty),
+    ] {
+        let f = Fixture::new();
+        let stored = ["moves/one", "moves/two", taken];
+        for name in stored {
+            f.s3.put(&format!("team/{name}"), name.as_bytes());
+        }
+        let volume = keeping(&f, 100, 1).await;
+        let to = at(&volume, "to").await.unwrap();
+        // Both directories stay known for what the store does not have yet.
+        let from = at(&volume, "moves").await.unwrap();
+        for dir in [from, to] {
+            let how = CreateHow::Unchecked(set());
+            volume.create(dir, "new", how, CALLER).await.unwrap();
+        }
+        settled(&volume).await;
+        volume.forget_all();
+        at(&volume, "to/there").await.unwrap();
+        settled(&volume).await;
+        f.s3.first_byte_ms.store(50, Ordering::SeqCst);
+        let one = volume.clone();
+        let rename = tokio::spawn(async move { one.rename(ROOT, "moves", to, "there").await });
+        // It has seen both names, and asks for what is below them.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let is_known = || {
+            volume.state.lock().nodes[&to]
+                .children
+                .contains_key("there")
+        };
+        assert!(is_known() && !rename.is_finished());
+        while is_known() {
+            volume.forget_all();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(rename.await.unwrap(), Err(Status::Jukebox), "{taken}");
+        f.s3.first_byte_ms.store(0, Ordering::SeqCst);
+        // The client asks again.
+        let again = volume.rename(ROOT, "moves", to, "there").await;
+        assert_eq!(again, Err(refused), "{taken}");
+        assert_eq!(volume.flush(true).await.owed, 0);
+        for name in stored {
+            let id = at(&volume, name).await.unwrap();
+            assert_eq!(read_all(&volume, id).await, name.as_bytes());
+        }
+        volume.check();
+    }
+}
+
+/// The same for a call that makes something under a name: a file that was there when it asked,
+/// and that the volume forgot before the call went on, is not made again as an empty one.
+#[tokio::test]
+async fn a_name_forgotten_before_it_is_made_is_not_free() {
+    let f = Fixture::new();
+    f.s3.put("team/to/there", b"stored");
+    let volume = keeping(&f, 100, 1).await;
+    let to = at(&volume, "to").await.unwrap();
+    volume.mkdir(to, "new", set(), CALLER).await.unwrap();
+    let known = volume.know(to, "there").await.unwrap();
+    let absent = volume.know(to, "nothing").await.unwrap();
+    assert!(known.is_some() && absent.is_none());
+    settled(&volume).await;
+    let now = |name, known| Volume::child_since(&volume.state.lock(), to, name, known);
+    assert_eq!(now("there", known), Ok(known));
+    volume.forget_all();
+    assert_eq!(now("there", known), Err(Status::Jukebox));
+    assert_eq!(now("nothing", absent), Ok(None));
+    // The client asks again, and nothing takes the file's place.
+    let made = volume.mkdir(to, "there", set(), CALLER).await;
+    assert_eq!(made, Err(Status::Exist));
+    let how = CreateHow::Unchecked(set());
+    let id = volume.create(to, "there", how, CALLER).await.unwrap();
+    assert_eq!(read_all(&volume, id).await, b"stored");
     volume.check();
 }

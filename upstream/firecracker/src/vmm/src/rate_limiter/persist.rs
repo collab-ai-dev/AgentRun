@@ -18,7 +18,8 @@ pub struct TokenBucketState {
     one_time_burst: u64,
     refill_time: u64,
     budget: u64,
-    elapsed_ns: u64,
+    // The host's wall clock as the bucket last saw activity: see `idle_credit`.
+    last_update_unix_ns: u64,
 }
 
 impl Persist<'_> for TokenBucket {
@@ -32,23 +33,17 @@ impl Persist<'_> for TokenBucket {
             one_time_burst: self.one_time_burst,
             refill_time: self.refill_time,
             budget: self.budget,
-            // This should be safe for a duration of about 584 years.
-            elapsed_ns: u64::try_from(self.last_update.elapsed().as_nanos()).unwrap(),
+            last_update_unix_ns: idle_credit::unix_ns_of(self.last_update),
         }
     }
 
     fn restore(_: Self::ConstructorArgs, state: &Self::State) -> Result<Self, Self::Error> {
-        let now = Instant::now();
-        let last_update = now
-            .checked_sub(Duration::from_nanos(state.elapsed_ns))
-            .unwrap_or(now);
-
         let mut token_bucket =
             TokenBucket::new(state.size, state.one_time_burst, state.refill_time)
                 .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
 
         token_bucket.budget = state.budget;
-        token_bucket.last_update = last_update;
+        token_bucket.idle_since(state.last_update_unix_ns);
 
         Ok(token_bucket)
     }

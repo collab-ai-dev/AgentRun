@@ -189,6 +189,7 @@ fn progress(state: ArtifactProgressState) -> ArtifactProgress {
         manifest_digest: None,
         ready_revision: None,
         error: None,
+        sealed_at: None,
     }
 }
 
@@ -271,6 +272,13 @@ pub async fn pass<P: Ports>(
                 let Some(sealed) = published.startup.as_ref() else {
                     return Ok(Outcome::Waiting);
                 };
+                if published.source_disk_swept == Some(false) {
+                    tracing::warn!(
+                        %operation,
+                        template = publish.name,
+                        "the guest did not discard every block it freed before its capture: whoever creates from the version may read deleted files on its disk"
+                    );
+                }
                 lease.check()?;
                 if let Some(error) = publication::seal(ctx, &checkpoint, sealed).await? {
                     return end(ctx, lease, &view, error).await;
@@ -305,6 +313,7 @@ pub async fn pass<P: Ports>(
                     manifest_digest: None,
                     ready_revision: None,
                     error: Some(reason),
+                    sealed_at: None,
                 });
                 u.error = Some(error);
             })
@@ -390,6 +399,7 @@ pub async fn pass<P: Ports>(
                     manifest_digest: record.manifest_digest.clone(),
                     ready_revision: record.ready_revision,
                     error: None,
+                    sealed_at: None,
                 });
             })
             .await

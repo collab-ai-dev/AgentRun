@@ -14,7 +14,8 @@
 use std::path::Path;
 
 use agentrun_artifact_format::{
-    CHAIN_MAJOR, DiskChainDocument, DiskLayer, FilesystemProfile, Frozen, ObjectName, RootRole,
+    CHAIN_MAJOR, Compression, DiskChainDocument, DiskLayer, FilesystemProfile, Frozen, ObjectName,
+    RootRole,
 };
 use agentrun_chains::{ChainContent, DiskChain, Owner, owned_blocks};
 use agentrun_cow::delta::BLOCK;
@@ -28,7 +29,6 @@ use crate::disk::{
     chain_ext4_profile, ext4_profile, hash_file, write_layer,
 };
 use crate::error::{ChainSnafu, FormatSnafu, PublicationError, Result, refused};
-use crate::record::Compression;
 use crate::stop::Stop;
 use crate::store::{PublicationStore, StoredObject};
 
@@ -513,11 +513,15 @@ impl VersionEncoder<'_> {
             tenant: self.tenant,
             producer: self.producer,
             stop: self.stop,
+            reserve: 0,
         };
         let bootstrap = disk.bootstrap(&staying, std::slice::from_ref(&layer), true)?;
         let subject = match below {
             Some(document) => document.subject,
-            None => hash_file(&self.store.object_path(&layer.name))?,
+            None => match layer.name.content() {
+                Some(digest) => digest,
+                None => hash_file(&self.store.object_path(&layer.name))?,
+            },
         };
         let filesystem = match (below, plan.filesystem) {
             (Some(document), _) => document.filesystem,

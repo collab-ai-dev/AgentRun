@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_origin::{
-    Authorize, Fault, FirstByteTimes, Origin, OriginClient, OriginError, OriginRequest, RangeBody,
-    RangeStream, ReadBounds, StaticAuthorization,
+    Authorize, Fault, FirstByteTimes, Origin, OriginClient, OriginError, OriginRequest, Outage,
+    RangeBody, RangeStream, ReadBounds, StaticAuthorization,
 };
 use bytes::Bytes;
 use http::Method;
@@ -77,7 +77,11 @@ pub enum SourceFault {
     /// `404`, `416`, a wrong interval or length, a bad redirect: the source leaves the plan for
     /// the rest of the fetch.
     NotHere,
-    /// A credential still being fetched: no attempt is spent.
+    /// A peer answered that it does not hold the object: it leaves the plan as `NotHere` does, and
+    /// nothing is held against it.
+    Lacks,
+    /// A credential still being fetched, or a peer whose granted reads are all taken: nothing
+    /// was sent, and no attempt is spent.
     NotReady,
     /// `401` or `403`: not retryable; the source leaves the plan.
     Refused,
@@ -90,6 +94,8 @@ pub enum SourceFault {
 pub struct SourceFailure {
     pub fault: SourceFault,
     pub reason: String,
+    /// The reads in flight a peer granted this node with the failure, where it answered.
+    pub granted: Option<u32>,
 }
 
 impl SourceFailure {
@@ -98,7 +104,15 @@ impl SourceFailure {
         SourceFailure {
             fault,
             reason: reason.into(),
+            granted: None,
         }
+    }
+
+    /// The same failure, with the reads in flight the peer granted as it answered.
+    #[must_use]
+    pub fn granting(mut self, granted: Option<u32>) -> Self {
+        self.granted = granted;
+        self
     }
 }
 
@@ -124,6 +138,12 @@ impl From<OriginError> for SourceFailure {
 pub trait SourceBody: Send {
     /// The next frame, or `None` once every byte asked arrived.
     fn next(&mut self) -> BoxFuture<'_, Result<Option<Bytes>, SourceFailure>>;
+
+    /// The reads in flight a peer granted this node with its answer; a source that grants none
+    /// says nothing.
+    fn granted(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A source of ranges of whole objects.
@@ -139,6 +159,12 @@ pub trait RemoteSource: Send + Sync + fmt::Debug {
 
     /// The source's recent times to a first byte, for an HTTP origin.
     fn first_byte_times(&self) -> Option<&FirstByteTimes> {
+        None
+    }
+
+    /// Whether the source answers at all, as every reader of the process saw it, for an HTTP
+    /// origin.
+    fn outage(&self) -> Option<&Outage> {
         None
     }
 }
@@ -188,6 +214,18 @@ impl OriginSource {
     }
 }
 
+/// Refuses an answer whose store holds an object of another size than `size` under the name: its
+/// bytes are another object's, whatever a block's check would say of them.
+fn of_size(total: Option<u64>, size: u64) -> Result<(), SourceFailure> {
+    match total.filter(|total| *total != size) {
+        None => Ok(()),
+        Some(total) => Err(SourceFailure::new(
+            SourceFault::NotHere,
+            format!("the store holds {total} bytes under the name of an object of {size}"),
+        )),
+    }
+}
+
 impl RemoteSource for OriginSource {
     fn kind(&self) -> SourceKind {
         SourceKind::ObjectStorage
@@ -220,6 +258,7 @@ impl RemoteSource for OriginSource {
                         report.missing(&key);
                     }
                 })?;
+            of_size(stream.total(), request.object.size)?;
             Ok(Box::new(StreamBody(stream)) as Box<dyn SourceBody>)
         })
     }
@@ -229,6 +268,10 @@ impl RemoteSource for OriginSource {
             Origin::S3(s3) => Some(s3.client().first_byte_times()),
             Origin::Directory(_) => None,
         }
+    }
+
+    fn outage(&self) -> Option<&Outage> {
+        self.origin.outage()
     }
 }
 
@@ -328,12 +371,17 @@ impl RemoteSource for ObjectStorageSource {
                 .client
                 .get_range(http, request.offset, request.length, auth)
                 .await?;
+            of_size(body.total(), request.object.size)?;
             Ok(Box::new(HttpBody(body)) as Box<dyn SourceBody>)
         })
     }
 
     fn first_byte_times(&self) -> Option<&FirstByteTimes> {
         Some(self.client.first_byte_times())
+    }
+
+    fn outage(&self) -> Option<&Outage> {
+        Some(self.client.outage())
     }
 }
 

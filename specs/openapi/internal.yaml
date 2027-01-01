@@ -4517,6 +4517,7 @@ components:
             - {type: "null"}
         ready_revision: {type: [integer, "null"], format: int64, minimum: 1}
         error: {type: [string, "null"]}
+        sealed_at: {type: integer, format: int64, description: "Of a fork: when its coordinator recorded the seal, Unix milliseconds. Its children have their time from then on."}
     ArtifactProgressState: {type: string, enum: [building, sealed, publishing, ready, publication_failed]}
     ArtifactProviderIdentity:
       type: object
@@ -5641,13 +5642,14 @@ components:
     HandoffRecovery:
       type: object
       additionalProperties: false
-      required: [sandbox_id, migration_id, source, artifact_id, manifest_digest, mode, expires_at_ms, expiry_action, retry_attempts, retry_until_ms, attempts, restore_plan, anchor, peers]
+      required: [sandbox_id, migration_id, source, artifact_id, manifest_digest, restore_format, mode, expires_at_ms, expiry_action, retry_attempts, retry_until_ms, attempts, restore_plan, anchor, peers]
       properties:
         sandbox_id: {$ref: "#/components/schemas/SandboxId"}
         migration_id: {$ref: "#/components/schemas/OperationId"}
         source: {$ref: "#/components/schemas/NodeInstanceKey"}
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         manifest_digest: {$ref: "#/components/schemas/ManifestDigest"}
+        restore_format: {$ref: "#/components/schemas/RestoreFormat", description: "The format of the state that the checkpoint holds; the next attempt goes to a node that reads it."}
         mode: {$ref: "#/components/schemas/HandoffExpiryMode"}
         expires_at_ms: {type: [integer, "null"], format: int64}
         expiry_action:
@@ -5700,6 +5702,7 @@ components:
         deadline_at: {type: integer, format: int64, minimum: 0}
         rootfs_chain: {$ref: "#/components/schemas/BlobDigest"}
         rootfs_base: {$ref: "#/components/schemas/RootfsChainBase"}
+        rootfs_drive: {type: integer, format: int32, minimum: 0}
     HandoffRounds:
       type: object
       additionalProperties: false
@@ -5873,7 +5876,7 @@ components:
         request_id: {type: string, format: uuid, pattern: "^[0-9a-f]{32}$"}
     InternalErrorCode:
       type: string
-      enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, not_capturable, node_registration_required, idempotency_conflict, operation_superseded, anchor_superseded, auth_epoch_conflict, explicit_resume_required, gone, quota_exceeded, capacity_unavailable, owner_unavailable, create_outcome_ambiguous, operation_outcome_ambiguous, artifact_unavailable, publication_failed, restoring, revision_gap, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, snapshot_not_ready, snapshot_not_restorable, no_warm, stock_held, warm_ceiling, warm_not_ready, internal]
+      enum: [invalid_request, unsupported_combination, unauthenticated, forbidden, not_found, lifecycle_conflict, not_capturable, node_registration_required, idempotency_conflict, operation_superseded, anchor_superseded, auth_epoch_conflict, explicit_resume_required, gone, quota_exceeded, capacity_unavailable, owner_unavailable, create_outcome_ambiguous, operation_outcome_ambiguous, artifact_unavailable, publication_failed, restoring, revision_gap, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, sandbox_not_ready, snapshot_not_ready, snapshot_not_restorable, no_warm, stock_held, warm_ceiling, warm_not_ready, internal]
       x-internal-only: [node_registration_required, anchor_superseded, auth_epoch_conflict, node_tag_conflict, node_tag_taken, not_here, attempt_cancelled, attempt_expired, no_warm, stock_held, warm_ceiling, warm_not_ready]
     InternalOperationChild:
       type: object
@@ -6321,6 +6324,7 @@ components:
         deadline_at: {type: integer, format: int64, minimum: 0}
         rootfs_chain: {$ref: "#/components/schemas/BlobDigest"}
         rootfs_base: {$ref: "#/components/schemas/RootfsChainBase"}
+        rootfs_drive: {type: integer, format: int32, minimum: 0}
     NodeArtifactPrefetchResult:
       type: object
       additionalProperties: false
@@ -6682,6 +6686,7 @@ components:
         child_plan_digest: {$ref: "#/components/schemas/ManifestDigest"}
         memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
         hook_timeout_ms: {type: integer, format: int32, minimum: 100, maximum: 600000}
+        not_after_ms: {type: integer, format: int64, description: "Unix milliseconds. Past it nobody waits for the capture: a node that did not begin it runs no hook and captures nothing."}
         drop_page_cache: {type: boolean, default: false}
     NodeForkSourceSealed:
       type: object
@@ -6796,6 +6801,8 @@ components:
         resources: {$ref: "#/components/schemas/ResourceRequest"}
         class: {$ref: "#/components/schemas/SandboxClass"}
         limits: {$ref: "#/components/schemas/SandboxLimits"}
+        memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
+        idle_reclaim: {$ref: "#/components/schemas/SandboxIdleReclaimRequest"}
         effective_lifecycle: {$ref: "#/components/schemas/LifecyclePolicy"}
         network: {$ref: "#/components/schemas/NodeNetworkInput"}
         labels:
@@ -7061,6 +7068,7 @@ components:
         retention: {$ref: "#/components/schemas/PauseRetention"}
         reuse: {$ref: "#/components/schemas/SnapshotReuse", default: once}
         archive_after_secs: {type: integer, format: int64, minimum: 1}
+        tenant_delay: {type: boolean, default: false, description: "`archive_after_secs` is the tenant's delay, which the caller did not ask for: a guest that no archive can hold rests on its node without it. One that the caller asked for is refused there."}
         archive_target: {$ref: "#/components/schemas/ArchiveTarget"}
         memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
         handoff: {$ref: "#/components/schemas/HandoffPlan"}
@@ -7208,7 +7216,7 @@ components:
         capabilities:
           type: array
           uniqueItems: true
-          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, `build.toolkit` where it builds toolkit images, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
+          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, `guest-link.<name>` for the network link that it gives its guests, `build.toolkit` where it builds toolkit images, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
           items: {type: string}
         allocatable: {$ref: "#/components/schemas/NodeResourceAmounts"}
         network: {$ref: "#/components/schemas/NetworkCapability"}
@@ -7256,7 +7264,7 @@ components:
         capabilities:
           type: array
           uniqueItems: true
-          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, `build.toolkit` where it builds toolkit images, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
+          description: "What the node states that it can do, by name: `backend.<vmm>`, `virt.<kind>`, `guest.<system>` and `guest.<system>.<architecture>` for the guests that it boots, `capture.disk` where it takes the disk of a guest that runs on apart from its memory, `guest-link.<name>` for the network link that it gives its guests, `build.toolkit` where it builds toolkit images, and each of NodeNetworkRequirement that its network reaches. A sender that needs one asks no node that does not state it."
           items: {type: string}
         allocatable: {$ref: "#/components/schemas/NodeResourceAmounts"}
         network: {$ref: "#/components/schemas/NetworkCapability"}
@@ -7602,6 +7610,7 @@ components:
         limits: {$ref: "#/components/schemas/SandboxLimits"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
         memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
+        idle_reclaim: {$ref: "#/components/schemas/SandboxIdleReclaimRequest"}
         labels:
           type: object
           additionalProperties: {type: string}
@@ -7720,6 +7729,7 @@ components:
         replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
         memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
+        idle_reclaim: {$ref: "#/components/schemas/SandboxIdleReclaimRequest"}
         mounts:
           type: array
           maxItems: 16
@@ -7803,6 +7813,9 @@ components:
         durable_location: {type: string, minLength: 1, description: "The root's durable location, `origin://<origin>/objects/<name>.<copy>`: the copy of its disk chain document."}
         virtual_size: {type: integer, format: int64, minimum: 0, description: The root disk's bytes.}
         startup: {$ref: "#/components/schemas/SealedArtifactDescriptor"}
+        source_disk_swept:
+          description: Stated where the startup checkpoint is a capture of the source. Whether its guest discarded every block it had freed before the capture; where false, the checkpoint's disk may hold blocks of files that were deleted.
+          type: boolean
     NodeToolkitBuild:
       type: object
       additionalProperties: false
@@ -7984,6 +7997,7 @@ components:
         limits: {$ref: "#/components/schemas/SandboxLimits"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
         memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
+        idle_reclaim: {$ref: "#/components/schemas/SandboxIdleReclaimRequest"}
         remote_memory:
           description: The memory backends the start accepts; none where the create's source policy keeps it local.
           type: array
@@ -8499,7 +8513,12 @@ components:
         flat_disk: {type: boolean}
         flat_memory: {type: boolean}
         tools: {$ref: "#/components/schemas/ToolsImage"}
-        kernel: {$ref: "#/components/schemas/ToolsKernel"}
+        kernels:
+          type: array
+          minItems: 1
+          maxItems: 2
+          description: The kernels the version pins, at most one for each kind of node; a boot takes the one of its node's kind, and a restore none.
+          items: {$ref: "#/components/schemas/ToolsKernel"}
         mount_slots:
           type: array
           maxItems: 16
@@ -8589,6 +8608,10 @@ components:
         family: {type: string, minLength: 1, maxLength: 512}
         revision: {type: integer, format: int64, minimum: 0}
         virt: {$ref: "#/components/schemas/Virt"}
+        guest_link:
+          type: string
+          pattern: "^[0-9a-f]{16}$"
+          description: "The name of the network link the node gives its guests, or that a saved guest holds in its memory. A saved guest that holds one is restored only on a node of the same one."
     ResumeAnchorCommand:
       type: object
       additionalProperties: false
@@ -8795,6 +8818,15 @@ components:
         io_read_bytes: {type: integer, format: int64, minimum: 0}
         io_write_bytes: {type: integer, format: int64, minimum: 0}
     SandboxId: {type: string, pattern: "^ar1-[a-z0-9]{8}-[a-z0-9]{25}-[a-z0-9]{8}$"}
+    SandboxIdleReclaimRequest:
+      type: object
+      additionalProperties: false
+      required: [after_secs]
+      description: "When a Linux guest that rests gives back what its kernel caches for the workload: file names, inodes and clean pages. Absent, or after_secs 0, it never does. The next command that walks many files reads them again, which takes some 0.1 to 0.4 s longer for 100,000 files. A pause, a resume, a move and a fork keep the setting; a sandbox created from a snapshot has its own create's."
+      properties:
+        after_secs: {type: integer, format: int32, minimum: 0, maximum: 86400, description: "How long the workload rests before its caches go, and the least time between two reclaims. 0 is never."}
+        min_growth_mib: {type: integer, format: int32, minimum: 1, maximum: 1048576, description: "How far the caches must have grown since the guest started, was restored or last gave back. Absent: 32."}
+        max_cpu_millicores: {type: integer, format: int32, minimum: 1, maximum: 1000000, description: "The most CPU that a resting workload uses, over each look: 10 s, or after_secs where that is less. Absent: 50."}
     SandboxLimits:
       type: object
       additionalProperties: false
@@ -8875,6 +8907,8 @@ components:
           maxItems: 16
           items: {$ref: "#/components/schemas/NodeExport"}
         diagnostics: {$ref: "#/components/schemas/SandboxDiagnosticsRequest"}
+        memory_guard: {$ref: "#/components/schemas/SandboxMemoryGuardRequest"}
+        idle_reclaim: {$ref: "#/components/schemas/SandboxIdleReclaimRequest"}
     SandboxSdkDaemon:
       type: object
       additionalProperties: false
@@ -9496,6 +9530,18 @@ components:
           items: {$ref: "#/components/schemas/TenantId"}
         start: {$ref: "#/components/schemas/TemplateStart"}
         startup: {$ref: "#/components/schemas/PublishedStartupPlan"}
+    TemplatePrimeCommand:
+      type: object
+      additionalProperties: false
+      description: A command of a startup build. One that does not exit with 0 within its time fails the build.
+      required: [argv, timeout_ms]
+      properties:
+        argv:
+          type: array
+          minItems: 1
+          maxItems: 256
+          items: {type: string, minLength: 1, maxLength: 4096}
+        timeout_ms: {type: integer, format: int32, minimum: 100, maximum: 600000, description: The most that the commands of one start name together is 600000.}
     TemplateReadiness:
       type: object
       additionalProperties: false
@@ -9571,6 +9617,12 @@ components:
         disk_atime: {$ref: "#/components/schemas/DiskAtime"}
         dev_shm_mib: {type: integer, format: int32, minimum: 1, maximum: 1048576}
         hooks: {$ref: "#/components/schemas/TemplateHooks"}
+        prime:
+          type: array
+          minItems: 1
+          maxItems: 32
+          description: Commands that a startup build runs once its guest is ready, so that what they leave in memory and what they read are in the checkpoint. They run as the application does, in this order, twice in a build; no other start runs them.
+          items: {$ref: "#/components/schemas/TemplatePrimeCommand"}
     TemplateStartVm:
       type: object
       additionalProperties: false
@@ -9636,7 +9688,7 @@ components:
       required: [artifact_id, reason]
       properties:
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
-        reason: {type: string, enum: [origin_not_read, backend_not_linked, duplicate, disks_not_served]}
+        reason: {type: string, enum: [origin_not_read, backend_not_linked, kernel_not_pinned, duplicate, disks_not_served]}
     TemplateTools:
       type: object
       additionalProperties: false
@@ -9644,7 +9696,12 @@ components:
       properties:
         release: {$ref: "#/components/schemas/ToolsReleaseName"}
         image: {$ref: "#/components/schemas/ToolsImage"}
-        kernel: {$ref: "#/components/schemas/ToolsKernel"}
+        kernels:
+          type: array
+          minItems: 1
+          maxItems: 2
+          description: The kernels that a boot of the version takes one of, at most one for each kind of node; a version runs on no node of a kind it pins none for. Absent where the guest boots no kernel of the release.
+          items: {$ref: "#/components/schemas/ToolsKernel"}
     TemplateVmShape:
       type: object
       additionalProperties: false
@@ -9796,10 +9853,11 @@ components:
     ToolsKernel:
       type: object
       additionalProperties: false
-      required: [architecture, backend, digest, size_bytes, release]
+      required: [architecture, backend, virt, digest, size_bytes, release]
       properties:
         architecture: {type: string, enum: [x86_64, aarch64]}
         backend: {type: string, enum: [firecracker, cloud-hv]}
+        virt: {$ref: "#/components/schemas/Virt", description: "The kind of node the kernel boots on. A kernel for `pvm` nodes is of Firecracker and of x86_64."}
         digest: {$ref: "#/components/schemas/NodeImageDigest"}
         size_bytes: {type: integer, format: int64, minimum: 1}
         release: {type: string, minLength: 1, maxLength: 64, pattern: "^[0-9A-Za-z._+-]+$"}

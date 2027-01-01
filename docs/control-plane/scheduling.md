@@ -17,7 +17,7 @@ tenant's share; that skew is accepted, because every node still refuses what its
 ## Kinds of node
 
 Each node lists one kind as a capability, `virt.hardware` or `virt.pvm`, from its host probe. A tenant policy's `virt` is `any`, `hardware` or `pvm`;
-other than `any`, every placement of the tenant's sandboxes (create, stock build, archived resume, fork, migration, template prepare) requires it. A
+other than `any`, every placement of the tenant's sandboxes (create, take of stock, stock build, archived resume, fork, migration, template prepare) requires it. A
 checkpoint's restore format names its kind, and only nodes of that kind read it. A create, a restore and a fork's child also carry the requirement to
 the node, which refuses one it does not meet before it writes anything.
 
@@ -249,12 +249,17 @@ into an owner table.
 | 5 | Stock of the key held or sent, less what was taken (stock builds) | Less |
 | 6 | Template distance (from `registered_template` or `template`) | Realized, complete, registered, not held |
 | 7 | Memory distance (from `memory_image` and `memory_base`) | A mapped image, a decoded image, none, of the checkpoint or its memory's base, whichever is nearer |
-| 8 | Fill level | Below `fill_low_percent` (20) lower use; up to `fill_high_percent` (90) higher use; above it lower use again; nodes without room now last, the one that lacks least of what is asked first |
+| 8 | Fill level | Below `fill_low_percent` (20) lower use; up to `fill_high_percent` (90) higher use; above it, and past the CPU limit, lower use again; nodes without room now last, the one that lacks least of what is asked first |
 | 9 | Stable tie | FNV-1a of operation and node ID with a 64-bit mixer, then the node key |
 
 **Pressure, traffic and the fault band rank and never exclude**, so a cell whose every node is pressed or failing still places. Utilization is the larger of the use after
 placement (with this replica's in-flight claims) of the busiest resource the create names, and measured physical memory use: a node with no network slot left is not full for a create that
-needs none. It is read to 1/64 of the node, so nodes about as full as each other tie and the stable tie spreads a burst among them. Every node fills to the low level first; between the levels the fullest node takes a create, so other nodes keep
+needs none. **The busy share of the host's CPUs is an input of its own**: a node past the CPU limit ranks in the tier above `fill_high_percent` whatever it sold, the less busy one first, and what it
+holds draws no more creates to it; below the limit the share changes nothing, and no node refuses a start for it, since a start that runs slower is better than one refused. The limit is 22 of 64 of the
+logical CPUs where two threads share a core and 43 of 64 where a core runs one (design goals: a constant of the ranking, as every scheduler of a cell must agree on it). Evidence (sandbox-lab): with sandboxes that replay
+recorded calls of coding agents on 240 logical CPUs, a call took 5 % longer at the median with 40 to 59 of them busy, 15 % with 80 to 99 and 66 % with 180 to 199, while 59 to 74 % of the memory was free and, up to some 180 busy, a vCPU waited less than 1 %
+of its running time for a CPU: two busy threads of a core share it, and neither the run queue nor the kernel's pressure files show that. The node reads the kernel's tick counts each second, averages the share over 10 s and states it
+at its beat in sixty-fourths; it is no part of the capacity revision. It is read to 1/64 of the node, so nodes about as full as each other tie and the stable tie spreads a burst among them. Every node fills to the low level first; between the levels the fullest node takes a create, so other nodes keep
 the room a large create needs. Past bucket 48 of 64, both distances count as the furthest, so the nodes nearest a template do not take every create until full. A stock build
 re-reads the loads of its key and claims its pick under one lock, so creates of one key dispatched in one round each see the picks before them. The pick
 is part of the replica's in-flight account, with the claim of its direct create; it counts until the claim ends, for at most 5 s. A take counts the other way: the replica subtracts each sandbox it took from the node's stock until the node's next state

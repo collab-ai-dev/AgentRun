@@ -18,13 +18,15 @@ pub enum UploadLookup<'a, U, R> {
 }
 
 struct OpenUpload<U> {
+    id: u64,
     upload: U,
     /// When the upload lost its connection, by the ledger's own count; `None` while attached.
     detached: Option<u64>,
 }
 
 /// Open uploads by key, and the results of the last uploads that ended. `U` is the caller's
-/// upload, `R` a result.
+/// upload, `R` a result. A change names the upload's own ID beside its key: a late word of an
+/// upload that was reclaimed says nothing of the one that has its key now.
 pub struct UploadLedger<U, R> {
     open: AHashMap<String, OpenUpload<U>>,
     completed: AHashMap<String, R>,
@@ -54,6 +56,14 @@ impl<U, R> UploadLedger<U, R> {
         }
     }
 
+    /// Forgets every upload, those that ended among them; answers the open ones, for the caller
+    /// to end.
+    pub fn clear(&mut self) -> Vec<U> {
+        self.completed.clear();
+        self.completed_order.clear();
+        self.open.drain().map(|(_, open)| open.upload).collect()
+    }
+
     /// Uploads open.
     pub fn open_count(&self) -> usize {
         self.open.len()
@@ -70,53 +80,61 @@ impl<U, R> UploadLedger<U, R> {
         }
     }
 
-    /// Opens an upload under `key`, attached to a connection.
-    pub fn insert(&mut self, key: &str, upload: U) {
+    /// Opens the upload `id` under `key`, attached to a connection.
+    pub fn insert(&mut self, key: &str, id: u64, upload: U) {
         self.open.insert(
             key.to_string(),
             OpenUpload {
+                id,
                 upload,
                 detached: None,
             },
         );
     }
 
-    /// The upload under `key` took a connection again.
-    pub fn attached(&mut self, key: &str) {
-        if let Some(open) = self.open.get_mut(key) {
+    fn open_mut(&mut self, key: &str, id: u64) -> Option<&mut OpenUpload<U>> {
+        self.open.get_mut(key).filter(|open| open.id == id)
+    }
+
+    /// The upload `id` under `key` took a connection again.
+    pub fn attached(&mut self, key: &str, id: u64) {
+        if let Some(open) = self.open_mut(key, id) {
             open.detached = None;
         }
     }
 
-    /// The upload under `key` lost its connection.
-    pub fn detached(&mut self, key: &str) {
+    /// The upload `id` under `key` lost its connection.
+    pub fn detached(&mut self, key: &str, id: u64) {
         self.clock += 1;
         let clock = self.clock;
-        if let Some(open) = self.open.get_mut(key) {
+        if let Some(open) = self.open_mut(key, id) {
             open.detached = Some(clock);
         }
     }
 
-    /// The key of the upload without a connection longest: the one an open at the cap reclaims.
-    pub fn longest_detached(&self) -> Option<&str> {
-        self.open
-            .iter()
-            .filter_map(|(key, open)| open.detached.map(|at| (at, key)))
-            .min_by_key(|(at, _)| *at)
-            .map(|(_, key)| key.as_str())
+    /// The uploads without a connection, the one that lost it first at the front: an open at the
+    /// cap reclaims in this order.
+    pub fn detached_first(&self) -> Vec<&U> {
+        let mut detached: Vec<_> = (self.open.values())
+            .filter_map(|open| open.detached.map(|at| (at, &open.upload)))
+            .collect();
+        detached.sort_unstable_by_key(|(at, _)| *at);
+        detached.into_iter().map(|(_, upload)| upload).collect()
     }
 
-    /// Takes an open upload away, ended with no result to remember (it failed, or was
+    /// Takes the open upload `id` away, ended with no result to remember (it failed, or was
     /// reclaimed).
-    pub fn remove(&mut self, key: &str) -> Option<U> {
+    pub fn remove(&mut self, key: &str, id: u64) -> Option<U> {
+        self.open_mut(key, id)?;
         self.open.remove(key).map(|open| open.upload)
     }
 
-    /// The upload under `key` ended with `result`, which the ledger remembers among the last.
-    pub fn complete(&mut self, key: &str, result: R) -> Option<U> {
-        let upload = self.open.remove(key).map(|open| open.upload);
+    /// The upload `id` under `key` ended with `result`, which the ledger remembers among the
+    /// last. Of one that it no longer holds open, it remembers nothing.
+    pub fn complete(&mut self, key: &str, id: u64, result: R) -> Option<U> {
+        let upload = self.remove(key, id)?;
         if self.completed_kept == 0 {
-            return upload;
+            return Some(upload);
         }
         if self.completed.insert(key.to_string(), result).is_none() {
             self.completed_order.push_back(key.to_string());
@@ -126,7 +144,7 @@ impl<U, R> UploadLedger<U, R> {
                 self.completed.remove(&old);
             }
         }
-        upload
+        Some(upload)
     }
 }
 

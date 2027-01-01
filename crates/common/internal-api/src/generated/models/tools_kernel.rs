@@ -1,5 +1,6 @@
 // Generated from specs/openapi/internal.yaml by `npm run codegen`. Never edit by hand.
 
+use crate::models;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
@@ -9,6 +10,8 @@ pub struct ToolsKernel {
     pub architecture: Architecture,
     #[serde(rename = "backend")]
     pub backend: Backend,
+    #[serde(rename = "virt")]
+    pub virt: models::Virt,
     #[serde(rename = "digest")]
     pub digest: String,
     #[serde(rename = "size_bytes")]
@@ -26,6 +29,7 @@ impl ToolsKernel {
     pub fn new(
         architecture: Architecture,
         backend: Backend,
+        virt: models::Virt,
         digest: String,
         size_bytes: u64,
         release: String,
@@ -33,6 +37,7 @@ impl ToolsKernel {
         ToolsKernel {
             architecture,
             backend,
+            virt,
             digest,
             size_bytes,
             release,

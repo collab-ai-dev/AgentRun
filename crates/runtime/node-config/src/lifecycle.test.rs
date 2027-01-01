@@ -17,6 +17,7 @@ fn the_defaults_are_the_documented_ones_and_valid() {
     assert_eq!(l.agent_probe_period_secs, 60);
     assert_eq!(l.sweep_interval_secs, 10);
     assert_eq!(l.orphan_age_guard_secs, 600);
+    assert_eq!(l.guest_answer_timeout_secs, 30);
     assert_eq!(l.expire_ttl.secs(), 86_400);
     assert_eq!(l.idle_pause_ttl.secs(), 1_800);
     assert!(keys(|c| l.check(c)).is_empty());
@@ -242,13 +243,13 @@ fn the_warm_fraction_is_in_zero_to_one() {
 }
 
 #[test]
-fn reclaim_steps_never_name_fstrim_or_stop_reclaim() {
+fn a_pause_s_steps_never_name_fstrim_a_compaction_or_the_stop_of_the_reclaim() {
     let mut reclaim = ReclaimSettings {
         steps: vec!["sync".into(), "drop_caches".into()],
         ..ReclaimSettings::default()
     };
     assert!(keys(|c| reclaim.check(c)).is_empty());
-    for step in ["fstrim", "stop_reclaim", ""] {
+    for step in ["fstrim", "stop_reclaim", "compact_memory", ""] {
         reclaim.steps = vec![step.into()];
         assert_eq!(keys(|c| reclaim.check(c)), ["reclaim.steps"], "{step:?}");
     }
@@ -287,13 +288,17 @@ fn allocate_ahead_is_a_power_of_two_from_8_to_1024_or_0() {
         };
         assert_eq!(keys(|c| cow.check(c)).is_empty(), ok, "{kib}");
     }
-    let cow = LocalCowSettings {
-        fold_fanin: 1,
-        hold_most: 0,
-        settle_wait_ms: 0,
-        ..LocalCowSettings::default()
-    };
-    assert_eq!(keys(|c| cow.check(c)).len(), 3);
+    for (fold_fanin, hold_most, settle_wait_ms, refused) in
+        [(1, 0, 0, 3), (31, 31, 1, 2), (30, 30, 1, 0), (2, 1, 1, 0)]
+    {
+        let cow = LocalCowSettings {
+            fold_fanin,
+            hold_most,
+            settle_wait_ms,
+            ..LocalCowSettings::default()
+        };
+        assert_eq!(keys(|c| cow.check(c)).len(), refused, "{cow:?}");
+    }
 }
 
 #[test]
@@ -301,16 +306,25 @@ fn hydration_dirs_are_absolute_and_publication_runs_jobs() {
     let hydration = HydrationSettings {
         dirs: vec!["/data/hydrated".into(), "relative".into()],
         max_fills: 0,
+        hot_memory_cap_bytes: 1,
+        hot_disk_cap_bytes: 1,
+        hot_image_cap_bytes: 1,
         ..HydrationSettings::default()
     };
     assert_eq!(
         keys(|c| hydration.check(c)),
-        ["hydration.dirs", "hydration.max_fills"]
+        [
+            "hydration.dirs",
+            "hydration.max_fills",
+            "hydration.hot_memory_cap_bytes",
+            "hydration.hot_disk_cap_bytes",
+            "hydration.hot_image_cap_bytes"
+        ]
     );
     // Each running guest's chains are filled, eight fills at once, unless the node file says.
     let default = HydrationSettings::default();
     assert!(default.automatic);
-    assert_eq!(default.max_fills, 8);
+    assert_eq!((default.max_fills, default.disk_delay_secs), (8, 30));
     assert!(
         !default.verify_digest,
         "a fill checks its chunks, not the whole object"
@@ -343,5 +357,17 @@ fn object_compression_spells_lz4_zstd_and_none() {
                 .is_err(),
             "{bad}"
         );
+    }
+}
+
+#[test]
+fn a_guest_s_first_answer_has_five_seconds_to_ten_minutes() {
+    for (secs, taken) in [(4, false), (5, true), (600, true), (601, false)] {
+        let l = LifecycleSettings {
+            guest_answer_timeout_secs: secs,
+            ..LifecycleSettings::default()
+        };
+        let refused = keys(|c| l.check(c));
+        assert_eq!(refused.is_empty(), taken, "{secs}: {refused:?}");
     }
 }

@@ -5,7 +5,7 @@
 //! kind: whether it **gives a splice** (the kernel's file has `splice_read`) and whether it
 //! **takes a splice** (`splice_write`). A file the kernel refuses is refused before a byte moves.
 //! Between two real descriptors the guest moves the bytes; a transfer with a sentry file on one
-//! side copies through the sentry.
+//! side copies through the sentry, and so does one into a socket that takes no pages.
 
 use std::sync::Arc;
 
@@ -26,6 +26,8 @@ use crate::task::rlimit::RLIM_INFINITY;
 
 /// `SPLICE_F_NONBLOCK`.
 pub const SPLICE_F_NONBLOCK: u32 = 2;
+/// `SPLICE_F_MORE`.
+pub const SPLICE_F_MORE: u32 = 4;
 /// The flags `splice` and `tee` know.
 pub const SPLICE_FLAGS: u64 = 0xf;
 /// A sentry path of `splice` moves at most this a call.
@@ -124,7 +126,7 @@ fn sys_sendfile(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     let guest = real_regular(&input)
         && output.real.is_some()
-        && !crate::net::calls::write_needs_send(&output)
+        && !crate::net::calls::moves_take_bytes(&output)
         && !(real_regular(&output) && ctx.process.fsize_limit() != RLIM_INFINITY);
     let mut off = offset;
     let answer = if guest {
@@ -213,7 +215,7 @@ fn read_piece(
 /// must see the bytes of takes them through the sentry's send.
 fn write_piece(ctx: &mut ThreadContext, output: &FileRef, data: &[u8]) -> SysResult<usize> {
     if crate::net::calls::write_needs_send(output) {
-        return crate::net::calls::send_bytes(ctx, output, data).map(|n| n as usize);
+        return crate::net::calls::send_bytes(ctx, output, data, false).map(|n| n as usize);
     }
     if let Some(fd) = output.raw() {
         let mut room = ReadyWait::of(output, POLLOUT);
@@ -337,8 +339,9 @@ fn sys_splice(ctx: &mut ThreadContext) -> SysResult<u64> {
         flags as u32 & SPLICE_F_NONBLOCK != 0 || nonblocking(&input) || nonblocking(&output);
     let len = len.min(MAX_RW_COUNT) as usize;
     if input.real.is_some() && output.real.is_some() {
-        if crate::net::calls::write_needs_send(&output) {
-            return splice_into_send(ctx, &input, off_in, &output, off_out, len, nonblock);
+        if crate::net::calls::moves_take_bytes(&output) {
+            let more = flags as u32 & SPLICE_F_MORE != 0;
+            return splice_into_send(ctx, &input, off_in, &output, off_out, len, nonblock, more);
         }
         return guest_splice(ctx, &input, off_in, &output, off_out, len, nonblock);
     }
@@ -411,8 +414,9 @@ fn guest_splice(
     answer.map(|n| n as u64)
 }
 
-/// A pipe into a socket the sentry must see the bytes of (a netlink socket, a Unix socket with
-/// `SO_PASSCRED` at either end): at most 64 KiB read from the pipe, then the sentry's send.
+/// A pipe into a socket that takes bytes and no pages (a netlink socket, a Unix socket with
+/// `SO_PASSCRED` at either end, a UDP or ping socket): at most 64 KiB, as one send of the sentry.
+/// What the socket did not take stays in the pipe.
 #[allow(clippy::too_many_arguments)]
 fn splice_into_send(
     ctx: &mut ThreadContext,
@@ -422,6 +426,7 @@ fn splice_into_send(
     off_out: u64,
     len: usize,
     nonblock: bool,
+    more: bool,
 ) -> SysResult<u64> {
     if !pipe_like(input.kind) {
         return Err(Errno::EINVAL);
@@ -435,19 +440,10 @@ fn splice_into_send(
     let Some(in_fd) = input.raw() else {
         return Err(Errno::EINVAL);
     };
-    let mut buf = vec![0u8; len.min(SPLICE_PIECE)];
-    let n = loop {
-        match ctx.kernel.host().io_read(in_fd, &mut buf, None) {
-            Err(e) if e == Errno::EAGAIN && !nonblock => {
-                wait_fd(ctx, in_fd, POLLIN)?;
-            }
-            other => break other?,
-        }
-    };
-    if n == 0 {
-        return Ok(0);
-    }
-    crate::net::calls::send_bytes(ctx, output, &buf[..n])
+    let took = splice_through_tee(ctx, in_fd, len.min(SPLICE_PIECE), nonblock, |ctx, bytes| {
+        crate::net::calls::send_bytes(ctx, output, bytes, more).map(|n| n as usize)
+    })?;
+    Ok(took as u64)
 }
 
 /// Whether a sentry file takes an offset in a transfer: a pseudo file or a device.
@@ -543,7 +539,18 @@ fn sentry_splice(
             };
             return Ok(n as u64);
         }
-        return splice_through_tee(ctx, input, in_fd, output, oout, off_out, len, nonblock);
+        let Some(o) = sentry_of(output).cloned() else {
+            return Err(Errno::EINVAL);
+        };
+        let took = splice_through_tee(ctx, in_fd, len, nonblock, |ctx, bytes| {
+            o.write(ctx, output, bytes, oout)
+        })?;
+        if took > 0
+            && let Some(v) = oout
+        {
+            write_offset(ctx, off_out, v + took as u64)?;
+        }
+        return Ok(took as u64);
     }
     // A sentry file into a pipe.
     if !gives_splice(input) {
@@ -602,26 +609,24 @@ fn sentry_splice(
     }
 }
 
-/// A copy through `tee`: the input pipe's bytes are teed into a pipe of the call's own, written
-/// to the output, and only as many as the output took are read from the input.
-#[allow(clippy::too_many_arguments)]
+/// A copy through `tee`: the input pipe's bytes, at most `len`, are teed into a pipe of the call's
+/// own and given to `put`, and only as many as it took are read from the input. A reader of the
+/// input between the two takes bytes that went out already: the guest has no call that holds the
+/// input over both.
 fn splice_through_tee(
     ctx: &mut ThreadContext,
-    _input: &FileRef,
     in_fd: i32,
-    output: &FileRef,
-    oout: Option<u64>,
-    off_out: u64,
     len: usize,
     nonblock: bool,
-) -> SysResult<u64> {
+    put: impl FnOnce(&mut ThreadContext, &[u8]) -> SysResult<usize>,
+) -> SysResult<usize> {
     let host = Arc::clone(ctx.kernel.host());
     let (r, w) = host.io_pipe(false)?;
     let (r, w) = (
         crate::platform::HostFd::new(r, Arc::clone(&host)),
         crate::platform::HostFd::new(w, Arc::clone(&host)),
     );
-    // 1. Tee at most 64 KiB into the call's own pipe.
+    // 1. Tee into the call's own pipe.
     let teed = loop {
         match host.io_tee(in_fd, w.raw(), len, SPLICE_F_NONBLOCK) {
             Err(e) if e == Errno::EAGAIN && !nonblock => {
@@ -633,26 +638,19 @@ fn splice_through_tee(
     if teed == 0 {
         return Ok(0);
     }
-    // 2. Read the copy and write it to the output; an error keeps every byte in the input.
+    // 2. Read the copy and give it to the output; an error keeps every byte in the input.
     let mut buf = vec![0u8; teed];
     let n = host.io_read(r.raw(), &mut buf, None)?;
-    let Some(o) = sentry_of(output).cloned() else {
-        return Err(Errno::EINVAL);
-    };
-    let took = o.write(ctx, output, &buf[..n], oout)?;
+    let took = put(ctx, &buf[..n])?;
     // 3. Read from the input as many bytes as the output took.
-    let mut drop_buf = vec![0u8; took];
-    let mut left = took;
+    let mut left = took.min(n);
     while left > 0 {
-        match host.io_read(in_fd, &mut drop_buf[..left], None) {
+        match host.io_read(in_fd, &mut buf[..left], None) {
             Ok(0) | Err(_) => break,
             Ok(k) => left -= k,
         }
     }
-    if let Some(v) = oout {
-        write_offset(ctx, off_out, v + took as u64)?;
-    }
-    Ok(took as u64)
+    Ok(took)
 }
 
 fn sys_tee(ctx: &mut ThreadContext) -> SysResult<u64> {

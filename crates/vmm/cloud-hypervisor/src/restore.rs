@@ -29,6 +29,7 @@ use crate::api::model::{
     DiskConfig, ImageType, MemoryRestoreMode, PmemConfig, RateLimiterConfig, RestoreBody,
     RestoredNet,
 };
+use crate::desktop::DesktopDevices;
 
 /// The checkpoint's Cloud Hypervisor configuration.
 pub const CONFIG_FILE: &str = "config.json";
@@ -258,9 +259,8 @@ pub fn staged_by_link(name: &str) -> bool {
 pub struct ConfigRewrite {
     /// This VMM's own vsock socket.
     pub vsock_socket: PathBuf,
-    /// A desktop guest's framebuffer file, and the pointer's socket.
-    pub framebuffer: Option<PathBuf>,
-    pub pointer_socket: Option<PathBuf>,
+    /// A desktop guest's framebuffer file, and where its pointers' sockets are made.
+    pub desktop: Option<DesktopDevices>,
     /// This node's CPU profile file of the VM's template, where one applies.
     pub cpu_profile: Option<PathBuf>,
     /// Every drive of this VM, as this node lays it out.
@@ -321,25 +321,7 @@ impl ConfigRewrite {
         } else {
             return refuse("the checkpoint has no vsock device");
         }
-        if let (Some(path), Some(display)) = (
-            &self.framebuffer,
-            root.get_mut("display").filter(|v| !v.is_null()),
-        ) {
-            object(display, "display")?.insert(
-                "path".to_string(),
-                Value::String(path.display().to_string()),
-            );
-        }
-        if let (Some(socket), Some(Value::Array(inputs))) =
-            (&self.pointer_socket, root.get_mut("input"))
-        {
-            for input in inputs {
-                object(input, "input")?.insert(
-                    "socket".to_string(),
-                    Value::String(socket.display().to_string()),
-                );
-            }
-        }
+        self.rewrite_desktop(root)?;
         let Some(cpus) = root.get_mut("cpus") else {
             return refuse("the checkpoint has no vCPU configuration");
         };
@@ -360,6 +342,60 @@ impl ConfigRewrite {
         self.rewrite_pmem(root)?;
         self.rewrite_disks(root)?;
         self.rewrite_nets(root)
+    }
+
+    /// Points a desktop guest's display at this VM's framebuffer and each pointer, by its kind, at
+    /// its own socket. A checkpoint and a VM that disagree on having them refuse: the VMM would
+    /// else open the files of the VM that was captured.
+    fn rewrite_desktop(&self, root: &mut Map<String, Value>) -> Result<()> {
+        let has_display = root
+            .get("display")
+            .is_some_and(|display| !display.is_null());
+        let has_inputs = match root.get("input") {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(inputs)) => !inputs.is_empty(),
+            Some(_) => return refuse("the checkpoint's pointers are not a list"),
+        };
+        let Some(desktop) = &self.desktop else {
+            if has_display || has_inputs {
+                return refuse("the checkpoint has a desktop and this node gives this VM none");
+            }
+            return Ok(());
+        };
+        let Some(display) = root.get_mut("display").filter(|display| !display.is_null()) else {
+            return refuse("the checkpoint has no display and this VM one");
+        };
+        object(display, "display")?.insert(
+            "path".to_string(),
+            Value::String(desktop.framebuffer.display().to_string()),
+        );
+        let ours = desktop.inputs();
+        let Some(Value::Array(inputs)) = root.get_mut("input") else {
+            return refuse("the checkpoint has no pointers and this VM two");
+        };
+        if inputs.len() != ours.len() {
+            return refuse(format!(
+                "the checkpoint has {} pointers and this VM {}",
+                inputs.len(),
+                ours.len()
+            ));
+        }
+        for (saved, own) in inputs.iter_mut().zip(ours) {
+            let saved = object(saved, "pointer")?;
+            let kind = serde_json::to_value(own.kind)
+                .map_err(|error| DriverError::unsupported(OPERATION, error.to_string()))?;
+            if saved.get("kind") != Some(&kind) {
+                return refuse(format!(
+                    "the checkpoint has another pointer where this VM has a {}",
+                    kind.as_str().unwrap_or_default()
+                ));
+            }
+            saved.insert(
+                "socket".to_string(),
+                Value::String(own.socket.display().to_string()),
+            );
+        }
+        Ok(())
     }
 
     /// Points each saved pmem device at this node's file of its image. A device is matched by its

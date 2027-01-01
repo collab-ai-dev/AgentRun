@@ -4,7 +4,8 @@
 //! up to 6 (from ABI 6, abstract Unix sockets and signals are scoped too).
 //!
 //! This module plans the ruleset: the ABI, the access rights it handles (everything the ABI
-//! knows, so whatever no rule grants is denied) and each path's grant. The ruleset reaches no
+//! knows, so whatever no rule grants is denied) and each path's grant. It grants no TCP port: a VMM
+//! speaks over Unix sockets, vsock and its TAP queues alone. The ruleset reaches no
 //! `/proc`: a pagemap is passed as a descriptor the node opened.
 
 use std::path::PathBuf;
@@ -118,7 +119,7 @@ pub struct RulesetInputs {
     /// the outputs the node links in, which its delta directory's grant covers, and leaves this
     /// empty.
     pub capture_dirs: Vec<PathBuf>,
-    /// A desktop guest's display directory (Cloud Hypervisor): read and write.
+    /// The VM's own display directory, a desktop guest's (Cloud Hypervisor): read and write.
     pub display_dir: Option<PathBuf>,
 }
 
@@ -144,7 +145,8 @@ pub struct RulesetPlan {
     pub abi: u32,
     /// Every right the ruleset handles: what no rule grants is denied.
     pub handled_fs: u64,
-    /// Every TCP right the ruleset handles. A VMM's handles none: its network namespace holds it.
+    /// Every TCP right the ruleset handles. A VMM's handles both and grants no port, a second wall
+    /// behind its empty network namespace.
     pub handled_net: u64,
     pub scoped: u64,
     pub rules: Vec<PathRule>,
@@ -198,7 +200,7 @@ impl RulesetPlan {
         RulesetPlan {
             abi,
             handled_fs: handled,
-            handled_net: 0,
+            handled_net: net::BIND_TCP | net::CONNECT_TCP,
             scoped: scoped(abi),
             rules,
             ports: Vec::new(),

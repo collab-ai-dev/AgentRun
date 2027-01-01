@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use agentrun_artifact_format::DiskChainDocument;
+use agentrun_artifact_format::{DiskChainDocument, ObjectName};
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, ObjectDigest, SandboxId};
 use agentrun_vmm_driver::{Capture, MemoryForm};
@@ -125,11 +125,68 @@ pub struct PublishedDisk {
     pub drive: u32,
     /// The chain's document.
     pub document: DiskChainDocument,
-    /// Each layer's object as a local file, base first.
+    /// Each layer's object as a local file, base first. Those that the base image stands for are
+    /// not read and need not be there.
     pub layers: Vec<PathBuf>,
     /// The flat image the chain's lowest layers assemble to, and how many layers it stands for;
     /// none where the chain has no base of the disk's size (the image is then holes).
     pub base: Option<(PathBuf, usize)>,
+}
+
+/// The refusal of a node whose assembly lays out no chain.
+fn lays_out_no_chain() -> BoxError {
+    BoxError::new(crate::error::EngineError::Unsupported {
+        what: "a published disk chain on a node that lays out no chain".to_owned(),
+        location: snafu::location!(),
+    })
+}
+
+/// A delta that is being made of a published disk's layers: over the image that the lowest layers
+/// of the chain are, it has those above up to one of them. It is staged in the delta root that the
+/// disk's closure will have its hold in, and is removed where no closure takes it.
+#[derive(Debug)]
+pub struct StagedDelta {
+    /// Its directory, which goes with it.
+    pub(crate) dir: PathBuf,
+    /// The delta's file, under the name that it has in the closure's hold.
+    pub(crate) head: String,
+    pub(crate) drive: u32,
+    /// The disk's size.
+    pub(crate) size: u64,
+    /// The image it stands on, and how many of the chain's layers the image is.
+    pub(crate) base: (PathBuf, usize),
+    /// The layers of the chain that the image and the delta are, the lowest first.
+    pub(crate) names: Vec<ObjectName>,
+}
+
+impl StagedDelta {
+    /// The image it stands on, and how many of the chain's layers the image is.
+    pub fn base(&self) -> (PathBuf, usize) {
+        self.base.clone()
+    }
+
+    /// How many of the chain's layers the image and the delta are.
+    pub fn through(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Whether the disk of `drive` whose chain is `document` begins with what this one is.
+    pub fn is_of(&self, drive: u32, document: &DiskChainDocument) -> bool {
+        self.drive == drive
+            && self.size == document.virtual_size
+            && self.names.len() <= document.lowers.len()
+            && (self.names.iter())
+                .zip(&document.lowers)
+                .all(|(name, layer)| *name == layer.name)
+    }
+}
+
+impl Drop for StagedDelta {
+    fn drop(&mut self) {
+        if let Err(error) = agentrun_chains::VmDir::at(&self.dir).remove() {
+            tracing::warn!(dir = %self.dir.display(), %error, "an import's staging was not removed");
+        }
+    }
 }
 
 /// The record a published closure keeps of what the remote process serves it from, beside its
@@ -164,6 +221,13 @@ pub struct ServedClosure {
     pub image_reads: Option<agentrun_node_channel::records::backing::ImageReadsRef>,
 }
 
+impl ServedClosure {
+    /// The digest that a peer which holds the closure's objects is found by.
+    pub(crate) fn holder_source(&self) -> Option<ObjectDigest> {
+        ObjectDigest::parse(&self.source).ok()
+    }
+}
+
 /// An overlay image a restore maps from the remote process's shared device of it: the canonical
 /// text of the image's chain document and the copy of each layer it reads.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -190,8 +254,9 @@ pub struct RunningClosure {
     pub sandbox: SandboxId,
     /// The closure its backings serve.
     pub closure: std::sync::Arc<ServedClosure>,
-    /// Whether the run maps the closure's memory device.
-    pub memory: bool,
+    /// The first generation of the closure's memory chain whose data the run's memory device
+    /// reads, where the run maps one: those below it are a base that the run maps from a file.
+    pub memory: Option<usize>,
     /// The drives whose root devices the run stands on.
     pub drives: Vec<u32>,
 }
@@ -248,6 +313,40 @@ impl ServedClosure {
     }
 }
 
+/// What the capture of a run that ends with it writes beside the run's chains, but for the
+/// guest's memory.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChainWrites {
+    /// The run's chain directory; none for a run that has no chain.
+    pub dir: Option<PathBuf>,
+    /// What the seals of its writable disks write: a byte for each block of a disk, which is its
+    /// whole map, and the small files of each.
+    pub seals: u64,
+    /// The most that the folds of the checkpoint's hold write.
+    pub folds: u64,
+    /// The writer that takes the guest's memory as a layer, where the run has one.
+    pub memory: Option<PathBuf>,
+    /// The name in a checkpoint of the image that takes it otherwise.
+    pub image: Option<String>,
+}
+
+/// A template that the node holds whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldTemplate {
+    /// The reference that a start names it by.
+    pub reference: String,
+    /// The file of its record: told of ([`crate::entry::image_uses`]) before the template is
+    /// looked up.
+    pub record: std::path::PathBuf,
+    /// When its record was written.
+    pub installed: std::time::SystemTime,
+    /// The files that its VM names: its root, its overlay images and the bases of its data disks.
+    pub images: Vec<std::path::PathBuf>,
+}
+
+/// A served device kept for a reader until this is dropped.
+pub type KeptDevice = Box<dyn std::fmt::Debug + Send + Sync>;
+
 /// The realization of starts.
 pub trait StartAssembly: Send + Sync {
     /// Resolves a template reference, from local state, before anything is admitted.
@@ -255,6 +354,9 @@ pub trait StartAssembly: Send + Sync {
 
     /// Judges a data directory's room by `room` where it places a launch among several.
     fn judge_room_by(&self, _room: crate::flat::DiskRoom) {}
+
+    /// Looks for the filled copies of the remote parts it lays out in `parts`.
+    fn take_parts_from(&self, _parts: std::sync::Arc<crate::flat::PartStore>) {}
 
     /// The data directory a run of `sandbox` at `generation` is laid out in, where the
     /// assembly places runs among several.
@@ -359,6 +461,14 @@ pub trait StartAssembly: Send + Sync {
         }))
     }
 
+    /// A kill waits for what runs under the lock of `sandbox`: its captures leave out what only
+    /// saves space for a sandbox that lives on, until [`StartAssembly::hurried`] says as often
+    /// that the kill is over.
+    fn hurry(&self, _sandbox: SandboxId) {}
+
+    /// The end of one [`StartAssembly::hurry`].
+    fn hurried(&self, _sandbox: SandboxId) {}
+
     /// Retains what a capture of `sandbox` cut or sealed, under the checkpoint's hold; answers
     /// the disk chain the row records.
     fn seal(
@@ -371,6 +481,17 @@ pub trait StartAssembly: Send + Sync {
     /// runs again, and the VMM took back the pages the capture held: what the seal closed in
     /// the run's directory opens again for the run's next capture.
     fn ran_again(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    /// Folds the disk chains of the running guest of `sandbox` at `generation` that are nearly as
+    /// deep as an engine takes, before a move of the guest: each move that does not commit adds a
+    /// file to every chain.
+    fn make_room_for_a_move(
         &self,
         _sandbox: SandboxId,
         _generation: ExecutionGeneration,
@@ -424,6 +545,16 @@ pub trait StartAssembly: Send + Sync {
         MemoryForm::Image
     }
 
+    /// What a capture that stops the run of `sandbox` at `generation` for good writes beside its
+    /// chains, but for the guest's memory. A run with no chain writes nothing there.
+    fn chain_writes(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Result<ChainWrites, BoxError> {
+        Ok(ChainWrites::default())
+    }
+
     /// Whether a restore laid out here can lay a filled part of a chain's newer generations
     /// over a flat memory image of the generations below them, as layered memory.
     fn lays_parts(&self) -> bool {
@@ -436,8 +567,15 @@ pub trait StartAssembly: Send + Sync {
         false
     }
 
-    /// Why the remote process's backings are withdrawn now (it is hung or down); none while
-    /// they are not, or where the assembly serves nothing remote.
+    /// Whether a further start may stand on the remote process's devices now: it serves, and the
+    /// host has room for its devices.
+    fn offers_remote(&self) -> bool {
+        self.serves_remote() && self.remote_withdrawn().is_none()
+    }
+
+    /// Why no start opens a backing of the remote process now (it is hung or down, or the host
+    /// has next to no room for its devices); none while one may, or where the assembly serves
+    /// nothing remote.
     fn remote_withdrawn(&self) -> Option<String> {
         None
     }
@@ -460,6 +598,27 @@ pub trait StartAssembly: Send + Sync {
     /// before its row runs.
     fn holds_backings(&self, _sandbox: SandboxId, _generation: ExecutionGeneration) -> bool {
         false
+    }
+
+    /// Whether a close of a run's backing failed and is to be asked again.
+    fn owes_closes(&self) -> bool {
+        false
+    }
+
+    /// Asks the remote process again for each close of a run's backing that failed; answers those
+    /// closed now.
+    fn close_owed_backings(&self) -> Vec<(super::BackingKind, SandboxId, u64)> {
+        Vec::new()
+    }
+
+    /// Keeps the device that the disks of the run of `sandbox` at `generation` stand on until the
+    /// answer is dropped, also once the run's VMM is gone. None where the run stands on none.
+    fn keep_device(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Option<KeptDevice> {
+        None
     }
 
     /// Each run that stands on backings of the remote process, with the closure they serve.
@@ -573,6 +732,18 @@ pub trait StartAssembly: Send + Sync {
         }))
     }
 
+    /// The templates held whole, each once. An error where a record cannot be read, which may
+    /// name any image; one that does not decode is held by nobody.
+    fn held_templates(&self) -> Result<Vec<HeldTemplate>, BoxError> {
+        Ok(Vec::new())
+    }
+
+    /// Lets the record of the template `reference`, held whole, go: the next start that names it
+    /// finds no template. Its images stay. Answers whether there was one.
+    fn let_go_template(&self, _reference: &str) -> Result<bool, BoxError> {
+        Ok(false)
+    }
+
     /// The templates held at their head.
     fn template_heads(&self) -> Vec<super::local::TemplateHeadRecord> {
         Vec::new()
@@ -603,12 +774,27 @@ pub trait StartAssembly: Send + Sync {
 
     /// Lays out `disk` of the published closure in `checkpoint`, where it is not laid out yet:
     /// the closure's `drive-<i>.img` names the image, and the layers above it become one sealed
-    /// delta under the closure's hold, which a restore lays out as a capture's chain.
-    fn lay_out_published(&self, _checkpoint: &Path, _disk: &PublishedDisk) -> Result<(), BoxError> {
-        Err(BoxError::new(crate::error::EngineError::Unsupported {
-            what: "a published disk chain on a node that lays out no chain".to_owned(),
-            location: snafu::location!(),
-        }))
+    /// delta under the closure's hold, which a restore lays out as a capture's chain. The delta is
+    /// `staged` where that has a part of the layers already, and is `disk`'s.
+    fn lay_out_published(
+        &self,
+        _checkpoint: &Path,
+        _disk: &PublishedDisk,
+        _staged: Option<StagedDelta>,
+    ) -> Result<(), BoxError> {
+        Err(lays_out_no_chain())
+    }
+
+    /// Adds the layers of `disk` that `staged` does not have to it, or makes a delta of them where
+    /// it is none or of another disk: for the published closure that `checkpoint` will be the
+    /// directory of. An error removes it.
+    fn stage_published(
+        &self,
+        _checkpoint: &Path,
+        _disk: &PublishedDisk,
+        _staged: Option<StagedDelta>,
+    ) -> Result<StagedDelta, BoxError> {
+        Err(lays_out_no_chain())
     }
 
     /// Takes back what [`StartAssembly::lay_out_published`] laid out of drive `drive` of the

@@ -19,10 +19,13 @@ the Windows agent keeps a server of its own that implements the same wire.
 
 ## Vsock ports
 
-The agent listens on vsock port 1024 (the wire) and 1025 (forwards), and serves only peer CID 2
-([contracts/guest-wire.md](../contracts/guest-wire.md#transport)). It accepts only when a poll of the listener shows a
+The agent listens on vsock port 1024 (the wire), 1025 (forwards) and 1026 (the wire again, for what the node itself asks), and serves only peer CID 2
+([contracts/guest-wire.md](../contracts/guest-wire.md#transport)). Port 1026 has 6 places of its own and 2 more for recovery work, so a sandbox whose
+clients hold every connection of port 1024 is still probed, captured and paused. No client reaches it: the network process dials the other two alone. The agent accepts only when a poll of the listener shows a
 connection waiting (a non-blocking accept on an empty vsock listener sleeps until the next timer tick). A failed accept is
-retried after a pause from 10 ms to 1 s. A listener task that panics is started again after 1 s.
+retried after a pause from 10 ms to 1 s. A listener task that panics is started again after 1 s. What the agent turns away (a stranger's
+connection, one past the bound, a failed accept) is counted, and a line is written at the 1st, 2nd, 4th, 8th and so on, so a flood does not fill the
+console.
 
 ## Start
 
@@ -33,7 +36,7 @@ The order is fixed, and each step's place has a reason.
 device, queue and mount it announces, several for one NFS mount (about 7 of the 59 ms that a live mount takes in a guest just
 restored, M-383). A root that wants such a program names it itself.
 
-2. Raise its descriptor limit to the sum the caps need when full (9,044 by default) before it binds a listener; refuse to
+2. Raise its descriptor limit to the sum the caps need when full (9,328 by default) before it binds a listener; refuse to
 start where it cannot. An agent whose kernel has no pidfd refuses to start.
 
 3. Build the runtime and the reaper; open `/dev/kmsg` and read it for OOM kills.
@@ -44,21 +47,32 @@ start where it cannot. An agent whose kernel has no pidfd refuses to start.
 `/sys/kernel/mm/damon/admin`: page out file pages untouched for that age, anonymous pages left alone, over every
 `System RAM` range of `/proc/iomem`, at any depth of the map (ranges at most 1 GiB apart taken as one), with the node's quotas and watermarks
 and the reclaim module's own intervals (sample 5 ms, aggregate 100 ms, update 1 s; 50 ms / 1 s and 200 ms / 4 s stored
-4 to 6 % fewer pages and were judged no help). A kernel without DAMON sysfs runs no reclaim, and the agent starts. Then
+4 to 6 % fewer pages and were judged no help). The scheme states every bound of its pattern: a new scheme's bounds are 0,
+and one that names no region size matches no region. The quota's weights are 0 for size, 0 for accesses and 1 for age, so
+a pass that has more than its quota takes the longest untouched first. A write the kernel refuses leaves no context: half
+of one would read as a stopped one, and may lack the filter for anonymous pages. A kernel without DAMON sysfs runs no
+reclaim, and the agent starts. Then
 start the **reclaim pacer**. It takes whichever reclaim runs: this context where one runs, otherwise the kernel's
-reclaim module where it is enabled or where a `stop_reclaim` of this agent stopped it (a capture may stop the module
-before the pacer's first look, and the restored guest's pacer has then never seen it run: the stop's mark travels in
-the snapshot beside the floor). A module the agent never saw run and never stopped is left as the kernel's command
-line set it. It looks every 30 s on the blocking pool, off every request's path. A running
-reclaim stops once it has run for at least its minimum age plus two looks, and two looks in a row each gave back
-less than 8 MiB (the context's reclaimed bytes, or the scheme's applied bytes after a stats update). A stopped
+reclaim module where it is enabled, or where the pacer or a `stop_reclaim` of this agent stopped it (a capture may stop
+the module before the pacer's first look, and the restored guest's pacer has then never seen it run: the stop's mark
+travels in the snapshot beside the floor). A module the agent never saw run and never stopped is left as the kernel's
+command line set it. It looks every 30 s on the blocking pool, off every request's path. A look is **quiet** where the
+reclaim gave back less than 8 MiB since the last one (the context's applied bytes after a stats update, or the module's
+reclaimed bytes), or where the guest holds less than 16 MiB of file pages: what goes and comes back then is the agent's
+own program. A running reclaim stops after two quiet looks in a row, once it ran for at least twice its minimum age plus
+two looks: the first pass over a page only marks it, and the one an age later takes it. A stopped
 reclaim keeps its **floor**, the lowest `Active(file) + Inactive(file)` of `/proc/meminfo` seen since the stop, and
-starts again when file pages reach 16 MiB above the floor, unless a `stop_reclaim` holds it. A stop or start that
-fails changes nothing, and the next look tries again; the agent logs the first failure once. A stopped reclaim keeps
+starts again when file pages reach 16 MiB above the floor, unless a `stop_reclaim` holds it. **A module never starts a
+second time**: the kernel keeps its scheme, and with it the place where its quota ended the last pass; the run after it
+waits for a target that is gone, reads as enabled and takes nothing until the guest boots again, and a snapshot carries
+that to every restored guest. A context starts in its place, over the module's range (the guest's memory where that is
+empty) with the module's age, and the pacer goes on with the context. A stop or start that
+fails changes nothing, and the next look tries again; the agent logs the first failure once. A stopped context keeps
 its configuration: an age or a range given to it meanwhile is written and takes effect at its start. A restore
 seed's age goes to the reclaim the pacer takes: the context's scheme, committed while it runs, or the module's
 `min_age`, committed with `commit_inputs` while it runs; a seed's age starts a context only where no reclaim was
-taken. The pacer's
+taken. A look, a `stop_reclaim` and the ranges of a guest that grows wait for each other: each writes many files of one
+context, and a look that saw no hold must not start a reclaim between a capture's stop and its cut. The pacer's
 state lives in guest memory, so a snapshot carries it to every restored guest. Measured (M-55): the third idle pause's memory layer 41.0 to 31.0 MiB and 21.7 to
 11.7 MiB; a stop costs 0.6 to 1.1 ms, a start 51 to 63 us.
 
@@ -93,33 +107,38 @@ An idle agent (512 MiB guest) holds 3,456 KiB of resident memory and 9 threads (
 
 | Thread | Count | Runs |
 |---|---|---|
-| Original thread | 1 | The orphan collector on `SIGCHLD` (as PID 1) |
+| Original thread | 1 | The orphan collector on `SIGCHLD` (as PID 1), and the two accept loops |
 | Runtime workers | One per vCPU, 2 to 8, nice -10 | Every connection, stream, watch and forward, as tasks |
 | Blocking pool | Up to 16 | Transfers' file work (one job a transfer at a time), stats, metrics, workspaces |
-| Birth threads | 4, for the agent's life | Every `fork` and `exec` of a child |
+| Birth threads | 4, for the agent's life | Every `fork` and `exec` of a child, side by side; 256 starts wait for one, and one more is refused as `resource_exhausted` before anything is begun |
 | Dedicated threads | One per lifecycle request | Mounts, reclaim, quiesce, thaw, resize |
 | Sentry threads | 2 while a sentry runs, in a sentry guest only | The drain of the sentry's log (64 KiB stack) and the reader of its control connection (256 KiB stack) ([sentry/integration.md](../sentry/integration.md#start)) |
 
-1. A child belongs to the thread that forked it, so every child is born on a birth thread that never exits.
+1. A child belongs to the thread that forked it, so every child is born on a birth thread that never exits, not even when
+a start panics. An orphan belongs to the original thread, whose collector waits for that thread's children alone
+(`__WNOTHREAD`): it needs no list of the agent's own children and no lock across a launch, so a program that loads slowly
+delays no other launch, and an own child that ended and still drains hides no orphan.
 
 2. Each child's pidfd is registered with the reactor; only when it is readable is the child looked at, with a wait that
 does not consume the status. **A leader stays a zombie until its output drains**, so its pid (its group ID) names no other
 process.
 
 3. An idle agent runs no timer except the reclaim pacer's look every 30 s (in every Linux guest, even one with no reclaim),
-each connection's keepalive and the checks of supervised executions.
+the looks at [what a resting guest gives back](#a-resting-guest), each connection's keepalive and the checks of supervised
+executions.
 
 | Cap (design goals, not measured) | Default |
 |---|---|
-| Connections, plus recovery connections | 64, plus 4 that take only lifecycle and control work |
+| Connections, plus recovery connections | 64, plus 4 that take only hooks and lifecycle, control and recovery work; the node's own port 6, plus 2 |
 | Forwarded TCP connections | 256 |
 | Ordinary jobs; requests in flight per connection | 256; 32 |
-| Control, lifecycle, recovery jobs | 16, 2, 2 |
+| Hook, control, lifecycle, recovery, write-back jobs | 2, 16, 2, 2, 4 |
 | Live processes; file watches | 1,024; 64 |
 | Duplicate waiters; uncertain keys | 256; 256 |
 | Bytes queued to one connection; reader control frames | 4 MiB; 64 |
-| Input queued to one process; to all | 1 MiB; 32 MiB |
-| Open transfers; an upload's window; upload bytes credited and unwritten in all | 16; 4 MiB; 32 MiB |
+| Input granted to one process and not yet read by it; to all past 16 KiB of each | 1 MiB; 16 MiB |
+| Open transfers; an upload's window | 16; 2 MiB, so 32 MiB wait for a disk that stands still |
+| Records of exited processes that a client still reads, past the 64 kept | 64 |
 | Download bytes queued to one connection | 1 MiB |
 | Output over every stream past each stream's 64 KiB floor | 16 MiB |
 
@@ -142,14 +161,32 @@ that exited first. A stream is read whether or not a client is attached, so a de
 Short reads share the 32 KiB blocks they are read into, so a process that writes short lines makes the agent hold little more than
 its rings count.
 
-3. An attached client more than its ring's window behind stops the stream's reader: a slow client slows its process as a
-pipe would, and loses no byte.
+3. A client says how much it takes: an execute, a session or an attach may name an `output_window`, and each stream then comes only as far as the
+client granted, the streams in turn. A client with one stream that it does not read still gets the others and every answer. A client that names
+none gets what there is as fast as its connection takes it. An attached client that has not read what its ring can hold stops the stream's reader: a slow client slows its process as
+a pipe would, and loses no byte. What a ring can hold is its floor, what it holds of the shared budget and what is left of that,
+up to 256 KiB: **with the budget empty, a client 64 KiB behind stops its stream, and no unread byte is dropped for room.**
 
-4. Input carries its offset; the agent skips bytes it already accepted and refuses a gap. Past the input bounds, an
-execution answers `InputRefused` with the offset where room ended; a session a retryable `resource_exhausted` naming it.
+4. Input carries its offset; the agent skips bytes it already accepted and refuses a gap. **Input comes under credit**: the answer of a start or an
+attach names the offset that the client may send up to, and the agent raises it as the process reads, so a program that does not read holds up nobody
+but who feeds it. Bytes past the credit get `InputRefused` with the offset where it ended. A process that closed its input, or that is gone, answers
+once `InputRefused` with `ended`, and everything sent to it later goes nowhere.
 
-5. `KillExecution` and `CloseSession` signal the whole group or session; a kill with `grace_ms` sends SIGTERM first and kills
-once the leader ends or the grace (at most 60 s) passes; after the leader, its streams get 2 s to end.
+4a. One connection has a process's output at a time. Another that attaches takes it over, and the first is told (`Detached`) and stays a
+connection. An attach that asks for the exit alone takes nobody's place and holds back no output.
+
+5. `KillExecution` signals the whole process group. `CloseSession` ends every process of a PTY's session, also the background jobs
+to which an interactive shell gave groups of their own; a program that began a session of its own runs on. **Both also end what a
+process left running after its own end**, for as long as the agent keeps its record (item 6): the leader is reaped by then and its PID may
+be another process's, so the agent signals only the members of a group or session of that number while no process has the number. The kernel gives
+a number out again only once no process, group or session has it. A process that left nothing when it was reaped is never looked for. Nothing
+is ended only because its parent ended, and inside a sentry a kill after the end reaches nothing. A kill with `grace_ms` sends SIGTERM first and kills
+once the leader ends or the grace (at most 60 s) passes; from the later of the leader's end and the kill, its streams get 2 s to end.
+**An execution that nobody killed exits once every stream has ended.** In `sh -c "worker & echo started"` the leader ends at once and
+`worker` holds the pipe: its later output arrives, it is never cut off by a closed pipe, and the exit comes after it. A client that
+wants the exit at once redirects the background program's output; one that gives the execution a timeout has the whole group killed
+at it. A session and a supervised execution get the 2 s after their leader without a kill: a terminal ends with its shell, and a
+restart waits for no program that the leader left running.
 
 6. An exited process keeps its record, output and status until 64 later exits push it out, or the output budget needs its
 bytes. A process that has not exited is never evicted.
@@ -157,11 +194,16 @@ bytes. A process that has not exited is never evicted.
 7. A start under a name while a process of that name runs starts nothing and answers that process with `started: false`.
 Names live in the process registry, which a snapshot carries.
 
-8. A process's environment is the agent's own, the defaults over it, the request's over them, and its user's home as `HOME`
-where none names one.
+8. A process's environment is the agent's own, the sandbox's defaults over it, the request's over them, and its user's home as `HOME`
+where none names one. That holds for executions, sessions, supervised restarts and hooks. A start of the application, a replacement and a
+supervised restart take their turn first and read the defaults then, so what waited behind another start does not start with a map
+that a delivery replaced meanwhile; the application's state records the epoch and revision it was started with. The
+SDK daemon takes no defaults: its initialization carries the whole map, and a later map takes its place. A request that
+names an empty name, a name with `=` or a zero byte, or an `AGENTRUN_INTERNAL_*` name is refused before anything starts.
 
-9. A leader the kernel's OOM killer ended carries `oom_killed` on its exit: the agent reads each kill from `/dev/kmsg` and
-marks the leader of its pid while the leader is unreaped (an exit by SIGKILL reads the log before the reap). In a sentry
+9. A leader the kernel's OOM killer ended carries `oom_killed` on its exit: the agent reads each kill from `/dev/kmsg`, and an
+exit by SIGKILL reads the log to its end and asks for its own PID before it is told, while the leader is unreaped. The memory
+guard marks a leader before it signals it. In a sentry
 guest a leader whose process the sentry ended for memory carries it too ([Memory guard](#memory-guard)). The metrics
 count every kill and keep the latest 32, which the sandbox's usage carries.
 
@@ -177,7 +219,7 @@ starts, and a combination the kernel or bubblewrap would refuse cannot be built.
 
 | `confinement` | What the process holds | Launch |
 |---|---|---|
-| Absent or `none` | What its user holds | Root with pipes: `posix_spawn`, no hook; otherwise `fork` and the hook |
+| Absent or `none` | What its user holds | Root with pipes and no OOM adjustment: `posix_spawn`, no hook, a bare name looked up in the child's `PATH` first; otherwise `fork` and the hook |
 | `hardened` | No capability in any set, `no_new_privs`, the filter | `fork`; the hook drops the bounding set, clears ambient and inheritable, changes the IDs, sets `no_new_privs`, installs the filter |
 | `sandbox` | bubblewrap's sandbox, as its user; the filter | `fork`; the hook changes the IDs and sets `no_new_privs`, then bubblewrap runs |
 | `kernel` | What its identity gives it inside the sentry | The sentry's control channel ([sentry/README.md](../sentry/README.md)) |
@@ -216,7 +258,7 @@ one guest file; the public API is [contracts/api/sandboxes.md](../contracts/api/
 | Bounds | 128 entries; names at most 256 bytes; values at most 32,768 bytes; at most 131,072 bytes in all |
 | Publication | Present even when empty; atomic rename in the same directory, no sync. One update at a time, from the map it starts from to the map it leaves, so none undoes another; a request that changes nothing answers the held map and writes no file |
 | Permissions | Root-owned directory 0700, file 0600; a configured reader group gets 0750 and 0640 |
-| Restore | Memory keeps the map and revision; a reseed republishes under a new epoch; a disk-only boot applies the boot record again |
+| Restore | Memory keeps the map, its revision and its epoch; a disk-only boot applies the boot record again |
 
 The file holds user defaults only: per-command overrides and host-only credentials are excluded; `AGENTRUN_INTERNAL_*` names
 and the SDK daemon's reserved names are refused. The agent publishes its file before it acknowledges its in-memory map; a live
@@ -234,11 +276,21 @@ readiness, supervision and optional stop declaration, under the reserved name `t
 it); a memory snapshot carries the declaration. No restart accepts a command, user, directory or readiness override.
 
 A replacement (create or resume with `restart_application`, or the explicit restart route) is serialized with automatic launches
-of the name: it invalidates old supervision, runs the optional stop command, terminates the managed group with a grace, waits for
-the exit, then starts the fixed command with the selected defaults. A stop failure leaves the replacement failed and starts no
-other application; a readiness failure stops the new execution and its supervision and attempts the declared stop. The last
+of the name. It runs the optional stop command, terminates the managed group (SIGTERM, SIGKILL after 10 s) and waits for the exit;
+then it invalidates the old supervision and starts the fixed command with the selected defaults. Every step works within the
+replacement's one deadline. **The old process is the application until it has ended**: a stop command that fails or runs too long, or a process that
+outlives SIGKILL, leaves the replacement failed and starts nothing, and the old process keeps its supervision, its generation and
+its environment, so the next replacement ends it. A readiness failure attempts the declared stop for at most 3 s and ends the new
+execution and its supervision. A readiness command runs as the application's user and in its directory, for the node's check of
+a first start too, and one check takes 5 s at most, so a command that hangs is asked again and not waited for. The last
 operation is kept: an identical retry within the same environment epoch and revision returns its outcome; an older generation
 cannot ask another replacement. Changing the environment alone never replaces the application.
+
+**An application that ends.** A command that ended and is not started again leaves the application `failed`, with its
+`exit_code` and `last_output`, the last 1 KiB of its standard error. The node looks at this between two readiness
+checks, so a start whose application ended fails within a second, not at the readiness timeout. A command that
+ended with 0 and declares a stop only launched what runs: nothing failed, and the readiness check decides. Who asked for
+the start is told the code and the text; the host logs the code only, since the text is the tenant's.
 
 ## Supervision
 
@@ -246,14 +298,18 @@ An execute with a name may carry a supervision (at most 32 names):
 
 | Part | Behavior |
 |---|---|
-| Liveness | Every `period_ms` from `initial_delay_ms` after each start: a TCP connect to 127.0.0.1 or an HTTP `GET` that answers 2xx, within `timeout_ms` |
+| Liveness | Every `period_ms` from `initial_delay_ms` after each start: a TCP connect to `127.0.0.1`, then `::1`, or an HTTP `GET` there that answers 2xx, within `timeout_ms` |
 | A failed liveness | `failure_threshold` failures in a row end the execution: SIGTERM to its group, SIGKILL after a 10 s grace |
 | Restart | `never`, `on_failure` (an exit other than 0, or a liveness end), `always`; a pause of 10 s, doubled after each start, up to 300 s; a run of at least 600 s resets it |
-| Freeze | No check runs from a quiesce until the thaw |
-| Hook hold | No check runs from the start of a `before_checkpoint` hook until an `after_restore` request, a restore's seed, or the hook's wait plus a hold of 600 s passes |
+| Freeze, workload hold | No check runs and no restart begins from a quiesce until the thaw, nor while a hold stops the workload |
+| Hook hold | No check runs and no restart begins from the start of a `before_checkpoint` hook until the `after_restore` that follows has ended ([Hooks](#hooks)) |
+| Counters | An execution that takes over a name goes on with its counts, unless the name ended 600 s ago or more. A report lists 32 names at most |
 | Restore | Each check waits out its initial delay again, with no failure counted |
+| A hold within a check | A check that failed counts only where no freeze, workload hold, hook or restore began or stood between its begin and its end: each is counted as it begins, since a short one may come and go inside one check |
+| What a run leaves | Once a leader that was told to end has exited, what is left of its group is killed before the leader is reaped, so the next run finds its port free |
 
-A supervision needs a name, and a liveness a process on the guest's network: a sandbox with a private network is refused. A client
+A supervision needs a name, and a liveness a process on the guest's network: a sandbox with a private network is refused. The SDK's execute carries one, and
+`agentrun sandbox exec --name NAME` with `--restart` and `--liveness tcp:PORT` or `http:PORT/PATH` asks for it; that command answers the first end. A client
 stops a supervised name by killing it. The application owns `template-start`, supervised only where it declares liveness or a
 restart; the SDK daemon is always supervised.
 
@@ -270,12 +326,23 @@ the limit; it then looks at most once per look interval.
 | A killed process that still exits, the kernel's or its own | Waits, at most 10 s from the kill: another end would take a second process. A kill of the kernel's during the guard's walk is one too: the guard reads the count again before it ends a process |
 | No process worth ending | Raises the limit by half the reserve, up to a rescue cap, never into the kernel's floor |
 | The workload let go during a rescue | Lowers the limit again |
+| A resize during a rescue | Keeps the raise within the new memory's cap while the workload holds more than the new base less a margin; else the base again |
 
 The guard chooses as the kernel does (resident pages plus the adjustment as a share of the limit), leaves PID 1 and a process with a
 negative adjustment alone, takes one at -1000 last, and passes over one that would free less than the margin. A create may turn early
 kills off (`memory_guard.early_kill`; without it they are on), and the node then sends `SetMemoryGuard`
-once the guest is ready; off, the guard ends nothing but still rescues. The guard allocates nothing once it runs, apart from a kill's
-record; it costs 256 KiB and one thread.
+once the guest is ready; off, the guard ends nothing: where a process is worth ending it leaves it to the kernel, with the reserve still
+whole, and it rescues where there is none. The guard allocates nothing once it runs, apart from a kill's record.
+
+**Nothing is needed first when memory is short.** Before the agent enters `user`, the guard's thread does once all that a look does: it
+reads both files, walks `/proc` and writes the limit. The pages of its stack and buffers and the kernel's own behind the walk are then
+charged to the root, not to the workload. The agent waits at most 1 s for that look.
+
+**A kill goes through a descriptor of the process** (`pidfd_open`), and the guard reads the process again under it: a number that another
+process took since the walk ends nobody. A second thread, `agentrun-agent-release`, then has the kernel give the memory back at once
+(`process_mrelease`), since a victim that is stuck in the kernel keeps its memory until its last thread has ended; the call may wait for
+the victim's memory map, so the guard does not make it itself. Where no descriptor can be had the signal goes by the number, and a kernel
+without the call gives the memory back at the process's end. The two threads have stacks of 256 KiB and 64 KiB.
 
 **In a sentry guest the guard ends no process.** Every process of the workload but the agent is the sentry or one of its helpers, whose
 end would end every tenant process. The sentry's memory watch ends one tenant process instead, at the soft limit
@@ -300,13 +367,58 @@ leader `oom_killed` and counts as an OOM kill of the cgroup's scope with its res
 The thresholds are design goals, not compared with others; the behavior was measured: at about 660,000 file pages a second of churn
 the guard ended `dd` 4 s after the churn began (M-103).
 
+## A resting guest
+
+A guest is alone with its memory, so what its kernel keeps for speed stays until the guest itself lets it go. The agent gives
+two such stocks back, on the blocking pool, as the start's `Hello` told it
+([contracts/guest-wire.md](../contracts/guest-wire.md#what-a-resting-guest-gives-back)); an agent that was told nothing
+since its guest booted runs neither.
+
+**The CPUs' free lists**, in every Linux guest, every `machine.trim_free_lists_secs` (10; 0 is never). The kernel keeps
+what a CPU frees on a list of that CPU, which free page reporting does not see: over 100 MiB in a busy guest of two CPUs,
+and the kernel stops shrinking the list of an idle CPU after some seconds. Where the guest used less than half of one CPU
+since the last look, its lists hold at least 4 MiB for each CPU and `/proc/sys/vm/percpu_pagelist_high_fraction` reads 0
+(any other value is somebody's own floor, and theirs), the agent writes 1,000,000 there, which lowers the floor to the
+kernel's least, and writes `/proc/sys/vm/stat_refresh` eight times a round, at most four rounds, each write taking an
+eighth of every list (at most 8 MiB of it), until less than 2 MiB is left for each CPU or a round takes nothing. Then it
+writes 0 back, whatever happened: a pipe and short-lived memory are up to two fifths slower under the low floor. The
+agent logs the first failure once.
+
+**The caches of the workload**, only in the guest of a sandbox that asks for it (`idle_reclaim` of the create,
+[contracts/api/sandboxes.md](../contracts/api/sandboxes.md#create)). A command that walks many files leaves their names and
+inodes in the kernel, which DAMON never takes, and the pages of what it read. The next such command reads them again,
+so nobody is given this unasked. The agent reads the workload's cgroup every 10 s, or every `after_secs` where that is
+less:
+
+1. The first look after the guest was told keeps what the caches hold as their **floor**: `slab_reclaimable`, and
+`active_file` with `inactive_file`, of `memory.stat`. Most of what a restored guest holds then is shared with every guest of its
+template. A later look lowers the floor to what it finds, never raises it.
+
+2. A workload that used more than `max_cpu_millicores` (50) since the last look works, and its rest begins anew.
+
+3. Once it rested for `after_secs` and the caches hold at least `min_growth_mib` (32) above the floor, the agent writes `2` to
+`drop_caches`, then `16777216 swappiness=0` to the cgroup's `memory.reclaim`, again and again, until the file pages are within
+16 MiB of the floor, the kernel gives no more, the guest is told something else, or others in the guest used more CPU
+than 10 ms and half of the time the reclaim took. Names do not go through `memory.reclaim`: the kernel does not count freed slab
+as reclaimed from a cgroup, and would go over its lists again and again. The processes' own memory is not touched.
+
+4. What the caches hold then is the new floor, also after a failure: a kernel that refuses is not asked again at every look. The
+agent logs the first failure once.
+
+What both looks compare with lies in guest memory, and their clocks stand still in a snapshot, so the first look after a
+restore compares like with like. A kernel with no `memory.reclaim` takes no `idle_reclaim` but "never": the hello is refused, and
+the start with it.
+
 ## Diagnostics
 
 A create may ask the node to record its guest; a guest whose create did not ask runs none of this. The node's `GetDiagnostics` starts
 the recording and renews its lease; with no request the guest stops sampling; a restore forgets it. A thread looks every period from a
 random point: a guest below the watermark (`diagnostics.watermark_percent` of the node, or the create's) with no new kill ends the look
 there, taking no sample. Past the watermark it samples memory, online CPUs, use, load, the workload cgroup, what the guard did and the
-largest and busiest processes into a bounded ring; an OOM event samples whatever the watermark says. Each answer holds what no request has
+largest and busiest processes into a bounded ring; an OOM event samples whatever the watermark says. A kill, the kernel's or the guard's,
+wakes the thread at once, since a period later the victim is gone and the memory free; two looks that kills ask for are at least 1 s apart.
+The sample of an event carries the 32 largest rows of the table of processes that the kernel logs before it chooses (`kernel_tasks`, each at most
+256 bytes), once for each kill that logged one. Each answer holds what no request has
 confirmed and names an offer; the next request confirms it, so a guest that answers late loses nothing. A process's command line is
 sampled only where the create asks. Bounds: the ring covers 90 s in 8 to 64 slots; a sample scans at most 4,096 processes; a command line is at most
 256 bytes; an answer at most 512 KiB. The memory guard's walk of the workload reads at most 4,096 processes within 500 ms and
@@ -320,14 +432,16 @@ A template's start may declare a `before_checkpoint` and an `after_restore` hook
 | Part | Behavior |
 |---|---|
 | Hand-over | `SetHooks` replaces the hooks, with the start's user, directory and environment, on a boot before the start; a snapshot carries them |
-| Run | `RunHook` names the point, the reason and `wait_ms`; the hook runs for the smaller of `wait_ms` and its `timeout_ms`, as the start's user, with `AGENTRUN_HOOK` and `AGENTRUN_HOOK_REASON` |
-| Exec | Passes on exit 0; past its time SIGTERM, then SIGKILL after a 2 s grace, answering `timed_out` with the last 2,048 bytes of its stderr; the agent keeps the last 8 runs of each hook; an `after_restore` waits at most 60 s |
-| HTTP | A `POST` with no body to a path on 127.0.0.1 with `AgentRun-Hook` and `AgentRun-Hook-Reason` headers; passes on 2xx |
+| Run | `RunHook` names the point, the reason and `wait_ms`; the hook runs for the smaller of what is left of `wait_ms` and its `timeout_ms`, its own start included, as the start's user, with `AGENTRUN_HOOK` and `AGENTRUN_HOOK_REASON`. A guest runs one hook at a time, the first asked for first; one whose turn does not come within its wait answers `timed_out` |
+| Exec | Passes on exit 0; past its time its group gets SIGTERM, then SIGKILL once its leader ended or after 2 s, answering `timed_out` with the last 2,048 bytes of its stderr; the agent keeps the last 8 runs of each hook; an `after_restore` waits at most 60 s |
+| HTTP | A `POST` with no body to a path on `127.0.0.1`, or on `::1` where nothing listens there, with `AgentRun-Hook` and `AgentRun-Hook-Reason` headers; passes on 2xx. One that did not pass says what became of it: nobody listens, no answer in time, the status |
+| Hold | From the start of `before_checkpoint` the application is closed on purpose, so no liveness check runs and nothing supervised starts again until the `after_restore` that follows has ended. A restore keeps the hold until then; a guest with no `after_restore` is let go by the request, or by the restore. Where neither comes, the hold ends 600 s after the hook's time. An older `after_restore` that ends does not end the hold of a newer capture |
 | Sync and async | A sync run answers its outcome; an async run answers `started` and its outcome goes to the report |
 | Keys | A run is kept by its key with the restore it ran in: a request under the key of a run in the same restore takes its answer; a key from before the restore runs the hook again |
 
 The agent refuses a set that breaks the points' rules (an async hook that aborts, an async `before_checkpoint`, an `after_restore` over
-60 s, `on_expiry_abort` on anything but an aborting `before_checkpoint`). A hook takes no lifecycle thread.
+60 s, `on_expiry_abort` on anything but an aborting `before_checkpoint`). A hook takes no lifecycle thread and no ordinary job: it has two places of
+its own, on every connection.
 
 ## Files, watches and forwards
 
@@ -349,19 +463,21 @@ The agent refuses a set that breaks the points' rules (an async hook that aborts
 The reader applies `FileInput` and `FileCredit` in frame order and never waits for a disk; one blocking job at a time writes an upload's
 queue and grants credit as it writes, so a frozen or slow filesystem stalls that upload alone. `in_place` writes as bytes arrive;
 `atomic` writes `.<name>.agentrun-upload.<id>` beside the target and renames it over the target after the last byte, keeping the
-replaced file's owner and mode. At the cap of open transfers, an open reclaims the upload without a connection longest. **No transfer
+replaced file's owner, and its mode unless the open names one. The target is what a link names, not the link. An upload that ends in any other way leaves no
+file. A client that gives an upload up says so (`EndTransfer`), and its place and its file go at once. At the cap of open transfers, an open reclaims the upload without a connection longest. **No transfer
 calls `fsync`.**
 
 **A connection's writer.** One writer task owns a connection's write side and serves four bounded lanes in this order:
 
 | Lane | Carries | Bound and rule |
 |---|---|---|
-| Control | What the connection's reader answers itself: the handshake, input acknowledgements, refusals | The reader never waits on a lane, so a full control lane means the peer stopped reading, and the connection is dropped |
-| Credit | Uploads' grants of credit | At most one mark per open upload; the writer turns a mark into a frame of the upload's latest credit when it writes it, so many grants cost one frame |
+| Control | What the connection's reader answers itself: the handshake, refusals | The reader reads on only with room for its answers; without any for 5 s the peer has stopped reading, and the connection is dropped |
+| Credit | Grants of credit, of uploads and of processes' input | At most one mark for each; the writer turns a mark into a frame of the latest credit when it writes it, so many grants cost one frame. None goes before the answer that names its upload or process |
 | Data | Answers, process output, watch events | 256 slots and a byte budget; a producer reserves both before it builds a frame and waits for them, so a slow peer slows its producers |
 | File | Downloads' bytes | 16 slots and a byte budget of its own, so a download moves only when nothing else waits and never takes the room answers need |
 
-The writer keeps the connection from going silent with a keepalive. Upload frames below 16 KiB are gathered into one
+The writer keeps the connection from going silent with a keepalive. A peer that ended its side still gets its answers, its processes' output and its downloads: it
+can grant no more, so they come as fast as it reads, each frame within 15 s. Upload frames below 16 KiB are gathered into one
 buffer before a write; a download reads one 256 KiB chunk at a time, and only as far as the host's credit allows. The
 reader's frame buffer is reused and never zeroed. Evidence (sandbox-lab): a file moves 660 MiB/s up and 929 MiB/s down at about 2.1 vCPU seconds a GiB on a shared host
 ([provenance.md](../provenance.md#measurements), M-11).
@@ -420,18 +536,20 @@ driver for one): the directory `/sys/bus/platform/drivers/vmgenid` holds a link 
 
 5. On a restore, requires `Ready` to name the seed's machine ID.
 
-6. On a cold boot of an Android guest, runs the Android readiness check until it passes ([Android mode](#android-mode)).
+6. With virtio-fs devices, waits for and mounts them.
 
-7. With virtio-fs devices, waits for and mounts them.
+An Android guest that booted is ready later: once its run's egress is open, the node runs the Android readiness check until it
+passes ([Android mode](#android-mode)).
 
 | Timeout | Default |
 |---|---|
-| Boot budget for the agent's answer | 30 s |
+| The whole wait, after a boot and after a restore | `lifecycle.guest_answer_timeout_secs` (30); a firmware guest's is `vmm.cloud_hv.guest_boot_timeout_secs`; never past its start's deadline |
 | One connect and exchange | 5 s |
-| Longest gap between attempts | 2 ms |
+| Longest gap between attempts | 2 ms; 100 ms for the management port of a firmware guest, whose system boots for tens of seconds |
 
 A caller's deadline and cancellation bound the wait. **An answer the guest gave disqualifies it; a guest that never answered is
-inconclusive, never lost.** The node's perf log records the connect and the handshake apart, the connects tried and the agent's own
+inconclusive, never lost**, and the error says its last reason. A refusal the guest marks retryable is no answer yet, and so is one frame that breaks the wire: the
+next connection may be answered. Every other refusal is final, and the start ends at once. The node's perf log records the connect and the handshake apart, the connects tried and the agent's own
 marks.
 
 ## The SDK daemon
@@ -456,8 +574,9 @@ tools release names it. An old one stays in the list as long as a checkpoint may
 
 1. The node gives the agent the metadata document (`ServeMetadata`) on the connection of each start of the daemon. The agent answers
 `PUT /latest/api/token` and `GET /` for `169.254.169.254:80` (`instanceID`, `envID`, empty `address`, `accessTokenHash`: the SHA-512
-of the credential) from a port of the guest's loopback the kernel picks; a `cgroup/connect4` program on the root of the guest's
-hierarchy rewrites a connect to the address into a connect to that port, so the agent holds no socket on port 80 (which would refuse a
+of the credential) from a port of the guest's loopback the kernel picks; two programs on the root of the guest's
+hierarchy (`cgroup/connect4` and, for a socket that serves both families and names the address as `::ffff:169.254.169.254`, `cgroup/connect6`) rewrite a
+connect to the address into a connect to that port, so the agent holds no socket on port 80 (which would refuse a
 tenant's wildcard bind) and the guest needs no NIC to reach it. Any process of the guest may connect there: the agent holds at most 8
 connections, ends the oldest for a ninth, and gives each 2 s from its accept to the end of its answer.
 
@@ -535,22 +654,34 @@ marks its inode (`SHMEM_F_MEMFD`, `0x40000000`), and shmem's `unlocked_ioctl` an
 `SET_PROT_MASK` map to seals (removing write adds `F_SEAL_FUTURE_WRITE`); `PIN` answers not purged, `UNPIN` does nothing, `GET_PIN_STATUS` answers
 pinned; `PURGE_ALL_CACHES` needs `CAP_SYS_ADMIN`; `GET_FILE_ID` answers the inode number.
 
+**The binder change.** Android freezes the binder of an application that it stops, by a process ID of its own PID namespace, and the
+driver compares it with IDs of the first namespace: it finds nobody, and Android then turns its freezer off, or it finds another
+process. A service that is frozen so is never thawed, and Android's system server dies over and over while `sys.boot_completed` stays
+set. With the change, `BINDER_FREEZE` and `BINDER_GET_FROZEN_INFO` look the process up once in the caller's namespace, hold it for the
+call and compare tasks; an ID of no process stays `-EINVAL`, and a caller in the first namespace sees no difference.
+`CONFIG_ANDROID_BINDER_FREEZE_VPID` has no prompt and is on with the driver, so a node reads from the configuration that the change is
+in. Evidence (sandbox-lab): 1 of about 23 startup snapshots had its composer frozen so. The patch has not been built in this
+repository yet.
+
 **The recipe's options** (6.18 only, without the address space switcher): `ANDROID_BINDER_IPC`, `ANDROID_BINDERFS`,
 `ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"`; `DMABUF_HEAPS`, `DMABUF_HEAPS_SYSTEM`, `SW_SYNC`, `BLK_DEV_WRITE_MOUNTED`; `NET_CLS_ACT`,
 `NET_CLS_BPF`, `NET_ACT_BPF`, `NET_SCH_INGRESS` and the netfilter matches, targets, sockets, TPROXY, conntrack netlink and the diag options netd needs;
 `RTC_CLASS`, `RTC_HCTOSYS`, the RTC interfaces and `RTC_DRV_TEST`; `INPUT_UINPUT`; `QUOTA`, `QUOTACTL`, `QFMT_V2`; `MEMFD_ASHMEM_COMPAT`; and
-`PSI_DEFAULT_DISABLED` off. A node refuses an Android kernel whose configuration lacks `ANDROID_BINDERFS`, `MEMFD_ASHMEM_COMPAT` or
-`BLK_DEV_WRITE_MOUNTED`.
+`PSI_DEFAULT_DISABLED` off. A node refuses an Android kernel whose configuration lacks `ANDROID_BINDERFS`,
+`ANDROID_BINDER_FREEZE_VPID`, `MEMFD_ASHMEM_COMPAT` or `BLK_DEV_WRITE_MOUNTED`.
 
 | Part | Behavior |
 |---|---|
-| Boot | The node adds `agentrun_android=1`. After it enters `user`, the agent starts `agentrun-agent --android-init`, which runs Android's `/init` as PID 1 of new mount, UTS, IPC, cgroup and PID namespaces, with the guest's cgroup2 mount out of its view. Android's init starts with the fixed arguments `qemu=1 androidboot.hardware=redroid androidboot.use_memfd=1 androidboot.selinux=permissive androidboot.redroid_gpu_mode=guest androidboot.redroid_width=720 androidboot.redroid_height=1280 androidboot.redroid_dpi=240 androidboot.redroid_fps=30`, then `androidboot.redroid_net_ndns=<n>` and the `androidboot.redroid_net_dns<N>` resolvers; the agent writes the init's PID to `/run/agentrun-agent/android-init.pid` |
-| Network | Android shares the guest's network namespace; the agent's channel is vsock, which Android's routing does not reach. The agent passes the guest's resolvers to Android's init as `androidboot.redroid_net_dns<N>` arguments. Android's network setup clears the link's addresses and cycles IPv6, so the readiness check writes back what it took |
-| Readiness | Once the agent answers, `agentrun-agent --android-ready` passes when Android reports `sys.boot_completed=1` and, with a network, its table for the link holds a default route; without IPv4 the guest then solicits a router, and the node's advertisement names its resolver. `--android-ready [--for-ms N]` polls every 250 ms for a window of 10 s by default and exits 0 ready, 1 not ready yet, 2 when Android's init has not been running for a 5 s grace (a boot that will never complete), 3 when the check failed (the node fails the boot at once) |
-| Commands | `agentrun-agent --android-exec -- PROGRAM` runs in Android's namespaces with the environment Android's init gives its services: the exports of `/init.environ.rc` and `/data/system/environ/classpath`. An IPv4 address write-back runs `/vendor/bin/ipconfigstore` |
+| Boot | The node adds `agentrun_android=1`. After it enters `user`, the agent starts `agentrun-agent --android-init`, which runs Android's `/init` as PID 1 of new mount, UTS, IPC, cgroup and PID namespaces, with the guest's cgroup2 mount out of its view and `PATH=/system/bin:/system/xbin` as its whole environment. Android's init starts with the fixed arguments `qemu=1 androidboot.hardware=redroid androidboot.use_memfd=1 androidboot.selinux=permissive androidboot.redroid_gpu_mode=guest androidboot.redroid_width=720 androidboot.redroid_height=1280 androidboot.redroid_dpi=240 androidboot.redroid_fps=30`, then, where the guest has IPv4 and an IPv4 resolver, `androidboot.redroid_net_ndns=1` and `androidboot.redroid_net_dns1=<resolver>`: Android's static network takes no IPv6 one. `/run/agentrun-agent/android-init.pid` holds the init's PID and when it started, since a PID alone names another process later. The agent's collector empties the file and logs the exit code or the signal when Android's init ends; nothing starts it again |
+| Properties | Before Android's init starts, a copy of the image's `/system/build.prop` in the agent's own directory (mode `0600`) is laid over the file, in Android's mount namespace alone: two lines, then the image's own, so what the image sets itself wins, there or in a later property file. `service.sf.prime_shader_cache=0`: the composer compiles its shaders when a picture needs them, not ahead at each start at a real-time priority. `ro.hardware.egl`: the OpenGL driver that the image's own script takes, `angle` where `libEGL_angle.so` lies in `/vendor/lib64/egl` or `/system/lib64`, else `swiftshader` where `libEGL_swiftshader.so` does, else no line; the script sets it a stage of the boot after the first process that needs it. An image without the file starts no Android. Evidence (sandbox-lab): with one CPU a create took 11.1 s where it had taken 19.9 s |
+| Network | Android shares the guest's network namespace; the agent's channel is vsock, which Android's routing does not reach. Android sets its IPv4 up from the link's address. That setup clears the link's addresses and turns IPv6 off and on again, so the readiness check gives back, once, what it took: the gateways' permanent neighbours, the IPv6 address and the IPv6 default route, as a route that a router advertised. A guest without IPv4 starts with `/vendor/bin/ipconfigstore` covered: of no address it would make a static network on which Android's boot fails over and over |
+| Readiness | `agentrun-agent --android-ready` passes when Android reports `sys.boot_completed=1`, its services `SurfaceFlinger`, `input` and `activity` are registered and, with a network, its table for the link holds a default route. The property alone says nothing of the services: it stays set when Android's system server is gone. Without IPv4 it waits until Android has turned IPv6 on again, gives the network back, sends one router solicitation from `::`, and passes once Android has the route: the node's advertisement names its resolver. `--android-ready [--for-ms N]` polls every 250 ms for a window of 10 s by default and exits 0 ready, 1 not ready yet, 2 when Android's init has not been running for a 5 s grace (a boot that will never complete), 3 when the check failed. The node runs it over and over, each time for 10 s, until it passes, for 180 s and no longer than the start's own deadline. On 2 and 3 it fails the start at once, and so it does when the VMM ends. A restore, a fork and a resume wait for nothing: Android had booted when it was captured. A startup build looks once more right before its capture, with `--android-serving`, one look at the three services within 15 s: whatever is not a clean yes fails the build, retryable, and nothing is captured |
+| Commands | `agentrun-agent --android-exec -- PROGRAM` (`agentrun sandbox exec --android`, and `pty --android`) runs in Android's namespaces with the environment Android's init gives its services: its own, then the exports of `/init.environ.rc` and of `/data/system/environ/classpath`, the last value of a name winning. A command without it runs in the agent's namespaces, where files are read and written too. It answers the program's exit code, or 128 and the signal; one that cannot run answers as `--env-exec` does |
+
+What an operator makes and sets for such guests is in [android.md](android.md).
 
 The profile admits cold create, restore, startup and memory checkpoints, pause, local resume, automatic pause (which stays on its node
-with no archive delay) and fork, commands, files, forwards and PTYs. It refuses disk snapshots, template publication, warm starts, resize,
+with no archive delay, whatever the tenant's archive policy) and fork, commands, files, forwards and PTYs. It refuses disk snapshots, template publication, warm starts, resize,
 mounts and data disks, a template start, replicas, archive and moves (the sandbox does not survive the loss of its node), rollback, a named
 POSIX user, the public environment APIs, 32-bit images and GPU rendering; a refusal answers `unsupported_combination`, before any
 operation is written, from capabilities the node registers.

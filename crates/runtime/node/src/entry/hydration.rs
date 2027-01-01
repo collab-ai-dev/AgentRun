@@ -11,10 +11,10 @@
 //! Its disk jobs follow its memory jobs: at every level each disk chain's head job
 //! (`rootfs-head-<document>`: the bootstrap extents its document does not carry, warmed into the
 //! sparse cache), at `disk` and `full` also the whole chain, keyed as a running disk's job is. At
-//! `hot` its hot jobs follow every disk job: its memory chain's playback plan (`hot-memory-<chain>`)
-//! and each disk chain's read record (`hot-rootfs-<document>`), each cut at
-//! `hydration.hot_cap_bytes`, and each overlay image's recorded first reads
-//! (`hot-image-<chain>`, the image's chain identity), cut at `hydration.hot_image_cap_bytes`,
+//! `hot` its hot jobs follow every disk job: its memory chain's playback plan (`hot-memory-<chain>`),
+//! each disk chain's read record (`hot-rootfs-<document>`) and each overlay image's recorded first
+//! reads (`hot-image-<chain>-<reads>`, the image's chain identity and a digest of the reads), cut at `hydration.hot_memory_cap_bytes`,
+//! `hydration.hot_disk_cap_bytes` and `hydration.hot_image_cap_bytes`,
 //! warmed into the sparse cache, held in the ledger of hot entries (`hot`). Between the disk and
 //! the hot jobs, each image of a template held at its head whose chain the node was told makes
 //! its head job (`image-head-<assembly>`), read under the template's manifest digest by the
@@ -29,10 +29,21 @@
 //! derived, and walks the queue: the jobs that waited at the last pass in their places, less
 //! those no longer derived or now running; then the jobs of the sandboxes that started running
 //! since, in start order; then every other job in derivation order. It starts each job that
-//! misses objects from the node's stores while fewer than `hydration.max_fills` fill: none while
-//! the hydration store's disk is pressed, none while another job of its chain fills (they share
-//! the chain's bitmaps), and none within 30 s of the job's last unfinished fill. A job not
-//! started keeps its place and the walk goes on. A job names only the objects the stores lack.
+//! misses objects from the node's stores while fewer than `hydration.max_fills` of its kind
+//! fill (memory chains, and everything else): none while every disk of the hydration store is pressed,
+//! none while another job of its chain fills (they share the chain's bitmaps), and none within
+//! 30 s of the job's last unfinished fill. The disk of a running guest waits
+//! `hydration.disk_delay_secs` from when a pass first saw it run, so that a burst's link goes to
+//! its memory first. A job not started keeps its place and the walk goes on. A job names only
+//! the objects the stores lack.
+//!
+//! After the jobs come the templates that restores left to the loop
+//! ([`Engine::pull_in_background`]): a restore maps the template's images from served devices,
+//! and only later starts want them decoded. Each is pulled whole once
+//! `hydration.disk_delay_secs` passed since the first restore that asked, as one fill of a disk
+//! with the same number, pressure and retry; after [`PULL_TRIES`] failures it is left to the
+//! template's next start. Its fetches wait with the fills of disks until a boot joins it.
+//!
 //! Each fill runs on a thread of its own, blocked on the remote process, and its end wakes the
 //! next pass, as does a sandbox that started running. While starts are hot (a create runs, or
 //! the last ended less than 100 ms ago) passes are spaced 250 ms apart from their beginnings,
@@ -52,22 +63,27 @@ use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest, SandboxId, Tena
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::{Grant, LogicalExtent};
 use agentrun_node_channel::records::jobs::{
-    Fate, ForgetRanges, HotJob, HotOutcome, HydrationJob, JobKind, JobObject,
+    Fate, ForgetRanges, HotJob, HotOutcome, HotRange, HydrationJob, JobKind, JobObject,
 };
+use agentrun_remote_reads::ObjectRef;
 use agentrun_vmm_driver::Driver;
 use parking_lot::{Condvar, Mutex};
 
 use crate::engine::{Core, Engine};
 use crate::entry::maintenance::{publication, publication_store};
+use crate::entry::pull::TemplatePull;
 use crate::error::{EngineError, Result};
 use crate::flat::GenerationNames;
-use crate::hot::{HOT_HELD, HotLedger};
+use crate::hot::{Clock, HOT_HELD, Here, HotLedger, LOOK_EVERY};
 use crate::hydrated::Standings;
-use crate::metrics::METRICS;
-use crate::subsystems::{ServedClosure, ServedDisk};
+use crate::metrics::{FilledKind, METRICS};
+use crate::subsystems::{FetchPurpose, ServedClosure, ServedDisk};
 
 /// The period of the hydration loop when nothing wakes it.
 pub const HYDRATION_TICK: Duration = Duration::from_secs(5);
+
+/// How often the sparse cache comes down to its budget.
+const SPARSE_SWEEP: Duration = Duration::from_secs(60);
 
 /// How long a job whose fill did not finish waits before it runs again.
 pub const FILL_RETRY: Duration = Duration::from_secs(30);
@@ -108,7 +124,7 @@ pub struct HeldStartup {
     pub flat: FlatAsk,
     /// Its memory chain, where the node fills it: none where the node built the checkpoint or
     /// its publication stores no memory chain.
-    memory: Option<HeldChain>,
+    memory: Option<Box<HeldChain>>,
     /// Its disk chains, where the node fills them.
     disks: Vec<HeldStartupDisk>,
     /// The hot jobs of its chains, memory first; each pass gives them the node's cap.
@@ -173,7 +189,10 @@ struct HeldChain {
     generations: Vec<GenerationNames>,
     /// Each generation's bitmaps and frame index, the newest generation first.
     head: Vec<JobObject>,
-    /// Each generation's data, the newest generation first.
+    /// The first generation whose data is read from its object: a run over a base that this node
+    /// holds decoded reads none of the data below.
+    from: usize,
+    /// The data of each generation from `from` on, the newest generation first.
     data: Vec<JobObject>,
 }
 
@@ -247,7 +266,7 @@ impl HeldStartup {
             || laid;
         let memory = !self.flat.memory
             || self.level != DistributionLevel::Full
-            || self.memory.as_ref().is_none_or(decoded);
+            || self.memory.as_deref().is_none_or(decoded);
         disk && memory
     }
 }
@@ -265,12 +284,23 @@ pub struct HydrationReport {
     pub running: usize,
     /// Jobs not started: a retry not due, the disk pressed, or every fill taken.
     pub waiting: usize,
+    /// Of the waiting, the jobs of memory chains.
+    pub waiting_memory: usize,
     /// Fills cancelled because their job is no longer derived.
     pub cancelled: usize,
     /// Of the waiting, the jobs whose missing bytes the store's budget has no room for.
     pub over_budget: usize,
     /// The bytes the derived jobs miss.
     pub missing_bytes: u64,
+}
+
+/// What the counts of the fills and of the waiting jobs call a job of `kind`.
+fn filled_kind(kind: JobKind) -> FilledKind {
+    if kind == JobKind::Memory {
+        FilledKind::Memory
+    } else {
+        FilledKind::Disk
+    }
 }
 
 /// The held checkpoints and the fills that run.
@@ -324,31 +354,91 @@ impl Drop for CreateRunning<'_> {
     }
 }
 
+/// A fill that runs: its job's key and kind, and the document of the chain it fills. A
+/// template's pull fills no one chain and counts among the disks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunningFill {
+    key: String,
+    chain: Option<ObjectDigest>,
+    kind: JobKind,
+}
+
+/// A template that restores left to the loop: they map its images from served devices, and
+/// later starts want it whole.
+#[derive(Clone, Debug)]
+struct WantedTemplate {
+    pull: TemplatePull,
+    /// How long one pull may take.
+    budget: Duration,
+    /// When the first restore asked.
+    since: Instant,
+    /// The pulls that failed.
+    failures: u32,
+}
+
+impl WantedTemplate {
+    /// Its pull's key among the fills.
+    fn key(&self) -> String {
+        format!("template-{}", self.pull.template.reference)
+    }
+}
+
+/// A digest of the extents `reads`, to tell one image's records apart.
+fn reads_digest(reads: &[agentrun_artifact_format::Extent]) -> u64 {
+    let mut bytes = Vec::with_capacity(reads.len() * 16);
+    for extent in reads {
+        bytes.extend_from_slice(&extent.offset.to_le_bytes());
+        bytes.extend_from_slice(&extent.length.to_le_bytes());
+    }
+    let digest = ObjectDigest::of_bytes(&bytes);
+    (digest.as_bytes().iter().take(8)).fold(0, |high, byte| high << 8 | u64::from(*byte))
+}
+
+/// The file under the data directory that keeps the ledger of hot entries.
+const HOT_FILE: &str = "hot-entries.json";
+
+/// The longest the last starts of the hot entries go unkept while nothing else of them changes.
+const HOT_KEPT_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// The pulls of one template that may fail before the loop leaves it to the template's next
+/// start.
+pub const PULL_TRIES: u32 = 3;
+
 #[derive(Debug, Default)]
 struct HydrationState {
     held: Vec<HeldStartup>,
-    /// The key of each running fill, with the document of the chain it fills.
-    running: Vec<(String, ObjectDigest)>,
+    running: Vec<RunningFill>,
+    /// The templates to pull, in the order they were asked for.
+    templates: Vec<WantedTemplate>,
     retry: ahash::AHashMap<String, Instant>,
     /// Each finished head job of extents, until it counts as held no more.
     ranged: ahash::AHashMap<String, Instant>,
-    /// The memory chains of the running guests' closures, by document and source, as the last
-    /// pass read them.
-    chains: ahash::AHashMap<(ObjectDigest, String), Arc<HeldChain>>,
+    /// The memory chains of the running guests' closures, by document, source and the first
+    /// generation they read data of, as the last pass read them.
+    chains: ahash::AHashMap<(ObjectDigest, String, usize), Arc<HeldChain>>,
     /// Their disk chains, likewise.
     disks: ahash::AHashMap<(ObjectDigest, String), Arc<HeldDisk>>,
-    /// What this engine last added to the process's waiting jobs and missing bytes.
-    reported: (i64, i64),
+    /// When a pass first saw each of those disk chains' documents run.
+    disks_since: ahash::AHashMap<ObjectDigest, Instant>,
+    /// What this engine last added to the process's waiting jobs, of memory and of disks, and to
+    /// its missing bytes.
+    reported: ([i64; 2], i64),
     /// The bytes each running fill of the store misses, by key: what it commits of the budget.
     committed: ahash::AHashMap<String, u64>,
     /// What an eviction may take of the store's objects, as the last pass found.
     standings: Arc<Standings>,
     /// The hot entries.
     hot: HotLedger,
-    /// What this engine last added to the process's hot entries, held bytes and budget.
-    hot_reported: (i64, i64, i64),
-    /// When the first pass ran: an idle entry's span counts from it where nothing started since.
-    epoch: Option<Instant>,
+    /// When what the stores hold of them was last looked at.
+    hot_looked: Option<Instant>,
+    /// When the sparse cache was last brought down to its budget.
+    sparse_swept: Option<Instant>,
+    /// When their file was last written, or read by the first pass; none before that.
+    hot_kept: Option<Instant>,
+    /// What entries that are gone brought in and the remote process has not let go of yet.
+    unforgotten: Vec<HotRange>,
+    /// What this engine last added to the process's hot entries, held bytes, budget and cut bytes.
+    hot_reported: (i64, i64, i64, i64),
     /// The held checkpoints whose asked flat forms are settled.
     ready: Vec<ArtifactId>,
     /// The keys of the jobs that waited at the last pass, in their places.
@@ -364,6 +454,21 @@ impl Hydration {
     /// Records a start of `reference`: a template's or a checkpoint's.
     pub(crate) fn started(&self, reference: String) {
         self.started.lock().insert(reference, Instant::now());
+    }
+
+    /// Forgets the starts that are `idle` ago: to the hot entries they are none.
+    fn forget_starts(&self, now: Instant, idle: Duration) {
+        let mut started = self.started.lock();
+        started.retain(|_, at| now.saturating_duration_since(*at) < idle);
+    }
+
+    /// Takes in the starts an earlier process knew of, but where this one knows of a later.
+    fn started_before(&self, starts: Vec<(String, Instant)>) {
+        let mut started = self.started.lock();
+        for (reference, at) in starts {
+            let known = started.entry(reference).or_insert(at);
+            *known = at.max(*known);
+        }
     }
 
     /// The last start of any of `references`.
@@ -405,6 +510,22 @@ impl Hydration {
         state.woken = true;
         drop(state);
         self.wake.notify_all();
+    }
+
+    /// Wants the template of `pull` held whole, pulled within `budget`; one already wanted keeps
+    /// its place and its time.
+    pub(crate) fn want_template(&self, pull: TemplatePull, budget: Duration) {
+        let mut state = self.state.lock();
+        let reference = &pull.template.reference;
+        if (state.templates.iter()).any(|wanted| &wanted.pull.template.reference == reference) {
+            return;
+        }
+        state.templates.push(WantedTemplate {
+            pull,
+            budget,
+            since: Instant::now(),
+            failures: 0,
+        });
     }
 
     /// Wakes the next pass.
@@ -458,15 +579,20 @@ impl<D: Driver + 'static> Engine<D> {
                         chain.document
                     )));
                 }
-                let chain_held =
-                    held_chain(identity, frozen.document(), &served.source, &served.grants)?;
+                let chain_held = held_chain(
+                    identity,
+                    frozen.document(),
+                    0,
+                    &served.source,
+                    &served.grants,
+                )?;
                 publication_store(&core.settings)?
                     .write_object(
                         &ObjectName::Content(ObjectDigest::from_bytes(*identity.as_bytes())),
                         frozen.bytes(),
                     )
                     .map_err(publication("write a pushed memory chain's document"))?;
-                Some(chain_held)
+                Some(Box::new(chain_held))
             }
         };
         let mut hot = Vec::new();
@@ -624,7 +750,10 @@ impl<D: Driver + 'static> Engine<D> {
                 continue;
             };
             let identity = ObjectDigest::from_bytes(*record.image.as_bytes());
-            let key = format!("hot-image-{identity}");
+            // Many templates stand on one image, and each starts another program from it: the
+            // jobs of two checkpoints are one only where they read the same.
+            let read = reads_digest(reads);
+            let key = format!("hot-image-{identity}-{read:016x}");
             if held.hot.iter().any(|chain| chain.key == key) {
                 continue;
             }
@@ -673,8 +802,6 @@ impl<D: Driver + 'static> Engine<D> {
         object: &agentrun_artifact_format::SizedObject,
         key: &str,
     ) -> std::result::Result<agentrun_artifact_format::ImageReads, String> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static FETCHES: AtomicU64 = AtomicU64::new(0);
         let core = &self.core;
         let ObjectName::Content(digest) = object.name else {
             return Err("the document is not named by its content".to_owned());
@@ -686,11 +813,9 @@ impl<D: Driver + 'static> Engine<D> {
         let bytes = match std::fs::read(store.object_path(&object.name)) {
             Ok(bytes) => bytes,
             Err(_) => {
-                let staging = core.settings.data_dir.join("decoded").join(format!(
-                    ".image-reads.{}.{}.tmp",
-                    std::process::id(),
-                    FETCHES.fetch_add(1, Ordering::Relaxed)
-                ));
+                let staging = core.settings.data_dir.join("decoded").join(
+                    agentrun_chains::names::temporary_name("image-reads", "document"),
+                );
                 let deadline = u64::try_from(core.now_ms()).unwrap_or(0) + 60_000;
                 let fetched = std::fs::create_dir_all(&staging)
                     .map_err(|error| error.to_string())
@@ -701,10 +826,12 @@ impl<D: Driver + 'static> Engine<D> {
                                     digest: key.to_owned(),
                                     size: object.size,
                                     name: "image-reads".to_owned(),
+                                    source: None,
                                 }],
                                 &staging,
                                 deadline,
                                 None,
+                                &FetchPurpose::later_starts(),
                             )
                             .map_err(|error| error.to_string())
                     })
@@ -905,6 +1032,7 @@ impl<D: Driver + 'static> Engine<D> {
                 std::mem::take(&mut state.started),
             )
         };
+        self.learn_hot();
         self.settle_ready();
         let jobs = queue(
             derive(core, &running, &disks, &held, tenant),
@@ -925,7 +1053,6 @@ impl<D: Driver + 'static> Engine<D> {
         {
             let now = Instant::now();
             let mut state = core.hydration.state.lock();
-            state.epoch.get_or_insert(now);
             state.hot.derived(
                 jobs.iter()
                     .filter(|(_, job)| job.hot.is_some())
@@ -933,13 +1060,15 @@ impl<D: Driver + 'static> Engine<D> {
                 now,
             );
         }
+        self.look_at_hot();
         self.sweep_hot();
         let standings = Arc::new(standings(core, &running, &disks, &held, &jobs));
         core.hydration.state.lock().standings = Arc::clone(&standings);
         let running = core.hydration.state.lock().running.clone();
-        for (key, _) in running
+        for RunningFill { key, .. } in running
             .iter()
-            .filter(|(key, _)| !jobs.iter().any(|(_, job)| &job.key == key))
+            .filter(|fill| fill.chain.is_some())
+            .filter(|fill| !jobs.iter().any(|(_, job)| job.key == fill.key))
         {
             report.cancelled += 1;
             if let Err(error) = core.remote.cancel_fill(key) {
@@ -947,9 +1076,15 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         let dirs = core.chain_object_dirs();
-        let pressed = core.settings.hydration_dirs.first().is_some_and(|dir| {
-            crate::entry::flat_build::pressed(core.disk.measure(dir), core.settings.disk_watermarks)
-        });
+        // An object goes to a filesystem with room: one is enough. What warms the sparse cache is
+        // judged by the cache's own.
+        let marks = core.settings.disk_watermarks;
+        let pressed_at = |dir: &std::path::Path| {
+            crate::entry::flat_build::pressed(core.disk.measure(dir), marks)
+        };
+        let dirs_of_store = &core.settings.hydration_dirs;
+        let pressed = !dirs_of_store.is_empty() && dirs_of_store.iter().all(|dir| pressed_at(dir));
+        let cache_pressed = (core.settings.sparse_cache_dir.as_deref()).map_or(pressed, pressed_at);
         let now = Instant::now();
         core.hydration
             .state
@@ -961,6 +1096,7 @@ impl<D: Driver + 'static> Engine<D> {
             core.settings.hydration_max_bytes,
             core.disk.as_ref(),
         );
+        let early = self.early_disks(&disks, &held, now);
         let mut committed = committed(core, &jobs, &standings);
         let mut complete = ahash::AHashSet::new();
         for (chain, mut job) in jobs {
@@ -984,19 +1120,39 @@ impl<D: Driver + 'static> Engine<D> {
             report.missing_bytes += missing;
             {
                 let mut state = core.hydration.state.lock();
-                if state.running.iter().any(|(key, _)| *key == job.key) {
+                if state.running.iter().any(|fill| fill.key == job.key) {
                     report.running += 1;
                     continue;
                 }
                 // A chain's jobs share its bitmaps: one fills at a time, so neither finds the
                 // other's objects busy.
-                if pressed
-                    || state.running.len() >= core.settings.hydration_max_fills.max(1)
-                    || state.running.iter().any(|(_, running)| *running == chain)
-                    || state.retry.get(&job.key).is_some_and(|due| *due > now)
-                {
+                let alike = |fill: &&RunningFill| {
+                    (fill.kind == JobKind::Memory) == (job.kind == JobKind::Memory)
+                };
+                let mut waits = |why: &'static str, job: HydrationJob| {
                     report.waiting += 1;
+                    report.waiting_memory += usize::from(job.kind == JobKind::Memory);
+                    tracing::debug!(key = %job.key, kind = ?job.kind, missing, why, "a hydration job waits");
                     waiting.push(job.key);
+                };
+                let running = &state.running;
+                let why = if if ranged { cache_pressed } else { pressed } {
+                    Some("the disk is pressed")
+                } else if early.contains(&job.key) {
+                    Some("its delay is not over")
+                } else if running.iter().filter(alike).count()
+                    >= core.settings.hydration_max_fills.max(1)
+                {
+                    Some("every place of its kind is taken")
+                } else if running.iter().any(|fill| fill.chain == Some(chain)) {
+                    Some("another job of its chain fills")
+                } else if state.retry.get(&job.key).is_some_and(|due| *due > now) {
+                    Some("it failed, and its next try is not due")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    waits(why, job);
                     continue;
                 }
                 // A hot job must also be allowed: not lost within the hour, not let go as idle
@@ -1017,11 +1173,15 @@ impl<D: Driver + 'static> Engine<D> {
                         },
                     );
                     if let Err(refused) = admitted {
-                        if refused == crate::hot::Refused::Budget {
-                            METRICS.hot_skipped_for_budget_total.inc();
-                        }
-                        report.waiting += 1;
-                        waiting.push(job.key);
+                        let why = match refused {
+                            crate::hot::Refused::Budget => {
+                                METRICS.hot_skipped_for_budget_total.inc();
+                                "the hot data has no room for it"
+                            }
+                            crate::hot::Refused::Lost => "it was lost within the hour",
+                            crate::hot::Refused::Idle => "it was let go, and nothing of it started",
+                        };
+                        waits(why, job);
                         continue;
                     }
                 }
@@ -1030,27 +1190,32 @@ impl<D: Driver + 'static> Engine<D> {
                 let stored = job
                     .objects
                     .iter()
-                    .filter(|object| object.extents.is_empty() && !standings.read(&object.digest))
+                    .filter(|object| object.extents.is_empty() && !standings.read(&object.name))
                     .fold(0u64, |sum, object| sum.saturating_add(object.size));
                 if budget.is_some_and(|budget| committed.saturating_add(stored) > budget) {
-                    report.waiting += 1;
+                    waits("the store's budget has no room for it", job);
                     report.over_budget += 1;
-                    waiting.push(job.key);
                     continue;
                 }
                 committed = committed.saturating_add(stored);
                 state.committed.insert(job.key.clone(), stored);
-                state.running.push((job.key.clone(), chain));
+                state.running.push(RunningFill {
+                    key: job.key.clone(),
+                    chain: Some(chain),
+                    kind: job.kind,
+                });
             }
             report.started += 1;
-            METRICS.hydration_fills.inc();
+            METRICS.hydration_fills.with(filled_kind(job.kind)).inc();
             self.spawn_fill(job);
         }
+        self.pull_templates(pressed, &mut report);
         {
             let mut state = core.hydration.state.lock();
             state.queue = waiting;
             state.complete = complete;
         }
+        self.keep_hot();
         self.report(&report);
         report
     }
@@ -1058,12 +1223,17 @@ impl<D: Driver + 'static> Engine<D> {
     /// Moves the process's waiting jobs and missing bytes by what this pass changed of this
     /// engine's.
     fn report(&self, report: &HydrationReport) {
+        let memory = i64::try_from(report.waiting_memory).unwrap_or(i64::MAX);
         let waiting = i64::try_from(report.waiting).unwrap_or(i64::MAX);
+        let waiting = [memory, waiting.saturating_sub(memory)];
         let missing = i64::try_from(report.missing_bytes).unwrap_or(i64::MAX);
         {
             let mut state = self.core.hydration.state.lock();
             let (was_waiting, was_missing) = state.reported;
-            METRICS.hydration_waiting.add(waiting - was_waiting);
+            let kinds = [FilledKind::Memory, FilledKind::Disk];
+            for ((kind, now), was) in kinds.into_iter().zip(waiting).zip(was_waiting) {
+                METRICS.hydration_waiting.with(kind).add(now - was);
+            }
             METRICS.hydration_missing_bytes.add(missing - was_missing);
             state.reported = (waiting, missing);
         }
@@ -1079,12 +1249,115 @@ impl<D: Driver + 'static> Engine<D> {
             i64::try_from(state.hot.entries().len()).unwrap_or(i64::MAX),
             i64::try_from(state.hot.held_bytes()).unwrap_or(i64::MAX),
             budget,
+            i64::try_from(state.hot.cut_bytes()).unwrap_or(i64::MAX),
         );
         let was = state.hot_reported;
         METRICS.hot_entries.add(now.0 - was.0);
         METRICS.hot_held_bytes.add(now.1 - was.1);
         METRICS.hot_budget_bytes.add(now.2 - was.2);
+        METRICS.hot_cut_bytes.add(now.3 - was.3);
         state.hot_reported = now;
+    }
+
+    /// Takes in the ledger that the process before this one kept, at the first pass.
+    fn learn_hot(&self) {
+        let hydration = &self.core.hydration;
+        let mut state = hydration.state.lock();
+        if state.hot_kept.is_some() {
+            return;
+        }
+        state.hot_kept = Some(Instant::now());
+        let path = self.core.settings.data_dir.join(HOT_FILE);
+        let read = match std::fs::read(&path) {
+            Ok(bytes) => HotLedger::of_kept(&bytes, Clock::now()).map_err(std::io::Error::other),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => Err(error),
+        };
+        match read {
+            Ok((ledger, starts)) => {
+                state.hot = ledger;
+                hydration.started_before(starts);
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "the ledger of hot entries does not read: what they brought in is left to the cache");
+            }
+        }
+    }
+
+    /// Keeps the ledger for the process after this one: where it changed, and every
+    /// [`HOT_KEPT_EVERY`] for the last starts of its entries.
+    fn keep_hot(&self) {
+        let hydration = &self.core.hydration;
+        let kept = {
+            let mut state = hydration.state.lock();
+            let changed = state.hot.take_changed();
+            let old = !state.hot.entries().is_empty()
+                && state
+                    .hot_kept
+                    .is_some_and(|at| at.elapsed() >= HOT_KEPT_EVERY);
+            if !changed && !old {
+                return;
+            }
+            state.hot_kept = Some(Instant::now());
+            state.hot.kept(Clock::now(), |reference| {
+                hydration.last_start(std::slice::from_ref(&reference.to_owned()))
+            })
+        };
+        let path = self.core.settings.data_dir.join(HOT_FILE);
+        let staged = path.with_extension("tmp");
+        let written = kept.map_err(std::io::Error::other).and_then(|bytes| {
+            std::fs::write(&staged, bytes)?;
+            std::fs::rename(&staged, &path)
+        });
+        if let Err(error) = written {
+            tracing::warn!(path = %path.display(), %error, "the ledger of hot entries is not kept: a restart forgets them");
+        }
+    }
+
+    /// Looks, at most every [`LOOK_EVERY`], at what the stores hold of the hot entries: one whose
+    /// data went is held no more, and nothing fetches it again for an hour.
+    fn look_at_hot(&self) {
+        let core = &self.core;
+        let Some(cache) = &core.settings.sparse_cache_dir else {
+            return;
+        };
+        let now = Instant::now();
+        let named = {
+            let mut state = core.hydration.state.lock();
+            let looked = |at: Instant| now.saturating_duration_since(at) < LOOK_EVERY;
+            if state.hot.entries().is_empty() || state.hot_looked.is_some_and(looked) {
+                return;
+            }
+            state.hot_looked = Some(now);
+            state.hot.named()
+        };
+        let dirs = core.chain_object_dirs();
+        let mut found = ahash::AHashMap::with_capacity(named.len());
+        for (range, runs) in named {
+            if is_whole(&dirs, &range.name, range.size) {
+                found.insert(range.name, Here::Whole);
+                continue;
+            }
+            let object = ObjectRef::new(range.name, range.size);
+            match agentrun_remote_reads::present_runs(cache, &object, &runs) {
+                Ok(present) => {
+                    found.insert(range.name, Here::Chunks(present));
+                }
+                Err(error) => {
+                    tracing::warn!(object = %range.name, %error, "what the sparse cache holds of a hot entry is not known");
+                }
+            }
+        }
+        let mut state = core.hydration.state.lock();
+        for lost in state.hot.looked(&found, now) {
+            state.ranged.remove(&lost.key);
+            tracing::info!(
+                key = %lost.key,
+                bytes = lost.bytes,
+                here = lost.here,
+                "a hot entry is lost: the cache let its data go"
+            );
+        }
     }
 
     /// The pass's sweep of the hot entries: lets go each entry no pass derived for ten minutes,
@@ -1095,34 +1368,26 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let hydration = &core.hydration;
         let now = Instant::now();
-        let gone = {
+        hydration.forget_starts(now, core.settings.hydration_hot_idle);
+        let (gone, again) = {
             let mut state = hydration.state.lock();
-            let epoch = *state.epoch.get_or_insert(now);
-            state.hot.sweep(
+            let gone = state.hot.sweep(
                 now,
                 core.settings.hydration_hot_budget_bytes,
                 core.settings.hydration_hot_idle,
-                epoch,
                 |starts| hydration.last_start(starts),
-            )
+            );
+            // An entry kept by now may name some of it.
+            let again = std::mem::take(&mut state.unforgotten);
+            (gone, state.hot.unnamed(&again))
         };
+        METRICS.hot_reclaimed_bytes_total.add(self.forget(again));
         for let_go in gone {
-            METRICS.hot_let_go_bytes_total.add(let_go.bytes);
-            let reclaimed = if let_go.withdraw.is_empty() {
-                0
-            } else {
-                let ranges = ForgetRanges {
-                    version: RecordVersion::CURRENT,
-                    ranges: let_go.withdraw,
-                };
-                match core.remote.forget(&ranges) {
-                    Ok(reclaimed) => reclaimed,
-                    Err(error) => {
-                        tracing::warn!(key = %let_go.key, %error, "a hot entry's chunks were not withdrawn");
-                        0
-                    }
-                }
-            };
+            METRICS
+                .hot_let_go_bytes_total
+                .with(let_go.why)
+                .add(let_go.bytes);
+            let reclaimed = self.forget(let_go.withdraw);
             METRICS.hot_reclaimed_bytes_total.add(reclaimed);
             tracing::info!(
                 key = %let_go.key,
@@ -1134,6 +1399,27 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
+    /// Has the remote process let go of `ranges`, at the next pass again where it does not now;
+    /// answers the bytes that the disk has back.
+    fn forget(&self, ranges: Vec<HotRange>) -> u64 {
+        if ranges.is_empty() {
+            return 0;
+        }
+        let asked = ForgetRanges {
+            version: RecordVersion::CURRENT,
+            ranges,
+        };
+        match self.core.remote.forget(&asked) {
+            Ok(reclaimed) => reclaimed,
+            Err(error) => {
+                tracing::warn!(%error, "the chunks of hot entries that are gone stay for now");
+                let mut state = self.core.hydration.state.lock();
+                state.unforgotten.extend(asked.ranges);
+                0
+            }
+        }
+    }
+
     /// Records the hot fill of `key` in the ledger; answers whether it finished.
     fn hot_filled(&self, key: &str, outcome: &HotOutcome) -> bool {
         let hydration = &self.core.hydration;
@@ -1141,7 +1427,7 @@ impl<D: Driver + 'static> Engine<D> {
             .hydration_filled_bytes_total
             .add(outcome.fetched_bytes);
         METRICS.hydration_cached_bytes_total.add(outcome.held_bytes);
-        let filled = {
+        {
             let mut state = hydration.state.lock();
             let starts = state
                 .held
@@ -1151,13 +1437,11 @@ impl<D: Driver + 'static> Engine<D> {
                 .unwrap_or_default();
             let known = state.hot.entries().iter().any(|entry| entry.key == key);
             // A fill that failed part way records what it brought in only where the ledger held
-            // nothing of it: its held bytes measure no loss.
+            // nothing of it.
             if outcome.failure.is_none() || (!known && !outcome.ranges.is_empty()) {
-                Some(state.hot.filled(key, starts, outcome, Instant::now()))
-            } else {
-                None
+                state.hot.filled(key, starts, outcome, Instant::now());
             }
-        };
+        }
         self.report_hot();
         let ranges = outcome.ranges.len();
         match &outcome.failure {
@@ -1166,7 +1450,7 @@ impl<D: Driver + 'static> Engine<D> {
                 ranges,
                 held_bytes = outcome.held_bytes,
                 fetched_bytes = outcome.fetched_bytes,
-                lost = filled == Some(crate::hot::Filled::Lost),
+                cut_bytes = outcome.cut_bytes,
                 "a hot fill ended"
             ),
             Some(failure) => tracing::warn!(
@@ -1199,10 +1483,10 @@ impl<D: Driver + 'static> Engine<D> {
         for run in runs {
             let sandbox = run.sandbox;
             let closure = &run.closure;
-            if let Some(served) = closure.memory.as_ref().filter(|_| run.memory) {
-                let key = (served.document, closure.source.clone());
+            if let (Some(served), Some(from)) = (closure.memory.as_ref(), run.memory) {
+                let key = (served.document, closure.source.clone(), from);
                 let held = cached(&mut known_chains, &kept_chains, &key, || {
-                    running_chain(sandbox, closure)
+                    running_chain(sandbox, closure, from)
                 });
                 match held {
                     Ok(held) => {
@@ -1242,6 +1526,40 @@ impl<D: Driver + 'static> Engine<D> {
         (chains, disks)
     }
 
+    /// The keys of the jobs of running guests' disks that wait at `now`: a pass first saw the
+    /// disk run less than `hydration.disk_delay_secs` ago, and no held checkpoint asks for it
+    /// whole.
+    fn early_disks(
+        &self,
+        disks: &Running<HeldDisk>,
+        held: &[HeldStartup],
+        now: Instant,
+    ) -> ahash::AHashSet<String> {
+        let delay = self.core.settings.hydration_disk_delay;
+        let mut state = self.core.hydration.state.lock();
+        let since = &mut state.disks_since;
+        since.retain(|document, _| disks.iter().any(|(_, disk)| disk.document == *document));
+        let asked = |document: ObjectDigest| {
+            held.iter()
+                .filter(|startup| {
+                    matches!(
+                        startup.level,
+                        DistributionLevel::Disk | DistributionLevel::Full
+                    )
+                })
+                .flat_map(|startup| &startup.disks)
+                .any(|disk| disk.whole.document == document)
+        };
+        disks
+            .iter()
+            .filter(|(_, disk)| {
+                let since = *since.entry(disk.document).or_insert(now);
+                now.saturating_duration_since(since) < delay && !asked(disk.document)
+            })
+            .map(|(_, disk)| format!("rootfs-{}", disk.document))
+            .collect()
+    }
+
     /// Sweeps the hydration store to its budget, keeping what the last pass found kept and what
     /// a maintenance job pins.
     pub fn sweep_hydration(&self) -> crate::hydrated::Evicted {
@@ -1259,9 +1577,11 @@ impl<D: Driver + 'static> Engine<D> {
             crate::hydrated::sweep(&core.settings.hydration_dirs, &standings, budget, &|name| {
                 ledger.pinned(name)
             });
-        if evicted.objects > 0 {
+        if evicted.objects > 0 || evicted.staged > 0 {
             tracing::info!(
                 objects = evicted.objects,
+                staged = evicted.staged,
+                in_use = evicted.in_use,
                 bytes = evicted.bytes,
                 budget,
                 "the hydration store is swept to its budget"
@@ -1289,42 +1609,188 @@ impl<D: Driver + 'static> Engine<D> {
         )
     }
 
-    /// The disk guard's step for the sparse chunk cache: where its filesystem is above
-    /// `capacity.disk.evict_above`, the entries no reader holds go, least recently used first,
-    /// until it is back toward `capacity.disk.evict_to`. Answers the entries and bytes evicted.
+    /// The disk guard's step for the sparse chunk cache, which evicts the entries that no reader
+    /// holds, least recently used first. Every [`SPARSE_SWEEP`] the cache comes down to its budget
+    /// (`remote_block.sparse_cache_max_bytes`), beside the hot entries, which have one of their
+    /// own. Where its filesystem is above `capacity.disk.evict_above`, it gives up what brings that
+    /// back toward `capacity.disk.evict_to`, the hot entries last. Answers the entries and bytes
+    /// evicted.
     pub(crate) fn guard_sparse(&self) -> (u64, u64) {
         let core = &self.core;
         let Some(dir) = &core.settings.sparse_cache_dir else {
             return (0, 0);
         };
-        let Some(need) = core
+        let budget = self.sparse_sweep_due().then(|| {
+            let most = core.settings.sparse_cache_max_bytes;
+            crate::hydrated::sparse_budget(dir, most, core.disk.as_ref())
+        });
+        let need = core
             .disk
             .measure(dir)
-            .and_then(|reading| crate::flat::eviction_need(reading, core.settings.disk_watermarks))
-        else {
+            .and_then(|reading| crate::flat::eviction_need(reading, core.settings.disk_watermarks));
+        let budget = budget.flatten();
+        if budget.is_none() && need.is_none() {
             return (0, 0);
+        }
+        let hot: ahash::AHashSet<String> = {
+            let named = core.hydration.state.lock().hot.named();
+            named
+                .iter()
+                .map(|(range, _)| range.name.to_string())
+                .collect()
         };
-        match agentrun_remote_reads::evict_oldest(dir, need) {
-            Ok(report) => {
-                if report.evicted > 0 || report.in_use > 0 {
-                    tracing::info!(
-                        evicted = report.evicted,
-                        evicted_bytes = report.evicted_bytes,
-                        in_use = report.in_use,
-                        need,
-                        "the disk guard evicted sparse chunks"
+        let is_hot = |name: &str| hot.contains(name);
+        let swept = budget.map(|most| agentrun_remote_reads::evict_over(dir, most, &is_hot));
+        let relieved = need.map(|need| agentrun_remote_reads::evict_oldest(dir, need, &is_hot));
+        let mut evicted = (0, 0);
+        for report in [swept, relieved].into_iter().flatten() {
+            match report {
+                Ok(report) => {
+                    (METRICS.sparse_held_bytes)
+                        .set(i64::try_from(report.in_use_bytes).unwrap_or(i64::MAX));
+                    if report.evicted > 0 || report.in_use > 0 || report.failed > 0 {
+                        tracing::info!(
+                            evicted = report.evicted,
+                            evicted_bytes = report.evicted_bytes,
+                            in_use = report.in_use,
+                            in_use_bytes = report.in_use_bytes,
+                            failed = report.failed,
+                            budget,
+                            need,
+                            "the disk guard evicted sparse chunks"
+                        );
+                    }
+                    evicted.0 += report.evicted;
+                    evicted.1 += report.evicted_bytes;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        dir = %dir.display(),
+                        %error,
+                        "the sparse chunk cache was not evicted from"
                     );
                 }
-                (report.evicted, report.evicted_bytes)
             }
-            Err(error) => {
-                tracing::warn!(
-                    dir = %dir.display(),
-                    %error,
-                    "the sparse chunk cache was not evicted from"
-                );
-                (0, 0)
+        }
+        evicted
+    }
+
+    /// Whether the sparse cache's budget is due to be looked at, which it is once then.
+    fn sparse_sweep_due(&self) -> bool {
+        let now = Instant::now();
+        let mut state = self.core.hydration.state.lock();
+        let swept = |at: Instant| now.saturating_duration_since(at) < SPARSE_SWEEP;
+        let is_due = !state.sparse_swept.is_some_and(swept);
+        if is_due {
+            state.sparse_swept = Some(now);
+        }
+        is_due
+    }
+
+    /// Starts the pulls of the templates left to the loop, each once
+    /// `hydration.disk_delay_secs` passed since the first restore that asked: after the disks'
+    /// jobs, and within their number of fills. One that a start pulled meanwhile is dropped.
+    fn pull_templates(&self, pressed: bool, report: &mut HydrationReport) {
+        let core = &self.core;
+        let asked: Vec<String> = {
+            let state = core.hydration.state.lock();
+            let references = state.templates.iter();
+            references
+                .map(|wanted| wanted.pull.template.reference.clone())
+                .collect()
+        };
+        if asked.is_empty() {
+            return;
+        }
+        let held: Vec<String> = (asked.into_iter())
+            .filter(|reference| self.holds_template(reference))
+            .collect();
+        let now = Instant::now();
+        let delay = core.settings.hydration_disk_delay;
+        let most = core.settings.hydration_max_fills.max(1);
+        let mut due = Vec::new();
+        {
+            let mut state = core.hydration.state.lock();
+            let HydrationState {
+                templates,
+                running,
+                retry,
+                ..
+            } = &mut *state;
+            templates.retain(|wanted| !held.contains(&wanted.pull.template.reference));
+            for wanted in templates.iter() {
+                let key = wanted.key();
+                if running.iter().any(|fill| fill.key == key) {
+                    report.running += 1;
+                    continue;
+                }
+                let disks = running.iter().filter(|fill| fill.kind != JobKind::Memory);
+                if pressed
+                    || now.saturating_duration_since(wanted.since) < delay
+                    || disks.count() >= most
+                    || retry.get(&key).is_some_and(|due| *due > now)
+                {
+                    report.waiting += 1;
+                    continue;
+                }
+                running.push(RunningFill {
+                    key,
+                    chain: None,
+                    kind: JobKind::Rootfs,
+                });
+                due.push(wanted.clone());
             }
+        }
+        for wanted in due {
+            report.started += 1;
+            METRICS.hydration_fills.with(FilledKind::Disk).inc();
+            let engine = self.clone();
+            let key = wanted.key();
+            let spawned = std::thread::Builder::new()
+                .name("template-pull".to_owned())
+                .spawn(move || engine.run_pull(&wanted));
+            if let Err(error) = spawned {
+                tracing::warn!(%error, key, "a template's pull did not start");
+                self.fill_ended(&key, false, None);
+            }
+        }
+    }
+
+    /// Pulls a template left to the loop. One that fails is tried again as a fill is, and after
+    /// [`PULL_TRIES`] left to the template's next start.
+    fn run_pull(&self, wanted: &WantedTemplate) {
+        let template = &wanted.pull.template.reference;
+        let started = Instant::now();
+        let key = wanted.key();
+        let mut ending = Ending::of(self, &key);
+        let pulled = self.pull_wanted(&wanted.pull, wanted.budget);
+        match &pulled {
+            Ok(()) => tracing::info!(
+                %template,
+                took_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "a template that restores map from served devices is held whole"
+            ),
+            Err(error) => tracing::warn!(
+                %template,
+                %error,
+                "a template that restores map from served devices was not pulled"
+            ),
+        }
+        {
+            let mut state = self.core.hydration.state.lock();
+            state.templates.retain_mut(|known| {
+                if known.pull.template.reference != *template {
+                    return true;
+                }
+                known.failures += 1;
+                pulled.is_err() && known.failures < PULL_TRIES
+            });
+        }
+        ending.finished = pulled.is_ok();
+        drop(ending);
+        let mut state = self.core.hydration.state.lock();
+        if !state.templates.iter().any(|known| known.key() == key) {
+            state.retry.remove(&key);
         }
     }
 
@@ -1342,6 +1808,7 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     fn run_fill(&self, job: &HydrationJob) {
+        let mut ending = Ending::of(self, &job.key);
         let started = Instant::now();
         let finished = match self.core.remote.fill(job) {
             Ok(outcome) => {
@@ -1352,17 +1819,17 @@ impl<D: Driver + 'static> Engine<D> {
                         .filter(|object| wanted(&object.fate))
                         .count()
                 };
-                let size = |digest: ObjectDigest| {
+                let size = |name: ObjectName| {
                     job.objects
                         .iter()
-                        .find(|asked| asked.digest == digest)
+                        .find(|asked| asked.name == name)
                         .map_or(0, |asked| asked.size)
                 };
                 let filled_bytes: u64 = outcome
                     .objects
                     .iter()
                     .filter(|object| matches!(object.fate, Fate::Filled))
-                    .map(|object| size(object.digest))
+                    .map(|object| size(object.name))
                     .sum();
                 let warmed_bytes: u64 = outcome
                     .objects
@@ -1376,7 +1843,7 @@ impl<D: Driver + 'static> Engine<D> {
                     .objects
                     .iter()
                     .filter(|object| matches!(object.fate, Fate::Held))
-                    .map(|object| size(object.digest))
+                    .map(|object| size(object.name))
                     .sum();
                 METRICS
                     .hydration_filled_bytes_total
@@ -1414,27 +1881,28 @@ impl<D: Driver + 'static> Engine<D> {
                 false
             }
         };
-        let held_for = if job.hot.is_some() {
+        ending.finished = finished;
+        ending.held_for = if job.hot.is_some() {
             Some(HOT_HELD)
         } else if job.objects.iter().any(|object| !object.extents.is_empty()) {
             Some(HEAD_HELD)
         } else {
             None
         };
-        self.fill_ended(&job.key, finished, held_for);
     }
 
     /// The end of the fill of `key`: one that finished and warmed ranges counts as held for
     /// `held_for`; one that did not waits 30 s before its job runs again.
     fn fill_ended(&self, key: &str, finished: bool, held_for: Option<Duration>) {
         let hydration = &self.core.hydration;
-        METRICS.hydration_fills.dec();
         if !finished {
             METRICS.hydration_failed_total.inc();
         }
         {
             let mut state = hydration.state.lock();
-            state.running.retain(|(running, _)| running != key);
+            for ended in state.running.extract_if(.., |fill| fill.key == key) {
+                METRICS.hydration_fills.with(filled_kind(ended.kind)).dec();
+            }
             state.committed.remove(key);
             if finished {
                 state.retry.remove(key);
@@ -1450,6 +1918,9 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         hydration.wake();
+        if finished {
+            self.core.flats.nudge();
+        }
     }
 
     /// Whether the head job of the overlay image of `assembly`, of a template held at its head,
@@ -1463,6 +1934,14 @@ impl<D: Driver + 'static> Engine<D> {
             .ranged
             .get(&key)
             .is_some_and(|until| *until > Instant::now())
+    }
+
+    /// The remote process serves after it did not: what failed meanwhile is tried now, and waits
+    /// no longer for its time.
+    pub fn remote_serves(&self) {
+        self.core.disk_settling.retry_now();
+        self.core.hydration.state.lock().retry.clear();
+        self.core.hydration.wake();
     }
 
     /// Wakes the next hydration pass.
@@ -1526,7 +2005,7 @@ fn derive<D: Driver + 'static>(
         }
         push(
             document(memory.chain),
-            format!("memory-{}", memory.chain),
+            memory.key(),
             JobKind::Memory,
             (sandbox.tenant(), None),
             memory.whole(),
@@ -1558,7 +2037,7 @@ fn derive<D: Driver + 'static>(
         if startup.level == DistributionLevel::Full {
             push(
                 document(memory.chain),
-                format!("memory-{}", memory.chain),
+                memory.key(),
                 JobKind::Memory,
                 (tenant, Some(startup.artifact)),
                 memory.whole(),
@@ -1622,8 +2101,10 @@ fn derive<D: Driver + 'static>(
                 HotJob::Disk { cap_bytes, .. } | HotJob::Memory { cap_bytes, .. } => {
                     *cap_bytes = if chain.image.is_some() {
                         core.settings.hydration_hot_image_cap_bytes
+                    } else if chain.kind == JobKind::Memory {
+                        core.settings.hydration_hot_memory_cap_bytes
                     } else {
-                        core.settings.hydration_hot_cap_bytes
+                        core.settings.hydration_hot_disk_cap_bytes
                     };
                 }
             }
@@ -1664,7 +2145,7 @@ fn started_keys(
     let mut keys = Vec::new();
     for sandbox in started {
         for (_, memory) in running.iter().filter(|(of, _)| of == sandbox) {
-            keys.push(format!("memory-{}", memory.chain));
+            keys.push(memory.key());
         }
         for (_, disk) in disks.iter().filter(|(of, _)| of == sandbox) {
             keys.push(format!("rootfs-{}", disk.document));
@@ -1716,15 +2197,15 @@ fn committed<D: Driver + 'static>(
     standings: &Standings,
 ) -> u64 {
     let dirs = &core.settings.hydration_dirs;
-    let mut counted: ahash::AHashSet<ObjectDigest> = ahash::AHashSet::new();
+    let mut counted: ahash::AHashSet<ObjectName> = ahash::AHashSet::new();
     let mut held = 0u64;
     for (_, job) in jobs {
         if job.objects.iter().any(|object| !object.extents.is_empty()) {
             continue;
         }
         for object in &job.objects {
-            if !standings.read(&object.digest)
-                && counted.insert(object.digest)
+            if !standings.read(&object.name)
+                && counted.insert(object.name)
                 && held_whole(dirs, object)
             {
                 held = held.saturating_add(object.size);
@@ -1751,21 +2232,21 @@ fn standings<D: Driver + 'static>(
     held: &[HeldStartup],
     jobs: &[(ObjectDigest, HydrationJob)],
 ) -> Standings {
-    let mut read: ahash::AHashSet<ObjectDigest> = ahash::AHashSet::new();
+    let mut read: ahash::AHashSet<ObjectName> = ahash::AHashSet::new();
     for (_, memory) in running {
-        read.extend(memory.whole().iter().map(|object| object.digest));
+        read.extend(memory.whole().iter().map(|object| object.name));
     }
     for (_, disk) in disks {
-        read.extend(disk.objects.iter().map(|object| object.digest));
+        read.extend(disk.objects.iter().map(|object| object.name));
     }
-    let kept: ahash::AHashSet<ObjectDigest> = jobs
+    let kept: ahash::AHashSet<ObjectName> = jobs
         .iter()
-        .flat_map(|(_, job)| job.objects.iter().map(|object| object.digest))
+        .flat_map(|(_, job)| job.objects.iter().map(|object| object.name))
         .collect();
-    let mut redundant: ahash::AHashSet<ObjectDigest> = ahash::AHashSet::new();
+    let mut redundant: ahash::AHashSet<ObjectName> = ahash::AHashSet::new();
     for memory in held.iter().filter_map(|startup| startup.memory.as_ref()) {
         if decoded_here(core, memory) {
-            redundant.extend(memory.whole().iter().map(|object| object.digest));
+            redundant.extend(memory.whole().iter().map(|object| object.name));
         }
     }
     Standings::new(kept, read, redundant)
@@ -1781,10 +2262,10 @@ struct HeldDisk {
 }
 
 /// What `known` held of `key` last pass, or `kept` holds of it this pass, else `read`.
-fn cached<T>(
-    known: &mut ahash::AHashMap<(ObjectDigest, String), Arc<T>>,
-    kept: &ahash::AHashMap<(ObjectDigest, String), Arc<T>>,
-    key: &(ObjectDigest, String),
+fn cached<K: Eq + std::hash::Hash, T>(
+    known: &mut ahash::AHashMap<K, Arc<T>>,
+    kept: &ahash::AHashMap<K, Arc<T>>,
+    key: &K,
     read: impl FnOnce() -> Result<T>,
 ) -> Result<Arc<T>> {
     match known.remove(key).or_else(|| kept.get(key).cloned()) {
@@ -1836,7 +2317,7 @@ fn layer_objects(
     let mut objects: Vec<JobObject> = Vec::new();
     for layer in &document.lowers {
         let object = job_object(&layer.name, layer.encoded_size, source, grants)?;
-        if !objects.iter().any(|known| known.digest == object.digest) {
+        if !objects.iter().any(|known| known.name == object.name) {
             objects.push(object);
         }
     }
@@ -1850,14 +2331,14 @@ fn layer_objects(
             offset: bootstrap.extent.offset,
             length: bootstrap.extent.length,
         };
-        let name = bootstrap.object.to_string();
-        if let Some(known) = head.iter_mut().find(|known| known.blob == name) {
+        let name = bootstrap.object;
+        if let Some(known) = head.iter_mut().find(|known| known.name == name) {
             known.extents.push(extent);
             continue;
         }
         let whole = objects
             .iter()
-            .find(|object| object.blob == name)
+            .find(|object| object.name == name)
             .ok_or_else(|| {
                 EngineError::invalid(format!(
                     "the disk chain of {what} bootstraps from {name}, which is none of its layers"
@@ -1948,11 +2429,19 @@ fn template_head_jobs(
 }
 
 impl HeldChain {
+    /// The key of the job that fills it: a run over a decoded base asks for less than the chain.
+    fn key(&self) -> String {
+        match self.from {
+            0 => format!("memory-{}", self.chain),
+            from => format!("memory-{}-from-{from}", self.chain),
+        }
+    }
+
     /// The whole chain's objects: the head objects, then the data newest first.
     fn whole(&self) -> Vec<JobObject> {
         let mut objects = self.head.clone();
         for object in &self.data {
-            if !objects.iter().any(|known| known.digest == object.digest) {
+            if !objects.iter().any(|known| known.name == object.name) {
                 objects.push(object.clone());
             }
         }
@@ -1960,8 +2449,9 @@ impl HeldChain {
     }
 }
 
-/// The chain the memory device of `sandbox`'s run serves from `closure`.
-fn running_chain(sandbox: SandboxId, closure: &ServedClosure) -> Result<HeldChain> {
+/// The chain the memory device of `sandbox`'s run serves from `closure`, with the data of its
+/// generations from `from` on.
+fn running_chain(sandbox: SandboxId, closure: &ServedClosure, from: usize) -> Result<HeldChain> {
     let Some(served) = &closure.memory else {
         return Err(EngineError::invalid(format!(
             "the closure {sandbox} runs on serves no memory"
@@ -1982,6 +2472,7 @@ fn running_chain(sandbox: SandboxId, closure: &ServedClosure) -> Result<HeldChai
     held_chain(
         identity,
         frozen.document(),
+        from,
         &closure.source,
         &closure.grants,
     )
@@ -1996,18 +2487,24 @@ fn decoded_here<D: Driver + 'static>(core: &Core<D>, memory: &HeldChain) -> bool
 
 /// Whether one of `dirs` holds `object` whole.
 fn held_whole(dirs: &[std::path::PathBuf], object: &JobObject) -> bool {
-    let name = ObjectName::Content(object.digest).to_string();
+    is_whole(dirs, &object.name, object.size)
+}
+
+/// Whether one of `dirs` holds the object `name` of `size` bytes whole.
+fn is_whole(dirs: &[std::path::PathBuf], name: &ObjectName, size: u64) -> bool {
+    let name = name.to_string();
     dirs.iter().any(|dir| {
         std::fs::symlink_metadata(dir.join(&name))
-            .is_ok_and(|meta| meta.is_file() && meta.len() == object.size)
+            .is_ok_and(|meta| meta.is_file() && meta.len() == size)
     })
 }
 
-/// The jobs' view of the chain `document`, its objects read by `source` under the copies
-/// `grants` name.
+/// The jobs' view of the chain `document` with the data of its generations from `from` on, its
+/// objects read by `source` under the copies `grants` name.
 fn held_chain(
     chain: ChainIdentity,
     document: &MemoryChainDocument,
+    from: usize,
     source: &str,
     grants: &[Grant],
 ) -> Result<HeldChain> {
@@ -2015,38 +2512,64 @@ fn held_chain(
     let mut data: Vec<JobObject> = Vec::new();
     let add = |into: &mut Vec<JobObject>, object: &ChainObject| -> Result<()> {
         let object = job_object(&object.name, object.size, source, grants)?;
-        if !into.iter().any(|known| known.digest == object.digest) {
+        if !into.iter().any(|known| known.name == object.name) {
             into.push(object);
         }
         Ok(())
     };
-    for generation in document.generations.iter().rev() {
+    for (at, generation) in document.generations.iter().enumerate().rev() {
         add(&mut head, &generation.owned)?;
         add(&mut head, &generation.zero)?;
-        match &generation.data {
-            GenerationData::Empty => {}
-            GenerationData::Raw { object } => add(&mut data, object)?,
+        let object = match &generation.data {
+            GenerationData::Empty => continue,
+            GenerationData::Raw { object } => object,
             GenerationData::Zfile { object, index, .. } => {
                 add(&mut head, index)?;
-                add(&mut data, object)?;
+                object
             }
+        };
+        if at >= from {
+            add(&mut data, object)?;
         }
     }
     Ok(HeldChain {
         chain,
         generations: GenerationNames::of_chain(document),
         head,
+        from,
         data,
     })
 }
 
-/// One object of a fill: named by its content, read under the copy the root grants it.
+/// The end of a fill's thread, however it ends: one that panicked gives its place back and waits
+/// to run again, as any that did not finish.
+struct Ending<'a, D: Driver + 'static> {
+    engine: &'a Engine<D>,
+    key: &'a str,
+    finished: bool,
+    held_for: Option<Duration>,
+}
+
+impl<'a, D: Driver + 'static> Ending<'a, D> {
+    fn of(engine: &'a Engine<D>, key: &'a str) -> Self {
+        Ending {
+            engine,
+            key,
+            finished: false,
+            held_for: None,
+        }
+    }
+}
+
+impl<D: Driver + 'static> Drop for Ending<'_, D> {
+    fn drop(&mut self) {
+        self.engine
+            .fill_ended(self.key, self.finished, self.held_for);
+    }
+}
+
+/// One object of a fill, read under the copy the root grants it.
 fn job_object(name: &ObjectName, size: u64, source: &str, grants: &[Grant]) -> Result<JobObject> {
-    let ObjectName::Content(digest) = *name else {
-        return Err(EngineError::invalid(format!(
-            "the chain object {name} is not named by its content"
-        )));
-    };
     let blob = name.to_string();
     let grant = grants
         .iter()
@@ -2054,9 +2577,8 @@ fn job_object(name: &ObjectName, size: u64, source: &str, grants: &[Grant]) -> R
         .ok_or_else(|| EngineError::invalid(format!("the root grants no copy of {blob}")))?;
     Ok(JobObject {
         source: source.to_owned(),
-        blob,
+        name: *name,
         copy: grant.copy,
-        digest,
         size,
         extents: Vec::new(),
     })

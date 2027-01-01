@@ -32,7 +32,7 @@ journals the operation before its side effect; a replay with the same digest ans
 `pause`, `resize`, `patch`, `resume`, `rollback`, `fork-source`, `publish-template`, `checkpoint-rootfs` and the inbound hold carry no fence:
 their operation journal and the sandbox lock order them. A mismatch is a typed refusal, never a guess.
 
-3. **Deadlines are carried where a verb waits**: `budget_ms` (create, resize, network policy), `not_after` (create), `deadline_ms` (toolkit build),
+3. **Deadlines are carried where a verb waits**: `budget_ms` (create, resize, network policy), `not_after` (create, `fork-source`), `deadline_ms` (toolkit build),
 `deadline_at` (prefetch, hold). The node never waits past one. Only an archived pause, `fork-source`, `publish-template`, a startup prepare, a
 toolkit build and `checkpoint-rootfs` answer `202` and run on; their operation is queryable by `operations/{id}/disposition`.
 
@@ -49,7 +49,7 @@ toolkit build and `checkpoint-rootfs` answer `202` and run on; their operation i
 | `POST .../{id}:pause` | Pause (local or archived, with the archive target and delay) |
 | `POST .../{id}:resume`, `:rollback`, `:resize`, `:touch` | As the public routes. A resume and a rollback answer as `:restore` does |
 | `POST .../{id}:checkpoint-rootfs` | Capture a running guest's root disk for publication without stopping it; answers `202` with the operation, the owned block count and the reserved head revision ([node/disks/chains.md](../node/disks/chains.md#the-persistent-root-disk-checkpoint)) |
-| `POST .../{id}:fork-source` | Capture the parent of a fork with its child plan digest |
+| `POST .../{id}:fork-source` | Capture the parent of a fork with its child plan digest; answers `202` before the guest's hook runs ([lifecycle/snapshot-fork.md](../lifecycle/snapshot-fork.md#snapshot-and-fork-source)) |
 | `POST /internal/v1/sandboxes:materialize` | Start fork or batch children from an authorized ready artifact, one result per slot (a place in the restore gate, which a child waits for; then a place of the starts lane, which it waits for holding no thread). An archived restore uses `:restore` |
 | `POST .../{id}:restore`, `GET .../{id}:restore-status` | Restore a sandbox whose anchor the caller advanced, under its tenancy and lease; read where the restore stands. A node that holds `node.max_concurrent_restores` restores refuses the next as retryable capacity before it writes anything; an admitted restore waits for a place of the starts lane, holding no thread |
 | `POST .../{id}:fence-restore` | Refuse a pending restore at its tenancy (an archived resume superseded by another) |
@@ -90,7 +90,7 @@ says: request objects refuse unknown fields, integers only, times in Unix millis
 | `remote_memory`, `rootfs` | arrays of enum | The memory backends and root realizations the start accepts |
 | `archive_target` | `none` or an origin | Where a pause archives |
 | `restart_application` | bool, default false | Replace the application of a restore. A boot starts it once with the workload's environment, so the flag changes nothing there; a template that declares none is refused |
-| `diagnostics`, `memory_guard` | object, optional | As the create named them |
+| `diagnostics`, `memory_guard`, `idle_reclaim` | object, optional | As the create named them; `idle_reclaim` with all three figures, and absent where it is never |
 | `archive_after_secs`, `replica_period_secs` | int, optional | Pause and protection timers |
 | `env` | map text → text, optional | The environment ([guest/linux-agent.md](../guest/linux-agent.md)) |
 | `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path` | optional | Mount declarations ([node/mounts.md](../node/mounts.md)) |
@@ -102,12 +102,12 @@ template start's shape: the node fills it from its configuration's template; a r
 **NodeTake** (the placement protocol's `take`): `request_id`, `expected_instance` (absent in a take the placement protocol carries, whose request
 names the node and the incarnation; required on the HTTP route), `operation_id`, `tenant_id`, `key` (the warm key), `resources`,
 `effective_lifecycle`, `network`, `labels`; optional `restart_application`, `env`, `budget_ms`, `replica_period_secs`,
-`diagnostics`, `memory_guard`, `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path`. Answer: `outcome` (`taken`, `no_warm`,
+`diagnostics`, `memory_guard`, `idle_reclaim`, `mounts` (at most 16), `live_fs`, `toolkit_mounts` (at most 8), `export_path`. Answer: `outcome` (`taken`, `no_warm`,
 `rejected`, `failed`), `sandbox` (a NodeRecord, or null), `stock` (of `failed` alone: the `sandbox_id` of the stock that is gone with the
 take, and `ended`, whether its end is proven), `error` (or null). A repeat of a failed take answers the same and picks no other stock.
 
 **NodeRecord** (at most 128 KiB): `sandbox_id`, `execution_id` (or null), `tenant_id`, `template_ref`, `tools_image?`, `envd?`, `backend`, `cpu_template`, `state`,
-`tenancy`, `owner` (node and incarnation), `seq`, `resources`, `vcpus_max?`, `mem_resize?`, `class`, `limits`, `diagnostics?`, `memory_guard?`, `labels`,
+`tenancy`, `owner` (node and incarnation), `seq`, `resources`, `vcpus_max?`, `mem_resize?`, `class`, `limits`, `diagnostics?`, `memory_guard?`, `idle_reclaim?`, `labels`,
 `effective_lifecycle`, `effective_network`, `pause_kind` (or null), `resume_mode` (or null), `checkpoint_artifact_id` (or null), `memory_base?`,
 `application_start?`, `warm_key?`, `end_reason?`, `ended_here?`, `archive_in_flight?`, `mounts?`, `kept_versions?`, `live_fs?`, `toolkit_mounts?`, `export_path?`,
 `exports?`, `created_at`, `updated_at`, `expires_at`.
@@ -131,15 +131,15 @@ goes first to a node that has that memory decoded.
 
 | Call | Request | Answer |
 |---|---|---|
-| `:restore` | `request_id`, `operation_id`, `operation_digest`, `tenant_id`, `tenancy`, `instance_uid`, `execution_id`, `resume_mode`, `source` (an authorized artifact descriptor), `restore_spec` (`envd` in it says that the sandbox ran the SDK daemon, and with which user and directory: the restored one runs it again, under a credential of its own), `virt` (the kind of node the tenant requires), `remote_memory`, `rootfs`, `lease_expires_at`, `expires_at`, `network_authority`, `archive_target`; optional `restart_application`, `archive_after_secs`, `replica_period_secs`, `diagnostics`, `expiry` (`inherited` or a new one), `activation` (`run` or `pause`), `inbound_hold` (the migration whose hold keeps the room: the restore takes it over in the step that admits it) | `sandbox` (a NodeRecord, as the node runs it now), `resume_mode` (how it was brought back), `data_plane` |
-| `sandboxes:materialize` | `request_id`, `expected_instance`, `operation_id`, `operation_digest`, `slot`, `sandbox_id`, `tenant_id`, `source`, `virt`, `resources`, `class`, `limits`, `effective_lifecycle`, `network`, `labels`, `remote_memory`, `rootfs`, `archive_target`, `replica_period_secs?` | `outcome` (`ready`, `rejected`, `indeterminate`), `slot`, `sandbox` (or null), `error` (or null) |
-| `artifacts/{id}:prefetch` | `migration_id`, `sandbox_id`, `memory_chain`, `holders` (1 to 16 peers), `deadline_at`, `rootfs_chain?`, `rootfs_base?` | `objects`, `bytes`, `fetched_bytes` |
+| `:restore` | `request_id`, `operation_id`, `operation_digest`, `tenant_id`, `tenancy`, `instance_uid`, `execution_id`, `resume_mode`, `source` (an authorized artifact descriptor), `restore_spec` (`envd` in it says that the sandbox ran the SDK daemon, and with which user and directory: the restored one runs it again, under a credential of its own; `memory_guard` and `idle_reclaim` are the sandbox's, told to its guest again), `virt` (the kind of node the tenant requires), `remote_memory`, `rootfs`, `lease_expires_at`, `expires_at`, `network_authority`, `archive_target`; optional `restart_application`, `archive_after_secs`, `replica_period_secs`, `diagnostics`, `expiry` (`inherited` or a new one), `activation` (`run` or `pause`), `inbound_hold` (the migration whose hold keeps the room: the restore takes it over in the step that admits it) | `sandbox` (a NodeRecord, as the node runs it now), `resume_mode` (how it was brought back), `data_plane` |
+| `sandboxes:materialize` | `request_id`, `expected_instance`, `operation_id`, `operation_digest`, `slot`, `sandbox_id`, `tenant_id`, `source`, `virt`, `resources`, `class`, `limits`, `effective_lifecycle`, `network`, `labels`, `remote_memory`, `rootfs`, `archive_target`, `replica_period_secs?`, `memory_guard?` and `idle_reclaim?` (the parent's) | `outcome` (`ready`, `rejected`, `indeterminate`), `slot`, `sandbox` (or null), `error` (or null) |
+| `artifacts/{id}:prefetch` | `migration_id`, `sandbox_id`, `memory_chain`, `holders` (1 to 16 peers), `deadline_at`, `rootfs_chain?`, `rootfs_base?`, `rootfs_drive?` | `objects`, `bytes`, `fetched_bytes` |
 | `artifacts/{id}:hold` | `migration_id`, `sandbox_id`, `tenancy`, `held` (the artifact descriptor), `deadline_at` | `artifact_id`, `already_held`, `objects`, `bytes` |
 | `warm:kill` | `tenant_id`, `sandbox_id` | `outcome` (`killed`, `taken`, `held_for_offer`, `busy`, `not_found`), `sandbox` (or null) |
 | `warm:list` | `tenant_id`, `key` | `sandboxes` (at most 1,024: `sandbox_id`, `ready_age_secs`, `held_for_offer`), `truncated` |
 | `archives:commit` (node to cell) | `sandbox_id`, `operation_id` (or null), `tenancy`, `archive_attempt_id`, `commit_not_after`, `network_policy_content?`, `artifact`, `resume_mode`, `restore_spec`, `expires_at` | `outcome`: `committed`, `superseded`, `deleted`, `abandoned`, `expired` |
 | `archives:handoff` | `commit` (as above), `handoff` (the plan), `peers` (`root`, 1 to 16 `holders`), `source_ms?` | As `archives:commit`, plus `refused`: the target could not hold the checkpoint, and the store was not asked |
-| `archives:handoff-round` | `migration_id`, `sandbox_id`, `artifact_id`, `round` (≥ 1), `memory_chain`, `deadline_at`, `rootfs_chain?`, `rootfs_base?` | As `:prefetch` |
+| `archives:handoff-round` | `migration_id`, `sandbox_id`, `artifact_id`, `round` (≥ 1), `memory_chain`, `deadline_at`, `rootfs_chain?`, `rootfs_base?` (the lowest layers of `rootfs_chain` that the source does not hold: how many, and the digest and size of the image that they make), `rootfs_drive?` (the disk's index in the device layout) | As `:prefetch` |
 | `archives:abandon` | `sandbox_id`, `artifact_id`, `tenancy`, `archive_attempt_id`, `commit_not_after` | `outcome`: `abandoned` or `committed` |
 | `replicas:commit` | `sandbox_id`, `tenancy`, `round` (≥ 1), `network_policy_content?`, `artifact`, `resume_mode`, `restore_spec`, `expires_at` | `outcome`: `committed`, `stale`, `pending`, `superseded`, `deleted` |
 
@@ -198,7 +198,7 @@ before it asks again ([artifacts/publication.md](../artifacts/publication.md#rea
 | `POST /v1/drain` | Close new admissions (the operator's fence reason); `DELETE /v1/drain` reopens; running sandboxes stay |
 | `PUT /v1/templates/{name}` | `{backend, rootfs {path}, mounts (at most 64)}`, answered `{template}`: register a node-configured template (a standalone node's first template) |
 | `POST /v1/templates/{name}/startup` | `{vcpus (1), mem_mib (512)}`, answered `{template, vcpus, mem_mib, built_at}`: build its startup checkpoint synchronously in a place of the mutations lane; a later build replaces it, a request during a build, or while the node still registers the template its file names, is told to retry, and until one exists a start of the bare name answers `snapshot_not_ready` |
-| `GET /v1/info` | `{version, draining, backends (name to capabilities), host {kvm, page_size, soft_dirty, vhost_vsock}}` |
+| `GET /v1/info` | `{version, draining, backends (name to capabilities), host {kvm, page_size, soft_dirty}}` |
 | `GET /livez` | `200` while the node makes progress ([node/control-process.md](../node/control-process.md#health)) |
 | `GET /readyz` | `200` in the serving phase; the body carries the fence reasons and `traffic_degraded`, neither of which changes the status |
 

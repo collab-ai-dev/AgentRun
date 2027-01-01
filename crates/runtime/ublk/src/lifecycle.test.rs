@@ -2,7 +2,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use agentrun_ublk_sys::abi::{
-    UBLK_F_USER_COPY, UBLK_S_DEV_DEAD, UBLK_S_DEV_FAIL_IO, UBLK_S_DEV_LIVE, UBLK_S_DEV_QUIESCED,
+    UBLK_F_USER_COPY, UBLK_F_USER_RECOVERY, UBLK_S_DEV_DEAD, UBLK_S_DEV_FAIL_IO, UBLK_S_DEV_LIVE,
+    UBLK_S_DEV_QUIESCED,
 };
 use parking_lot::Mutex;
 
@@ -17,7 +18,13 @@ struct Script {
     starts: Mutex<VecDeque<i32>>,
     recoveries: Mutex<VecDeque<i32>>,
     stop: Option<i32>,
+    delete: Option<i32>,
     shape: Option<DeviceShape>,
+    /// Flags the driver does not know: it drops them without an error.
+    unknown: u64,
+    /// Whether the driver answers parameters and keeps none.
+    keeps_no_params: bool,
+    params: Mutex<UblkParams>,
 }
 
 impl Script {
@@ -44,7 +51,11 @@ impl ControlCommands for Script {
 
     fn add(&self, info: &UblkDeviceInfo) -> Result<UblkDeviceInfo, i32> {
         self.call(format!("add {:x}", info.ublksrv_flags));
-        Ok(UblkDeviceInfo { dev_id: 5, ..*info })
+        Ok(UblkDeviceInfo {
+            dev_id: 5,
+            flags: info.flags & !self.unknown,
+            ..*info
+        })
     }
 
     fn info(&self, dev_id: u32) -> Result<UblkDeviceInfo, i32> {
@@ -66,13 +77,16 @@ impl ControlCommands for Script {
         })
     }
 
-    fn set_params(&self, dev_id: u32, _: &UblkParams) -> Result<(), i32> {
+    fn set_params(&self, dev_id: u32, params: &UblkParams) -> Result<(), i32> {
         self.call(format!("params {dev_id}"));
+        if !self.keeps_no_params {
+            *self.params.lock() = *params;
+        }
         Ok(())
     }
 
     fn params(&self, _: u32) -> Result<UblkParams, i32> {
-        Ok(UblkParams::default())
+        Ok(*self.params.lock())
     }
 
     fn start(&self, dev_id: u32, pid: i32) -> Result<(), i32> {
@@ -87,7 +101,7 @@ impl ControlCommands for Script {
 
     fn delete(&self, dev_id: u32) -> Result<(), i32> {
         self.call(format!("delete {dev_id}"));
-        Ok(())
+        self.delete.map_or(Ok(()), Err)
     }
 
     fn start_recovery(&self, dev_id: u32) -> Result<(), i32> {
@@ -132,6 +146,15 @@ impl Clock for FakeClock {
     }
 }
 
+fn recovery(pid: i32) -> Recovery {
+    Recovery {
+        dev_id: 5,
+        expected: DeviceShape::DEFAULT,
+        pid,
+        quiesce: Duration::from_secs(40),
+    }
+}
+
 #[test]
 fn an_add_carries_the_mark_and_the_shape() {
     let script = Script::default();
@@ -142,6 +165,44 @@ fn an_add_carries_the_mark_and_the_shape() {
     assert_eq!(info.nr_hw_queues, 4);
     assert_eq!(info.flags, UBLK_F_USER_COPY);
     assert_eq!(script.calls(), vec!["add feed"]);
+}
+
+#[test]
+fn a_device_that_misses_a_flag_asked_of_it_is_deleted() {
+    let script = Script {
+        unknown: UBLK_F_USER_RECOVERY,
+        ..Script::default()
+    };
+    let mark = DeviceMark::new(0xfeed).unwrap();
+    let flags = UBLK_F_USER_COPY | UBLK_F_USER_RECOVERY;
+    let error = add_device(&script, DeviceShape::DEFAULT, flags, mark).unwrap_err();
+    assert!(
+        matches!(error, UblkError::NotTaken { dev_id: 5, .. }),
+        "{error}"
+    );
+    assert_eq!(script.calls(), ["add feed", "delete 5"]);
+}
+
+#[test]
+fn parameters_that_the_driver_did_not_take_are_refused() {
+    let disk = crate::control::tests::disk();
+    let taking = Script::default();
+    set_parameters(&taking, 5, &disk.parameters()).unwrap();
+    let ignoring = Script {
+        keeps_no_params: true,
+        ..Script::default()
+    };
+    let error = set_parameters(&ignoring, 5, &disk.parameters()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            UblkError::NotTaken {
+                op: "SET_PARAMS",
+                ..
+            }
+        ),
+        "{error}"
+    );
 }
 
 #[test]
@@ -183,10 +244,16 @@ fn a_recovery_waits_retries_arms_and_ends() {
     script.recoveries.lock().extend([16, 16, 0]);
     let clock = FakeClock::new();
     let mut armed = false;
-    let report = recover_device(&script, &clock, 5, DeviceShape::DEFAULT, 200, || {
-        armed = true;
-        Ok(())
-    })
+    let report = recover_device(
+        &script,
+        &clock,
+        recovery(200),
+        || Ok(()),
+        || {
+            armed = true;
+            Ok(())
+        },
+    )
     .unwrap();
     assert!(armed);
     assert_eq!(report.quiesce_wait, Duration::from_millis(100));
@@ -204,11 +271,14 @@ fn a_recovery_waits_retries_arms_and_ends() {
 }
 
 #[test]
-fn a_dead_device_is_taken_back_too() {
+fn a_dead_device_is_refused_at_once() {
     let script = Script::default();
     script.states.lock().push_back(UBLK_S_DEV_DEAD);
     let clock = FakeClock::new();
-    recover_device(&script, &clock, 5, DeviceShape::DEFAULT, 1, || Ok(())).unwrap();
+    let begin = || panic!("the driver recovers no device that was stopped");
+    let err = recover_device(&script, &clock, recovery(1), begin, || Ok(())).unwrap_err();
+    assert!(matches!(err, UblkError::NotQuiesced { .. }));
+    assert!(clock.slept.lock().is_empty());
 }
 
 #[test]
@@ -216,12 +286,12 @@ fn a_device_that_stays_live_is_not_taken() {
     let script = Script::default();
     script.states.lock().push_back(UBLK_S_DEV_LIVE);
     let clock = FakeClock::new();
-    let err = recover_device(&script, &clock, 5, DeviceShape::DEFAULT, 1, || Ok(())).unwrap_err();
+    let err = recover_device(&script, &clock, recovery(1), || Ok(()), || Ok(())).unwrap_err();
     assert!(matches!(err, UblkError::NotQuiesced { .. }));
-    assert_eq!(clock.slept.lock().len(), 240);
+    assert_eq!(clock.slept.lock().len(), 800, "40 s in steps of 50 ms");
     let fail_io = Script::default();
     fail_io.states.lock().push_back(UBLK_S_DEV_FAIL_IO);
-    assert!(recover_device(&fail_io, &clock, 5, DeviceShape::DEFAULT, 1, || Ok(())).is_err());
+    assert!(recover_device(&fail_io, &clock, recovery(1), || Ok(()), || Ok(())).is_err());
 }
 
 #[test]
@@ -234,7 +304,7 @@ fn a_recovery_needs_the_created_shape() {
         ..Script::default()
     };
     let clock = FakeClock::new();
-    let err = recover_device(&script, &clock, 5, DeviceShape::DEFAULT, 1, || Ok(())).unwrap_err();
+    let err = recover_device(&script, &clock, recovery(1), || Ok(()), || Ok(())).unwrap_err();
     assert!(matches!(err, UblkError::ShapeMismatch { .. }));
     assert!(
         !script
@@ -249,7 +319,7 @@ fn a_busy_device_past_five_seconds_stays_quiesced() {
     let script = Script::default();
     script.recoveries.lock().extend([16; 400]);
     let clock = FakeClock::new();
-    let err = recover_device(&script, &clock, 5, DeviceShape::DEFAULT, 1, || Ok(())).unwrap_err();
+    let err = recover_device(&script, &clock, recovery(1), || Ok(()), || Ok(())).unwrap_err();
     assert_eq!(err.errno(), Some(16));
     assert!(!script.calls().iter().any(|c| c.starts_with("delete")));
 }
@@ -258,70 +328,106 @@ fn a_busy_device_past_five_seconds_stays_quiesced() {
 fn a_failed_arm_ends_no_recovery() {
     let script = Script::default();
     let clock = FakeClock::new();
-    let err = recover_device(&script, &clock, 5, DeviceShape::DEFAULT, 1, || {
-        SettingsSnafu { reason: "no ring" }.fail()
-    })
+    let err = recover_device(
+        &script,
+        &clock,
+        recovery(1),
+        || Ok(()),
+        || SettingsSnafu { reason: "no ring" }.fail(),
+    )
     .unwrap_err();
     assert!(matches!(err, UblkError::Settings { .. }));
     assert!(!script.calls().iter().any(|c| c.starts_with("end_recovery")));
 }
 
+/// The driver notices a dead server late where every tag of a queue was being served: 30 s after
+/// the oldest request.
+#[test]
+fn a_device_that_is_quiesced_after_half_a_minute_is_taken_back() {
+    let script = Script::default();
+    let mut states = vec![UBLK_S_DEV_LIVE; 31 * 20];
+    states.push(UBLK_S_DEV_QUIESCED);
+    script.states.lock().extend(states);
+    let clock = FakeClock::new();
+    let report = recover_device(&script, &clock, recovery(1), || Ok(()), || Ok(())).unwrap();
+    assert_eq!(report.quiesce_wait, Duration::from_secs(31));
+}
+
+#[test]
+fn a_recovery_is_recorded_after_the_wait_and_before_its_first_command() {
+    let script = Script::default();
+    script
+        .states
+        .lock()
+        .extend([UBLK_S_DEV_LIVE, UBLK_S_DEV_QUIESCED]);
+    let clock = FakeClock::new();
+    let begin = || {
+        script.call("recorded".to_owned());
+        Ok(())
+    };
+    recover_device(&script, &clock, recovery(1), begin, || Ok(())).unwrap();
+    assert_eq!(
+        script.calls(),
+        [
+            "info 5",
+            "info 5",
+            "recorded",
+            "start_recovery 5",
+            "end_recovery 5 1"
+        ]
+    );
+    // What cannot be recorded is not begun.
+    let script = Script::default();
+    let begin = || SettingsSnafu { reason: "full" }.fail();
+    assert!(recover_device(&script, &clock, recovery(1), begin, || Ok(())).is_err());
+    assert_eq!(script.calls(), ["info 5"]);
+}
+
 #[test]
 fn a_teardown_runs_every_step_in_order() {
     let script = Script {
-        stop: Some(19),
+        stop: Some(22),
         ..Script::default()
     };
-    let order = Mutex::new(Vec::new());
-    let err = teardown(
-        &script,
-        &FakeClock::new(),
-        5,
-        || {
-            order.lock().push("record");
-            Ok(())
-        },
-        || {
-            order.lock().push("join");
-            Ok(())
-        },
-    )
-    .unwrap_err();
-    assert_eq!(err.errno(), Some(19));
-    assert_eq!(*order.lock(), vec!["record", "join"]);
-    assert_eq!(script.calls(), vec!["stop 5", "delete 5"]);
+    let report = teardown(&script, &FakeClock::new(), 5, || {
+        script.call("stopped".to_owned())
+    })
+    .unwrap();
+    assert_eq!(
+        report.stop_errno,
+        Some(22),
+        "the device is gone all the same"
+    );
+    assert_eq!(script.calls(), vec!["stop 5", "stopped", "delete 5"]);
 }
 
 #[test]
 fn a_teardown_answers_each_step_s_time() {
     let script = Script::default();
     let clock = FakeClock::new();
-    let report = teardown(
-        &script,
-        &clock,
-        5,
-        || Ok(()),
-        || {
-            clock.sleep(Duration::from_millis(30));
-            Ok(())
-        },
-    )
+    let report = teardown(&script, &clock, 5, || {
+        clock.sleep(Duration::from_millis(30))
+    })
     .unwrap();
     assert_eq!(
         report,
         TeardownReport {
-            turn: Duration::ZERO,
-            stop: Duration::ZERO,
             join: Duration::from_millis(30),
-            delete: Duration::ZERO,
+            ..TeardownReport::default()
         }
     );
 }
 
 #[test]
-fn an_unstarted_device_is_deleted_after_its_record() {
-    let script = Script::default();
-    let err = delete_unstarted(&script, 9, || SettingsSnafu { reason: "gone" }.fail());
-    assert!(err.is_err());
-    assert_eq!(script.calls(), vec!["delete 9"]);
+fn a_delete_is_asked_once_and_an_interrupted_wait_is_its_answer() {
+    for (errno, gone) in [(4, true), (19, true), (1, false)] {
+        let script = Script {
+            delete: Some(errno),
+            ..Script::default()
+        };
+        assert_eq!(delete_device(&script, 9).is_ok(), gone, "errno {errno}");
+        assert_eq!(script.calls(), ["delete 9"]);
+        let torn = teardown(&script, &FakeClock::new(), 9, || ());
+        assert_eq!(torn.is_ok(), gone, "errno {errno}");
+    }
 }

@@ -1,23 +1,31 @@
 //! The sentry's end of its maker's channel (to its broker, or to the launcher's factory) and of
 //! each helper's. The maker's lock covers a whole exchange (a `MAKE` up to its answer, before the
-//! helper's ready wait; a whole tmpfs or mount exchange). Each send and each answer is waited for
-//! at most 10 s. A broken exchange leaves the maker gone for good, and every later request answers
-//! `ENOMEM`.
+//! helper's ready wait; a whole tmpfs or mount exchange).
+//!
+//! An answer is waited for as long as the peer lives: a guest whose vCPUs the host took away for a
+//! while makes every process of it late, and none of them broken. A wait that passes 10 s is
+//! logged. Only a peer that ended, or that answered what no answer is, leaves the maker gone for
+//! good, and every later request answers `ENOMEM`.
 
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 
+use agentrun_sentry_kernel::log::{Level, Limit, LogSink, Value};
 use agentrun_sentry_kernel::platform::{Errno, POLLIN, PollEntry, SysResult};
 use parking_lot::Mutex;
 
 use super::broker::{receive, send};
 use super::sys::{self, args, call};
 use crate::maker::{
-    EXCHANGE_TIMEOUT_NS, MAKE, MountRequest, Outcome, TmpfsOp, TmpfsRequest, outcome,
-    socket_request,
+    LATE_ANSWER_NS, MAKE, MountRequest, Outcome, TmpfsOp, TmpfsRequest, outcome, socket_request,
 };
 
 /// `POLLOUT`.
 const POLLOUT: i16 = 4;
+/// How often a full broker is asked again for a namespace, 10 ms apart: the helper of a namespace
+/// that was just dropped ends a moment after it.
+const FULL_TRIES: u32 = 10;
+/// The wait between two of them.
+const FULL_WAIT_NS: u64 = 10_000_000;
 
 /// The maker as the sentry holds it.
 #[derive(Debug)]
@@ -37,9 +45,35 @@ impl Maker {
         }
     }
 
+    /// Waits for the word of the sentry's own broker that it is confined and serves. The broker's
+    /// errno where a step of its confinement failed, `ENOMEM` where it ended without a word.
+    pub fn ready(&self) -> SysResult<()> {
+        let channel = self.channel.lock();
+        let ch = channel.as_ref().ok_or(Errno::ENOMEM)?;
+        match answer(ch.as_fd(), false) {
+            (Outcome::Done, _) => Ok(()),
+            (Outcome::Refused(e), _) => Err(Errno(e)),
+            (Outcome::Broken, _) => Err(Errno::ENOMEM),
+        }
+    }
+
     /// `MAKE`: a network namespace's helper, once it said it is ready. `ENOMEM` when the maker
-    /// is gone or its answer broke; the maker's or the helper's errno where either refused.
+    /// is gone or its answer broke; the maker's or the helper's errno where either refused. A
+    /// maker with no place for a helper is asked again for 100 ms.
     pub fn make_netns(&self) -> SysResult<OwnedFd> {
+        let mut tries = 1;
+        loop {
+            match self.make_one_netns() {
+                Err(e) if e == Errno::ENOSPC && tries < FULL_TRIES => {
+                    tries += 1;
+                    pause(FULL_WAIT_NS);
+                }
+                made => return made,
+            }
+        }
+    }
+
+    fn make_one_netns(&self) -> SysResult<OwnedFd> {
         let helper = {
             let mut channel = self.channel.lock();
             let ch = channel.as_ref().ok_or(Errno::ENOMEM)?;
@@ -53,15 +87,10 @@ impl Maker {
                 }
             }
         };
-        let mut buf = [0u8; 16];
-        let ready = wait(helper.as_fd(), POLLIN)
-            .and_then(|()| receive(helper.as_fd(), &mut buf))
-            .ok()
-            .map(|(n, fds)| (n, !fds.is_empty()));
-        match ready.map(|(n, has)| outcome(Some(&buf[..n]), has, false)) {
-            Some(Outcome::Done) => Ok(helper),
-            Some(Outcome::Refused(e)) => Err(Errno(e)),
-            _ => Err(Errno::ENOMEM),
+        match answer(helper.as_fd(), false) {
+            (Outcome::Done, _) => Ok(helper),
+            (Outcome::Refused(e), _) => Err(Errno(e)),
+            (Outcome::Broken, _) => Err(Errno::ENOMEM),
         }
     }
 
@@ -110,8 +139,8 @@ impl Maker {
     }
 }
 
-/// A socket of a made namespace from its helper; any failed exchange answers `ENETDOWN`, a
-/// refusal the helper's errno.
+/// A socket of a made namespace from its helper; a helper that ended or broke answers `ENETDOWN`,
+/// a refusal the helper's errno.
 pub fn helper_socket(channel: i32, family: i32, ty: i32, protocol: i32) -> SysResult<OwnedFd> {
     #[allow(unsafe_code)]
     // SAFETY: the kernel's namespace record holds the channel open for this call.
@@ -124,7 +153,7 @@ pub fn helper_socket(channel: i32, family: i32, ty: i32, protocol: i32) -> SysRe
 }
 
 /// One exchange: the message and its descriptors, then a 4-byte status with a descriptor beside
-/// it where `fd_due`; each waited for at most 10 s.
+/// it where `fd_due`.
 fn exchange(
     ch: BorrowedFd<'_>,
     msg: &[u8],
@@ -134,44 +163,42 @@ fn exchange(
     if wait(ch, POLLOUT).and_then(|()| send(ch, msg, fds)).is_err() {
         return (Outcome::Broken, None);
     }
+    answer(ch, fd_due)
+}
+
+/// The next answer of a channel. One whose descriptor found no number in the sentry's table is a
+/// refusal of this call and leaves the channel as it is.
+fn answer(ch: BorrowedFd<'_>, fd_due: bool) -> (Outcome, Option<OwnedFd>) {
     let mut buf = [0u8; 16];
-    let got = wait(ch, POLLIN).and_then(|()| receive(ch, &mut buf));
-    match got {
+    match wait(ch, POLLIN).and_then(|()| receive(ch, &mut buf)) {
         Ok((n, fds)) => {
             let o = outcome(Some(&buf[..n]), !fds.is_empty(), fd_due);
             (o, fds.into_iter().next())
         }
+        Err(e) if e == Errno::EMFILE => (Outcome::Refused(e.0), None),
         Err(_) => (Outcome::Broken, None),
     }
 }
 
-/// Waits up to 10 s for `events` on a channel; `ETIMEDOUT` past it, `EPIPE` for a hang-up with
-/// nothing to read.
-#[allow(unsafe_code)]
+/// Waits for `events` on a channel while its peer lives; `EPIPE` for a hang-up with nothing to
+/// read. A wait that passes 10 s is logged once.
 fn wait(fd: BorrowedFd<'_>, events: i16) -> SysResult<()> {
     let mut set = [PollEntry {
         fd: fd.as_raw_fd(),
         events,
         revents: 0,
     }];
-    let ts = sys::timespec(EXCHANGE_TIMEOUT_NS);
+    let mut late = false;
     loop {
-        // SAFETY: the entry is laid out as `struct pollfd` and the timeout is a `timespec`, both
-        // on this stack and borrowed for the call; no signal mask is passed.
-        let r = unsafe {
-            call(
-                libc::SYS_ppoll,
-                args(&[
-                    set.as_mut_ptr() as u64,
-                    1,
-                    &ts as *const libc::timespec as u64,
-                    0,
-                    8,
-                ]),
-            )
-        };
-        match r {
-            Ok(0) => return Err(Errno::ETIMEDOUT),
+        match poll(&mut set, (!late).then_some(LATE_ANSWER_NS)) {
+            Ok(0) => {
+                late = true;
+                if let Some(log) = super::start::log() {
+                    let waited = Value::Uint(LATE_ANSWER_NS / 1_000_000_000);
+                    let fields = [("waited_s", waited)];
+                    log.record(Level::Warn, Limit::Control, "maker is late", &fields);
+                }
+            }
             Ok(_) if set[0].revents & events != 0 => return Ok(()),
             Ok(_) => return Err(Errno::EPIPE),
             Err(e) if e == Errno::EINTR => {}
@@ -179,3 +206,33 @@ fn wait(fd: BorrowedFd<'_>, events: i16) -> SysResult<()> {
         }
     }
 }
+
+/// Lets `ns` nanoseconds pass.
+fn pause(ns: u64) {
+    let _ = poll(&mut [], Some(ns));
+}
+
+/// `ppoll` with no signal mask, without an end where `timeout` is none.
+#[allow(unsafe_code)]
+fn poll(set: &mut [PollEntry], timeout: Option<u64>) -> SysResult<u64> {
+    let ts = timeout.map(sys::timespec);
+    // SAFETY: each entry is laid out as `struct pollfd`, and the timeout is a `timespec` on this
+    // stack; both are borrowed for the call.
+    unsafe {
+        call(
+            libc::SYS_ppoll,
+            args(&[
+                set.as_mut_ptr() as u64,
+                set.len() as u64,
+                ts.as_ref()
+                    .map_or(0, |ts| ts as *const libc::timespec as u64),
+                0,
+                8,
+            ]),
+        )
+    }
+}
+
+#[cfg(test)]
+#[path = "channel.test.rs"]
+mod tests;

@@ -10,6 +10,19 @@ use crate::error::{AlreadyDecidedSnafu, Error};
 use crate::family::CapabilityFamily;
 use crate::probe::Prober;
 
+/// The kernel's line on Meltdown, such as `Mitigation: PTI`: what a node states of its host and
+/// what nothing judges. None where the kernel has no such line, or a blank one.
+pub fn meltdown_line() -> Option<String> {
+    let line = std::fs::read_to_string("/sys/devices/system/cpu/vulnerabilities/meltdown").ok()?;
+    stated(&line)
+}
+
+/// A line of the kernel as a node states it.
+fn stated(line: &str) -> Option<String> {
+    let line = line.trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
 /// The capabilities one process decided at its start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostCapabilities {

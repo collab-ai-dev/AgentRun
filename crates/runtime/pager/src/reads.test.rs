@@ -123,3 +123,49 @@ fn a_record_bound_below_its_runs_keeps_its_first_runs_in_order() {
     joined.record(5, 1);
     assert_eq!(joined.runs_at_most(1), vec![run(0, 2)]);
 }
+
+/// A record behind a plan has the plan first and whole, however far its playback came, and a read
+/// of the plan's pages takes no slot.
+#[test]
+fn a_plan_comes_first_and_its_pages_take_no_slot() {
+    let plan = [40..44, 8..12, 12..20, 60..61];
+    let record = ReadRecord::behind(64, &plan);
+    let planned = vec![run(40, 4), run(8, 12), run(60, 1)];
+    assert_eq!(record.runs(), planned);
+    for (first, count) in [
+        // A run's own reads, one across two runs that touch, the last page and past the image.
+        (40, 4),
+        (41, 1),
+        (10, 8),
+        (60, 1),
+    ] {
+        record.record(first, count);
+    }
+    assert_eq!(record.reads(), 0);
+    // A read that has one page beside the plan counts, before it or behind it.
+    record.record(43, 2);
+    record.record(7, 2);
+    record.record(0, 1);
+    assert_eq!(record.reads(), 3);
+    let mut all = planned;
+    all.extend([run(44, 1), run(7, 1), run(0, 1)]);
+    assert_eq!(record.runs(), all);
+    // A plan that passes the image is clipped as a read is.
+    let past = ReadRecord::behind(4, std::slice::from_ref(&(2..9)));
+    assert_eq!(past.runs(), [run(2, 2)]);
+    past.record(3, 5);
+    assert_eq!(past.reads(), 0);
+}
+
+#[test]
+fn an_earlier_record_comes_before_the_reads_of_this_one() {
+    let record = ReadRecord::new(64);
+    record.record(4, 4);
+    record.record(20, 2);
+    let earlier = [run(30, 2), run(6, 1)];
+    assert_eq!(
+        record.runs_after(&earlier, 16),
+        [run(30, 2), run(6, 1), run(4, 2), run(7, 1), run(20, 2)]
+    );
+    assert_eq!(record.runs_after(&earlier, 2), earlier);
+}

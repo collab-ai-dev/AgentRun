@@ -17,14 +17,16 @@ mod guest;
 mod health;
 mod link;
 mod local;
+mod lookups;
 mod mounts;
 mod net;
 mod planes;
 mod published;
+mod read_roots;
 mod remote;
 mod rounds;
 mod runs;
-mod served;
+pub(crate) mod served;
 
 /// The discovery records the remote process states: its provider inventory and its interests.
 pub use agentrun_node_channel::records::discovery::{
@@ -33,12 +35,14 @@ pub use agentrun_node_channel::records::discovery::{
 };
 /// The records of reads from named peers the node sends.
 pub use agentrun_node_channel::records::peer::{
-    ImportLimits, NamedPeer, PeerImport, PeerImported, PeerSeed, SeedPeer,
+    ImportLimits, MAX_SOURCE_ADDRESSES, NamedPeer, PeerImport, PeerImported, PeerSeed, SeedPeer,
+    is_endpoint_id,
 };
 pub use assembly::{
-    BootVersion, BootVersions, LaidOutRestore, LayeredMemory, PublishedDisk, RecordingImage,
-    ResolvedTemplate, RestoreMemory, RunningClosure, SERVED_CLOSURE, ServedChain, ServedClosure,
-    ServedDisk, ServedImage, StartAssembly, TemplateHooks,
+    BootVersion, BootVersions, ChainWrites, HeldTemplate, KeptDevice, LaidOutRestore,
+    LayeredMemory, PublishedDisk, RecordingImage, ResolvedTemplate, RestoreMemory, RunningClosure,
+    SERVED_CLOSURE, ServedChain, ServedClosure, ServedDisk, ServedImage, StagedDelta,
+    StartAssembly, TemplateHooks,
 };
 pub use backings::{
     BackingConnection, BackingHold, BackingKind, DeviceIncarnation, ExpectedVmm, OpenedMemory,
@@ -48,19 +52,20 @@ pub use backings::{
 pub use guest::{
     ApplicationRestart, CancelFlag, CommandEnd, EnvdInit, EnvdLaunch, EnvdSession, EnvdWatchEnd,
     EnvironmentDelivery, EnvironmentMode, GuestAgent, GuestApplication, GuestEnvironment,
-    GuestError, GuestTarget, HookOutcome, HookPoint, HttpAnswer, ReadyParts, RestoreHello,
-    ready_expectation,
+    GuestError, GuestHello, GuestTarget, HeldLine, HookOutcome, HookPoint, HttpAnswer, ReadyParts,
+    RestoreHello, ready_expectation,
 };
 pub use health::{BEAT, HUNG_AFTER, Health, MISSED_BEATS, RemoteHealth, UNANSWERED_HUNG};
 pub use link::LinkedGuest;
+pub(crate) use local::run_dir_name;
 pub use local::{
     HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_READS, MEMORY_WRITER,
     TemplateHead, TemplateHeadRecord, TemplateRecord, drive_reads_name, template_heads_dir,
 };
 pub use mounts::{PlaneMounts, StoreLedger};
 pub use net::{
-    DrainedHook, FRAMEBUFFER, KeptLink, MOUSE, NetConnection, NetLink, NetPlane, NoLink,
-    ResumeAnswer, SlotFacts, TABLET, digest_bytes, export_entry, route_of,
+    DrainedHook, Guests, KeptLink, NetConnection, NetLink, NetPlane, NoLink, ResumeAnswer,
+    ResumeReply, SlotFacts, digest_bytes, export_entry, route_of,
 };
 pub use planes::{
     ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, Cut, EgressAdmission,
@@ -75,9 +80,10 @@ pub use published::{
     seed_of,
 };
 pub use remote::{
-    ANSWER_BOUND, BACKGROUND_BOUND, CANCEL_BOUND, FillTarget, Forgotten, NoRemote, OPEN_BOUND,
-    RELEASE_BOUND, RemoteChannel, RemoteFile, RemotePublication, RemoteStore, RemoteWatch,
-    RootRead, StatedObject, StoredObjects,
+    ANSWER_BOUND, BACKGROUND_BOUND, CANCEL_BOUND, FetchPurpose, FillTarget, Forgotten, NoRemote,
+    OPEN_BOUND, RELEASE_BOUND, RemoteChannel, RemoteFile, RemotePublication, RemoteStore,
+    RemoteWatch, RootRead, StatedObject, StoredObjects,
 };
 pub use rounds::{ROUND_MEMORY, RoundEncoder};
 pub use runs::derive as derive_run_table;
+pub use served::MemoryOpen;

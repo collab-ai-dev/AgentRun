@@ -19,7 +19,10 @@ fn budget(on_timeout: OnTimeout) -> RoundsBudget {
 fn taken(pages: u64, ms: u64) -> Taken {
     Taken {
         pages,
+        disk_bytes: 0,
+        copied: Duration::from_millis(ms / 2),
         took: Duration::from_millis(ms),
+        offer: RoundOffer::Held,
     }
 }
 
@@ -93,6 +96,20 @@ fn the_stop_rules_end_the_rounds_as_the_table_says() {
         rounds_end(&b, &[taken(100_000, 900)], s, true),
         Some(RoundsEnd::Deepest)
     );
+    // A small round of memory whose guest writes to its disk all the while is none to stop after.
+    let writes = |mib: u64| Taken {
+        disk_bytes: mib << 20,
+        ..taken(1_000, 150)
+    };
+    assert_eq!(
+        rounds_end(&b, &[taken(1_000, 150)], s, false),
+        Some(RoundsEnd::Converged)
+    );
+    assert_eq!(rounds_end(&b, &[writes(400)], s, false), None);
+    assert_eq!(
+        rounds_end(&b, &[writes(400), writes(390), writes(380)], s, false),
+        Some(RoundsEnd::Stalled)
+    );
     // most_rounds.
     let shrinking: Vec<Taken> = (0..8).map(|i| taken(200_000 - i * 20_000, 300)).collect();
     assert_eq!(
@@ -127,6 +144,33 @@ fn the_stop_rules_end_the_rounds_as_the_table_says() {
         rounds_end(&b, &[taken(100_000, 3_000)], Duration::from_secs(26), false),
         None
     );
+}
+
+#[test]
+fn a_round_that_the_target_did_not_take_ends_the_rounds_only_where_no_other_can_run() {
+    let b = budget(OnTimeout::ForceComplete);
+    let s = Duration::from_secs(1);
+    for offer in [RoundOffer::Missed, RoundOffer::Late] {
+        let missed = |pages, ms| Taken {
+            offer,
+            ..taken(pages, ms)
+        };
+        // Small and quick, or no smaller than the ones before: the next brings it to the target.
+        assert_eq!(rounds_end(&b, &[missed(10, 10)], s, false), None);
+        assert_eq!(rounds_end(&b, &[missed(10, 10); 3], s, false), None);
+        // The time that the target was waited for is none that the next round takes.
+        let slow = Taken {
+            copied: Duration::from_secs(2),
+            ..missed(100_000, 20_000)
+        };
+        let at = Duration::from_secs;
+        assert_eq!(rounds_end(&b, &[slow], at(27), false), None);
+        let end = |elapsed, deepest| rounds_end(&b, &[slow], elapsed, deepest);
+        assert_eq!(end(at(28), false), Some(RoundsEnd::OutOfTime));
+        assert_eq!(end(at(1), true), Some(RoundsEnd::Deepest));
+        let most = [missed(10, 10); 8];
+        assert_eq!(rounds_end(&b, &most, s, false), Some(RoundsEnd::MostRounds));
+    }
 }
 
 #[test]

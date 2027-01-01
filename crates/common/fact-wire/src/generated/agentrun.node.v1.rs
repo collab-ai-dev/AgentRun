@@ -294,6 +294,8 @@ pub struct HostState {
     pub draining: bool,
     #[prost(enumeration = "DrainProgress", tag = "5")]
     pub drain_progress: i32,
+    #[prost(message, optional, tag = "6")]
+    pub host_cpu: ::core::option::Option<HostCpu>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HostMemory {
@@ -302,6 +304,17 @@ pub struct HostMemory {
     /// in steps of total_mib / 64
     #[prost(uint64, tag = "2")]
     pub used_mib: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HostCpu {
+    /// the logical CPUs that are on
+    #[prost(uint32, tag = "1")]
+    pub cpus: u32,
+    /// the share of them that ran something, over the last 10 s, rounded down
+    #[prost(uint32, tag = "2")]
+    pub busy_64ths: u32,
+    #[prost(uint32, tag = "3")]
+    pub threads_per_core: u32,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SandboxCounts {

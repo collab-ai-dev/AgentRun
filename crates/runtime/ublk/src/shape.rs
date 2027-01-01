@@ -177,13 +177,33 @@ impl DiskShape {
     }
 }
 
+/// A memory device's read-ahead where the node's settings name none.
+pub const MEMORY_READ_AHEAD_KIB: u64 = 128;
+
+/// An image device's read-ahead where the node's settings name none: a guest reads its files
+/// from the image, mostly in order, where it touches its memory here and there.
+pub const IMAGE_READ_AHEAD_KIB: u64 = 4096;
+
+/// `kib`, or `default` where it is 0, in 512-byte sectors.
+fn sectors_of(kib: u64, default: u64) -> u64 {
+    let kib = if kib == 0 { default } else { kib };
+    kib * 1024 / SECTOR
+}
+
+/// When the read-ahead is set again after a device started for its restore is presented: the
+/// host's tuning may still set a new disk's.
+pub const READ_AHEAD_AGAIN: [Duration; 4] = [
+    Duration::from_millis(25),
+    Duration::from_millis(100),
+    Duration::from_millis(400),
+    Duration::from_millis(1600),
+];
+
 /// The settings of the devices a process serves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceSettings {
     /// A served disk's shape (`remote_block.device.*`).
     pub disk: DeviceShape,
-    /// A shared image's device under user copy: deeper queues (`queue_depth` 256 by default).
-    pub lower: DeviceShape,
     /// A memory device's shape (`remote_memory.device_queues` queues of the disk's depth and
     /// transfer).
     pub memory: DeviceShape,
@@ -191,19 +211,18 @@ pub struct DeviceSettings {
     pub worker_stall: Duration,
     /// A memory device's read-ahead in KiB (`remote.memory_read_ahead_kib`; 0 means 128).
     pub memory_read_ahead_kib: u64,
+    /// An image device's read-ahead in KiB (`remote.image_read_ahead_kib`; 0 means 4,096).
+    pub image_read_ahead_kib: u64,
 }
 
 impl Default for DeviceSettings {
     fn default() -> Self {
         DeviceSettings {
             disk: DeviceShape::DEFAULT,
-            lower: DeviceShape {
-                queue_depth: 256,
-                ..DeviceShape::DEFAULT
-            },
             memory: DeviceShape::DEFAULT,
             worker_stall: Duration::from_secs(120),
-            memory_read_ahead_kib: 128,
+            memory_read_ahead_kib: MEMORY_READ_AHEAD_KIB,
+            image_read_ahead_kib: IMAGE_READ_AHEAD_KIB,
         }
     }
 }
@@ -212,7 +231,6 @@ impl DeviceSettings {
     /// Refuses settings out of their bounds.
     pub fn validate(&self) -> Result<()> {
         self.disk.validate()?;
-        self.lower.validate()?;
         self.memory.validate()?;
         let stall = self.worker_stall.as_secs();
         if !(60..=3600).contains(&stall) {
@@ -226,12 +244,12 @@ impl DeviceSettings {
 
     /// The memory devices' read-ahead in 512-byte sectors.
     pub fn memory_read_ahead_sectors(&self) -> u64 {
-        let kib = if self.memory_read_ahead_kib == 0 {
-            128
-        } else {
-            self.memory_read_ahead_kib
-        };
-        kib * 1024 / SECTOR
+        sectors_of(self.memory_read_ahead_kib, MEMORY_READ_AHEAD_KIB)
+    }
+
+    /// The image devices' read-ahead in 512-byte sectors.
+    pub fn image_read_ahead_sectors(&self) -> u64 {
+        sectors_of(self.image_read_ahead_kib, IMAGE_READ_AHEAD_KIB)
     }
 }
 

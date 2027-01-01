@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -15,8 +15,9 @@ use agentrun_guest_wire::agent::v1::{
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, BootMarks, CreateSessionResponse, DownloadOpened, ExecAccepted,
     ExecResult, ExitFrame, FileWatchEvent, FileWatchEventFrame, FileWatchResponse, GuestFrame,
-    HostFrame, ReclaimGuestResponse, Response, RootfsState, RootfsTransport, TransferDirection,
-    TransferEndedFrame, TransferResult, UploadOpened, WatchEventKind, WorkspaceDiffResponse,
+    HostFrame, ReclaimGuestResponse, Response, RootfsState, RootfsTransport, ServiceBootstrapped,
+    ServiceResumed, TransferDirection, TransferEndedFrame, TransferResult, UploadOpened,
+    WatchEventKind, WorkspaceDiffResponse,
 };
 use agentrun_guest_wire::{
     AgentError, AgentErrorCode, ErrorFrame, FRAME_HEADER_BYTES, GuestWireVersion, HelloAck, Ready,
@@ -30,14 +31,20 @@ use tokio::sync::mpsc;
 
 /// The file a download reads.
 pub const FILE: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+/// What every execution writes to its standard output first.
+const GREETING: &[u8] = b"hello world\n";
 /// The credit the agent grants an upload at a time.
 pub const UPLOAD_WINDOW: u64 = 8;
+/// The room for input that a process begins with, more than these tests send.
+const INPUT_CREDIT: u64 = 1 << 20;
 
 /// What the fake agent does.
 #[derive(Debug)]
 pub struct Agent {
     /// The wire it speaks.
     pub wire: Mutex<GuestWireVersion>,
+    /// Sends what is no frame in place of its first answer, this many times.
+    pub garbled: AtomicU32,
     /// Answers nothing at all once set (a frozen guest).
     pub silent: AtomicBool,
     /// Answers `HelloAck` but never `Ready`.
@@ -58,12 +65,29 @@ pub struct Agent {
     remembered: Mutex<HashMap<String, (String, AgentResponse)>>,
     next_id: AtomicU64,
     pub uploaded: Mutex<Vec<u8>>,
+    /// How the management port answers the next requests to bind the service; past them, as it
+    /// is asked.
+    pub binding_answers: Mutex<VecDeque<Bind>>,
+    /// The requests that asked to bind the service, in order.
+    pub binding_asked: Mutex<Vec<AgentRequest>>,
+}
+
+/// An answer of the management port.
+#[derive(Clone, Copy, Debug)]
+pub enum Bind {
+    /// A refusal, with whether it is marked retryable.
+    Refused(AgentErrorCode, bool),
+    /// A binding to another VMM than the request names.
+    AnotherInstance,
+    /// None: the connection stays open.
+    Silent,
 }
 
 impl Default for Agent {
     fn default() -> Self {
         Agent {
             wire: Mutex::new(GuestWireVersion::CURRENT),
+            garbled: AtomicU32::new(0),
             silent: AtomicBool::new(false),
             no_ready: AtomicBool::new(false),
             wrong_seed: AtomicBool::new(false),
@@ -77,6 +101,8 @@ impl Default for Agent {
             remembered: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             uploaded: Mutex::new(Vec::new()),
+            binding_answers: Mutex::new(VecDeque::new()),
+            binding_asked: Mutex::new(Vec::new()),
         }
     }
 }
@@ -139,6 +165,51 @@ struct Connection {
 }
 
 impl Agent {
+    /// Answers a request to bind the service.
+    fn bind(&self, id: u64, request: AgentRequest, out: &Out) {
+        let answer = self.binding_answers.lock().pop_front();
+        self.binding_asked.lock().push(request.clone());
+        let another = matches!(answer, Some(Bind::AnotherInstance));
+        let instance = |asked: String| if another { "another".to_owned() } else { asked };
+        match answer {
+            Some(Bind::Silent) => return,
+            Some(Bind::Refused(code, retryable)) => {
+                let error = AgentError {
+                    code,
+                    message: "not bound".into(),
+                    retryable,
+                };
+                let request_id = Some(id);
+                return send(out, &GuestFrame::Error(ErrorFrame { request_id, error }));
+            }
+            Some(Bind::AnotherInstance) | None => {}
+        }
+        let response = match request {
+            AgentRequest::ServiceBootstrap(asked) => {
+                AgentResponse::ServiceBootstrapped(ServiceBootstrapped {
+                    instance_id: instance(asked.instance_id),
+                    sandbox_id: asked.sandbox_id,
+                })
+            }
+            AgentRequest::ServiceResume(asked) => AgentResponse::ServiceResumed(ServiceResumed {
+                instance_id: instance(asked.instance_id),
+                sandbox_id: asked.sandbox_id,
+                tenancy: asked.tenancy,
+                generation: asked.generation,
+                restore_id: asked.restore_id,
+            }),
+            _ => return,
+        };
+        let request_id = id;
+        send(
+            out,
+            &GuestFrame::Response(Response {
+                request_id,
+                response,
+            }),
+        );
+    }
+
     /// Serves one connection of the agent port until it ends.
     pub async fn serve<S: AsyncRead + AsyncWrite + Send + 'static>(self: Arc<Self>, stream: S) {
         let (mut reader, mut writer) = tokio::io::split(stream);
@@ -186,7 +257,7 @@ impl Agent {
                 self.control(state, frame, out)
             }
             host_envelope::Payload::ExecutionInput(input) => {
-                // An echo: input comes back as output at its offset; eof ends it.
+                // An echo: input comes back as output behind the greeting; eof ends it.
                 let id = input.execution_id;
                 if !input.data.is_empty() {
                     send_stream(
@@ -195,7 +266,7 @@ impl Agent {
                             execution_id: id,
                             stream: WireStream::Stdout as i32,
                             data: input.data.clone(),
-                            offset: input.offset,
+                            offset: GREETING.len() as u64 + input.offset,
                         }),
                     );
                 }
@@ -262,6 +333,7 @@ impl Agent {
                 }
                 true
             }
+            host_envelope::Payload::OutputCredit(_) => true,
             host_envelope::Payload::FileCredit(credit) => {
                 self.download(state, credit.transfer_id, Some(credit.up_to), out);
                 true
@@ -273,6 +345,14 @@ impl Agent {
         match frame {
             HostFrame::Hello(hello) => {
                 self.hellos.fetch_add(1, Ordering::SeqCst);
+                let garble = |left: u32| left.checked_sub(1);
+                if (self.garbled)
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, garble)
+                    .is_ok()
+                {
+                    let _ = out.send(vec![0, 0, 0, 3, 0xff, 0xff, 0xff]);
+                    return false;
+                }
                 let ours = *self.wire.lock();
                 let ack = |wire| {
                     GuestFrame::HelloAck(HelloAck {
@@ -326,6 +406,13 @@ impl Agent {
                 let id = request.request_id;
                 let key = request.idempotency_key.as_str().to_string();
                 let content = serde_json::to_string(&request.request).unwrap();
+                if matches!(
+                    request.request,
+                    AgentRequest::ServiceBootstrap(_) | AgentRequest::ServiceResume(_)
+                ) {
+                    self.bind(id, request.request, out);
+                    return true;
+                }
                 if request.request.remembered() {
                     let remembered = self.remembered.lock().get(&key).cloned();
                     if let Some((held, answer)) = remembered {
@@ -366,11 +453,13 @@ impl Agent {
                     AgentRequest::Execute(_) => AgentResponse::ExecAccepted(ExecAccepted {
                         started: true,
                         execution_id: self.next_id.fetch_add(1, Ordering::SeqCst),
+                        input_credit: Some(INPUT_CREDIT),
                     }),
                     AgentRequest::CreateSession(create) => {
                         AgentResponse::SessionCreated(CreateSessionResponse {
                             kind: create.kind,
                             session_id: self.next_id.fetch_add(1, Ordering::SeqCst),
+                            input_credit: Some(INPUT_CREDIT),
                         })
                     }
                     AgentRequest::OpenTransfer(open) => match &open.direction {
@@ -447,7 +536,11 @@ impl Agent {
                 );
                 true
             }
-            HostFrame::ExecutionInput(_) => true,
+            HostFrame::EndTransfer(end) => {
+                state.uploads.remove(&end.transfer_id);
+                state.downloads.remove(&end.transfer_id);
+                true
+            }
         }
     }
 
@@ -465,8 +558,8 @@ impl Agent {
             AgentResponse::ExecAccepted(accepted) => {
                 let id = accepted.execution_id;
                 for (stream, offset, data) in [
-                    (WireStream::Stdout, 0u64, &b"hello "[..]),
-                    (WireStream::Stdout, 6, b"world\n"),
+                    (WireStream::Stdout, 0u64, &GREETING[..6]),
+                    (WireStream::Stdout, 6, &GREETING[6..]),
                     (WireStream::Stderr, 0, b"warn\n"),
                 ] {
                     send_stream(
@@ -579,6 +672,10 @@ impl Vmm {
         match line.as_str() {
             "CONNECT 1024\n" => {
                 stream.write_all(b"OK 1073741824\n").await.unwrap();
+                Arc::clone(&self.agent).serve(stream).await;
+            }
+            "CONNECT 1026\n" => {
+                stream.write_all(b"OK 1073741826\n").await.unwrap();
                 Arc::clone(&self.agent).serve(stream).await;
             }
             "CONNECT 1025\n" => {

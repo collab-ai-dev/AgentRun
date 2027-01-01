@@ -16,6 +16,8 @@ pub struct HandoffRecovery {
     pub artifact_id: String,
     #[serde(rename = "manifest_digest")]
     pub manifest_digest: String,
+    #[serde(rename = "restore_format")]
+    pub restore_format: models::RestoreFormat,
     #[serde(rename = "mode")]
     pub mode: models::HandoffExpiryMode,
     #[serde(rename = "expires_at_ms", deserialize_with = "Option::deserialize")]
@@ -43,6 +45,7 @@ impl HandoffRecovery {
         source: models::NodeInstanceKey,
         artifact_id: String,
         manifest_digest: String,
+        restore_format: models::RestoreFormat,
         mode: models::HandoffExpiryMode,
         expires_at_ms: Option<i64>,
         expiry_action: Option<models::ExpiryAction>,
@@ -59,6 +62,7 @@ impl HandoffRecovery {
             source,
             artifact_id,
             manifest_digest,
+            restore_format,
             mode,
             expires_at_ms,
             expiry_action,

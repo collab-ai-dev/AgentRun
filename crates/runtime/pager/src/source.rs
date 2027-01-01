@@ -10,7 +10,8 @@ use std::ops::Range;
 
 use agentrun_artifact_format::{ChainObject, GenerationData, MemoryChainDocument, PAGE_SIZE};
 use agentrun_layer_codec::{ByteSource, ReadScratch};
-use agentrun_remote_reads::ReadKind;
+use agentrun_remote_reads::{Delivered, ReadKind};
+use futures_util::{StreamExt, TryStreamExt};
 use sha2::{Digest, Sha256};
 use snafu::ResultExt;
 
@@ -178,6 +179,22 @@ impl PackedRanges {
         (within < len).then(|| (range.start + within, len - within))
     }
 
+    /// The device pages of the image pages `pages`, those that the part holds, a run for each of
+    /// its ranges.
+    pub fn device_runs<'a>(
+        &'a self,
+        pages: &'a Range<u64>,
+    ) -> impl Iterator<Item = Range<u64>> + 'a {
+        let from = self.ranges.partition_point(|r| r.end <= pages.start);
+        (self.ranges.iter().zip(&self.starts).skip(from))
+            .take_while(|(range, _)| range.start < pages.end)
+            .map(|(range, start)| {
+                let first = range.start.max(pages.start) - range.start;
+                let end = range.end.min(pages.end) - range.start;
+                start + first..start + end
+            })
+    }
+
     /// The device page of image page `page`, where the part holds it.
     pub fn device_page(&self, page: u64) -> Option<u64> {
         let i = self
@@ -206,11 +223,12 @@ pub struct DeviceSource<S> {
 
 impl<S: ByteSource> DeviceSource<S> {
     /// The source of a device of `kind` over `chain` (for a part, seen through the part's
-    /// generations); `readers[g]` reads generation `g`'s data from its object's source.
+    /// generations); `readers[g]` reads generation `g`'s data from its object's source. The readers
+    /// of generations outside the part are let go.
     pub fn new(
         kind: DeviceKind,
         chain: GenerationChain,
-        readers: Vec<(PageFetch, Option<S>)>,
+        mut readers: Vec<(PageFetch, Option<S>)>,
     ) -> Result<Self> {
         let needed = chain.generations().end;
         if readers.len() < needed {
@@ -218,6 +236,10 @@ impl<S: ByteSource> DeviceSource<S> {
                 "a memory device",
                 format!("{} readers for {needed} generations", readers.len()),
             ));
+        }
+        readers.truncate(needed);
+        for below in readers.iter_mut().take(chain.generations().start) {
+            *below = (PageFetch::Empty, None);
         }
         let packed = match kind {
             DeviceKind::Part => Some(PackedRanges::of(&chain)),
@@ -238,6 +260,14 @@ impl<S: ByteSource> DeviceSource<S> {
             .iter()
             .filter_map(|(fetch, _)| fetch.object().map(|object| object.name))
             .collect()
+    }
+
+    /// The size of generation `generation`'s data object; 0 for one with none.
+    pub fn object_size(&self, generation: usize) -> u64 {
+        let reader = self.readers.get(generation);
+        reader
+            .and_then(|(fetch, _)| fetch.object())
+            .map_or(0, |object| object.size)
     }
 
     /// The device's packed ranges (a part's).
@@ -362,9 +392,50 @@ impl<S: ByteSource> DeviceSource<S> {
     }
 }
 
+/// The runs of one device request that are read at once.
+const RUNS_AT_ONCE: usize = 8;
+
+/// Fills `out` with the packed pages from `data_page` of `generation`.
+async fn run_waiting(
+    fetch: &PageFetch,
+    generation: usize,
+    data_page: u64,
+    out: &mut [u8],
+    reader: &dyn DataReader,
+    kind: ReadKind,
+) -> Result<()> {
+    // A raw generation's packed pages are the device's pages: they are read in place, with no
+    // buffer between.
+    if let PageFetch::Raw { object } = fetch {
+        return (reader.read(object, data_page * PAGE_SIZE, out, kind))
+            .await
+            .context(crate::error::ReadSnafu { generation });
+    }
+    let pages = out.len() as u64 / PAGE_SIZE;
+    let mut filled = 0u64;
+    let read = fetch
+        .fetch(generation, reader, data_page, pages, kind, |at, piece| {
+            let at = (at * PAGE_SIZE) as usize;
+            match out.get_mut(at..at + piece.len()) {
+                Some(place) => {
+                    place.copy_from_slice(piece);
+                    filled += piece.len() as u64 / PAGE_SIZE;
+                    true
+                }
+                None => false,
+            }
+        })
+        .await?;
+    if read < pages || filled < pages {
+        return Err(past());
+    }
+    Ok(())
+}
+
 impl<S: ByteSource> DeviceSource<S> {
     /// Fills whole pages from device page `device_page` through `reader`, holding no thread
-    /// while a byte is fetched.
+    /// while a byte is fetched. A request over several generations asks for their runs together,
+    /// [`RUNS_AT_ONCE`] at a time: it takes as long as its slowest one and not as all of them.
     async fn pages_waiting(
         &self,
         mut device_page: u64,
@@ -372,6 +443,7 @@ impl<S: ByteSource> DeviceSource<S> {
         reader: &dyn DataReader,
         kind: ReadKind,
     ) -> Result<()> {
+        let mut runs = Vec::new();
         while !out.is_empty() {
             let (page, left) = self.place(device_page)?;
             let want = (out.len() as u64 / PAGE_SIZE).min(left);
@@ -384,46 +456,61 @@ impl<S: ByteSource> DeviceSource<S> {
                     data_page,
                 } => {
                     let (fetch, _) = self.readers.get(generation).ok_or_else(past)?;
-                    // A raw generation's packed pages are the device's pages: they are read in
-                    // place, with no buffer between.
-                    if let PageFetch::Raw { object } = fetch {
-                        reader
-                            .read(object, data_page * PAGE_SIZE, here, kind)
-                            .await
-                            .context(crate::error::ReadSnafu { generation })?;
-                        out = rest;
-                        device_page += n;
-                        continue;
-                    }
-                    let mut filled = 0u64;
-                    let read = fetch
-                        .fetch(generation, reader, data_page, n, kind, |at, piece| {
-                            let at = (at * PAGE_SIZE) as usize;
-                            match here.get_mut(at..at + piece.len()) {
-                                Some(place) => {
-                                    place.copy_from_slice(piece);
-                                    filled += piece.len() as u64 / PAGE_SIZE;
-                                    true
-                                }
-                                None => false,
-                            }
-                        })
-                        .await?;
-                    if read < n || filled < n {
-                        return Err(past());
-                    }
+                    runs.push(run_waiting(
+                        fetch, generation, data_page, here, reader, kind,
+                    ));
                 }
             }
             out = rest;
             device_page += n;
         }
-        Ok(())
+        if runs.len() == 1 {
+            // The usual one: a page, or a run of one generation.
+            return match runs.pop() {
+                Some(run) => run.await,
+                None => Ok(()),
+            };
+        }
+        futures_util::stream::iter(runs)
+            .buffer_unordered(RUNS_AT_ONCE)
+            .try_collect()
+            .await
     }
 
     /// Names the object bytes of `length` device bytes at `offset` by generation, in device
     /// order: a raw run's pages, a ZFile's whole frames; nothing for zero or unowned pages.
     /// Consecutive runs of one generation whose bytes touch (or share a frame) are one range.
     pub fn object_ranges(&self, offset: u64, length: u64) -> Vec<(usize, Range<u64>)> {
+        self.ranges_of(offset, length, |_, _, _| true)
+    }
+
+    /// Whether some page of `length` device bytes at `offset` holds data; a page past the device
+    /// holds none.
+    pub fn has_data(&self, offset: u64, length: u64) -> bool {
+        let last = offset.saturating_add(length).min(self.len());
+        let mut device_page = offset / PAGE_SIZE;
+        while device_page < last.div_ceil(PAGE_SIZE) {
+            let Ok((page, left)) = self.place(device_page) else {
+                return false;
+            };
+            let limit = (last.div_ceil(PAGE_SIZE) - device_page).min(left);
+            match self.chain.run_from(page, limit) {
+                (PageSource::Data { .. }, _) => return true,
+                (_, 0) => return false,
+                (_, n) => device_page += n,
+            }
+        }
+        false
+    }
+
+    /// [`DeviceSource::object_ranges`] of the runs that `counts` counts, of a generation's reader,
+    /// a run's first data page and its pages.
+    fn ranges_of(
+        &self,
+        offset: u64,
+        length: u64,
+        counts: impl Fn(&PageFetch, u64, u64) -> bool,
+    ) -> Vec<(usize, Range<u64>)> {
         let mut named: Vec<(usize, Range<u64>)> = Vec::new();
         let Some(end) = offset
             .checked_add(length)
@@ -448,6 +535,7 @@ impl<S: ByteSource> DeviceSource<S> {
                 && let Some(range) = self
                     .readers
                     .get(generation)
+                    .filter(|(reader, _)| counts(reader, data_page, n))
                     .and_then(|(reader, _)| reader.object_range(data_page, n))
             {
                 match named.last_mut() {
@@ -509,6 +597,39 @@ impl<S: ByteSource> DeviceSource<S> {
         Ok(())
     }
 
+    /// Fetches what a guest's read of `length` device bytes at `offset` lacks, copying nothing
+    /// out, and hands back the runs it waited for: a held read inside [`Delivered::serve`] takes
+    /// their bytes. Its ranges are asked for together, [`RUNS_AT_ONCE`] at a time; frames that a
+    /// generation keeps are not asked for.
+    pub async fn warm_guest(
+        &self,
+        offset: u64,
+        length: u64,
+        reader: &dyn DataReader,
+    ) -> Result<Delivered> {
+        offset
+            .checked_add(length)
+            .filter(|&end| end <= self.len())
+            .ok_or_else(past)?;
+        let lacks = |fetch: &PageFetch, page, pages| !fetch.frames_kept(page, pages);
+        let warms = (self.ranges_of(offset, length, lacks).into_iter()).map(
+            |(generation, range)| async move {
+                let object = (self.readers.get(generation))
+                    .and_then(|(fetch, _)| fetch.object())
+                    .ok_or_else(past)?;
+                (reader.warm_guest(object, range.start, range.end - range.start))
+                    .await
+                    .context(crate::error::ReadSnafu { generation })
+            },
+        );
+        let mut warms = futures_util::stream::iter(warms).buffer_unordered(RUNS_AT_ONCE);
+        let mut all = Delivered::default();
+        while let Some(warmed) = warms.try_next().await? {
+            all.join(warmed);
+        }
+        Ok(all)
+    }
+
     /// Fills `buf` with the bytes at `offset`, each data run fetched through `reader` as
     /// `kind`, holding no thread while it waits.
     pub async fn read_waiting(
@@ -568,6 +689,14 @@ impl<S: ByteSource> WaitingSource<S> {
     /// The device's bytes.
     pub fn source(&self) -> &DeviceSource<S> {
         &self.source
+    }
+
+    /// Fetches what a read of `length` bytes at `offset` lacks, as
+    /// [`DeviceSource::warm_guest`] does.
+    pub async fn warm(&self, offset: u64, length: u64) -> Result<Delivered> {
+        self.source
+            .warm_guest(offset, length, self.reader.as_ref())
+            .await
     }
 
     /// Fills `buf` with the bytes at `offset`, holding no thread while it waits.

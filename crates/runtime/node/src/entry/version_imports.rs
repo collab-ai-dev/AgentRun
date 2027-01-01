@@ -24,8 +24,8 @@ use crate::entry::{CreateRequest, StartOptions};
 use crate::error::{EngineError, Result};
 use crate::ledger::{Charge, Need};
 use crate::metrics::{METRICS, VersionImportEnd};
-use crate::subsystems::RemoteFile;
 use crate::subsystems::disk_import::DiskContent;
+use crate::subsystems::{FetchPurpose, RemoteFile};
 use crate::versions::imports::{import_dir_name, origin_head};
 use crate::versions::{Disk, Import, ImportKey, ImportedFrom, Shared, import_kept};
 
@@ -222,7 +222,7 @@ impl<D: Driver + 'static> Core<D> {
                 let mut roots = self.shards.roots();
                 let there = roots.find(|root| self.imports.find(&key(from(), root), now).is_some());
                 let room = crate::flat::DiskRoom::new(
-                    std::sync::Arc::clone(&self.disk),
+                    std::sync::Arc::clone(&self.disk_readings) as _,
                     self.settings.disk_pressure_ppm.1,
                 );
                 let root = there.unwrap_or_else(|| {
@@ -315,6 +315,7 @@ impl<D: Driver + 'static> Core<D> {
                 digest: key,
                 size: object.bytes,
                 name: format!("object-{at}"),
+                source: None,
             });
         }
         // Claimed from before the first byte is asked until the last was read, between the
@@ -322,7 +323,13 @@ impl<D: Driver + 'static> Core<D> {
         let _claimed = self.reads.admit(reads)?;
         let fetch = |files: &[RemoteFile]| {
             self.remote
-                .fetch(files, staging, deadline_ms, Some(durable.version.tenant()))
+                .fetch(
+                    files,
+                    staging,
+                    deadline_ms,
+                    Some(durable.version.tenant()),
+                    &FetchPurpose::start_waits(),
+                )
                 .map_err(|error| Self::subsystem("remote process", "fetch a disk version", error))
         };
         let place = |name: &str| {

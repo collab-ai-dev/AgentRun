@@ -3,8 +3,11 @@
 # that share one layer. Sourced (after scripts/acceptance-lib.sh) by the cold cell's --aio runs
 # and by scripts/lab/kit-app-templates.sh; it sets no shell options of its own.
 #
-#   aio_business_images <aio-layout> <out-layout> <count> <data-mib> <description>
-#       one image per business into a new OCI layout beside the AIO image
+#   aio_business_images <aio-layout> <out-layout> <count> <data-mib> <description> [option...]
+#       one image per business into a new OCI layout beside the AIO image; the options are
+#       aio-business-images.py's --env and --files
+#   aio_files_digest <dir>
+#       the digest of the names and contents of the files of a --files directory
 #   aio_make_templates <bin> <layout> <description> <count> <size> <cache-root>
 #       produces and encodes every business into one directory of objects; sets AIO_TEMPLATES
 #   aio_settle_table <secs>
@@ -34,16 +37,29 @@ aio_log() {
   printf 'aio: %s\n' "$*" >&2
 }
 
-# aio_business_images <aio-layout> <out-layout> <count> <data-mib> <description>
+# aio_files_digest <dir>: a kit's key holds it, not the path, so a changed file is another kit.
+aio_files_digest() {
+  (
+    set -o pipefail
+    cd "$1" || exit 1
+    shopt -s nullglob
+    files=(*)
+    ((${#files[@]})) || { aio_log "$1 holds no file"; exit 1; }
+    sha256sum -- "${files[@]}" | sha256sum | cut -d' ' -f1
+  )
+}
+
+# aio_business_images <aio-layout> <out-layout> <count> <data-mib> <description> [option...]
 aio_business_images() {
   local source="$1" out="$2" count="$3" data_mib="$4" description="$5"
+  shift 5
   if [[ ! -f "${source}/index.json" ]]; then
     aio_log "${source} is not an OCI layout"
     return 1
   fi
   rm -rf "${out}"
   if ! python3 -I "${AIO_SCRIPTS}/aio-business-images.py" --layout "${source}" --out "${out}" \
-      --count "${count}" --data-mib "${data_mib}" --description "${description}" > /dev/null; then
+      --count "${count}" --data-mib "${data_mib}" --description "${description}" "$@" > /dev/null; then
     aio_log "the business images of ${source} were not written"
     rm -rf "${out}"
     return 1

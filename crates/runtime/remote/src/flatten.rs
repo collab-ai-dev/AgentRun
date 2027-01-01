@@ -1,6 +1,7 @@
 //! Flattens: one memory chain this node holds whole, decoded into a new file, or the pages of
 //! later generations placed onto a file (`onto`), or into an empty layer the node made (`into`).
-//! Only the job's `roots` are read; nothing is fetched.
+//! Only the job's `roots` are read, and the node's sparse cache where the job says so (`chunks`), an
+//! entry of which is kept while it is read; nothing is fetched.
 //!
 //! A flatten into a layer fills a sealed layer that copies a part of the chain: the generations
 //! `onto` names (every generation where it names none), which must be consecutive. The layer is an
@@ -12,13 +13,16 @@
 //! Each data object is checked against its digest before it is used, so a flatten never places a
 //! page of an object that is not what its chain names.
 //!
-//! A request for a key already running waits for it. A cancel waits 20 s, then answers a
-//! retryable refusal.
+//! A flatten that makes its output takes a name that is free, and leaves nothing under it unless it
+//! ends well. One that is given its output writes to a regular file of one name alone.
+//!
+//! A request for a key already running waits for it, if it names the same output. A cancel waits
+//! 20 s, then answers a retryable refusal.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -27,9 +31,11 @@ use agentrun_artifact_format::{GenerationData, MemoryChainDocument, ObjectName, 
 use agentrun_cow::delta::{PartKind, RemotePart};
 use agentrun_cow::{DeltaHeader, Ownership, OwnershipMap, PositionalIo};
 use agentrun_error::{ErrorExt, InternalCode, StatusCode, stack_trace_debug};
-use agentrun_layer_codec::{ByteSource, ReadScratch};
-use agentrun_pager::PageSource;
-use agentrun_remote_reads::{CompleteDirectory, CompleteObjects, Naming, ObjectRef};
+use agentrun_layer_codec::{ByteSource, LayerError, ReadScratch};
+use agentrun_pager::{PageSource, PagerError};
+use agentrun_remote_reads::{
+    CHUNK, ChunkStore, CompleteDirectory, CompleteObjects, Naming, ObjectRef,
+};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use snafu::{Location, ResultExt, Snafu};
@@ -40,6 +46,10 @@ use crate::error::{RemoteError, Result};
 use crate::metrics::METRICS;
 use crate::records::RecordVersion;
 use crate::records::jobs::{FlattenEnd, FlattenJob, FlattenOutcome, valid_key};
+
+mod output;
+
+use output::Output;
 
 /// How long a cancel waits for the flattens it stops.
 pub const CANCEL_WAIT: Duration = Duration::from_secs(20);
@@ -78,17 +88,41 @@ impl ErrorExt for LocalReadError {
     }
 }
 
-/// One object read from complete local directories alone.
+/// One object read from what the node holds alone: complete local directories, and the sparse cache
+/// where one is given.
 #[derive(Clone, Debug)]
 pub struct LocalObject {
     dirs: Arc<Vec<CompleteDirectory>>,
+    chunks: Option<Arc<dyn ChunkStore>>,
     object: ObjectRef,
 }
 
 impl LocalObject {
     /// `object` read from `dirs` alone.
     pub fn over(dirs: Arc<Vec<CompleteDirectory>>, object: ObjectRef) -> Self {
-        LocalObject { dirs, object }
+        LocalObject {
+            dirs,
+            chunks: None,
+            object,
+        }
+    }
+
+    /// Fills `buf` from the sparse cache; `false` where it lacks a chunk of the range.
+    fn read_chunks(&self, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
+        let Some(chunks) = &self.chunks else {
+            return Ok(false);
+        };
+        let range = offset / CHUNK..(offset + buf.len() as u64).div_ceil(CHUNK);
+        let is_held = || {
+            let records = chunks.records(&self.object, range.clone())?;
+            io::Result::Ok(records.iter().all(|record| record.is_present()))
+        };
+        if !is_held()? {
+            return Ok(false);
+        }
+        chunks.read(&self.object, offset, buf)?;
+        // A chunk that the cache let go meanwhile may have read as zeros: its record went first.
+        is_held()
     }
 }
 
@@ -111,15 +145,19 @@ impl ByteSource for LocalObject {
                 }
             }
         }
-        NotHeldSnafu {
-            object: self.object.name.to_string(),
+        let object = || self.object.name.to_string();
+        match self.read_chunks(offset, buf) {
+            Ok(true) => Ok(()),
+            Ok(false) => NotHeldSnafu { object: object() }.fail(),
+            Err(error) => Err(error).context(ReadSnafu { object: object() }),
         }
-        .fail()
     }
 }
 
 struct Running {
     stop: Arc<AtomicBool>,
+    /// What it writes to: an ask for the key that names another file is not answered by it.
+    output: PathBuf,
     done: watch::Receiver<Option<FlattenOutcome>>,
 }
 
@@ -127,6 +165,8 @@ struct Running {
 #[derive(Default)]
 pub struct Flattens {
     running: Mutex<HashMap<String, Running>>,
+    /// The node's sparse cache, for the jobs that read it.
+    chunks: Option<Arc<dyn ChunkStore>>,
 }
 
 impl std::fmt::Debug for Flattens {
@@ -143,6 +183,14 @@ impl Flattens {
         Arc::new(Flattens::default())
     }
 
+    /// No flatten running; a job may read the sparse cache `chunks`.
+    pub fn over(chunks: Option<Arc<dyn ChunkStore>>) -> Arc<Self> {
+        Arc::new(Flattens {
+            chunks,
+            ..Flattens::default()
+        })
+    }
+
     /// Runs `job`, or waits for the flatten of its key already running.
     pub async fn flatten(self: &Arc<Self>, job: FlattenJob) -> Result<FlattenOutcome> {
         if !valid_key(&job.key) {
@@ -154,6 +202,12 @@ impl Flattens {
         let mut done = {
             let mut running = self.running.lock();
             match running.get(&job.key) {
+                Some(run) if run.output != job.output => {
+                    return Err(RemoteError::refused(
+                        format!("the flatten {} runs, and writes to another file", job.key),
+                        true,
+                    ));
+                }
                 Some(run) => run.done.clone(),
                 None => {
                     let stop = Arc::new(AtomicBool::new(false));
@@ -162,13 +216,16 @@ impl Flattens {
                         job.key.clone(),
                         Running {
                             stop: Arc::clone(&stop),
+                            output: job.output.clone(),
                             done: receiver.clone(),
                         },
                     );
                     let this = Arc::clone(self);
+                    let chunks = self.chunks.clone();
                     tokio::spawn(async move {
                         let key = job.key.clone();
-                        let ran = tokio::task::spawn_blocking(move || run(&job, &stop)).await;
+                        let ran =
+                            tokio::task::spawn_blocking(move || run(&job, chunks, &stop)).await;
                         let end = ran.unwrap_or_else(|error| FlattenEnd::Failed {
                             reason: format!("the flatten panicked: {error}"),
                             retryable: true,
@@ -248,25 +305,54 @@ fn io_failed(what: &str, error: &io::Error) -> FlattenEnd {
     }
 }
 
+/// Whether the bytes of a held object do not decode: they are the same at the next try.
+fn is_damage(error: &PagerError) -> bool {
+    let PagerError::Read { source, .. } = error else {
+        return false;
+    };
+    (source.as_any().downcast_ref::<LayerError>()).is_some_and(|error| error.refusal().is_some())
+}
+
 /// Runs one flatten to its end. Blocking.
-fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
+fn run(job: &FlattenJob, chunks: Option<Arc<dyn ChunkStore>>, stop: &AtomicBool) -> FlattenEnd {
     let dirs: Arc<Vec<CompleteDirectory>> = Arc::new(
         job.roots
             .iter()
             .map(|root| CompleteDirectory::new(root, Naming::Name))
             .collect(),
     );
+    let chunks = chunks.filter(|_| job.chunks);
     let source = |object: ObjectRef| LocalObject {
         dirs: Arc::clone(&dirs),
+        chunks: chunks.clone(),
         object,
     };
     let opened = match open_memory(&job.manifest, source) {
         Ok(opened) => opened,
         Err(error) => return failed(&error),
     };
+    let onto: Option<BTreeSet<usize>> = job
+        .onto
+        .as_ref()
+        .map(|o| o.generations.iter().map(|g| *g as usize).collect());
+    let generations = opened.document.generations.len();
+    if let Some(last) = onto.as_ref().and_then(|part| part.last())
+        && *last >= generations
+    {
+        return FlattenEnd::Failed {
+            reason: format!("the chain has {generations} generations, and the part ends at {last}"),
+            retryable: false,
+            out_of_space: false,
+        };
+    }
+    let placed = |generation: usize| onto.as_ref().is_none_or(|g| g.contains(&generation));
     let mut verified = 0u64;
     let mut checked = BTreeSet::new();
-    for generation in &opened.document.generations {
+    // A generation that is not placed gives the job no byte: a round of a move, which places one,
+    // reads what that one holds and not the whole chain beneath it.
+    let read = (opened.document.generations.iter().enumerate())
+        .filter(|(generation, _)| placed(*generation));
+    for (_, generation) in read {
         let object = match &generation.data {
             GenerationData::Empty => continue,
             GenerationData::Raw { object } | GenerationData::Zfile { object, .. } => object,
@@ -274,46 +360,40 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
         if !checked.insert(object.name) {
             continue;
         }
-        match verify(&dirs, ObjectRef::new(object.name, object.size), stop) {
+        match verify(&source(ObjectRef::new(object.name, object.size)), stop) {
             Ok(bytes) => verified += bytes,
             Err(end) => return end,
         }
     }
-    let onto: Option<BTreeSet<usize>> = job
-        .onto
-        .as_ref()
-        .map(|o| o.generations.iter().map(|g| *g as usize).collect());
     let chain = &opened.chain;
     let image_bytes = chain.bytes();
     let mut layer = match &job.into {
-        Some(into) => match Layer::open(
-            job,
-            into,
-            image_bytes,
-            chain_generations(&opened),
-            onto.as_ref(),
-        ) {
+        Some(into) => match Layer::open(job, into, image_bytes, generations, onto.as_ref()) {
             Ok(layer) => Some(layer),
             Err(end) => return end,
         },
         None => None,
     };
-    let file = match &layer {
-        Some(layer) => match layer.file.try_clone() {
-            Ok(file) => file,
-            Err(error) => return io_failed("cannot open the layer", &error),
+    let made = match &layer {
+        Some(_) => None,
+        None if onto.is_some() => match Output::existing(&job.output, Some(image_bytes)) {
+            Ok(output) => Some(output),
+            Err(end) => return end,
         },
-        None => match open_output(job) {
-            Ok(file) => file,
-            Err(error) => return io_failed("cannot open the output", &error),
+        None => match Output::create(&job.output, image_bytes) {
+            Ok(output) => Some(output),
+            Err(end) => return end,
         },
     };
-    if onto.is_none()
-        && layer.is_none()
-        && let Err(error) = file.set_len(image_bytes)
-    {
-        return io_failed("cannot size the output", &error);
-    }
+    let file = match (&layer, &made) {
+        (Some(layer), _) => layer.output.file().try_clone(),
+        (None, Some(output)) => output.file().try_clone(),
+        (None, None) => Err(io::ErrorKind::NotFound.into()),
+    };
+    let file = match file {
+        Ok(file) => file,
+        Err(error) => return io_failed("cannot open the output", &error),
+    };
     // Where a page of the image lies in the output: its place, or its block of a layer's payload.
     let payload = layer.as_ref().map(|layer| layer.header.layout());
     let at = |page: u64| match &payload {
@@ -330,7 +410,6 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
             return FlattenEnd::Cancelled;
         }
         let (source, n) = chain.run_from(page, RUN_PAGES);
-        let placed = |generation: usize| onto.as_ref().is_none_or(|g| g.contains(&generation));
         let bytes = (n * PAGE_SIZE) as usize;
         match source {
             PageSource::Unowned => {}
@@ -341,11 +420,13 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
                         if let Err(error) = layer.own(page..page + n, Ownership::Zero) {
                             return error;
                         }
-                    } else if onto.is_some() {
-                        if let Err(error) = file.write_all_at(&zeros[..bytes], page * PAGE_SIZE) {
-                            return io_failed("cannot write the output", &error);
+                    } else if onto.is_some()
+                        && let Some(output) = &made
+                    {
+                        match output.zero(page * PAGE_SIZE, &zeros[..bytes]) {
+                            Ok(bytes) => written += bytes,
+                            Err(error) => return io_failed("cannot write the output", &error),
                         }
-                        written += bytes as u64;
                     }
                 }
             }
@@ -367,7 +448,7 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
                     {
                         return FlattenEnd::Failed {
                             reason: error.to_string(),
-                            retryable: true,
+                            retryable: !is_damage(&error),
                             out_of_space: false,
                         };
                     }
@@ -396,6 +477,9 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
     {
         return io_failed("cannot seal the output", &error);
     }
+    if let Some(output) = made {
+        output.keep();
+    }
     FlattenEnd::Flattened {
         image_bytes,
         data_pages,
@@ -405,14 +489,9 @@ fn run(job: &FlattenJob, stop: &AtomicBool) -> FlattenEnd {
     }
 }
 
-/// The number of generations of the chain `opened` reads.
-fn chain_generations<S>(opened: &crate::chains::OpenedMemory<S>) -> usize {
-    opened.document.generations.len()
-}
-
 /// A flatten's empty layer: its file, its header, and the map its pages own.
 struct Layer {
-    file: File,
+    output: Output,
     header: DeltaHeader,
     map: OwnershipMap,
     part: RemotePart,
@@ -452,11 +531,6 @@ impl Layer {
             None if generations > 0 => (0, generations - 1),
             None => return Err(refused("a chain of no generation fills no layer".into())),
         };
-        if last >= generations {
-            return Err(refused(format!(
-                "the chain has {generations} generations, and the part ends at {last}"
-            )));
-        }
         let (Ok(placed), Ok(last)) = (u32::try_from(first), u32::try_from(last)) else {
             return Err(refused("a part's generation is past u32".into()));
         };
@@ -472,11 +546,8 @@ impl Layer {
             Some(steps) => steps.first,
             None => placed,
         };
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&into.payload)
-            .map_err(|error| io_failed("cannot open the layer", &error))?;
+        let output = Output::existing(&into.payload, None)?;
+        let file = output.file();
         let io = PositionalIo::new(
             file.try_clone()
                 .map_err(|error| io_failed("cannot open the layer", &error))?,
@@ -492,17 +563,17 @@ impl Layer {
                 header.size
             )));
         }
-        agentrun_cow::file::check_length(&file, &header)
+        agentrun_cow::file::check_length(file, &header)
             .map_err(|error| refused(format!("the layer: {error}")))?;
         let map = if placed > first {
-            agentrun_cow::file::load_written_map(&file, &io, &header)
+            agentrun_cow::file::load_written_map(file, &io, &header)
                 .map_err(|error| refused(format!("the layer's map: {error}")))?
         } else {
             OwnershipMap::new(header.size)
                 .map_err(|error| refused(format!("the layer: {error}")))?
         };
         Ok(Layer {
-            file,
+            output,
             header,
             map,
             part: RemotePart {
@@ -533,8 +604,7 @@ impl Layer {
     /// sealed and naming its part.
     fn end(self) -> std::result::Result<(), FlattenEnd> {
         let io = PositionalIo::new(
-            self.file
-                .try_clone()
+            (self.output.file().try_clone())
                 .map_err(|error| io_failed("cannot seal the layer", &error))?,
         );
         let layout = self.header.layout();
@@ -561,32 +631,11 @@ impl Layer {
     }
 }
 
-fn open_output(job: &FlattenJob) -> io::Result<File> {
-    if job.onto.is_some() {
-        return OpenOptions::new().write(true).open(&job.output);
-    }
-    if let Some(parent) = job.output.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let _ = std::fs::remove_file(&job.output);
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&job.output)
-}
-
-/// Hashes `object` whole from `dirs` against its content name; answers its bytes.
-fn verify(
-    dirs: &Arc<Vec<CompleteDirectory>>,
-    object: ObjectRef,
-    stop: &AtomicBool,
-) -> std::result::Result<u64, FlattenEnd> {
+/// Hashes the object of `source` whole against its content name; answers its bytes.
+fn verify(source: &LocalObject, stop: &AtomicBool) -> std::result::Result<u64, FlattenEnd> {
+    let object = source.object;
     let ObjectName::Content(digest) = object.name else {
         return Ok(0);
-    };
-    let source = LocalObject {
-        dirs: Arc::clone(dirs),
-        object,
     };
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];

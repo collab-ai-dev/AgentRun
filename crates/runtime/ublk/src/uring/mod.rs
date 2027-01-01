@@ -11,44 +11,37 @@ use agentrun_ublk_sys::abi::block_device_path;
 use snafu::ResultExt;
 
 use crate::error::{IoSnafu, Result};
+use crate::metrics::ElevatorOutcome;
+use crate::slots::BlockFile;
 
-/// Opens block device `dev_id` and sets its read-ahead to `sectors` 512-byte sectors with
-/// `BLKRASET`, which waits for nothing; answers the open, which the caller keeps until the
-/// device stops and closes as its last open.
-pub fn set_read_ahead(dev_id: u32, sectors: u64) -> Result<File> {
-    let path = block_device_path(dev_id);
-    let file = File::open(&path).context(IoSnafu {
-        op: format!("open {path}"),
-    })?;
-    agentrun_ublk_sys::set_read_ahead(file.as_fd(), sectors).context(IoSnafu {
-        op: format!("BLKRASET on {path}"),
-    })?;
-    Ok(file)
-}
-
-/// A started device's read-ahead, set on an open the device keeps until it stops: the open
-/// closes with the hold, and must be the device's last.
+/// A started device's read-ahead, set on an open the device keeps until it stops: the open closes
+/// with the hold, and must be the device's last. A device whose last open closes loses its page
+/// cache, so the open is kept whether or not the read-ahead is taken.
 #[derive(Debug)]
 pub struct HeldReadAhead {
-    file: File,
+    file: BlockFile,
     sectors: u64,
     dev_id: u32,
 }
 
 impl HeldReadAhead {
-    /// Sets block device `dev_id`'s read-ahead to `sectors` 512-byte sectors and keeps the
-    /// open it set it on.
+    /// Opens block device `dev_id`, whose read-ahead [`HeldReadAhead::set`] sets to `sectors`
+    /// 512-byte sectors.
     pub fn hold(dev_id: u32, sectors: u64) -> Result<Self> {
-        let file = set_read_ahead(dev_id, sectors)?;
+        let path = block_device_path(dev_id);
+        let file = File::open(&path).context(IoSnafu {
+            op: format!("open {path}"),
+        })?;
         Ok(HeldReadAhead {
-            file,
+            file: BlockFile::hold(file),
             sectors,
             dev_id,
         })
     }
 
-    /// Sets it again on the open it keeps: a host tuning rule may raise a new disk's.
-    pub fn set_again(&self) -> Result<()> {
+    /// Sets it on the open it keeps, with `BLKRASET`, which waits for nothing. Asked again later,
+    /// since a host tuning rule may raise a new disk's.
+    pub fn set(&self) -> Result<()> {
         agentrun_ublk_sys::set_read_ahead(self.file.as_fd(), self.sectors).context(IoSnafu {
             op: format!("BLKRASET on {}", block_device_path(self.dev_id)),
         })
@@ -58,17 +51,6 @@ impl HeldReadAhead {
     pub fn sectors(&self) -> u64 {
         self.sectors
     }
-}
-
-/// What a switch to no elevator did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ElevatorOutcome {
-    /// The device had none.
-    Already,
-    /// Its elevator was removed.
-    Removed,
-    /// The write was refused; the device keeps its elevator.
-    Unchanged,
 }
 
 /// Asks for no elevator on block device `dev_id` (a device of one hardware queue, the only kind

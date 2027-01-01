@@ -6,7 +6,8 @@ use std::io;
 use std::path::PathBuf;
 
 use agentrun_error::{BoxError, ErrorExt, InternalCode, PublicCode, StatusCode, stack_trace_debug};
-use agentrun_origin::Fault;
+use agentrun_layer_codec::LayerError;
+use agentrun_origin::{Fault, OpenUpload};
 use serde::{Deserialize, Serialize};
 use snafu::{Location, Snafu};
 
@@ -81,6 +82,24 @@ pub enum PublicationError {
         location: Location,
     },
 
+    #[snafu(display(
+        "neither the origin nor this node holds {} layers that the closure references, {} among them",
+        names.len(),
+        names.first().map(ToString::to_string).unwrap_or_default()
+    ))]
+    Unreferenced {
+        names: Vec<agentrun_artifact_format::ObjectName>,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the cell did not say which copies it holds of {names} referenced layers"))]
+    Unanswered {
+        names: usize,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the order is refused: {reason}"))]
     Refused {
         reason: String,
@@ -106,7 +125,7 @@ pub enum PublicationError {
     #[snafu(display("the layer codec failed on {what}"))]
     Layer {
         what: &'static str,
-        source: agentrun_layer_codec::LayerError,
+        source: LayerError,
         #[snafu(implicit)]
         location: Location,
     },
@@ -152,15 +171,6 @@ pub enum PublicationError {
     #[snafu(display("{} appeared at another size while this node linked it", path.display()))]
     Torn {
         path: PathBuf,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
-    #[snafu(display("the record {} is refused", path.display()))]
-    Record {
-        path: PathBuf,
-        #[snafu(source)]
-        error: serde_json::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -212,6 +222,11 @@ pub enum PublicationError {
 }
 
 impl PublicationError {
+    /// A reclaim of the store runs that did not end while an encode waited for it.
+    pub fn reclaiming() -> PublicationError {
+        ReclaimingSnafu.build()
+    }
+
     /// What this failure means for the job.
     pub fn class(&self) -> FailureClass {
         match self {
@@ -220,11 +235,19 @@ impl PublicationError {
             | PublicationError::Gone { .. }
             | PublicationError::TooLarge { .. } => FailureClass::Terminal,
             PublicationError::Refused { .. }
+            | PublicationError::Unreferenced { .. }
             | PublicationError::Format { .. }
-            | PublicationError::Layer { .. }
             | PublicationError::Verify { .. }
-            | PublicationError::Record { .. }
             | PublicationError::Encode { .. } => FailureClass::Blocked,
+            // An encoder writes through its own buffers: a disk that fills shows as its error,
+            // and means what the same write means outside of it.
+            PublicationError::Layer { source, .. } => match source {
+                LayerError::Sink { error, .. } | LayerError::Threads { error, .. } => {
+                    class_of_io(error.kind())
+                }
+                LayerError::Source { .. } => FailureClass::Retryable,
+                _ => FailureClass::Blocked,
+            },
             PublicationError::Origin { source, .. } => match source.fault() {
                 Fault::NotNow | Fault::NotReady | Fault::CredentialRefused => {
                     FailureClass::Retryable
@@ -238,15 +261,13 @@ impl PublicationError {
                     FailureClass::Blocked
                 }
             }
-            PublicationError::Chain { source, .. } => {
-                if source.raw_os_error().is_some() {
-                    FailureClass::Retryable
-                } else {
-                    FailureClass::Blocked
-                }
-            }
-            PublicationError::Io { .. }
-            | PublicationError::Reclaiming { .. }
+            PublicationError::Chain { source, .. } => match source.raw_os_error() {
+                Some(code) => class_of_io(io::Error::from_raw_os_error(code).kind()),
+                None => FailureClass::Blocked,
+            },
+            PublicationError::Io { error, .. } => class_of_io(error.kind()),
+            PublicationError::Reclaiming { .. }
+            | PublicationError::Unanswered { .. }
             | PublicationError::Delta { .. }
             | PublicationError::Copy { .. }
             | PublicationError::Extents { .. }
@@ -258,11 +279,22 @@ impl PublicationError {
     }
 
     /// The upload a stopped multipart put leaves to resume, if any.
-    pub fn resumable_upload(&self) -> Option<&str> {
+    pub fn resumable_upload(&self) -> Option<&OpenUpload> {
         match self {
             PublicationError::Origin { source, .. } => source.resumable_upload(),
             _ => None,
         }
+    }
+}
+
+/// What a failure of the node's own files means for a job: a full disk, a read that failed or no
+/// free descriptor passes, and what this process may not write waits for an operator.
+fn class_of_io(kind: io::ErrorKind) -> FailureClass {
+    match kind {
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => {
+            FailureClass::Blocked
+        }
+        _ => FailureClass::Retryable,
     }
 }
 

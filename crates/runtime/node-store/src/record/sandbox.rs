@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use agentrun_domain::{BootShape, MemResize, SandboxClass, SandboxLimits, Size};
+use agentrun_domain::{BootShape, IdleReclaimAsk, MemResize, SandboxClass, SandboxLimits, Size};
 use agentrun_identity::{
     ArtifactId, BackendId, ExecutionGeneration, ExecutionId, OperationId, RosterSequence,
     SandboxId, SemanticDigest, Tenancy, TenantId,
@@ -171,6 +171,12 @@ pub struct SandboxRecord {
     /// The recording of the guest's diagnostics the create asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Section>,
+    /// Whether the guest's memory guard ends processes early, where the create said it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub early_kill: Option<bool>,
+    /// When the guest gives back its caches while its workload rests; none is never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_reclaim: Option<IdleReclaimAsk>,
     /// The policy digest, slot, slot generation and admission mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<Section>,
@@ -198,9 +204,18 @@ pub struct SandboxRecord {
     /// The environment epoch and revision with delivery acknowledgements.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment: Option<Section>,
+    /// A `running` row whose guest, held stopped by a move that did not commit, is being run
+    /// again: it may stand still yet, over a checkpoint that is older than what it does next. The
+    /// row keeps that checkpoint until the guest is whole again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runs_again: bool,
     /// The VMM's ID while a VM may exist; kept on a quarantined row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_id: Option<BackendId>,
+    /// That VMM shows a display: its run directory names the framebuffer and the pointer's
+    /// devices. Read once, when the run starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub display: bool,
     /// Why the run ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_reason: Option<String>,

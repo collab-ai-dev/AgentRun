@@ -18,6 +18,9 @@ A scenario passes only on the host its release names, recorded as [test-strategy
 | Isolation | A guest cannot reach its node's addresses, another guest, the agent of another guest, or a host listener over vsock; a policy's denies hold under DNS rebinding and ECH |
 | Warm stock | Takes of running stock under a burst; a take while a probe holds every idle stock answers `stock_held` (frozen stock and a take with live mounts are R2's) |
 | Burst | 1,000 creates at once of startup checkpoints of one template, and of 20 templates in turn, on one node of the release's host class, guests of 2 vCPUs and 4 GiB built settled ([benchmarks.md](benchmarks.md#populations)): every create usable (its application's service answers its own template's ID), no `wrong_template`, every sandbox a guest of its own, nothing left after the deletes; a create past the start bound waits for a place, and a restore past `node.max_concurrent_restores` is answered as retryable capacity |
+| Guest memory goes back | What a guest frees leaves the host, in runs and in pieces of 32 KiB, booted and restored; its cold file pages go, also in a guest whose memory grows, after its pacer stopped the reclaim, and after a reclaim that was stopped in the middle of a pass (`r1.guest.gives-back`, `r1.guest.reclaims-files`, `r1.guest.reclaim-restarts`, `r1.guest.damon-reclaim`) |
+| Density at small scale | Ten restored sandboxes of an application template at a fixed list of commands for five minutes, then at rest for three: no command fails, and at rest each holds at most 250 MiB of its VMM's leaf, at most 4 MiB in the free lists of its CPUs and at most half the names it held after its work, and no VMM maps an image or a memory image that the others do not (`r1.density.smoke`) |
+| Density under work | A full host of the release's host class beside its baseline ([benchmarks.md](benchmarks.md#density-under-work)): as many sandboxes held as were asked for, none failed, and a report that says steady. Until the first such run the figures are recorded and not judged; then this row names the count, the pace and the host class, and the 10 % limit decides |
 
 ## R2: managed cell
 
@@ -44,13 +47,18 @@ A scenario passes only on the host its release names, recorded as [test-strategy
 | Evacuation into full nodes | 42 guests leave a drained node for two that have sold 95 % of their memory, while others ask for the same room: each guest is given to one node only, so none is stopped for a node that then has no room (simulated backend) |
 | Host loss | A withdrawn host's replicated sandboxes restore elsewhere with what their last delta round held, on disk and in memory, and not only with the first full copy; nothing restores for a node that is only silent |
 | Protected guests | Busy guests of one node (4 for each CPU of the host, at most 32), each with a period of 30 s: every one gets its replica within its period and a tenth, and the node's own metrics say so (simulated backend; `AGENTRUN_PROTECTION_SECS` and `_PERIOD_SECS` make it longer, `_GUESTS` sets how many there are, 100 in M-372) |
-| Cloud Hypervisor, PVM | The R1 scenarios each backend admits |
+| Cloud Hypervisor | The R1 scenarios it admits; judged by a run with `--backend cloud_hv` |
+| PVM | The R1 scenarios on a host whose KVM is `kvm_pvm`, and the drills that only such a host runs, each a line of the report that `scripts/pvm-acceptance.py` writes there: one that was not run is no pass. On another host the scenario says that it needs one |
+
+A release runs the harness with `--require` and the scenarios it may not ship without: a required scenario that did not
+pass, whatever kept it, fails the run. `--require r3.cloud-hypervisor` runs on a hardware host and `--require r3.pvm` on
+a PVM host. A simulated PVM host ([vmm/pvm.md](../vmm/pvm.md#a-simulated-host)) counts for function and not for speed.
 
 ## R4: other guests and the sentry
 
 | Scenario | Pass condition |
 |---|---|
-| Windows, macOS, Android | Each profile's admitted operations, and a refusal for each refused one |
+| Windows, macOS, Android | Each profile's admitted operations, and a refusal for each refused one. Android is judged by the drills `android` and `cell-android` with an image and a kernel that the operator gives ([guest/android.md](../guest/android.md)), macOS by `macos` with a prepared disk ([guest/macos.md](../guest/macos.md#drill)); a run without them says that it did not run |
 | Desktops | Native and browser RDP, accessibility requests, screen and pointer, revocation on close and fork |
 | Sentry | The gate passes in full ([sentry/gates.md](../sentry/gates.md)) |
 | OCI | A containerd pod with the sentry's OCI runtime: create, start, exec, kill, delete, a console |
@@ -129,11 +137,12 @@ the caller's; the stray reaper ends a take whose caller went away. The cancel re
 
 **V04 Source loss between selection and retention.** R1, M3 (device form: R2, M6).
 
-- Inputs: a restore of checkpoint C whose plan chose its flat memory image F (mapped with no device). Between the plan and the lease, the disk
-guard evicts F (`capacity.disk.evict_above` 0.85 crossed by a filler file).
+- Inputs: a restore of checkpoint C with a flat memory image F (mapped with no device). The disk guard evicts idle images
+(`capacity.disk.evict_above` 0.85 crossed by a filler file) (a) before the plan, (b) between the offer of F and its lease, (c) after the lease.
 
-- Expected: the start fails retryable `artifact_unavailable`; it does not fall back to the device form in that attempt; the lease and the
-eviction never both succeed.
+- Expected: (a) F is not offered, and the checkpoint's own memory serves the restore; (b) the restore plans again among what the node still
+holds, at most 3 times, and fails retryable `artifact_unavailable` where each image it chose went; (c) the guard leaves F until the VMM that
+maps it is gone. The lease and the eviction never both succeed.
 
 - Anchors: `node/memory/README.md#sources-of-a-restore`, `node/memory/README.md#invariants` (6), `node/memory/layers.md#build`.
 
@@ -207,8 +216,8 @@ reference. A give back asked meanwhile settles first too (`node/memory/capture.m
 pause.
 
 - Expected: (a) sealed without a read record; the next restore plays back no hint; (b) the snapshot's `200` stands (final at step 5); the
-source's failure is reported; (c) the snapshot's sandbox runs on and its operation ends `failed`; the pause's run ends, its VMM gone.
-A failure of the record of given-back pages, or of any other step that plans the seal, settles as a failed preparation: the operation ends `failed`, no row stays capturing, and the files go to the node's sweep.
+source's failure is reported; (c) the snapshot's sandbox runs on and its operation ends `failed`; so does the pause's, which pauses once the store takes writes again.
+A failure of the record of given-back pages, or of any other step that plans the seal, settles as a failed preparation: the operation ends `failed`, no row stays capturing, and the checkpoint's files are removed.
 
 - Anchors: `node/memory/capture.md#what-a-failed-capture-leaves`, `lifecycle/snapshot-fork.md#capture-failure`.
 
@@ -388,6 +397,9 @@ Each is a release scenario, run where its milestone ships the behavior; its expe
 
    - Best-effort: 900, `cpu.idle`, 5 s, at boot and at a restore of a latency-sensitive snapshot (via the hello); the class persists across pause and resume.
 
+   - A booted guest's reclaim runs. A restored guest's is stopped, runs within a minute of 32 MiB of new file pages, and still runs
+after a pause and a resume.
+
    - The disk ceiling holds after the burst; latency-sensitive disks are unlimited.
 
 3. **Guest health and diagnostics.**
@@ -506,6 +518,11 @@ Each is a release scenario, run where its milestone ships the behavior; its expe
    - Stopped for 12 s: backings are withdrawn and creates fail at once, never `400`.
 
    - With two nodes the other node is chosen, and the stopped node is used again within 20 s of `SIGCONT` (3 half-lives plus a beat).
+
+   - Guests that share a memory device and the device under their disks write and read with direct I/O while the process is
+     killed, then stopped in order, and started again each time. A read of a block that only the process has waits until it is
+     back; no request fails, none reads other bytes, each guest keeps its VMM, its open files and devices and its boot, and
+     holds its last round after a pause and a resume.
 
 15. **The virtio-fs lifecycle without DAX.** The no-DAX vhost-user-fs lifecycle.
 

@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use agentrun_network_policy::{Cidr, Family, Nat64Prefix};
+use agentrun_vmm_ir::VSOCK_SESSIONS;
 use serde::Deserialize;
 
 use crate::values::{Check, Choice, Listen, Transport, socket_address};
@@ -475,7 +476,7 @@ pub struct IngressSettings {
     pub tls: Option<IngressTls>,
     /// Connections of the node.
     pub max_node_connections: u32,
-    /// Connections of one sandbox.
+    /// Connections of one sandbox: at most those that its VM's vsock device has beside the node's.
     pub max_sandbox_connections: u32,
     /// The handshake bound, which also bounds a wait for a route on its way to running.
     pub handshake_timeout_ms: u64,
@@ -504,7 +505,7 @@ impl Default for IngressSettings {
             transport: Transport::LoopbackCleartext,
             tls: None,
             max_node_connections: 65_536,
-            max_sandbox_connections: 1_024,
+            max_sandbox_connections: VSOCK_SESSIONS,
             handshake_timeout_ms: 5_000,
             response_header_timeout_ms: 30_000,
             stream_idle_timeout_secs: 610,
@@ -549,6 +550,11 @@ impl IngressSettings {
             "network.ingress.max_sandbox_connections",
             self.max_sandbox_connections,
             1,
+        );
+        check.rule(
+            self.max_sandbox_connections <= VSOCK_SESSIONS,
+            "network.ingress.max_sandbox_connections",
+            "at most 959: a VM's vsock device has 1023 connections, and 64 of them are the node's",
         );
         check.rule(
             self.max_sandbox_connections <= self.max_node_connections,
@@ -732,6 +738,9 @@ pub struct UblkPoolSettings {
     /// Devices started ahead of demand and resized at a start (`UPDATE_SIZE`); off starts none
     /// ahead.
     pub update_size: Choice,
+    /// Disk devices are kept started: only where `cachestat` proves that one holds no page of
+    /// the disk before.
+    pub cachestat: Choice,
     /// Disk devices.
     pub disk: UblkDiskPool,
     /// Memory devices.
@@ -744,6 +753,7 @@ impl Default for UblkPoolSettings {
             high_watermark: 4_096,
             mark_directory: PathBuf::from(UBLK_MARK_DIRECTORY),
             update_size: Choice::Auto,
+            cachestat: Choice::Auto,
             disk: UblkDiskPool::default(),
             memory: UblkMemoryPool::default(),
         }
@@ -794,9 +804,9 @@ pub struct SlotPoolSettings {
     pub low_watermark: u32,
     /// The most the stock grows to.
     pub high_watermark: u32,
-    /// Workers that build, recycle and destroy slots; at most 256.
+    /// Workers that build, attach, recycle and destroy slots; 1 to 64.
     pub refill_workers: u32,
-    /// Creates that may build their own slot at once.
+    /// Creates that may build their own slot at once; 1 to 64.
     pub inline_builds: u32,
 }
 
@@ -823,6 +833,19 @@ pub struct ProcessPoolSettings {
     pub ready_leaves: u32,
     /// A resizable partition's floor, in percent of the low watermark.
     pub resizable_percent: u32,
+}
+
+impl ProcessPoolSettings {
+    /// The stock of a node that holds at most `guests`: a VMM or a leaf beyond them serves none.
+    pub fn at_most(self, guests: u32) -> Self {
+        let guests = guests.max(1);
+        ProcessPoolSettings {
+            low_watermark: self.low_watermark.min(guests),
+            high_watermark: self.high_watermark.min(guests),
+            ready_leaves: self.ready_leaves.min(guests),
+            resizable_percent: self.resizable_percent,
+        }
+    }
 }
 
 impl Default for ProcessPoolSettings {
@@ -865,7 +888,8 @@ impl PoolSettings {
             self.process.resizable_percent,
             100,
         );
-        check.range("pool.slot.refill_workers", self.slot.refill_workers, 1, 256);
+        check.range("pool.slot.refill_workers", self.slot.refill_workers, 1, 64);
+        check.range("pool.slot.inline_builds", self.slot.inline_builds, 1, 64);
     }
 }
 

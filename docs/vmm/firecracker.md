@@ -80,7 +80,7 @@ fork or publication closes every vsock connection of the source VM that runs on.
 |---|---|
 | Behavior | The device sends no reset when it saves. A field `reset_on_activate`, not persisted, is set at restore to `activated && !pending_event_ack`. At activation the device sends the reset event before the vCPUs run; a send failure is logged. A snapshot taken while a reset still awaits its acknowledgement keeps that event and gets no second one. |
 | State | Snapshot load and device activation; the snapshot format is unchanged |
-| Proof | A freeze population that checks a source's vsock connections survive a snapshot |
+| Proof | A guest's streams, to its agent and to a port, go on across two snapshots and a fork, and the fork's child begins with none (scenario `further.24-streams-over-checkpoints`) |
 
 ## Anonymous memory for holes
 
@@ -182,7 +182,7 @@ of pages written since the round before, taken and cleared at one instant withou
 | File format | All integers little-endian, no checksum (a transient file in a directory only the node writes): magic `ARDIRTY1` (8 bytes); u64 page size (a power of two); u64 slot count (at most 4,096); then for each slot: u32 slot number, 4 zero bytes, u64 guest address, u64 size in bytes (a multiple of the page size), **u64 host address** (where the slot is mapped in the VMM's process, so a round's copy reads the pages with `process_vm_readv` at `host address + page × page size`), u64 word count (`ceil(pages/64)`), then that many u64 words, bit i of word w is page 64w+i. The file ends after its last slot: a decoder refuses a short file, a word count that does not match the size, non-zero padding and bytes after the last slot. Vectors: `vectors/vmm/dirty-set.valid.bin`. |
 | Descriptors | For each request the node lends a fresh directory (mode 0711) holding the file `set`, pre-created for the VMM's account; the VMM opens it by path with `O_WRONLY |
 | Failure | Refused without dirty tracking, without KVM, on a `KVM_GET_DIRTY_LOG` error, a missing or unknown slot, a page size mismatch, a format or I/O error: 400, the VM runs on. A failed file write first gives the set back to the device record, so no page leaves both records. |
-| Caveat | A `KVM_GET_DIRTY_LOG` error on slot k drops the logs already read of slots before k; the node then treats the round as failed and the stop captures every page |
+| Caveat | A `KVM_GET_DIRTY_LOG` error on slot k drops the logs already read of slots before k; the node then treats the round as failed ([node/memory/capture.md](../node/memory/capture.md#when-rounds-stop)) |
 | Proof | One harvest of a probe VM right after its start: the set decodes, covers the guest's memory and names a written page (capability `firecracker_rounds`). That a harvest keeps the log recording and that a paused VM's harvest holds its last window are properties of the binary and the kernel, shown by moving a guest by rounds and comparing each page ([decisions/open-questions-vmm-guest.md](../decisions/open-questions-vmm-guest.md#the-guest-of-the-rounds-proof)) |
 
 ## Written pages
@@ -285,7 +285,7 @@ for buffered writes; pause; take the last round's set (`PUT /dirty-pages/harvest
 the larger of 120 s and the memory at 64 MiB/s; a full dump is always refused); read the given-back pages from
 `/proc/<pid>/maps` (a page the VMM maps from the base or from a layer its restore lent is not given back, and a VM whose lent
 layers the driver does not know, one it adopted, gives none back); `PATCH /drives/<id>` sealing each writable drive, then naming its child where the guest runs on;
-`PUT /written-pages {source: dirty_log}` where it applies; resume (a held capture stays paused); restore `memory.max`. A resize
+`PUT /written-pages {source: dirty_log}` where it applies; resume (a capture that ends or holds stays paused: the node ends the VM, or runs it again off its seals); restore `memory.max`. A resize
 raises `memory.max`, writes `cpu.max` and the weight, `PATCH /hotplug/memory {requested_size_mib}` (the size less the boot
 memory), polls `GET /hotplug/memory` for `plugged_size_mib` every 5 ms, waits out a shrink, patches the limiters and lowers
 `memory.max`. Firecracker hot-plugs no filesystem (`unsupported`). An end is `SIGKILL` answered at once; a kill waits at most
@@ -325,12 +325,13 @@ links behind a default build feature.
 | Queues | `num_queues` on a writable delta drive: one per vCPU up to `vmm.firecracker.disk_queues` (4), each on a worker thread, all over one shared image. A guest of one vCPU names no `num_queues` and keeps its one queue on the VMM's thread; a read-only drive (the tools drive among them) keeps one queue; a restore keeps its snapshot's queues. Measured (M-82): 4 KiB random overwrites, 4 workers at QD32, 470,388 and 465,999 IOPS with 4 queues against 204,640 and 201,577 with one (2 and 8 were not compared; 4 is the owner's bound) |
 | Seal | `PATCH /drives/{id}` with the path of the drive's writer itself (same `st_dev`, `st_ino`) seals the writer in the engine ([node/disks/chains.md](../node/disks/chains.md#seal-of-a-paused-disk)) |
 | Switch | `PATCH /drives/{id}` with the path of a child delta made over the writer moves the drive to it; the drive keeps its configured path and identity. The child must be an unsealed delta over the writer, of the same size, with no data, with a direct descriptor exactly when its payload is direct. |
-| Running cut | A drive update first settles the drive: drain completions for at most 150 ms, then publish them to the used ring; then seal the writer and serve the child in one call, without pausing the guest. New requests wait in the available ring. A request still held refuses the update, and the drive keeps its writer. |
-| Multi-queue update | The VMM pauses every worker (each settles its queue), hands the update to each in turn, the last engine to join applies it, then resumes every worker; a held request on any engine refuses the update |
-| Cross-engine restore | A drive saved as `LocalCow` whose path is now a block device restores on the raw async engine; a writable drive saved raw whose path is a regular file with a valid delta header restores on `LocalCow`; any other drive restores on its saved engine. The guest negotiated `SEG_MAX` and indirect descriptors with the LocalCow drive, so the raw async engine takes a request of several segments in one submission: an `IORING_OP_READV`/`IORING_OP_WRITEV` straight through guest memory where `O_DIRECT` can take every segment (the ring allows both opcodes, so no seccomp rule changes); else one lent bounce buffer, filled or copied segment by segment; else, where no buffer holds the request, the transfer on the VMM thread. A read marks each segment it wrote dirty |
+| Running cut | A drive update first settles the drive: drain completions for at most 150 ms, then publish them to the used ring; then seal the writer and serve the child in one call, without pausing the guest. New requests wait in the available ring. A request still held refuses the update, and the drive keeps its writer. A seal of the writer where it is, asked by the drive's own path, waits up to 10 s: its guest is paused, so a slow disk delays the capture and does not fail it |
+| Sealed writer | A drive takes no request from the available ring while its writer is sealed: a write would fail, and the node gives the drive another writer before the guest runs on. The switch serves what waited |
+| Multi-queue update | The VMM has every worker settle its queue and pause, all at once, so the bound is the drive's and not each queue's; it hands the update to each in turn, the last engine to join applies it, then resumes every worker; a held request on any engine refuses the update |
+| Cross-engine restore | A drive saved as `LocalCow` whose path is now a block device restores on the raw async engine; a writable drive saved raw whose path is a regular file with a valid delta header restores on `LocalCow`; any other drive restores on its saved engine. A writable drive whose file cannot be read, is a damaged delta or is a sealed one is refused, and so is its boot and its capture: on the raw engine the guest would write over the delta, and a capture would leave the disk out. The guest negotiated `SEG_MAX` and indirect descriptors with the LocalCow drive, so the raw async engine takes a request of several segments in one submission: an `IORING_OP_READV`/`IORING_OP_WRITEV` straight through guest memory where `O_DIRECT` can take every segment (the ring allows both opcodes, so no seccomp rule changes); else one lent bounce buffer, filled or copied segment by segment; else, where no buffer holds the request, the transfer on the VMM thread. A read marks each segment it wrote dirty |
 | Descriptors | The writer is opened read-write and locked `flock(LOCK_EX |
-| Seccomp | `vmm` and `blk_worker` filters: `flock`, and `ioctl` with `BLKROGET`, `BLKGETSIZE64`, `BLKGETDISKSEQ` |
-| Submission | The adapter admits a drain's requests in guest order (admission retains buffers and issues no I/O) and submits once at the end of the virtqueue's drain. A read goes to the kernel's worker pool only on an `EAGAIN` reissue. Measured (M-86): submissions an enter at random reads QD32 1.00 to 53.61, random reads at QD32 10 to 15 % faster; forcing reads to the worker pool cut Cloud Hypervisor's random reads at QD1 from 212-213 to 163-164 MiB/s and doubled the VMM's CPU on sequential reads |
+| Seccomp | `vmm` and `blk_worker` filters: `flock`, `ioctl` with `BLKROGET`, `BLKGETSIZE64`, `BLKGETDISKSEQ`, and no sleep: the engine waits for another queue's blocks with a timeout on its ring. `blk_worker` alone: `fcntl(F_DUPFD_CLOEXEC)` and `statx`, for the child a cut opens on a worker. A unit test of the engine checks that both filters keep each call it makes after the filter is on |
+| Submission | The adapter admits a drain's requests in guest order (admission retains buffers and issues no I/O) and submits once at the end of the virtqueue's drain. What ended at once (cached blocks, zeros, a flush) goes to the guest with that drain, under one interrupt; the rest wakes the thread through the engine's eventfd. A drive of one queue so never holds the VMM's thread for a disk. With all 128 slots held the next request stays in the available ring and counts as throttled; the next completion takes it, with no kick of the guest's. A read goes to the kernel's worker pool only on an `EAGAIN` reissue. Measured (M-86): submissions an enter at random reads QD32 1.00 to 53.61, random reads at QD32 10 to 15 % faster; forcing reads to the worker pool cut Cloud Hypervisor's random reads at QD1 from 212-213 to 163-164 MiB/s and doubled the VMM's CPU on sequential reads |
 | Evidence | 254 segments raised the guest's mean request from 4.0 to 128 KiB at QD1 (M-81); indirect descriptors doubled 128 KiB sequential reads at QD32, 20,303 to 44,842 IOPS (M-91; before, a 128 KiB request took up to 34 of 256 ring entries); the engine adds about 269 KiB of proportional memory a VM over raw, 3 descriptors and no thread (M-87) |
 | Snapshot | Saving a multi-queue or indirect drive moved the state format's minor; the format is 14.0 with every change |
 
@@ -393,7 +394,7 @@ against a page at a time, 2 at once 73 against 138 ms, **10 at once 156 against 
 | Before a load | The advice is armed and taken by the next `File` load, which calls `madvise(MADV_RANDOM |
 | At runtime | Running or paused: advise all guest memory and every pmem device's file at once |
 | Failure | A failed advice fails the load; at runtime 400 |
-| Use | The node's rule is [node/memory/layers.md](../node/memory/layers.md#the-memory-device-as-a-source): `random` while at least `burst_restores_at` restores of the driver are unanswered (and, for a memory that devices serve, at least 64 unanswered restores map each of its devices), `normal` 30 s after the guest answered, one VMM told every 10 ms (capability `firecracker_read_advice`; `burst_restores_at` 0 turns it off) |
+| Use | The node's rule is [node/memory/layers.md](../node/memory/layers.md#the-memory-device-as-a-source): `random` while at least `burst_restores_at` restores of the driver are unanswered (and, for a memory that devices serve, at least 64 unanswered restores map each of its devices), `normal` 30 s after the guest answered and once the driver has left the burst, one VMM told every 10 ms (capability `firecracker_read_advice`; `burst_restores_at` 0 turns it off) |
 
 ## VM created ahead
 
@@ -469,6 +470,21 @@ none new (the ioctl is already allowed on the VMM thread, and the size query run
 Measured (M-269): 9,000 VMM seeks against 96,000 in three bursts of 1,000 creates of one template, and a load
 median of 24-46 ms against 27-593 ms.
 
+## Memory given back
+
+**Problem.** On a host whose transparent huge pages are `always`, a guest's anonymous memory comes in pages of 2 MiB, and
+what the balloon gives back of one part of such a page frees nothing until the host runs short: the kernel unmaps the part
+and keeps the page whole.
+
+| Item | Specification |
+|---|---|
+| API | Process flag `--given-back-huge-pages` (no value) leaves the huge pages to the host. The node passes it where `machine.given_back_huge_pages` is set |
+| Behavior | A booted guest: before the `MADV_DONTNEED` of a range that holds a part of a 2 MiB page, `MADV_FREE` over it has the kernel split the page at once. A range of whole huge pages takes no such call. A restored guest: what it gives back is mapped anew without its file, and the new mapping takes `MADV_NOHUGEPAGE`, as the file's holes do at the load |
+| Failure | None fails a request: a page that the kernel cannot split stays whole, and a refused advice is logged once |
+| Persistence | The choice is the process's, in no snapshot and in no answer |
+| Proof | None: the memory leaves later without it, and nothing else depends on it |
+| Cost | The first fill of memory that was given back faults a page at a time. Evidence (sandbox-lab): 256 MiB take 75 ms and not 24 |
+
 ## Vsock descriptors in the VMM's event loop
 
 **Problem.** The upstream vsock backend keeps its own epoll nested in the VMM's event loop, and each add into a
@@ -477,10 +493,11 @@ for 16 echoing connections.
 
 | Item | Specification |
 |---|---|
-| Behavior | The vsock backend owns no epoll. It notes each descriptor whose wanted events changed, and the device brings the VMM's event loop to what the backend wants: removals first, then one add or modify per difference, an equal one making no call. A descriptor the backend is done with stays open until the loop has forgotten it, because the loop maps events by descriptor number. A callback of a backend descriptor forwards only the events the backend still wants (and errors and hang-ups). Once the loop has told the device of a turn's end, the device serves its queues, interrupts the guest and updates the loop once per turn; the VMM's loops tell the device after every turn, before any request acts on the VM, so a pause or a snapshot finds no unserved event. A device no turn end reaches serves its queues in each callback |
+| Behavior | The vsock backend owns no epoll. It notes each descriptor whose wanted events changed, and the device brings the VMM's event loop to what the backend wants: removals first, then one add or modify per difference, an equal one making no call. The loop watches the descriptor itself and no copy of it, so a connection takes one. A descriptor the backend is done with stays open until the loop has forgotten it, because the loop maps events by descriptor number; one that the loop never had closes at once. A callback of a backend descriptor forwards only the events the backend still wants (and errors and hang-ups). Once the loop has told the device of a turn's end, the device serves its queues, interrupts the guest and updates the loop once per turn; the VMM's loops tell the device after every turn, before any request acts on the VM, so a pause or a snapshot finds no unserved event. A device no turn end reaches serves its queues in each callback |
+| Dials of the host | A stream that sent a part of its `CONNECT` line is kept until the rest comes; at most 64 are held so, and the oldest goes for a new one. An accept that fails is tried again after a second, or once a descriptor closed, and not at each turn of the loop. The device takes 1,023 connections, and refuses the next |
 | State | No device state or snapshot change; a reset wakes the receive queue so retired descriptors close at the next callback |
-| Failure | A descriptor the loop refuses ends its connection, and the guest gets the connection's reset; a failed removal is logged |
-| Seccomp | None new: the VMM thread already controls its loop's epoll, and the backend no longer creates one |
+| Failure | A descriptor the loop refuses ends its connection in the same turn: the guest gets the connection's reset and the host an end of file; a failed removal is logged. A connection whose shutdown timed out goes at the end of a turn that had vsock work, so an idle VMM is not woken for it |
+| Seccomp | Less than upstream: the VMM thread already controls its loop's epoll, the backend no longer creates one, and the filter of the vCPU threads names no `epoll_ctl` |
 | Cost | Accepted by the owner: with the VMM's threads on two NUMA nodes, bulk vsock transfers are up to a quarter slower; on one NUMA node the loop makes fewer calls and transfers no slower (M-309) |
 
 ## Vsock half-close

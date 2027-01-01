@@ -42,6 +42,8 @@ pub struct NodeTakeRequest {
     pub diagnostics: Option<models::SandboxDiagnosticsRequest>,
     #[serde(rename = "memory_guard", skip_serializing_if = "Option::is_none")]
     pub memory_guard: Option<models::SandboxMemoryGuardRequest>,
+    #[serde(rename = "idle_reclaim", skip_serializing_if = "Option::is_none")]
+    pub idle_reclaim: Option<models::SandboxIdleReclaimRequest>,
     #[serde(rename = "mounts", skip_serializing_if = "Option::is_none")]
     pub mounts: Option<Vec<models::NodeMountDeclaration>>,
     #[serde(rename = "live_fs", skip_serializing_if = "Option::is_none")]
@@ -70,6 +72,7 @@ impl std::fmt::Debug for NodeTakeRequest {
             .field("replica_period_secs", &self.replica_period_secs)
             .field("diagnostics", &self.diagnostics)
             .field("memory_guard", &self.memory_guard)
+            .field("idle_reclaim", &self.idle_reclaim)
             .field("mounts", &self.mounts)
             .field("live_fs", &self.live_fs)
             .field("toolkit_mounts", &self.toolkit_mounts)
@@ -105,6 +108,7 @@ impl NodeTakeRequest {
             replica_period_secs: None,
             diagnostics: None,
             memory_guard: None,
+            idle_reclaim: None,
             mounts: None,
             live_fs: None,
             toolkit_mounts: None,

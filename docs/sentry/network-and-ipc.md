@@ -83,13 +83,16 @@ file system without the flag (`EINVAL`) takes a plain rename. A failed rename re
 restores it after.
 
 5. The sentry keeps a table from the guest's path to (directory, given name); getsockname, getpeername, accept and the receive calls
-show the given name, and `/proc/net/unix` shows it and hides the sentry's own paths.
+show the given name, and `/proc/net/unix` shows it ([The tables of `/proc/net`](#the-tables-of-procnet)).
 
-6. **Abstract names** of a namespace a process made carry an 8-byte tag (`0xff 'n' 's' 0xff`, then the namespace ID, little-endian),
-inserted after the leading NUL (a name past 110 bytes then `EINVAL`); in the first namespace a name that starts with the mark is
-tagged too. On output (getsockname, getpeername, accept, the receive calls) the tag is stripped only where it is the tag of the
-socket's own namespace: a name of another namespace keeps its tag. An autobind in a made namespace gives the tag and 5 hex digits
-(the low 20 bits) of one global counter (1,024 tries past `EADDRINUSE`, then `ENOSPC`).
+6. **Abstract names** of a namespace a process made carry an 8-byte tag (`0xff 'n' 's' 0xff`, then the namespace's **tag number**
+in four bytes of six bits each, the lowest first, each with bit 7 set), inserted after the leading NUL (a name past 110 bytes then
+`EINVAL`); in the first namespace a name that starts with the mark is tagged too, with number 0. Every byte of a tag is 0x80 or above:
+the guest prints a name's bytes as they are in its tables, so a tag holds no line end, no NUL and no `@`. A made namespace takes the
+lowest free tag number and gives it back at its end. On output (getsockname, getpeername, accept, the receive calls) the tag goes
+**whichever namespace it is of**: a name of another namespace shows as its owner gave it and names nothing here, as in the kernel. An
+autobind in a made namespace gives the tag and 5 hex digits (the low 20 bits) of one global counter (1,024 tries past `EADDRINUSE`,
+then `ENOSPC`).
 
 **The last name of a bind** is made as given, as the kernel makes a new name:
 
@@ -109,18 +112,40 @@ asks whether there is one. `sendmsg` always resolves its address.
 **Shared ports of a made namespace.** The helper makes every IP socket of a made namespace, so the guest kernel sees one owner of all
 and would let any user join a port with `SO_REUSEPORT`. The sentry keeps the kernel's rule there itself:
 
-1. A made namespace holds a list of shared ports: family, socket type, the bound address with its port, the owner (the binder's
-filesystem uid), and weak references to the sockets. One lock of the namespace guards it.
+1. A made namespace holds a list of shared ports: the socket type, the port, **what the socket covers**, the owner (the binder's
+filesystem uid), and weak references to the sockets. One lock of the namespace guards it. A socket covers an IPv4 address, an IPv6
+one, or both: the IPv6 wildcard covers both families' unless the socket has `IPV6_V6ONLY`, and a mapped address is IPv4's.
 
-2. A `bind` of an IPv4 or IPv6 socket of a made namespace with `SO_REUSEPORT` set (read from the guest, with the type) and a nonzero
-port takes the lock and drops the entries with no live socket.
+2. Every `bind` of an IPv4 or IPv6 socket of a made namespace runs under the lock. One without `SO_REUSEPORT` is the guest's alone:
+no other socket can join its port.
 
-3. An entry of the same family, type and port whose address meets the new one (equal, or either is the wildcard) with **another
-owner** answers `EADDRINUSE`.
+3. A bind with `SO_REUSEPORT` and a port: an entry of the same type and port that covers one address with it (equal, or either the
+wildcard) and has **another owner** answers `EADDRINUSE`. Otherwise the guest's `bind` runs, and the socket is entered.
 
-4. Otherwise the guest's `bind` runs under the lock, and the socket joins the entry of that address or starts one.
+4. A bind with `SO_REUSEPORT` and **port 0**: the guest could pick a port that another owner shares. The sentry clears the option for
+the guest's `bind`, so the guest picks a port of the socket's own, sets it again and enters the socket.
+
+5. A socket can also come to share its port later: `listen` of an unbound socket, and `SO_REUSEPORT` or `IPV6_V6ONLY` set on a bound
+one. Each runs under the lock and enters the socket with what the guest answers for it.
 
 The first namespace needs no list: its sockets have their own owners in the guest kernel.
+
+### The tables of `/proc/net`
+
+The first namespace's `/proc/<pid>/net` holds 22 files. 21 are the guest's text, read through the sentry's own process directory; the
+Unix table is written anew. A tenant reads there no more than what it may know:
+
+1. **No table shows where the guest kernel keeps a socket.** The address column of `tcp`, `tcp6`, `udp`, `udp6`, `raw`, `raw6`,
+`netlink`, `packet` and `unix` reads as zeros of the same width. The kernel prints the lines of `netlink` and `packet` in the order of
+a hash of its own over those addresses, so the sentry sorts them: by protocol, then by inode.
+
+2. **The Unix table has a line for each socket the sentry knows** that the guest's table has too, in the guest's order: a socket of the
+namespace that a process holds or that waits in a message. The name comes from the sentry's records (the given path, the name without its tag),
+the counts, the flags and the state from the guest. A socket of the sentry's own, of a made namespace, or of a connection that no
+`accept` took has no line.
+
+3. **A name cannot write a line.** The guest prints a name's bytes as they are, line ends too. The sentry passes over the guest's text by
+the length of each name it knows, and writes a line end in a shown name as `\012`.
 
 ### Peer identity
 
@@ -256,6 +281,7 @@ it, and the next look finds them.
 | A reap of a process, and each new token | A look when the flag is set |
 | A receive that dropped descriptors of a Unix socket (the guest set `MSG_CTRUNC`, a data fault, an install that failed, a file beyond the room) | The look flag, when a token may be left |
 | A sender's count above its limit | A look before `ETOOMANYREFS` |
+| No place for a new network namespace, while a token exists | One look, then one more try, before `ENOSPC`: a message that nobody can receive may hold a namespace |
 
 A close of a socket that no token touches reads one counter and takes no lock. A socket that no process reads, with many tokens in its
 queue, costs a later send or a close of another socket no walk. An earlier form walked every token for each socket it reached, at
@@ -282,28 +308,28 @@ sentry's own seccomp filter are all built from it, so the filter cannot lag the 
 
 | Level (number) | Options (size in bytes) |
 |---|---|
-| `SOL_SOCKET` (1) | `SO_REUSEADDR`, `REUSEPORT`, `KEEPALIVE`, `RCVBUF`, `SNDBUF`, `ERROR`, `TYPE`, `BROADCAST`, `ACCEPTCONN`, `DOMAIN`, `PROTOCOL`, `PASSCRED`, `DEBUG`, `DONTROUTE`, `OOBINLINE`, `PRIORITY`, `RCVLOWAT`, `SNDLOWAT`, `TIMESTAMP`, `TIMESTAMPNS`, `NO_CHECK`, `DETACH_FILTER`, `LOCK_FILTER`, `DETACH_REUSEPORT_BPF`, `BINDTOIFINDEX`, `RXQ_OVFL`, `BPF_EXTENSIONS`, `MARK` (4 each); `MEMINFO` (36); `BINDTODEVICE` (16); `LINGER` (8); `RCVTIMEO`, `SNDTIMEO` (16) |
-| `IPPROTO_TCP` (6) | `TCP_NODELAY`, `CORK`, `USER_TIMEOUT`, `KEEPIDLE`, `KEEPINTVL`, `KEEPCNT`, `MAXSEG`, `QUICKACK`, `SYNCNT`, `LINGER2`, `DEFER_ACCEPT`, `WINDOW_CLAMP`, `NOTSENT_LOWAT`, `INQ`, `FASTOPEN`, `FASTOPEN_CONNECT` (4 each); `INFO` (512); `CONGESTION` (16) |
+| `SOL_SOCKET` (1) | `SO_REUSEADDR`, `REUSEPORT`, `KEEPALIVE`, `RCVBUF`, `SNDBUF`, `ERROR`, `TYPE`, `BROADCAST`, `ACCEPTCONN`, `DOMAIN`, `PROTOCOL`, `PASSCRED`, `DEBUG`, `DONTROUTE`, `OOBINLINE`, `PRIORITY`, `RCVLOWAT`, `SNDLOWAT`, `TIMESTAMP`, `TIMESTAMPNS`, `NO_CHECK`, `DETACH_FILTER`, `LOCK_FILTER`, `DETACH_REUSEPORT_BPF`, `BINDTOIFINDEX`, `RXQ_OVFL`, `BPF_EXTENSIONS`, `MARK`, `TIMESTAMP_NEW`, `TIMESTAMPNS_NEW` (4 each); `MEMINFO` (36); `BINDTODEVICE` (16); `LINGER` (8); `RCVTIMEO`, `SNDTIMEO` (16) |
+| `IPPROTO_TCP` (6) | `TCP_NODELAY`, `CORK`, `USER_TIMEOUT`, `KEEPIDLE`, `KEEPINTVL`, `KEEPCNT`, `MAXSEG`, `QUICKACK`, `SYNCNT`, `LINGER2`, `DEFER_ACCEPT`, `WINDOW_CLAMP`, `NOTSENT_LOWAT`, `INQ` (4 each); `INFO` (512); `CONGESTION` (16) |
 | `IPPROTO_IP` (0) | `IP_RECVERR`, `TOS`, `TTL`, `MTU_DISCOVER`, `PKTINFO`, `RECVTTL`, `RECVTOS`, `MTU`, `RECVORIGDSTADDR`, `MULTICAST_TTL`, `MULTICAST_LOOP`, `FREEBIND`, `TRANSPARENT`, `BIND_ADDRESS_NO_PORT`, `MULTICAST_ALL` (4 each); `MULTICAST_IF`, `ADD_MEMBERSHIP`, `DROP_MEMBERSHIP`, `UNBLOCK_SOURCE`, `BLOCK_SOURCE`, `ADD_SOURCE_MEMBERSHIP`, `DROP_SOURCE_MEMBERSHIP` (12 each); `MCAST_JOIN_GROUP`, `MCAST_LEAVE_GROUP` (136); `MCAST_BLOCK_SOURCE`, `MCAST_UNBLOCK_SOURCE`, `MCAST_JOIN_SOURCE_GROUP`, `MCAST_LEAVE_SOURCE_GROUP` (264) |
 | `IPPROTO_IPV6` (41) | `IPV6_V6ONLY`, `TCLASS`, `RECVERR`, `MTU_DISCOVER`, `UNICAST_HOPS`, `MULTICAST_IF`, `MULTICAST_HOPS`, `MULTICAST_LOOP`, `RECVPKTINFO`, `RECVHOPLIMIT`, `RECVTCLASS`, `RECVORIGDSTADDR`, `FLOWINFO`, `FREEBIND`, `TRANSPARENT`, `MULTICAST_ALL` (4 each); `JOIN_GROUP`, `LEAVE_GROUP`, `PKTINFO` (20 each); the six `MCAST_*` as for IPv4 |
 | `SOL_NETLINK` (270) | `NETLINK_ADD_MEMBERSHIP`, `DROP_MEMBERSHIP`, `PKTINFO`, `BROADCAST_ERROR`, `NO_ENOBUFS`, `CAP_ACK`, `EXT_ACK`, `GET_STRICT_CHK` (4 each); `LIST_MEMBERSHIPS` (1,024) |
 | `IPPROTO_UDP` (17) | `UDP_SEGMENT`, `UDP_GRO` (4 each) |
 
 The table has 115 rows. Of UDP's options only the offloads are in it: the others open the guest's tunnels (`UDP_ENCAP`) or corking.
+`SO_RCVTIMEO_NEW` and `SO_SNDTIMEO_NEW` (66 and 67) are the old options (20 and 21) to a 64-bit program, so both calls take them as those.
 
 **The sentry's filter** allows `setsockopt` and `getsockopt` by level (argument 1) and option (argument 2): for each level, in
 ascending order of its number, the options of that level; any other pair is refused, and a refused call ends the sentry
 ([confinement.md](confinement.md#the-sentrys-filter)). No tenant call reaches that refusal, because the calls below answer an option
-off the table first. The filter's two lists are the table plus the options the sentry uses for itself:
+off the table first. The filter's two lists are the table plus the option the sentry uses for itself:
 
 | Call | Allowed beside the table | Use |
 |---|---|---|
 | `getsockopt` | `SOL_SOCKET` option 17 (`SO_PEERCRED`) | The peer of the sentry's control socket |
-| `setsockopt` | `SOL_SOCKET` options 66 and 67 (the 64-bit forms of `SO_RCVTIMEO` and `SO_SNDTIMEO`) | The 10-second bounds of the channels to the maker and to each helper |
 
 `setsockopt`, checked in order:
 
-1. A negative length: `EINVAL`, before the descriptor.
+1. The descriptor (`EBADF`, `ENOTSOCK`), then a negative length: `EINVAL`.
 
 2. A device-event socket's `NETLINK_ADD_MEMBERSHIP` or `DROP_MEMBERSHIP`: groups 1 to 32 (`EINVAL`; a value shorter than 4 bytes
 reads as 0), kept by the sentry only.
@@ -319,7 +345,9 @@ the value is read, then `EPERM`.
 from the sentry; a group outside 1, 5, 7, 9, 11 answers `EPERM`, counted. The value that the check read is the one that reaches
 the guest.
 
-5. `TCP_ULP`: `ENOENT`.
+5. `TCP_ULP`: `ENOENT`. **TCP Fast Open is not offered.** `TCP_FASTOPEN` of a TCP socket (a length below 4 `EINVAL`, the value is
+read) answers 0 with no effect, counted: a listener's clients connect in full before they send. `TCP_FASTOPEN_CONNECT` answers
+`EOPNOTSUPP`, since a delayed connect would hide that from its program. Both read as 0.
 
 6. **Socket filters**: `SO_ATTACH_REUSEPORT_CBPF` on a device-event socket `ENOPROTOOPT`, counted; `SO_ATTACH_FILTER` on a socket other
 than a device-event one answers `EPERM` on TCP and `ENOPROTOOPT` otherwise, counted, before its shape is read. Then the shape: 16 bytes,
@@ -331,20 +359,27 @@ program of a tenant reaches the guest's checker.
 
 8. Not in the table: `EOPNOTSUPP` at a level other than `SOL_SOCKET` on a Unix socket, else `ENOPROTOOPT`.
 
-9. In the table: the bytes, cut to the option's size, go to the guest. `SO_PASSCRED` also sets the Unix half; `SO_RCVTIMEO` and
+9. **What an IPv6 stream is asked to keep of each packet** (`IPV6_RECVPKTINFO`, `RECVHOPLIMIT`, `RECVTCLASS`, `RECVORIGDSTADDR`,
+`FLOWINFO`): the sentry keeps the value and answers it to a read, and the guest is not asked. A stream has no packet to tell of, and
+the guest's TCP would hold a copy of a header for each. A connection takes the values of its listener.
+
+10. In the table: the bytes, cut to the option's size, go to the guest. The sentry keeps beside it what its own waits need: the receive
+low mark as the guest took it (`SO_RCVLOWAT`), and whether `SO_LINGER` has a time above 0. `SO_PASSCRED` also sets the Unix half; `SO_RCVTIMEO` and
 `SO_SNDTIMEO` are also kept by the sentry (fewer than 16 bytes `EINVAL`; microseconds outside 0 to 999,999 `EDOM`; `{0, 0}` none; a
 negative second count expires at once).
 
 `getsockopt`, checked in order:
 
-1. The descriptor, then the caller's length: a negative length answers `EINVAL`.
+1. The descriptor, then the caller's length: a negative length answers `EINVAL`. `SO_ERROR` first answers an error that a call left for
+the next one (`recvmmsg`, below), once.
 
 2. `SO_PEERCRED`: the sentry's record ([Peer identity](#peer-identity)).
 
 3. A device-event socket's `SO_PROTOCOL` reads 15, cut to the buffer. Its `NETLINK_LIST_MEMBERSHIPS` is the sentry's: 4 bytes of
 groups when any is joined and the buffer holds them, and the answered length is the room it needs (0 with no group).
 
-4. Not in the table: the error of step 8 above. `SO_GET_FILTER` has the number of `SO_ATTACH_FILTER` and is not in the table.
+4. Not in the table: the error of step 8 above, but `EOPNOTSUPP` for an IPv4 socket at a level of no protocol of its own, as the IP layer
+refuses such a read. `SO_GET_FILTER` has the number of `SO_ATTACH_FILTER` and is not in the table.
 
 5. In the table: the guest is asked with a buffer of `min(size, length)`, a length of 0 included. The sentry writes the bytes the
 guest wrote, and the length the guest answered, which may exceed them (the list of memberships answers the room it needs, and is
@@ -353,7 +388,8 @@ written in whole 4-byte words only).
 `SO_MARK`, `IP_TRANSPARENT` and `IPV6_TRANSPARENT` reach the guest, which refuses a set (`EPERM`): no sentry thread holds
 `CAP_NET_ADMIN`; `SO_BINDTODEVICE` changes need `CAP_NET_RAW`, which none holds. Not served: `SO_ATTACH_BPF`,
 `SO_ATTACH_REUSEPORT_EBPF`, `SO_PEERSEC`, `SO_PEERGROUPS`, `SO_PEERPIDFD`, `SO_TIMESTAMPING`, `SO_ZEROCOPY`, `SO_BUSY_POLL`,
-`SO_COOKIE`, `SO_PEEK_OFF`, `SO_TXTIME`, `TCP_MD5SIG`, `IP_HDRINCL`, `IP_OPTIONS`, `IPV6_MTU`, `UDP_CORK`, `UDP_ENCAP`,
+`SO_COOKIE`, `SO_PEEK_OFF`, `SO_TXTIME`, `TCP_FASTOPEN_CONNECT`, `TCP_MD5SIG`, `IP_HDRINCL`, `IP_OPTIONS`, `IPV6_MTU`, `UDP_ENCAP`, `UDP_CORK` (a corked datagram grows in the guest over many calls, and its length
+and pages are what the kernel's faults were in; `MSG_MORE` serves a program that gathers one),
 and every option at `SOL_PACKET`, `SOL_TLS` and `SOL_ALG`.
 
 ### connect, accept, send and receive
@@ -383,12 +419,15 @@ where the entry is that of a refused `connect`, which the sentry marks at the `c
 |---|---|
 | `bind` | The address rules above; a device-event socket and a route socket as [Route netlink](#route-netlink) says; a shared port of a made namespace as above |
 | `connect` (no registered listener) | Call the guest; while blocking and the answer is `EINPROGRESS` or `EALREADY`, wait for `POLLOUT` (expiry of `SO_SNDTIMEO` answers `EINPROGRESS`) and call again, until the answer is another one; `EISCONN` after a wait is success |
-| `accept`, `accept4` | In this order: the descriptor (`EBADF`); flags other than `SOCK_NONBLOCK` and `SOCK_CLOEXEC` `EINVAL`; the lowest free number, held for the whole call ([files-and-paths.md](files-and-paths.md#the-processs-table)), `EMFILE` where there is none, before the wait and with the connection left in the queue; no socket `ENOTSOCK`; the identity rule above. The address length is read after the connection is taken: a negative length, or a fault of the address, closes the new socket and answers the error (`EINVAL`, `EFAULT`) |
+| `connect` to a Unix listener whose queue is full | A non-blocking socket answers `EAGAIN`. A blocking one **waits in the listener's line**: it stands in the line, asks the guest again, and sleeps until an `accept` tells the first of the line, or for 1 ms, doubled up to 50 ms (the first look finds a place that a listener outside the sentry freed). `SO_SNDTIMEO` answers `EAGAIN`; a signal `ERESTARTSYS`, or `EINTR` with a timeout. A longer backlog (`listen` again) and the listener's end tell the whole line. A thread that leaves after it was told tells the next |
+| `accept`, `accept4` | In this order: the descriptor (`EBADF`); flags other than `SOCK_NONBLOCK` and `SOCK_CLOEXEC` `EINVAL`; the lowest free number, held for the whole call ([files-and-paths.md](files-and-paths.md#the-processs-table)), `EMFILE` where there is none, before the wait and with the connection left in the queue; no socket `ENOTSOCK`; the identity rule above. The address length is read after the connection is taken: a negative length, or a fault of the address, closes the new socket and answers the error (`EINVAL`, `EFAULT`). A blocking `accept` of a socket shut for reading answers `EINVAL`: it is readable for ever and gives no connection. A TCP connection takes its listener's timeouts, low mark, linger and kept IPv6 values |
 | `getsockname`, `getpeername` | The guest's answer with the given name of a bound path and without the tag of the socket's own namespace; a device-event socket shows the sentry's groups; a negative length `EINVAL`; the name is cut to the length, and the full length is answered |
 | Send | A non-blocking `sendto` of one range with no address and no credential token is carried by the enter ([platform.md](platform.md#carried-calls)). Otherwise, in pieces of at most 64 ranges and 1 MiB from the process's pages (the address and control with the first piece), or one copy of at most 8 MiB for a message that does not fit one request (`sendmsg` above 8 MiB `EMSGSIZE`); `sendto` cuts its length at `2^31 - 4,096`; a blocking send that meets `EAGAIN` or `EINPROGRESS` (a Fast Open connect) waits for `POLLOUT`; `EFAULT` with nothing sent answers `EMSGSIZE` for an ICMP or IPv4 UDP datagram above 65,535 bytes, `EINVAL` for an echo below 8 bytes, else `EFAULT`; an error after a partial send answers the count |
-| Receive | The guest gets `MSG_DONTWAIT` (and not `MSG_NOSIGNAL` or `MSG_WAITALL`). Blocking unless non-blocking, `MSG_DONTWAIT`, `MSG_ERRQUEUE` or `MSG_OOB`. A `recvfrom` of one range with no address, no control and only `MSG_DONTWAIT` or `MSG_NOSIGNAL` is carried by the enter; for a blocking socket its `EAGAIN` comes back to the sentry, which waits. A blocking `EAGAIN` waits for `POLLIN` (a datagram socket shut for reading answers 0). `MSG_WAITALL` on a blocking stream reads until full, end of file, an error or a failed wait; on TCP a receive that has a part asks again only where bytes wait (`FIONREAD`) or the stream has ended, so an error that ends the stream (`ECONNRESET`) stays for the next call and `SO_ERROR`. With `MSG_PEEK` it answers the bytes there are. A message that does not fit one request is read into a buffer of at most 8 MiB. A part the space receives straight into the application's ranges stays there: each later part goes after the bytes already there, bytes the sentry holds are written after the part that landed, and the count is their sum |
+| Receive | The guest gets `MSG_DONTWAIT` (and not `MSG_NOSIGNAL` or `MSG_WAITALL`). Blocking unless non-blocking, `MSG_DONTWAIT`, `MSG_ERRQUEUE` or `MSG_OOB`. A `recvfrom` of one range with no address, no control and only `MSG_DONTWAIT` or `MSG_NOSIGNAL` is carried by the enter; for a blocking socket its `EAGAIN` comes back to the sentry, which waits. A blocking `EAGAIN` waits for `POLLIN` (a datagram socket shut for reading answers 0). `MSG_WAITALL` on a blocking stream reads until full, end of file, an error or a failed wait; on TCP a receive that has a part asks again only where bytes wait (`FIONREAD`) or the stream has ended, so an error that ends the stream (`ECONNRESET`) stays for the next call and `SO_ERROR`. With `MSG_PEEK` it answers the bytes there are. **A stream's bytes go straight to the pages**, in as many requests of at most 1 MiB as they need: a fault answers what landed before it and loses nothing, and the next part is asked for only where bytes wait. A message, and a peek, is one request, or goes through a buffer of at most 8 MiB. **The low mark** (`SO_RCVLOWAT`): a blocking receive of a stream waits until the mark or the asked length is there, or the end, an error, a signal or the timeout; TCP's poll tells it, for a Unix stream the sentry reads on. A mark above 1 keeps the call from the enter. **The urgent mark**: a receive that moved bytes ends at the mark (`SIOCATMARK`), so no answer spans it. A part the space receives straight into the application's ranges stays there: each later part goes after the bytes already there, bytes the sentry holds are written after the part that landed, and the count is their sum |
 | `shutdown` | A datagram socket shut for reading marks itself before the guest call (so a blocked receive wakes) and unmarks on a guest error other than `ENOTCONN` |
-| `sendmmsg`, `recvmmsg` | `MSG_CMSG_COMPAT` first, then (`recvmmsg`) the timeout's errors (`EFAULT`; a negative second count or nanoseconds outside 0 to 999,999,999 `EINVAL`), then the descriptor. One message at a time; an error after the first, a failed write of a message's length included, answers the count. `MSG_WAITFORONE` adds `MSG_DONTWAIT` after the first; the timeout is checked after each message |
+| `sendmmsg`, `recvmmsg` | `MSG_CMSG_COMPAT` first, then (`recvmmsg`) the timeout's errors (`EFAULT`; a negative second count or nanoseconds outside 0 to 999,999,999 `EINVAL`), then the descriptor. One message at a time; an error after the first, a failed write of a message's length included, answers the count. `MSG_WAITFORONE` adds `MSG_DONTWAIT` after the first; the timeout is checked after each message. `recvmmsg` also keeps the kernel's rest: a pending `SO_ERROR` of a stream answers before the first message; an error after the first, other than `EAGAIN` and a signal's, is the next receive's or `SO_ERROR`'s; it ends after a message with `MSG_OOB`; the time that is left is written back to the timeout (`EFAULT`) |
+| A ping socket | A send goes through the sentry's copy, so its first byte is the one that was checked: an extended echo (type 42, for IPv6 160) answers `EINVAL`, since the guest's answer to it names its interfaces. `sendfile` and `splice` to it send a copy too |
+| The last close of a TCP socket with a linger | `close` waits for the unsent bytes as long as the program asked. **At the end of a thread or a process it does not**: the sentry sets the linger off first, as the kernel ends a process's sockets, so no wait of a tenant's choice holds an ending thread. A linger of time 0 stays, since it is a reset |
 | Device-event socket | A send is dropped and answers its length |
 
 **A closed stream and a pending error.** The kernel's one send that moved a part answers the part and leaves the rest to the next
@@ -434,6 +473,17 @@ only the rule that the count is taken whole, took 16.0 % less time for a messagi
 processes; one write of a ping-pong saves about 0.1 us of a round trip of 13 to 17 us. The built form is not measured apart
 ([provenance.md](../provenance.md#measurements), M-207).
 
+### Paths of the guest's sockets that stay open
+
+Four paths reach more of the guest kernel's socket code than a plain copy of bytes would. Each is open for a reason:
+
+| Path | Decision | Reason |
+|---|---|---|
+| Pages of a file or of a pipe into a TCP or a Unix stream socket (`sendfile`, `splice`) | Open. A UDP and a ping socket take bytes alone | A server of files sends the pages of the cache; a copy through the sentry would cost it one more copy of every byte (not measured). A datagram is built in place around the pages it is given, which is where a fault of the guest's code would write into a file that its sender may only read |
+| `UDP_SEGMENT` | Open, as an option and as a control message | Without it a sender of QUIC makes one call for each datagram. The bytes are copied, no page is lent |
+| A TCP send whose buffer is a mapping of a file on a network filesystem | Open | The guest copies the bytes while it holds the socket, and the copy may wait for the file's server. The sentry would have to look every send's ranges up in the process's mappings to read such a range first; every send would pay for that |
+| The guest's own error answer to a netlink request | Open for the reads on the list | Every other request is refused by an answer that the sentry writes. A listed read goes to the guest rebuilt from its shape, so the message that the guest's error quotes is one the sentry wrote |
+
 ### Arguments from the switcher's copy
 
 A socket call reads its small arguments from the copy the switcher makes at the call's exit
@@ -455,7 +505,8 @@ when nothing is left to undo: the guest already answered a `getsockopt`, and a r
 `getpeername` 980 for 1,631, and a `sendmmsg` with its `recvmmsg` 4,134 for 4,621 (M-205); a `sendmsg` with its `recvmsg` 2,652 ns
 for 3,025 (M-206) ([provenance.md](../provenance.md#measurements)).
 
-**Socket ioctls**: `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN`, `SIOCGPGRP`, `FIONREAD`, `TIOCOUTQ`, `SIOCGSTAMP`, `SIOCGIFCONF` (a null buffer
+**Socket ioctls**: `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN`, `SIOCGPGRP`, `FIONREAD`, `TIOCOUTQ`, `SIOCATMARK` and `SIOCOUTQNSD` of a TCP
+socket (`ENOTTY` elsewhere), `SIOCGSTAMP`, `SIOCGIFCONF` (a null buffer
 answers the length; at most 64 KiB) and the 12 network device reads; a Unix socket of a made namespace asks its namespace's query socket
 (an IPv4 datagram socket the helper makes once). `SIOCETHTOOL` answers `EOPNOTSUPP`; the private device requests and everything else
 `ENOTTY` ([io-and-pseudo-files.md](io-and-pseudo-files.md#ioctl)).
@@ -550,27 +601,31 @@ guest's events.
 
 ## Network namespaces
 
-A namespace holds an ID (the first `0xF0000000`, later ones from the shared namespace counter), its owner user namespace, its list of
+A namespace holds an ID ([files-and-paths.md](files-and-paths.md#namespace-files)), the tag number of its abstract names, its owner user namespace, its list of
 shared ports, and for a made one its **helper**: a channel and a cached query socket. `clone` or `unshare` with `CLONE_NEWNET` needs
 `CAP_SYS_ADMIN`, unless with `CLONE_NEWUSER` (`EPERM`); the namespace is made before any other change, so a refusal changes nothing; only
 the calling thread switches. `setns` needs `CAP_SYS_ADMIN` over the owner and the caller's own. A made namespace has no `/proc/net` (a
 helper's private procfs let magic links reach the guest's files) and an empty ping range. A socket of it costs one round trip to its
-helper, under the channel's lock; a helper that fails once answers `ENETDOWN` for its namespace from then on.
+helper, under the channel's lock; a helper that ended answers `ENETDOWN` for its namespace from then on.
 
 **Holders.** The helper's channel closes when the last holder of the namespace drops it, and the helper exits. The holders are: a
-thread in the namespace, a socket of it, an open namespace file, a file token that names such a file, and **a bind of the namespace's
+thread in the namespace (which leaves its network, IPC, UTS and cgroup namespaces at its end, before its parent hears of it: a loop of
+children that each make one never meets the bound), a socket of it, an open namespace file, a file token that names such a file, and **a bind of the namespace's
 file**. A bind whose source is a namespace's file (`/proc/<pid>/ns/net`, or the descriptor link of an open namespace file) mounts the
 namespace itself, as the kernel's bind holds the file's object: the path then names that namespace after its processes ended, and an
 open of it gives a file `setns` takes ([files-and-paths.md](files-and-paths.md#namespace-files)). At most 64 helpers of one sentry live
-at once; the next `CLONE_NEWNET` answers `ENOSPC` until a namespace ends and the broker reaps its helper.
+at once; the next `CLONE_NEWNET` answers `ENOSPC` until a namespace ends and the broker reaps its helper, which the sentry waits for
+up to 100 ms. A user without `CAP_SYS_ADMIN` over the sandbox holds at most 16 of them (`ENOSPC` past it), so no tenant user takes
+the last place of the others.
 
 ### The broker
 
 The sentry starts the **broker** (`agentrun-sentry --netns-broker 3`) before it confines itself, while it has one thread, as a fork
 that re-executes the sentry's own binary with an empty environment. The child moves its channel to descriptor 3 and closes every
 higher descriptor. A sentry whose launcher gave it a user namespace adds `--userns-fd 4`: the child moves that namespace's descriptor
-to 4 and closes everything above 4. The sentry's end of the `SOCK_SEQPACKET` channel has 10-second send and receive timeouts. A
-launcher may give its own maker channel instead (`--netns-factory-fd`), with the same timeouts. On this page **the maker** is the
+to 4 and closes everything above 4. Once it is confined it sends a status, and the sentry waits for that word before it runs a program:
+**a broker that does not start, or cannot confine itself, fails the start** with its errno. A
+launcher may give its own maker channel instead (`--netns-factory-fd`), which sends no first word. On this page **the maker** is the
 sentry's end of that channel, to its broker or to the launcher's factory: it makes network namespaces, tenant tmpfs mounts and the
 guest copies of view mounts.
 
@@ -605,9 +660,11 @@ the detached mount), so the tmpfs holds the tenant's own IDs.
 
 **The broker loop**:
 
-1. Reap ended helpers without waiting; each frees a place.
+1. Receive a request of at most 4,096 bytes with its descriptors (0 bytes or an error ends the broker; a request whose descriptors
+found no number in the broker's table is answered `EMFILE`).
 
-2. Receive a request of at most 4,096 bytes with its descriptors (0 bytes or an error ends the broker).
+2. Reap ended helpers without waiting; each frees a place. It comes after the receive, so a helper that ended while the broker waited
+frees its place for the request that came.
 
 3. `MAKE`: with 64 helpers alive answer `ENOSPC`, else start a helper and answer its channel.
 
@@ -658,16 +715,23 @@ for the sentry. It keeps a **floor** for every mount it knows: the attributes it
 | Mount request | 12 bytes: offset 0 the operation `"cpmt"` (copy) or `"atmt"` (change); offset 4 the attributes to set, `u32`; offset 8 the attributes to clear, `u32`. Each is a subset of `0x9`, and no bit is in both. Beside it: the mount namespace, then the source place and the mount point of a copy, or the mount's root of a change. Vector: a copy that sets read-only is `63706d74 01000000 00000000` |
 | Mount answer | Status, and the copy's root beside a successful copy |
 
-A sender puts at most 3 descriptors beside a message. A receiver keeps room for 16 descriptors and closes extras; a cut message answers
-`EMSGSIZE`; `EINTR` is retried.
+A sender puts at most 3 descriptors beside a message. A receiver keeps room for 16 descriptors; a cut message answers `EMSGSIZE`, and
+one whose descriptors did not all arrive `EMFILE`, with those that did closed; `EINTR` is retried.
+
+**The sentry waits for an answer as long as its peer lives.** A guest whose vCPUs the host took away for a while makes each of its
+processes late and none of them broken, so no time ends a wait: the answer does, or the channel's hang-up, which comes with the peer's
+end. A wait that passes 10 s writes one record (`maker is late`) to the log. A request has one answer and is never given up, so an
+answer always belongs to the request before it.
 
 | Sentry-side event | Answer |
 |---|---|
 | The maker is gone | `ENOMEM` |
 | `MAKE` answers a positive status with no descriptor | That errno; the maker stays |
-| Any other bad `MAKE` answer (timeout, end of file, wrong size, status 0 with no descriptor) | The maker is gone for good; `ENOMEM` |
+| `MAKE` answers `ENOSPC` | Asked again every 10 ms, 10 times in all, then `ENOSPC` |
+| The answer's descriptor finds no number in the sentry's table | `EMFILE`; the maker stays |
+| Any other bad `MAKE` answer (end of file, wrong size, status 0 with no descriptor) | The maker is gone for good; `ENOMEM` |
 | The helper's ready status is an errno | That errno; another failure `ENOMEM` |
-| A helper's socket exchange fails (send, size, timeout) | `ENETDOWN` |
+| A helper ended, or its answer has a wrong size | `ENETDOWN` |
 | A tmpfs or mount request that does not encode; a mount request with the wrong count of descriptors | `EINVAL` |
 | No mount namespace | `ENODEV` |
 | A tmpfs or mount request answers a positive status with no descriptor | That errno; the maker stays |
@@ -813,7 +877,8 @@ A queue's eventfd holds 0 when empty, 1 when not empty, and `2^64 - 2` when full
 | `NETLINK_SOCK_DIAG` answers `EPROTONOSUPPORT`; a made namespace has no `/proc/net`; no `/sys/class/net` | `ss` reads `/proc/net`; a helper's procfs let magic links escape |
 | Raw IP, UDP-Lite, MPTCP, SCTP, vsock and packet sockets; `SIOCDEVPRIVATE`; device events | Not served (the known-failure lists of [gates.md](gates.md) name the tests) |
 | `SIGEV_THREAD` notification of a message queue answers `EOPNOTSUPP` | It needs a netlink socket of the kernel's queues |
-| A blocking Unix `connect` to a full backlog answers `EAGAIN` (Linux waits) | The guest's non-blocking `connect` answers it |
+| A blocking Unix `connect` to the full backlog of a listener outside the sentry finds a free place up to 50 ms later | No `accept` of the sentry tells it |
+| TCP Fast Open: a listener takes the option with no effect, a client's `TCP_FASTOPEN_CONNECT` answers `EOPNOTSUPP` | The guest's code for it stays out of a tenant's reach; the data goes after a full handshake |
 | `MSG_OOB` on a Unix socket answers `EOPNOTSUPP` (a Linux built with urgent data of Unix sockets serves it) | The guest's code for it stays out of a tenant's reach |
 | A send flag other than `MSG_DONTWAIT`, `MSG_NOSIGNAL`, `MSG_MORE`, `MSG_CONFIRM`, `MSG_OOB`, `MSG_EOR`, or a receive flag other than `MSG_CTRUNC`, `MSG_OOB`, `MSG_ERRQUEUE`, `MSG_DONTWAIT`, `MSG_PEEK`, `MSG_TRUNC`, `MSG_WAITALL`, `MSG_CMSG_CLOEXEC`, `MSG_NOSIGNAL`, answers `EOPNOTSUPP` (`MSG_FASTOPEN` and `MSG_ZEROCOPY` included) | Only the common paths of the guest's socket code are reached; the risk lies in its less common features |
 | `SO_ATTACH_FILTER` is refused and `SO_ATTACH_REUSEPORT_CBPF` has no effect; nine options answer `EPERM` | No tenant program reaches the guest's checker; no sentry thread holds `CAP_NET_ADMIN` |
@@ -835,7 +900,11 @@ A queue's eventfd holds 0 when empty, 1 when not empty, and `2^64 - 2` when full
 | Test | Checks |
 |---|---|
 | Sockets | The `socket` errno table with the family, type and protocol bounds; `socketpair` errnos and its unknown flags; a failed `socketpair` leaves no descriptor; the connect loop, `SO_SNDTIMEO` answering `EINPROGRESS`, a non-blocking connect; shutdown; the umask at bind; a 108-byte path with the short name and rename; a bind follows no link at its last name, binds nothing at a trailing slash or dot, reads its address once and answers `EROFS` in a read-only bind; a link into another mount (two link reads); a connected `sendto` resolves nothing; batching, the 8 MiB copy and `EMSGSIZE`; Fast Open waits; ICMP and the ping range; the send-fault order; the flag lists; urgent data of a Unix socket; negative lengths and 254 descriptors; the control list; `SO_PEERCRED`; timeouts; device ioctls and `SIOCGIFCONF`; address bounds; tokens and control cuts; `MSG_ERRQUEUE` never waits; a socket link opens only `O_PATH`; a name and an option read their copied length and answer at the return |
-| Options | The table's options reach the guest; an option that needs `CAP_NET_ADMIN` answers `EPERM` after its length check; a socket filter never reaches the guest, and answers the kernel's refusal on TCP; a device-event socket keeps its filter as a fact; the filter's program allows the table's pairs and the sentry's own |
+| Names and ports of a made namespace | A tag has no line end, no NUL and no `@`; a name of another namespace shows without its tag; two owners never share a port, through the wildcard of IPv6, port 0, a `listen` that binds and an option set after the bind |
+| Waits | A `connect` to a full listener is served in the order of its line, within its timeout and through a signal, and a leaving thread tells the next; a receive waits for the low mark; the end of a process does not wait for a linger; a receive ends at the urgent mark; a fault answers what landed and leaves the rest in the stream |
+| `recvmmsg` | The longest timeout there is does not pass; the time left is written back; an error after a message is the next call's |
+| The tables of `/proc/net` | No address of the guest; the lines of `netlink` and `packet` in an order of their own; a name with a line end writes no line |
+| Options | The table's options reach the guest; a stream keeps what an IPv6 socket asks of each packet; the two numbers of a timeout are one option; Fast Open has no effect at a listener and is refused at a client; an option that needs `CAP_NET_ADMIN` answers `EPERM` after its length check; a socket filter never reaches the guest, and answers the kernel's refusal on TCP; a device-event socket keeps its filter as a fact; the filter's program allows the table's pairs and the sentry's own |
 | Write and send | A blocking one-range write is left to the enter whole; a write to a sequenced-packet socket is not the enter's send; a non-blocking write is the enter's write; a write whose file changed after the enter sent a part ends with the part; a write that moved bytes ends at an error of its socket; `SIGPIPE` only where nothing went; a vectored write of no bytes sends no datagram |
 | Files in flight | A token names its file until a receive takes it; a user's files in flight keep to its limit; a token that no process can receive goes; a walk of 4,000 tokens keeps a chain of 2,000 that a held socket reaches and drops a cycle of 2,000; a close of a socket that no token touches looks at no token; a send of a descriptor that fails leaves no token; a received socket is non-blocking in the guest and shows its sender's status; a received socket of a refused kind, or a route socket that joined another group, never reaches the tenant; the oldest credential token names its sender for a while after the bound |
 | Namespaces and netlink | `CAP_SYS_ADMIN` or `CLONE_NEWUSER`; a refusing maker changes nothing; helper sockets and a lasting `ENETDOWN`; abstract tags, autobind and passcred naming; a shared port keeps one owner while its sockets live; a bind of a namespace file holds the namespace; the bubblewrap no-ops; a change cut, `write` equal to `sendto`; `sendfile` into netlink; a netlink send past the send buffer; one query socket; ports; a route socket binds a netlink address alone; device events; `/proc/net/unix` filtering; memberships and the five groups; listed reads pass byte for byte (with family-only bodies); off-list reads, families, attributes and `RTA_IIF` refused |

@@ -5,9 +5,10 @@ use std::ops::Range;
 
 use snafu::ensure;
 
-use super::{DeltaLayout, MAP_PAGE};
+use super::{DeltaLayout, MAP_PAGE, ZERO_MAP_PAGE_CRC};
 use crate::codec::{check_size, check_zero, put, to_usize, u32_at};
 use crate::error::{ChecksumSnafu, Format, LengthSnafu, Result, ValueSnafu};
+use crate::page_set::PageSet;
 
 const FORMAT: Format = Format::OwnershipMap;
 const PAGE: usize = MAP_PAGE as usize;
@@ -44,12 +45,24 @@ impl Ownership {
 /// The ownership map of a delta of a given size.
 ///
 /// It holds the map's bytes as they lie in the file (`map_len` bytes: one per block, then zero
-/// up to a whole page), each 0, 1 or 2, so a seal writes them without a copy.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// up to a whole page), each 0, 1 or 2, so a seal writes them without a copy. Memory of zeros
+/// that nobody touched costs nothing, so a map costs what its delta owns, and so does each call
+/// that goes over it.
+#[derive(Clone)]
 pub struct OwnershipMap {
     layout: DeltaLayout,
     bytes: Vec<u8>,
+    /// The pages with a block that was ever set to own: every other page is zeros.
+    touched: PageSet,
 }
+
+impl PartialEq for OwnershipMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.layout == other.layout && self.bytes == other.bytes
+    }
+}
+
+impl Eq for OwnershipMap {}
 
 impl std::fmt::Debug for OwnershipMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -69,6 +82,7 @@ impl OwnershipMap {
         Ok(OwnershipMap {
             layout,
             bytes: vec![0; len],
+            touched: PageSet::new(layout.map_pages()),
         })
     }
 
@@ -142,54 +156,10 @@ impl OwnershipMap {
             }
         );
         let start = page as usize * PAGE;
-        self.check_page_bytes(start, bytes)?;
+        check_map_bytes(self.layout.blocks, start as u64, bytes)?;
         self.bytes[start..start + PAGE].copy_from_slice(bytes);
+        self.touched.insert(page..page + 1);
         Ok(())
-    }
-
-    /// Rebuilds a writer's map, whether the writer closed or died: every recorded byte that is
-    /// not `inherit` loads as `zero`, then every written block of the payload becomes `data`.
-    ///
-    /// `recorded` is the writer's map as it lies on disk (`map_len` bytes, holes read as zero);
-    /// `written` holds the block ranges of the payload's written allocation.
-    pub fn rebuild_writer(
-        size: u64,
-        recorded: &[u8],
-        written: impl IntoIterator<Item = Range<u64>>,
-    ) -> Result<Self> {
-        let mut map = Self::new(size)?;
-        ensure!(
-            recorded.len() == map.bytes.len(),
-            LengthSnafu {
-                format: FORMAT,
-                field: "map",
-                expected: map.layout.map_len,
-                actual: recorded.len() as u64,
-            }
-        );
-        for (start, page) in recorded.chunks_exact(PAGE).enumerate() {
-            map.check_page_bytes(start * PAGE, page)?;
-        }
-        for (byte, recorded) in map.bytes.iter_mut().zip(recorded) {
-            if *recorded != 0 {
-                *byte = Ownership::Zero.as_byte();
-            }
-        }
-        for range in written {
-            ensure!(
-                range.start <= range.end && range.end <= map.layout.blocks,
-                ValueSnafu {
-                    format: FORMAT,
-                    field: "payload",
-                    value: range.end,
-                    reason: "a written range ends past the last block",
-                }
-            );
-            // Bounded by `blocks`, which indexes `bytes`.
-            let range = range.start as usize..range.end as usize;
-            map.bytes[range].fill(Ownership::Data.as_byte());
-        }
-        Ok(map)
     }
 
     /// The logical size in bytes.
@@ -236,6 +206,10 @@ impl OwnershipMap {
                 reason: "the block is past the last block",
             }
         );
+        if ownership != Ownership::Inherit && !blocks.is_empty() {
+            let pages = blocks.start / MAP_PAGE..blocks.end.div_ceil(MAP_PAGE);
+            self.touched.insert(pages);
+        }
         self.bytes[blocks.start as usize..blocks.end as usize].fill(ownership.as_byte());
         Ok(())
     }
@@ -253,7 +227,9 @@ impl OwnershipMap {
 
     /// Whether map page `page` holds only `inherit` bytes, so a seal may leave it a hole.
     pub fn page_is_inherit(&self, page: u64) -> bool {
-        self.page(page).is_some_and(|p| p.iter().all(|b| *b == 0))
+        let zero = |bytes: &[u8]| bytes.iter().all(|b| *b == 0);
+        self.page(page)
+            .is_some_and(|bytes| !self.touched.contains(page) || zero(bytes))
     }
 
     /// The CRC table a seal writes: the CRC32C of every map page as it reads, a hole's included,
@@ -261,25 +237,32 @@ impl OwnershipMap {
     pub fn encode_crc_table(&self) -> Vec<u8> {
         let mut table = vec![0u8; self.layout.crc_len as usize];
         for (page, bytes) in self.bytes.chunks_exact(PAGE).enumerate() {
-            put(&mut table, page * 4, &crc32c::crc32c(bytes).to_le_bytes());
+            let crc = if self.touched.contains(page as u64) {
+                crc32c::crc32c(bytes)
+            } else {
+                ZERO_MAP_PAGE_CRC
+            };
+            put(&mut table, page * 4, &crc.to_le_bytes());
         }
         table
     }
 
     /// Every block that does not inherit, in block order.
     pub fn owned(&self) -> impl Iterator<Item = (u64, Ownership)> + '_ {
-        self.bytes
-            .iter()
-            .enumerate()
-            .filter(|(_, byte)| **byte != 0)
-            .map(|(block, byte)| {
-                let ownership = if *byte == 1 {
-                    Ownership::Data
-                } else {
-                    Ownership::Zero
-                };
-                (block as u64, ownership)
+        self.touched.iter().flat_map(|page| {
+            let first = page * MAP_PAGE;
+            let bytes = self.page(page).unwrap_or_default();
+            (first..).zip(bytes).filter_map(|(block, byte)| match byte {
+                0 => None,
+                1 => Some((block, Ownership::Data)),
+                _ => Some((block, Ownership::Zero)),
             })
+        })
+    }
+
+    /// The map pages with a block that was ever set to own: every other page is zeros.
+    pub fn touched_pages(&self) -> &PageSet {
+        &self.touched
     }
 
     /// Refuses a CRC table of the wrong length or with a non-zero byte past its last entry.
@@ -296,38 +279,36 @@ impl OwnershipMap {
         let used = layout.map_pages() as usize * 4;
         check_zero(FORMAT, "reserved", &crc_table[used..], used as u64)
     }
+}
 
-    /// Refuses a map byte above 2, and a byte past the last block that is not zero. `start` is
-    /// the page's offset in the map.
-    fn check_page_bytes(&self, start: usize, page: &[u8]) -> Result<()> {
-        let blocks = self.layout.blocks as usize;
-        let owned = blocks.saturating_sub(start).min(page.len());
-        if page[..owned].iter().all(|b| *b <= 2) && page[owned..].iter().all(|b| *b == 0) {
-            return Ok(());
-        }
-        for (i, byte) in page.iter().enumerate() {
-            let block = start + i;
-            let refused = if block < blocks {
-                *byte > 2
-            } else {
-                *byte != 0
-            };
-            ensure!(
-                !refused,
-                ValueSnafu {
-                    format: FORMAT,
-                    field: "map_byte",
-                    value: block as u64,
-                    reason: if block < blocks {
-                        "the map byte of this block is above 2"
-                    } else {
-                        "a map byte past the last block is not zero"
-                    },
-                }
-            );
-        }
-        Ok(())
+/// Refuses a map byte above 2, and a byte past the last of `blocks` blocks that is not zero.
+/// `first` is the block of the first of `bytes`.
+pub(crate) fn check_map_bytes(blocks: u64, first: u64, bytes: &[u8]) -> Result<()> {
+    let owned = blocks.saturating_sub(first).min(bytes.len() as u64) as usize;
+    if bytes[..owned].iter().all(|b| *b <= 2) && bytes[owned..].iter().all(|b| *b == 0) {
+        return Ok(());
     }
+    for (block, byte) in (first..).zip(bytes) {
+        let refused = if block < blocks {
+            *byte > 2
+        } else {
+            *byte != 0
+        };
+        ensure!(
+            !refused,
+            ValueSnafu {
+                format: FORMAT,
+                field: "map_byte",
+                value: block,
+                reason: if block < blocks {
+                    "the map byte of this block is above 2"
+                } else {
+                    "a map byte past the last block is not zero"
+                },
+            }
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

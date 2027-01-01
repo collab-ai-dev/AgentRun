@@ -87,7 +87,8 @@ number to the next open, and before any lock is taken.
 **No bind of a directory and no bind of a file stops the start** ("no bind of the view").
 
 7. Gets its maker: the launcher's, or its own broker, started now while it is the launcher's root and has one thread
-([The broker](#the-broker)). Either channel gets 10-second send and receive timeouts (`SO_SNDTIMEO`, `SO_RCVTIMEO`).
+([The broker](#the-broker)). A broker that cannot be started stops the start. It confines itself beside the next steps, and the
+sentry waits for its word before the first process.
 
 8. Opens its cgroup (the `0::` line of `/proc/self/cgroup`, only when `statfs` names it cgroup2) and the guest's
 `/sys/devices/system/cpu` and `/sys/devices/system/node` trees, `O_PATH`, while the guest root is reachable.
@@ -471,11 +472,11 @@ returns every application call to the sentry; this filter holds if a path ever m
 | 0-2 | Load the architecture (offset 4); equal to x86_64 (`0xC000003E`) jumps over the kill |
 | 3-10 | The source check (8 instructions): load the instruction pointer's high word (offset 12), compare with the text's; load the low word (offset 8), at least the start, at most the last address. Each failure is a jump to the tail |
 | 11-13 | Load the number (offset 0); the x32 bit (`0x40000000`) set: kill |
-| 14-113 | The frequent argument checks, in this order: `ioctl` (49 instructions), `futex` (10), `sendmsg` (5), `sendto` (5), `mmap` (7), `mprotect` (5), `fcntl` (19) |
-| 114-205 | The table: 92 equality tests of the allowed numbers, each jumping to allow (the first jumps 92 ahead) |
-| 206 | An unconditional jump over the allow, to the rare checks |
-| 207 | Allow |
-| 208-685 | The rare argument checks: `clone` 6, `socketpair` 6, `madvise` 7, `socket` 86, `mknodat` 9, `fallocate` 5, `renameat2` 5, `setpriority` 6, `membarrier` 6, `prctl` 6, `sched_rr_get_interval` 6, `dup3` 6, `pipe2` 5, `eventfd2` 5, `memfd_create` 5, `setsockopt` 155, `getsockopt` 154 |
+| 14-115 | The frequent argument checks, in this order: `ioctl` (51 instructions), `futex` (10), `sendmsg` (5), `sendto` (5), `mmap` (7), `mprotect` (5), `fcntl` (19) |
+| 116-207 | The table: 92 equality tests of the allowed numbers, each jumping to allow (the first jumps 92 ahead) |
+| 208 | An unconditional jump over the allow, to the rare checks |
+| 209 | Allow |
+| 210-685 | The rare argument checks: `clone` 6, `socketpair` 6, `madvise` 7, `socket` 86, `mknodat` 9, `fallocate` 5, `renameat2` 5, `setpriority` 6, `membarrier` 6, `prctl` 6, `sched_rr_get_interval` 6, `dup3` 6, `pipe2` 5, `eventfd2` 5, `memfd_create` 5, `setsockopt` 153, `getsockopt` 154 |
 | 686 | Refuse |
 | 687 on | The tail: the vDSO clock rule (8 instructions) when the vDSO range is known, then kill. 696 instructions with the rule, 688 without |
 
@@ -493,7 +494,7 @@ argument is read as its low 32-bit word, at offset `16 + 8 * i` of `seccomp_data
 | No bit of | `JEQ number`; load the argument; `JSET forbidden` to refuse, else allow; refuse; allow | 5 |
 | `mmap` | `JEQ number`; load argument 2; `JSET PROT_EXEC` to refuse; load argument 3; `JSET` the refused flags to refuse, else allow; refuse; allow | 7 |
 | `socket` | `JEQ number`; for each kind: load argument 0, `JEQ family` (else the next kind), load argument 1, `AND` away `SOCK_NONBLOCK \| SOCK_CLOEXEC`, `JEQ type` (else the next kind), then allow, or a one-of on argument 2 over the kind's protocols; a final refuse |  |
-| Options | `JEQ number`; for each level in rising order: load argument 1, `JEQ level` (else the next level), a one-of on argument 2 over the level's names; a final refuse | 155, 154 |
+| Options | `JEQ number`; for each level in rising order: load argument 1, `JEQ level` (else the next level), a one-of on argument 2 over the level's names; a final refuse | 153, 154 |
 
 In order:
 
@@ -519,20 +520,21 @@ own code, and no application may map that range, so tenant code can never occupy
 
 | Call (number) | Argument | Allowed when |
 |---|---|---|
-| `ioctl` (16) | 1, whole word | One of the 44 requests below, in that order |
+| `ioctl` (16) | 1, whole word | One of the 46 requests below, in that order |
 | `futex` (202) | 1, whole word | Exactly `WAIT |
-| `sendmsg` (46) | 2 | No `MSG_ZEROCOPY` (`0x4000000`) |
-| `sendto` (44) | 3 | No `MSG_ZEROCOPY` |
+| `sendmsg` (46) | 2 | No flag but the six that the socket calls take (`0xC8C1`): neither `MSG_ZEROCOPY` nor `MSG_FASTOPEN`, and no flag that a later kernel adds |
+| `sendto` (44) | 3 | The same |
 | `mmap` (9) | 2 and 3 | No `PROT_EXEC` (4), **and** none of `MAP_HUGETLB` (`0x40000`), `MAP_GROWSDOWN` (`0x100`), `MAP_LOCKED` (`0x2000`), `MAP_32BIT` (`0x40`), `MAP_SYNC` (`0x80000`): mask `0xC2140` |
 | `mprotect` (10) | 2 | No `PROT_EXEC` |
 | `fcntl` (72) | 1, whole word | One of 14 commands, in this order: `F_GETFL` 3, `F_SETFL` 4, `F_DUPFD_CLOEXEC` 1030, `F_SETFD` 2, `F_GETLK` 5, `F_SETLK` 6, `F_SETPIPE_SZ` 1031, `F_GETPIPE_SZ` 1032, `F_ADD_SEALS` 1033, `F_GET_SEALS` 1034, `F_GETFD` 1, `F_DUPFD` 0, `F_SETOWN_EX` 15, `F_SETSIG` 10 |
 
-   **The 44 `ioctl` requests**: 22 switcher requests (`READ`, `WRITE`, `MMAP`, `MUNMAP`, `MPROTECT`, `MADVISE`, `MREMAP`, `FPU_GET`,
+   **The 46 `ioctl` requests**: 22 switcher requests (`READ`, `WRITE`, `MMAP`, `MUNMAP`, `MPROTECT`, `MADVISE`, `MREMAP`, `FPU_GET`,
 `FPU_SET`, `KICK`, `CLONE`, `STAT`, `CREATE`, `IO`, `ATOMIC`, `SET_EXE`, `HANDLE`, `PATH_STATX`, `BIND`, `ATTACH`, `FUTEX_TABLE`,
 `TASK_STATE`); `FIONREAD` (`0x541B`), `TIOCOUTQ` (`0x5411`), `TIOCGWINSZ` (`0x5413`), `FS_IOC_FIEMAP` (`0xC020660B`),
 `FS_IOC_GETFLAGS` (`0x80086601`), `FS_IOC_SETFLAGS` (`0x40086602`), `FS_IOC_FSGETXATTR` (`0x801C581F`), `FS_IOC_FSSETXATTR`
 (`0x401C5820`), `SIOCGSTAMP` (`0x8906`); the 12 network device reads (`0x8910`, `0x8913`, `0x8915`, `0x8917`, `0x8919`, `0x891B`,
-`0x891D`, `0x8921`, `0x8927`, `0x8933`, `0x8942`, `0x8970`); `SIOCGIFCONF` (`0x8912`).
+`0x891D`, `0x8921`, `0x8927`, `0x8933`, `0x8942`, `0x8970`); `SIOCGIFCONF` (`0x8912`); `SIOCATMARK` (`0x8905`); `SIOCOUTQNSD`
+(`0x894B`).
 **No request makes an enter**: an enter comes through the calling thread's page only
 ([switcher.md](switcher.md)), and the request number that made one in earlier revisions (`0xC0B8AE07`) is refused.
 
@@ -626,8 +628,8 @@ the levels in rising order) and then the name (argument 2) only: 115 options.
 | Level (number) | Names (numbers) |
 |---|---|
 | `IPPROTO_IP` (0), 28 | 1, 2, 8, 10, 11, 12, 13, 14, 15, 19, 20, 24, 32 to 40, 42 to 47, 49: `IP_TOS`, `IP_TTL`, `IP_PKTINFO`, `IP_MTU_DISCOVER`, `IP_RECVERR`, `IP_RECVTTL`, `IP_RECVTOS`, `IP_MTU`, `IP_FREEBIND`, `IP_TRANSPARENT`, `IP_RECVORIGDSTADDR`, `IP_BIND_ADDRESS_NO_PORT`, `IP_MULTICAST_IF`, `IP_MULTICAST_TTL`, `IP_MULTICAST_LOOP`, `IP_ADD_MEMBERSHIP`, `IP_DROP_MEMBERSHIP`, `IP_UNBLOCK_SOURCE`, `IP_BLOCK_SOURCE`, `IP_ADD_SOURCE_MEMBERSHIP`, `IP_DROP_SOURCE_MEMBERSHIP`, the six `MCAST_*` group requests, `IP_MULTICAST_ALL` |
-| `SOL_SOCKET` (1), 33 | 1 to 13, 15, 16, 18 to 21, 25, 27, 29, 30, 35, 36, 38, 39, 40, 44, 48, 55, 62, 68: `SO_DEBUG`, `SO_REUSEADDR`, `SO_TYPE`, `SO_ERROR`, `SO_DONTROUTE`, `SO_BROADCAST`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_KEEPALIVE`, `SO_OOBINLINE`, `SO_NO_CHECK`, `SO_PRIORITY`, `SO_LINGER`, `SO_REUSEPORT`, `SO_PASSCRED`, `SO_RCVLOWAT`, `SO_SNDLOWAT`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_BINDTODEVICE`, `SO_DETACH_FILTER`, `SO_TIMESTAMP`, `SO_ACCEPTCONN`, `SO_TIMESTAMPNS`, `SO_MARK`, `SO_PROTOCOL`, `SO_DOMAIN`, `SO_RXQ_OVFL`, `SO_LOCK_FILTER`, `SO_BPF_EXTENSIONS`, `SO_MEMINFO`, `SO_BINDTOIFINDEX`, `SO_DETACH_REUSEPORT_BPF` |
-| `IPPROTO_TCP` (6), 18 | 1 to 13, 18, 23, 25, 30, 36: `TCP_NODELAY`, `TCP_MAXSEG`, `TCP_CORK`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`, `TCP_INFO`, `TCP_QUICKACK`, `TCP_CONGESTION`, `TCP_USER_TIMEOUT`, `TCP_FASTOPEN`, `TCP_NOTSENT_LOWAT`, `TCP_FASTOPEN_CONNECT`, `TCP_INQ` |
+| `SOL_SOCKET` (1), 35 | 1 to 13, 15, 16, 18 to 21, 25, 27, 29, 30, 35, 36, 38, 39, 40, 44, 48, 55, 62, 63, 64, 68: `SO_DEBUG`, `SO_REUSEADDR`, `SO_TYPE`, `SO_ERROR`, `SO_DONTROUTE`, `SO_BROADCAST`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_KEEPALIVE`, `SO_OOBINLINE`, `SO_NO_CHECK`, `SO_PRIORITY`, `SO_LINGER`, `SO_REUSEPORT`, `SO_PASSCRED`, `SO_RCVLOWAT`, `SO_SNDLOWAT`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_BINDTODEVICE`, `SO_DETACH_FILTER`, `SO_TIMESTAMP`, `SO_ACCEPTCONN`, `SO_TIMESTAMPNS`, `SO_MARK`, `SO_PROTOCOL`, `SO_DOMAIN`, `SO_RXQ_OVFL`, `SO_LOCK_FILTER`, `SO_BPF_EXTENSIONS`, `SO_MEMINFO`, `SO_BINDTOIFINDEX`, `SO_TIMESTAMP_NEW`, `SO_TIMESTAMPNS_NEW`, `SO_DETACH_REUSEPORT_BPF` |
+| `IPPROTO_TCP` (6), 16 | 1 to 13, 18, 25, 36: `TCP_NODELAY`, `TCP_MAXSEG`, `TCP_CORK`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`, `TCP_INFO`, `TCP_QUICKACK`, `TCP_CONGESTION`, `TCP_USER_TIMEOUT`, `TCP_NOTSENT_LOWAT`, `TCP_INQ`; Fast Open (23 and 30) is not among them |
 | `IPPROTO_UDP` (17), 2 | 103 `UDP_SEGMENT`, 104 `UDP_GRO`: the offloads only; the others open the guest kernel's tunnels (`UDP_ENCAP`) or corking |
 | `IPPROTO_IPV6` (41), 25 | 11, 16 to 21, 23, 25, 26, 29, 42 to 47, 49, 50, 51, 66, 67, 74, 75, 78: `IPV6_FLOWINFO`, `IPV6_UNICAST_HOPS`, `IPV6_MULTICAST_IF`, `IPV6_MULTICAST_HOPS`, `IPV6_MULTICAST_LOOP`, `IPV6_JOIN_GROUP`, `IPV6_LEAVE_GROUP`, `IPV6_MTU_DISCOVER`, `IPV6_RECVERR`, `IPV6_V6ONLY`, `IPV6_MULTICAST_ALL`, the six `MCAST_*` group requests, `IPV6_RECVPKTINFO`, `IPV6_PKTINFO`, `IPV6_RECVHOPLIMIT`, `IPV6_RECVTCLASS`, `IPV6_TCLASS`, `IPV6_RECVORIGDSTADDR`, `IPV6_TRANSPARENT`, `IPV6_FREEBIND` |
 | `SOL_NETLINK` (270), 9 | 1 to 5, 9 to 12: `NETLINK_ADD_MEMBERSHIP`, `NETLINK_DROP_MEMBERSHIP`, `NETLINK_PKTINFO`, `NETLINK_BROADCAST_ERROR`, `NETLINK_NO_ENOBUFS`, `NETLINK_LIST_MEMBERSHIPS`, `NETLINK_CAP_ACK`, `NETLINK_EXT_ACK`, `NETLINK_GET_STRICT_CHK` |
@@ -637,10 +639,9 @@ The six `MCAST_*` group requests are 42 `MCAST_JOIN_GROUP`, 43 `MCAST_BLOCK_SOUR
 
 | The sentry's own | Call | Option |
 |---|---|---|
-| The bounds of its waits on its channels to the maker and the helpers | `setsockopt` only | `SOL_SOCKET` 66 and 67, the 64-bit forms of `SO_RCVTIMEO` and `SO_SNDTIMEO` |
 | The peer's identity of a control connection | `getsockopt` only | `SOL_SOCKET` 17, `SO_PEERCRED` |
 
-So `setsockopt` passes 117 pairs and `getsockopt` 116. `SO_ATTACH_FILTER`, `SO_ATTACH_REUSEPORT_CBPF` and `SO_PEERCRED` as a set are
+So `setsockopt` passes 115 pairs and `getsockopt` 116. `SO_ATTACH_FILTER`, `SO_ATTACH_REUSEPORT_CBPF` and `SO_PEERCRED` as a set are
 off the list.
 
 ### The waiter's filter
@@ -818,7 +819,7 @@ that the wire, the Prometheus text and every probe carry (`# HELP agentrun_sentr
 |---|---|---|
 | `exits_total` | Counter, `reason` = `syscall`, `fault`, `exception`, `signal`, `kick` | [architecture.md](architecture.md#accounting) |
 | `refused_calls_total` | Counter, `nr` (numbers from 1,024 up as `1024`) | Calls not dispatched |
-| `refused_requests_total` | Counter, `what` (the nine kinds) | The sentry's own refusals; only nonzero kinds |
+| `refused_requests_total` | Counter, `what` (the ten kinds) | The sentry's own refusals; only nonzero kinds |
 | `processes`, `threads` | Gauge | The table now |
 | `processes_started_total`, `threads_started_total` | Counter | Spawns, forks and clones |
 | `stuck_found_total` | Counter | Watchdog findings |
@@ -833,8 +834,9 @@ that the wire, the Prometheus text and every probe carry (`# HELP agentrun_sentr
 with label `le` = `255`, `511`, ..., `16777215`, `+Inf` (cumulative). Bucket `i` holds the dispatches of fewer than `2^(8+i)` cycles, so
 its bound is `2^(8+i) - 1`: a bound is inclusive, as Prometheus's `le` reads it. Then come
 `agentrun_sentry_dispatch_cycles_sum` and `agentrun_sentry_dispatch_cycles_count` with no labels; the histogram is always sent, zeros
-while timing is off. The nine `what` values of `refused_requests_total`: `socket-filter`, `reuseport-filter`, `huge-shm`, `huge-map`,
-`memfd-flag`, `received-socket`, `route-read`, `route-change`, `route-group`.
+while timing is off. The ten `what` values of `refused_requests_total`: `socket-filter`, `reuseport-filter`, `huge-shm`, `huge-map`,
+`memfd-flag`, `received-socket`, `route-read`, `route-change`, `route-group`,
+`fast-open`.
 
 The sentry reads its own usage through calls its filter allows: `openat2` of `/proc/self/status` and of `/proc/self/fd`, and
 `getdents64` on that descriptor (a directory library that opens the directory again with `openat` would end the sentry).
@@ -924,6 +926,11 @@ filter refuses. The handler is installed with
 `SA_SIGINFO | SA_RESETHAND | SA_NODEFER | SA_ONSTACK`: the default action is back when it runs, so the fault runs again and ends the
 sentry. A panic or the watchdog's abort ends the sentry with `_exit(134)` (128 plus `SIGABRT`). A call the filter refuses kills the
 sentry with no record of its own: the guest kernel's audit line names it.
+
+**A panic ends the process inside its hook, before the stack unwinds.** No destructor runs over state that the panic left half changed,
+and no other thread takes a lock over it. The sentry's code relies on that, so three rules hold: the hook is installed first and never
+replaced; nothing in the sentry catches a panic (`catch_unwind`), around a call of a library either; and a panic's text names numbers
+and kinds, never a byte of a tenant, since the record goes to the node's operator.
 
 ## The watchdog
 
@@ -1039,10 +1046,10 @@ The agent's diagnostics drain reads the index and each sentry's log past a curso
 | Empty root, control tmpfs | 64 KiB tmpfs |
 | One-file directories | 64 |
 | Descriptor room | 1,024 numbers, halved on a refusal down to 64 |
-| Filter | 92 allowed numbers and 24 checked calls; 44 `ioctl` requests; 5 `futex` operations; 14 `fcntl` commands; 9 socket kinds; 115 socket options, 2 own sets, 1 own read; 688 instructions, 696 with the vDSO rule |
+| Filter | 92 allowed numbers and 24 checked calls; 46 `ioctl` requests; 5 `futex` operations; 14 `fcntl` commands; 9 socket kinds; 115 socket options, 1 own read; 688 instructions, 696 with the vDSO rule |
 | The waiter's filter | 6 numbers |
 | Mount request | 12 bytes; codes `"cpmt"`, `"atmt"`; changeable attributes `0x9`; always set `0x6` |
-| Answer timeout of a maker or a helper | 10 s |
+| An answer of a maker or a helper that is late | Logged once past 10 s; no time ends the wait |
 | Watchdog | 180 s; table wait 1 s, retry 5 ms; check every bound/4 |
 | Accept retry; end-wait retry | 100 ms; 1 ms (design values, not measured) |
 | Log | 1,024 bytes a line; burst 20, refill 1 a second |

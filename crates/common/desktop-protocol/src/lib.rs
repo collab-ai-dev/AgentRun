@@ -11,6 +11,8 @@
 //!   and an exit status that says whether to retry. The Windows helper takes a
 //!   [`DesktopRequest`] and answers a [`CertificateDescriptor`]; the macOS helper takes an
 //!   [`AccessibilityRequest`] and answers an [`AccessibilityAnswer`].
+//! - **The Windows diagnostics** ([`WindowsDiagnostics`]): the probes, the command that runs them, and
+//!   the twelve bounded sections they answer.
 //! - **The pointer route** ([`PointerRequest`]): 1 to 32 actions at display pixels.
 //! - **The gateway** ([`BrowserOrigin`], [`DesktopProxyAccess`], [`BrowserDesktop`], [`CleanPathRequest`],
 //!   [`CleanPathAnswer`], [`GatewayClose`]): the page's launch data, the browser's first frame

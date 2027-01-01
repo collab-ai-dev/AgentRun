@@ -24,6 +24,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_guest_wire::boot::{ENVD_PATH, SDK_CGROUP, TOOLS_MOUNT};
@@ -36,7 +37,8 @@ use agentrun_node_store::SandboxRecord;
 use agentrun_vmm_driver::Driver;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Core, section};
+use crate::engine::haste::unless;
+use crate::engine::{Core, Patience, section};
 use crate::error::{EngineError, EnvdNotReadySnafu, EnvdRefusedSnafu, Result};
 use crate::metrics::{EnvdPart, EnvdStart, EnvdTimed, METRICS};
 use crate::subsystems::{
@@ -328,6 +330,7 @@ pub fn launch_request() -> ExecRequest {
             restart: Some(RestartPolicy::Never),
         }),
         oom_score_adj: Some(ENVD_OOM_SCORE_ADJ),
+        output_window: None,
     }
 }
 
@@ -556,6 +559,45 @@ pub fn bring_up(
             None => format!("no daemon stayed up through {MAX_START_ATTEMPTS} starts"),
         },
     ))
+}
+
+/// [`bring_up`] in a start, which is not waited for once `cut` says that the start was cancelled.
+/// Answers the run as the bring-up left it, or as it was where it was cut.
+pub(crate) fn bring_up_unless(
+    guest: &Arc<dyn GuestAgent>,
+    target: &GuestTarget,
+    run: &EnvdRun,
+    ask: &BringUp<'_>,
+    cut: &dyn Fn() -> bool,
+) -> (EnvdRun, Result<Up>) {
+    let (guest, asked, mut tried) = (Arc::clone(guest), target.clone(), run.clone());
+    let template = ask.template.to_owned();
+    let (given, complete) = match ask.defaults {
+        Defaults::Given(map) => (Some(map.clone()), None),
+        Defaults::Held { complete } => (None, complete),
+    };
+    let BringUp {
+        start,
+        fresh,
+        deadline,
+        ..
+    } = *ask;
+    let brought = unless(&target.sandbox_id, cut, move || {
+        let held = Defaults::Held { complete };
+        let ask = BringUp {
+            template: &template,
+            defaults: given.as_ref().map_or(held, Defaults::Given),
+            start,
+            fresh,
+            deadline,
+        };
+        let up = bring_up(guest.as_ref(), &asked, &mut tried, &ask);
+        (tried, up)
+    });
+    brought.unwrap_or_else(|| {
+        let error = not_ready(target.sandbox_id, "its start was cancelled".to_owned());
+        (run.clone(), Err(error))
+    })
 }
 
 /// The variables of one initialization.
@@ -812,16 +854,16 @@ pub(crate) fn beside<A, E, B: Send>(
 
 /// Brings up the daemon of a restored run (a resume, a rollback, a boot over a checkpoint's
 /// disks) before its running commit: ready at its next epoch, or closed, the sandbox kept, with
-/// a replacement due once the row commits.
+/// a replacement due once the row commits. A start that is cancelled does not wait for it: the run
+/// is committed, and whoever cancelled it ends what runs.
 pub(crate) fn bring_up_restored<D: Driver + 'static>(
     core: &Core<D>,
     target: &GuestTarget,
     record: &SandboxRecord,
     defaults: Option<&BTreeMap<String, String>>,
-    deadline: Instant,
+    patience: Patience<'_>,
 ) -> Option<Brought> {
-    let mut run = EnvdRun::of(record)?;
-    let before = run.clone();
+    let before = EnvdRun::of(record)?;
     let ask = BringUp {
         template: template_of(record),
         // A restored guest's defaults are the map its memory kept, which its agent holds.
@@ -829,23 +871,23 @@ pub(crate) fn bring_up_restored<D: Driver + 'static>(
         start: EnvdStart::Resume,
         // A recovery may finish a restore whose bring-up another process began.
         fresh: false,
-        deadline,
+        deadline: patience.until.min(replacement_deadline()),
     };
-    Some(
-        match bring_up(core.guest.as_ref(), target, &mut run, &ask) {
-            Ok(up) => Brought {
-                run,
-                session: Some(up.session),
-            },
-            Err(error) => {
-                tracing::warn!(sandbox = %target.sandbox_id, %error, "a restored run's SDK daemon did not come up: its route stays closed");
-                Brought {
-                    run: before.kept_after(&run),
-                    session: None,
-                }
-            }
+    let cut = || patience.cancel.is_set();
+    let (run, up) = bring_up_unless(&core.guest, target, &before, &ask, &cut);
+    Some(match up {
+        Ok(up) => Brought {
+            run,
+            session: Some(up.session),
         },
-    )
+        Err(error) => {
+            tracing::warn!(sandbox = %target.sandbox_id, %error, "a restored run's SDK daemon did not come up: its route stays closed");
+            Brought {
+                run: before.kept_after(&run),
+                session: None,
+            }
+        }
+    })
 }
 
 #[cfg(test)]

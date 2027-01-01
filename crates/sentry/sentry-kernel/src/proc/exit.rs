@@ -229,7 +229,12 @@ pub fn end_thread_with(
         };
         (ended, waiter, stopped)
     };
-    drop(kernel.table.lock().remove_thread(tid));
+    // Its namespaces, before anybody hears of the end; the thread itself may live on in a
+    // context that has yet to return.
+    super::ns::leave(thread);
+    // A thread may hold the last reference of a file: it goes with the table's lock free.
+    let gone = kernel.table.lock().remove_thread(tid);
+    drop(gone);
     let host = kernel.host();
     thread.proc.pidfd.ended(&**host);
     if leader {
@@ -572,7 +577,8 @@ pub fn reap(kernel: &Kernel, process: &Arc<Process>) {
         (s.parent.upgrade(), s.pgid, s.pseudo.tty.clone())
     };
     let pid = process.id();
-    drop(kernel.table.lock().remove_process(pid));
+    let gone = kernel.table.lock().remove_process(pid);
+    drop(gone);
     process.pidns().detach(pid);
     let parent = parent.unwrap_or_else(|| Arc::clone(kernel.init()));
     parent

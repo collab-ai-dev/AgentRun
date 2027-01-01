@@ -501,6 +501,8 @@ pub enum NodeReply {
         code: NodeErrorCode,
         /// For logs only.
         detail: String,
+        /// What the sandbox's own guest said, for the caller; empty where it said nothing.
+        told: String,
         /// The idle sandbox a failed take had picked, which no other take gets.
         stock: Option<LostStock>,
     },
@@ -601,6 +603,8 @@ pub fn reply(
             class: failure_class(failed.class),
             code: node_error_code(failed.code),
             detail: failed.detail.clone(),
+            told: agentrun_error::bounded(&failed.public_detail, agentrun_error::PUBLIC_DETAIL_MAX)
+                .to_owned(),
             stock: failed.lost_stock.as_ref().and_then(lost_stock),
         },
         Outcome::NoWarm(no_warm) => NodeReply::NoWarm {

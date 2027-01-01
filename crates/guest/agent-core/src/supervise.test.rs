@@ -28,6 +28,7 @@ fn request(name: Option<&str>, liveness: bool, network: Option<SandboxNetwork>) 
             restart: Some(RestartPolicy::Always),
         }),
         oom_score_adj: None,
+        output_window: None,
     }
 }
 

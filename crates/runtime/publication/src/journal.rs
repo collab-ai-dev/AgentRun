@@ -4,7 +4,8 @@
 //!   step answers, so an outcome reached while the control process was down is not lost and a
 //!   repeated request is answered the same outcome.
 //! - `<artifact>.plan.json`: a send's plan: the copy each object goes to, minted once, and the
-//!   root's copy. A resumed send keeps it, so a lost reply or a crash never makes a second copy.
+//!   root's copy. A send that is tried again or resumed keeps it, so a failure, a lost reply or a
+//!   crash never makes a second copy.
 //! - `<artifact>.sent`: one line per copy stored, appended as each upload ends.
 //!
 //! Records are written to a staged name and renamed; nothing is synced: a crash costs a step
@@ -20,8 +21,8 @@ use agentrun_identity::{ArtifactId, ContentDigest, CopyId};
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
-use crate::error::{FencedSnafu, IoSnafu, Result};
-use crate::record::{SentCopy, StepRecord};
+use crate::error::{FailureClass, FencedSnafu, IoSnafu, Result};
+use crate::record::{PublicationOutcome, SentCopy, StepRecord};
 use crate::store::{PublicationStore, remove_if_present};
 
 /// The directory of the journal under the state directory.
@@ -48,12 +49,24 @@ pub struct StepJournal {
 impl StepJournal {
     /// Opens the journal under `state_dir`, making its directory.
     pub fn open(state_dir: &Path) -> Result<Self> {
-        let dir = state_dir.join(PUBLICATIONS_DIR);
-        fs::create_dir_all(&dir).context(IoSnafu {
+        let journal = StepJournal::at(state_dir);
+        journal.make_dir()?;
+        Ok(journal)
+    }
+
+    /// The journal under `state_dir`, whose directory its user makes ([`Self::make_dir`]).
+    pub fn at(state_dir: &Path) -> Self {
+        StepJournal {
+            dir: state_dir.join(PUBLICATIONS_DIR),
+        }
+    }
+
+    /// Makes the journal's directory where it is not there.
+    pub fn make_dir(&self) -> Result<()> {
+        fs::create_dir_all(&self.dir).context(IoSnafu {
             op: "make the directory",
-            path: &dir,
-        })?;
-        Ok(StepJournal { dir })
+            path: &self.dir,
+        })
     }
 
     /// The journal's directory.
@@ -92,10 +105,15 @@ impl StepJournal {
         PublicationStore::write_record(&self.record_path(artifact), record)
     }
 
-    /// Forgets `artifact`'s outcome and its send's plan, once the control process recorded it
-    /// under `fence`; a record of a higher fence stays and refuses.
+    /// Forgets `artifact`'s outcome, once the control process recorded it under `fence`, and its
+    /// send's plan where no send follows; a record of a higher fence stays and refuses.
+    ///
+    /// A send that failed is tried again, and one that did not answer may still run: the plan
+    /// names the copies that are stored and the keys of the uploads left open, so the next send
+    /// begins where this one ended.
     pub fn forget(&self, artifact: &ArtifactId, fence: u64) -> Result<()> {
-        if let Some(current) = self.read(artifact)?
+        let current = self.read(artifact)?;
+        if let Some(current) = &current
             && current.fence > fence
         {
             return FencedSnafu {
@@ -104,7 +122,18 @@ impl StepJournal {
             }
             .fail();
         }
-        self.forget_plan(artifact)?;
+        let ended = current.is_some_and(|record| {
+            !matches!(
+                record.outcome,
+                PublicationOutcome::Failed {
+                    class: FailureClass::Retryable | FailureClass::Blocked,
+                    ..
+                }
+            )
+        });
+        if ended {
+            self.forget_plan(artifact)?;
+        }
         remove_if_present(&self.record_path(artifact))
     }
 

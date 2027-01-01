@@ -11,6 +11,10 @@
 #          [--admin-token-file FILE] [--control-token-file FILE] [--tenant-token-file FILE]
 #          [--firecracker-only]
 #
+# On a PVM host (the kernel's KVM is kvm_pvm) no guest kernel of hardware KVM starts, so there the
+# kernel is the PVM recipe's, at the pin of scripts/guest/pvm-source.sh: --kernel-version,
+# --kernel-tag and --kernel-commit are left out, and no Cloud Hypervisor kernel is prepared.
+#
 # Firecracker comes from scripts/install-firecracker-build.sh (built only if this source is not
 # published). The kernel is the Firecracker recipe of this host's architecture, and beside it the
 # Cloud Hypervisor recipe's kernel of the same pin, which the cloudhv drills boot (left out with
@@ -83,6 +87,8 @@ AGENTRUN_ADMIN_TOKEN_FILE=
 AGENTRUN_CONTROL_TOKEN_FILE=
 AGENTRUN_TENANT_TOKEN_FILE=
 cloud_hv=1
+pvm=0
+[ ! -d /sys/module/kvm_pvm ] || pvm=1
 while [ $# -gt 0 ]; do
     if [ "$1" = --firecracker-only ]; then
         cloud_hv=0
@@ -119,9 +125,20 @@ while [ $# -gt 0 ]; do
     esac
     shift 2
 done
+if [ "$pvm" = 1 ]; then
+    [ -z "$kernel_version$kernel_tag$kernel_commit" ] \
+        || fail "this is a PVM host: its guests boot the pinned PVM kernel only, so leave out --kernel-version, --kernel-tag and --kernel-commit"
+    # shellcheck source=guest/pvm-source.sh
+    . "$here/guest/pvm-source.sh"
+    kernel_version=$PVM_VERSION
+    kernel_tag=$PVM_URL#$PVM_BRANCH
+    kernel_commit=$PVM_COMMIT
+    cloud_hv=0
+fi
 [ -n "$fc_dir" ] && [ -n "$kernel_version" ] && [ -n "$kernel_tag" ] && [ -n "$kernel_commit" ] \
     && [ -n "$kernel_dir" ] && [ -n "$runtime_dir" ] || usage
-[ "$kernel_version" = 6.18 ] || fail "--kernel-version must be 6.18, the Firecracker configuration line"
+[ "$pvm" = 1 ] || [ "$kernel_version" = 6.18 ] \
+    || fail "--kernel-version must be 6.18, the Firecracker configuration line"
 [[ "$kernel_commit" =~ ^[0-9a-f]{40}$ ]] || fail "--kernel-commit takes 40 hex digits, not $kernel_commit"
 [ "$(uname -s)" = Linux ] || fail "the runtime is prepared on Linux only"
 arch=$(uname -m)
@@ -130,6 +147,10 @@ case "$arch" in
     *) fail "no Firecracker recipe for $arch" ;;
 esac
 recipe=firecracker-$arch
+if [ "$pvm" = 1 ]; then
+    [ "$arch" = x86_64 ] || fail "no PVM recipe for $arch"
+    recipe=pvm-x86_64
+fi
 
 mkdir -p "$kernel_dir" "$runtime_dir"
 kernel_dir=$(cd "$kernel_dir" && pwd)
@@ -149,10 +170,22 @@ fc_source=$("$here/install-firecracker-build.sh" --source-digest) || fail "canno
 # Firecracker recipe is the pair's; the Cloud Hypervisor recipe of the same pin is what the cloudhv
 # drills boot, published beside it.
 pins=(--source-tag "$kernel_tag" --source-commit "$kernel_commit" --version "$kernel_version")
+[ "$pvm" = 0 ] || pins=(--source-commit "$kernel_commit" --version "$kernel_version")
 clone=
 clone_source() {
     [ -z "$clone" ] || return 0
     clone=$work/linux
+    if [ "$pvm" = 1 ]; then
+        if [ -n "$kernel_source" ]; then
+            git clone --quiet --no-checkout --no-local "$kernel_source" "$clone" \
+                || fail "cannot clone $kernel_source"
+            git -C "$clone" -c advice.detachedHead=false checkout --quiet --detach "$kernel_commit" \
+                || fail "$kernel_source does not contain $kernel_commit"
+        else
+            fetch_pvm_source "$clone" || fail "cannot fetch $kernel_commit from $PVM_URL"
+        fi
+        return 0
+    fi
     if [ -n "$kernel_source" ]; then
         git clone --quiet --no-checkout --no-local "$kernel_source" "$clone" \
             || fail "cannot clone $kernel_source"
@@ -261,8 +294,8 @@ esac
 command -v strings >/dev/null || fail "strings is required to read the kernel's release"
 kernel_release=$(strings "$kernel" | sed -n 's/^Linux version \([^ ]*\).*/\1/p' | head -1)
 case "$kernel_release" in
-    6.18 | 6.18.*) ;;
-    *) fail "$kernel is release '${kernel_release}', not of the 6.18 line" ;;
+    "$kernel_version" | "$kernel_version".*) ;;
+    *) fail "$kernel is release '${kernel_release}', not of the $kernel_version line" ;;
 esac
 for option in $EROFS_OPTIONS; do
     grep -qxF "$option" "$kernel.config" || fail "$kernel.config does not set $option"

@@ -54,6 +54,8 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) holds: crate::mobility::HoldFlights,
     /// The startup builds this process started.
     pub(crate) prepares: Arc<crate::prepare::StartupBuilds>,
+    /// The fork sources this process took.
+    pub(crate) sources: Arc<crate::sources::ForkSources>,
     /// The startup checkpoints of the accepted template targets, and their lay-out.
     pub(crate) startups: Arc<crate::startups::PushedStartups>,
     /// The distribution owner of pushed templates.
@@ -73,6 +75,24 @@ impl<D: Driver + 'static> Shared<D> {
         self.engine.lanes().run(lane, move || call(&engine)).await?
     }
 
+    /// [`Shared::run`] of a call whose request was `received` before.
+    pub(crate) async fn run_since<R, F>(
+        &self,
+        lane: LaneKind,
+        received: agentrun_node::Received,
+        call: F,
+    ) -> Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Engine<D>) -> Result<R> + Send + 'static,
+    {
+        let engine = self.engine.clone();
+        self.engine
+            .lanes()
+            .run_since(lane, received, move || call(&engine))
+            .await?
+    }
+
     /// Runs a take of a version of `sandbox` in the lane of takes, within its tenant's share.
     pub(crate) async fn run_take<R, F>(&self, sandbox: &SandboxId, call: F) -> Result<R>
     where
@@ -83,6 +103,19 @@ impl<D: Driver + 'static> Shared<D> {
         let lanes = self.engine.lanes();
         lanes
             .run_take(sandbox.tenant(), move || call(&engine))
+            .await?
+    }
+
+    /// Runs a capture of `sandbox` in the lane of captures, within its tenant's share.
+    pub(crate) async fn run_capture<R, F>(&self, sandbox: &SandboxId, call: F) -> Result<R>
+    where
+        R: Send + 'static,
+        F: FnOnce(&Engine<D>) -> Result<R> + Send + 'static,
+    {
+        let engine = self.engine.clone();
+        let lanes = self.engine.lanes();
+        lanes
+            .run_capture(sandbox.tenant(), move || call(&engine))
             .await?
     }
 
@@ -114,7 +147,7 @@ impl<D: Driver + 'static> Shared<D> {
     pub(crate) async fn inventory(&self) -> Result<facts::NodeInventory> {
         // A node that states nothing the remote process serves never asks it.
         let serves = if crate::facts::inventory::states_remote(&self.settings) {
-            self.run(LaneKind::Reads, |engine| Ok(engine.serves_remote()))
+            self.run(LaneKind::Reads, |engine| Ok(engine.offers_remote()))
                 .await?
         } else {
             true
@@ -209,6 +242,13 @@ impl<D: Driver + 'static> NodeApi<D> {
         self.shared.targets.lock().templates().to_vec()
     }
 
+    /// The remote process serves after it did not: the pulls, the fills and the lay-outs that failed
+    /// meanwhile are tried now.
+    pub fn remote_serves(&self) {
+        self.shared.templates.retry_now();
+        self.shared.engine.remote_serves();
+    }
+
     /// The interfaces of `engine`. A standalone node signs data-plane tickets with `tickets`;
     /// a managed node passes none and serves no public route.
     pub fn new(
@@ -259,6 +299,7 @@ impl<D: Driver + 'static> NodeApi<D> {
                 targets: parking_lot::Mutex::new(crate::targets::Targets::default()),
                 holds: crate::mobility::HoldFlights::default(),
                 prepares: crate::prepare::StartupBuilds::new(),
+                sources: crate::sources::ForkSources::new(),
                 startups: crate::startups::PushedStartups::new(),
                 templates: crate::distribution::PushedTemplates::new(),
                 tools: crate::tools_push::PushedTools::new(),

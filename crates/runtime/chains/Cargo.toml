@@ -16,6 +16,7 @@ rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 snafu.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 agentrun-block-sys = { workspace = true, features = ["test-support"] }

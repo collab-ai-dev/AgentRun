@@ -1,6 +1,7 @@
 use agentrun_artifact_format::{
     FrameCodec, Generation, GenerationBitmap, MemoryChainDocument, PageRun, Region, VmmIdentity,
 };
+use agentrun_error::BoxError;
 use agentrun_identity::ArtifactId;
 
 use super::*;
@@ -334,4 +335,54 @@ async fn a_warm_past_the_device_is_refused() {
     assert!(source.warm(15 * 4096, 2 * 4096, &objects).await.is_err());
     assert!(source.warm(u64::MAX, 2, &objects).await.is_err());
     assert!(objects.reads.lock().is_empty());
+}
+
+/// Objects whose reads end only once as many as `together` of them were asked.
+struct Together {
+    objects: crate::fetch::tests::Objects,
+    asked: tokio::sync::Barrier,
+}
+
+impl DataReader for Together {
+    fn read<'a>(
+        &'a self,
+        object: &'a agentrun_remote_reads::ObjectRef,
+        offset: u64,
+        buf: &'a mut [u8],
+        kind: ReadKind,
+    ) -> agentrun_remote_reads::BoxFuture<'a, std::result::Result<(), BoxError>> {
+        Box::pin(async move {
+            self.asked.wait().await;
+            self.objects.read(object, offset, buf, kind).await
+        })
+    }
+}
+
+/// A request over two generations pays one round trip to an origin and not two.
+#[tokio::test(start_paused = true)]
+async fn a_request_asks_for_the_runs_of_its_generations_together() {
+    let source = DeviceSource::new(DeviceKind::Whole, chain(), readers()).unwrap();
+    let mut whole = vec![0u8; 16 * 4096];
+    source.read_exact_at(0, &mut whole).unwrap();
+    let (first, apart) = (0..15u64)
+        .find_map(|page| {
+            let ranges = source.object_ranges(page * 4096, 2 * 4096);
+            (ranges.len() == 2).then_some((page, ranges))
+        })
+        .expect("two pages of two generations beside each other");
+    assert_ne!(apart[0].0, apart[1].0);
+    let together = Together {
+        objects: held_objects(),
+        asked: tokio::sync::Barrier::new(2),
+    };
+    let mut read = vec![0u8; 2 * 4096];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        source.read_waiting(first * 4096, &mut read, &together, ReadKind::Guest),
+    )
+    .await
+    .expect("both runs are asked before one is answered")
+    .unwrap();
+    let at = (first * 4096) as usize;
+    assert_eq!(read, whole[at..at + 2 * 4096]);
 }

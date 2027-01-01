@@ -1,18 +1,21 @@
 //! The service's binding to its VM instance and sandbox: the bootstrap that binds a fresh
 //! service, and the resume that binds a restored one to its new run.
 //!
-//! **Bootstrap.** A request without the node's clock is refused. The first binding sets the
+//! The wire's schema has checked the form of each request.
+//!
+//! **Bootstrap.** The service reads its VM generation counter first: without the value it holds,
+//! no later resume could tell a restore from the run before it. The first binding sets the
 //! guest's clock, then applies the network. A retry must carry the same instance, sandbox and
 //! network, and answers the same; another binding is a conflict. Adoption by a restarted control
 //! process requires the identity the live service holds; a service that restarted holds none and
 //! fails adoption explicitly.
 //!
-//! **Resume.** The service reads its VM generation counter, refused when zero. Under an unchanged
-//! counter, the same binding is a repeat that only moves the clock forward, and any other binding
-//! is refused as not yet observed. Under a changed counter, a new run needs an explicit
-//! instance, sandbox and restore, and a binding newer than the one held: another sandbox (a
-//! clone), or a higher tenancy, or the same tenancy and a higher generation; anything else is
-//! stale. A new run sets the clock, applies the destination network where it changed and
+//! **Resume.** The service reads the counter again. Under an unchanged counter, the same binding is
+//! a repeat that only moves the clock forward, and any other binding is refused as not yet
+//! observed. Under a changed counter, a new run needs a restore the service has not
+//! seen and a binding newer than the one held: another sandbox (a clone), or a higher tenancy, or
+//! the same tenancy and a higher generation; anything else is stale. It cannot take the guest's
+//! network away. A new run sets the clock, applies the destination network where it changed and
 //! retires the captured output ownership; a clone also starts new request and upload namespaces
 //! and revokes an inherited desktop.
 
@@ -41,15 +44,15 @@ pub struct Binding {
     pub restore_id: Option<String>,
     /// The network applied.
     pub network: Option<GuestNativeNetwork>,
+    /// The generation counter it was made under.
+    pub counter: Generation,
 }
 
-/// The binding and the generation counter the service last observed.
+/// What the service is bound to, once bootstrapped.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BindingState {
-    /// The binding, once bootstrapped.
+    /// The binding.
     pub binding: Option<Binding>,
-    /// The counter read when the binding was made.
-    pub counter: Option<Generation>,
 }
 
 /// What a bootstrap does.
@@ -88,9 +91,6 @@ pub enum ResumePlan {
 impl BindingState {
     /// Plans a bootstrap.
     pub fn plan_bootstrap(&self, request: &ServiceBootstrap) -> Result<BootstrapPlan, AgentError> {
-        if request.wall_clock_unix_nanos == 0 {
-            return Err(invalid("a bootstrap carries the node's wall clock"));
-        }
         let held = self.binding.as_ref();
         if request.adopt {
             return match held {
@@ -117,7 +117,8 @@ impl BindingState {
             Some(binding)
                 if binding.instance_id == request.instance_id
                     && binding.sandbox_id == request.sandbox_id
-                    && binding.network == request.network =>
+                    && binding.network == request.network
+                    && binding.restore_id.is_none() =>
             {
                 Ok(BootstrapPlan::Repeat)
             }
@@ -129,8 +130,8 @@ impl BindingState {
         }
     }
 
-    /// Holds the binding a bootstrap made, with the counter read then.
-    pub fn bind(&mut self, request: &ServiceBootstrap, counter: Option<Generation>) {
+    /// Holds the binding a bootstrap made, with the counter read before it.
+    pub fn bind(&mut self, request: &ServiceBootstrap, counter: Generation) {
         self.binding = Some(Binding {
             instance_id: request.instance_id.clone(),
             sandbox_id: request.sandbox_id.clone(),
@@ -138,8 +139,8 @@ impl BindingState {
             generation: 0,
             restore_id: None,
             network: request.network.clone(),
+            counter,
         });
-        self.counter = counter;
     }
 
     /// The answer to a bootstrap of the binding held.
@@ -156,22 +157,6 @@ impl BindingState {
         counter: Generation,
         request: &ServiceResume,
     ) -> Result<ResumePlan, AgentError> {
-        if counter == [0; 16] {
-            return Err(AgentError {
-                code: AgentErrorCode::Internal,
-                message: "the VM generation counter reads zero".to_string(),
-                retryable: false,
-            });
-        }
-        for (what, value) in [
-            ("instance", &request.instance_id),
-            ("sandbox", &request.sandbox_id),
-            ("restore", &request.restore_id),
-        ] {
-            if value.is_empty() {
-                return Err(invalid(format!("a resume names its {what}")));
-            }
-        }
         let Some(held) = &self.binding else {
             return Err(conflict("the service holds no binding to resume"));
         };
@@ -179,8 +164,9 @@ impl BindingState {
             && held.sandbox_id == request.sandbox_id
             && held.tenancy == request.tenancy
             && held.generation == request.generation
-            && held.restore_id.as_deref() == Some(request.restore_id.as_str());
-        if self.counter == Some(counter) {
+            && held.restore_id.as_deref() == Some(request.restore_id.as_str())
+            && held.network == request.network;
+        if held.counter == counter {
             if same {
                 return Ok(ResumePlan::Repeat {
                     clock_unix_nanos: request.wall_clock_unix_nanos,
@@ -191,6 +177,12 @@ impl BindingState {
                 "the VM generation counter has not changed: the restore is not yet observed",
             ));
         }
+        if held.restore_id.as_deref() == Some(request.restore_id.as_str()) {
+            return Err(conflict(format!(
+                "the restore {} already bound a run of the service",
+                request.restore_id
+            )));
+        }
         let clone = held.sandbox_id != request.sandbox_id;
         let newer =
             clone || (request.tenancy, request.generation) > (held.tenancy, held.generation);
@@ -200,9 +192,12 @@ impl BindingState {
                 held.tenancy, held.generation
             )));
         }
-        let network = match &request.network {
-            Some(network) if held.network.as_ref() != Some(network) => Some(network.clone()),
-            _ => None,
+        let network = match (&request.network, &held.network) {
+            (None, Some(_)) => {
+                return Err(invalid("a resume cannot take the guest's network away"));
+            }
+            (network, held) if network == held => None,
+            (network, _) => network.clone(),
         };
         Ok(ResumePlan::NewRun {
             clock_unix_nanos: request.wall_clock_unix_nanos,
@@ -213,19 +208,15 @@ impl BindingState {
 
     /// Holds the binding a new run made, with the counter it was observed under.
     pub fn resume(&mut self, request: &ServiceResume, counter: Generation) {
-        let network = match &request.network {
-            Some(network) => Some(network.clone()),
-            None => self.binding.as_ref().and_then(|held| held.network.clone()),
-        };
         self.binding = Some(Binding {
             instance_id: request.instance_id.clone(),
             sandbox_id: request.sandbox_id.clone(),
             tenancy: request.tenancy,
             generation: request.generation,
             restore_id: Some(request.restore_id.clone()),
-            network,
+            network: request.network.clone(),
+            counter,
         });
-        self.counter = Some(counter);
     }
 }
 

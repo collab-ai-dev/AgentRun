@@ -68,7 +68,8 @@ pub fn process_count() -> u64 {
     })
 }
 
-/// Collects what `get_metrics` answers: no name is supervised and no hook ran yet.
+/// Collects what `get_metrics` answers of the system: who asks adds what is supervised and the
+/// hooks that ran.
 pub fn collect(uptime_us: u64, oom: &OomRecord) -> MetricsResponse {
     let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
     let (mem_total_bytes, mem_available_bytes) = mem_info(&read("/proc/meminfo"));

@@ -31,6 +31,8 @@ pub struct NodeWorkload {
     pub diagnostics: Option<models::SandboxDiagnosticsRequest>,
     #[serde(rename = "memory_guard", skip_serializing_if = "Option::is_none")]
     pub memory_guard: Option<models::SandboxMemoryGuardRequest>,
+    #[serde(rename = "idle_reclaim", skip_serializing_if = "Option::is_none")]
+    pub idle_reclaim: Option<models::SandboxIdleReclaimRequest>,
     /// The memory backends the start accepts; none where the create's source policy keeps it local.
     #[serde(rename = "remote_memory")]
     pub remote_memory: Vec<models::RemoteMemoryBackend>,
@@ -64,6 +66,7 @@ impl std::fmt::Debug for NodeWorkload {
             .field("limits", &self.limits)
             .field("diagnostics", &self.diagnostics)
             .field("memory_guard", &self.memory_guard)
+            .field("idle_reclaim", &self.idle_reclaim)
             .field("remote_memory", &self.remote_memory)
             .field("rootfs", &self.rootfs)
             .field("archive_target", &self.archive_target)
@@ -100,6 +103,7 @@ impl NodeWorkload {
             limits,
             diagnostics: None,
             memory_guard: None,
+            idle_reclaim: None,
             remote_memory,
             rootfs,
             archive_target,

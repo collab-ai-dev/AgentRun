@@ -32,24 +32,13 @@ pub enum Phase {
     Held,
 }
 
-/// A drive a held capture sealed: the guest may not run on it again.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SealedDrive {
-    /// The drive's index in the layout.
-    pub index: usize,
-    /// The chain directory of its writer.
-    pub chain_dir: PathBuf,
-    /// The sealed writer's name in it.
-    pub writer: String,
-}
-
-/// What a held capture left for `resume_held`.
+/// What a capture did to a VM that may run again: what is given back before it does.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldCapture {
     pub dir: PathBuf,
-    pub sealed: Vec<SealedDrive>,
-    /// The memory file the capture wrote and where its image starts in it.
-    pub memory: PathBuf,
+    /// The memory file the capture wrote and where its image starts in it; none where a stop of
+    /// the node left no such file, for then the VMM took no page.
+    pub memory: Option<PathBuf>,
     pub memory_offset: u64,
     /// Where the guest's memory stood before the capture, and whether an earlier capture ran:
     /// a VM run again stands there once more, for it took its pages back and the capture's
@@ -71,13 +60,15 @@ impl HeldCapture {
         if self.dir.parent() != dir.parent() || staged != format!(".{name}.tmp") {
             return None;
         }
-        let memory = match self.memory.strip_prefix(&self.dir) {
-            Ok(rest) => dir.join(rest),
-            Err(_) => self.memory.clone(),
-        };
+        let memory = self
+            .memory
+            .as_ref()
+            .map(|memory| match memory.strip_prefix(&self.dir) {
+                Ok(rest) => dir.join(rest),
+                Err(_) => memory.clone(),
+            });
         Some(HeldCapture {
             dir: dir.to_path_buf(),
-            sealed: self.sealed.clone(),
             memory,
             memory_offset: self.memory_offset,
             stood_on: self.stood_on.clone(),
@@ -94,6 +85,9 @@ pub(crate) struct VmState {
     pub phase: Phase,
     /// The leaf's `memory.max` as last written.
     pub memory_max_bytes: u64,
+    /// The limit stands above that, raised for captures that wrote these files through the page
+    /// cache.
+    pub raised_for: Option<Vec<Arc<File>>>,
     pub rounds: Rounds,
     pub held: Option<HeldCapture>,
     /// Whether a capture ran since the guest booted or was restored.

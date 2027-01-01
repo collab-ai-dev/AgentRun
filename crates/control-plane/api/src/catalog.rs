@@ -216,6 +216,38 @@ impl Catalog {
         }
     }
 
+    /// `held`, a version of `name`, as the store has it now: for a create that would be refused for
+    /// good by what this replica holds. A checkpoint that was finished a moment ago is in the store,
+    /// and may not be heard of here yet.
+    pub async fn stored(
+        &self,
+        reader: TenantId,
+        name: &TemplateName,
+        held: &StoreTemplateRecord,
+    ) -> Result<Arc<StoreTemplateRecord>> {
+        let version = u32::try_from(held.version).map_err(|e| {
+            ApiError::refused(PublicCode::Internal, format!("a template's version: {e}"))
+        })?;
+        let read = TemplateRead {
+            reader,
+            name: name.clone(),
+            wanted: Wanted::Version(version),
+        };
+        let asked = self.names.known();
+        let now = self.clock.monotonic_ns();
+        REPLICA_METRICS
+            .template_reads_total
+            .with(TemplateReadSource::Store)
+            .inc();
+        let record = Arc::new(self.read_version(&read).await?);
+        if self.names.known() == asked
+            && let Some(reads) = self.templates.lock().at(&asked)
+        {
+            reads.put(read, now, Arc::clone(&record));
+        }
+        Ok(record)
+    }
+
     async fn version(
         &self,
         reader: TenantId,

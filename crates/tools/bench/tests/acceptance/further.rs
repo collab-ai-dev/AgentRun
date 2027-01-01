@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 use crate::cell::{Cell, CellSetup};
 use crate::ensure;
+use crate::givesback::{reclaims, starts_reclaim};
 use crate::node::{Host, Node, NodeSetup, TEMPLATE};
 use crate::real::{Backend, RealHost};
 use crate::runner::Outcome;
@@ -357,7 +358,8 @@ fn published_restore() -> Outcome {
 // ----------------------------------------------------------------------------------------------
 // further.08-scratch-disks
 
-fn scratch_mount_declaration() -> Value {
+/// A scratch disk of 1 GiB at `/scratch`.
+pub(crate) fn scratch_mount_declaration() -> Value {
     json!({
         "name": "scratch",
         "guest_path": "/scratch",
@@ -666,8 +668,9 @@ pub fn scratch_disks() -> Outcome {
 // ----------------------------------------------------------------------------------------------
 // further.02-service-classes
 
-/// The disk ceiling a create asks for: 4 MiB/s.
-const ASKED_CEILING: u64 = 4 << 20;
+/// The disk ceiling a create asks for: 2 MiB/s, whose full bucket and 5 s more are 70 MiB. The
+/// guest's disk has about 125 MiB free.
+const ASKED_CEILING: u64 = 2 << 20;
 /// The class bucket the asked ceiling fills for.
 const ASKED_BURST_SECS: u64 = 30;
 /// A probe write with no ceiling, in MiB.
@@ -787,13 +790,14 @@ async fn expect_class(
     Ok(faults)
 }
 
-/// Writes `mib` MiB with direct I/O; answers how long it took.
+/// Writes `mib` MiB with direct I/O; answers how long it took. A write that stops early (a full
+/// disk) is an error: it would pass for a fast one.
 async fn timed_write(client: &Client, id: &SandboxId, mib: u64) -> Result<Duration, String> {
     let start = Instant::now();
     let (code, out) = sh(
         client,
         id,
-        &format!("dd if=/dev/zero of=/var/tmp/limit-probe bs=1M count={mib} oflag=direct 2>&1; rm -f /var/tmp/limit-probe"),
+        &format!("dd if=/dev/zero of=/var/tmp/limit-probe bs=1M count={mib} oflag=direct 2>&1 && rm -f /var/tmp/limit-probe"),
     )
     .await?;
     ensure!(code == 0, "the probe write answered {code}: {out}");
@@ -801,11 +805,10 @@ async fn timed_write(client: &Client, id: &SandboxId, mib: u64) -> Result<Durati
 }
 
 /// The write that probes a ceiling of `rate` MiB/s with a `burst` s bucket, in MiB. A bucket
-/// starts full with a one-time burst of another, written again by every restore, so two
-/// buckets of credit may pass at once: past them 5 s of writes are left, and the floor
-/// `0.9 * (probe - 2 * rate * burst) / rate` is 4.5 s.
+/// starts full and an idle time fills it once, so one bucket of credit may pass at once: past
+/// it 5 s of writes are left, and the floor `0.9 * (probe - rate * burst) / rate` is 4.5 s.
 const fn ceiling_probe_mib(rate: u64, burst: u64) -> u64 {
-    rate * (2 * burst + 5)
+    rate * (burst + 5)
 }
 
 /// Under a ceiling of `rate` MiB/s and a `burst` s bucket, [`ceiling_probe_mib`] MiB take at
@@ -863,6 +866,17 @@ pub fn service_classes() -> Outcome {
                 let ceiling =
                     (class == "best_effort" && firecracker).then_some((BE_RATE_MIB, BE_BURST_SECS));
                 faults.extend(expect_disk_ceiling(&client, &id, ceiling, &what).await?);
+                // A restored guest's reclaim would push out what the guest is about to read, so
+                // it waits for new file pages. The probe above writes past the page cache.
+                let runs = reclaims(&client, &id).await?;
+                if runs != (start == "boot") {
+                    faults.push(format!(
+                        "{what}: whether the guest's reclaim runs is {runs}"
+                    ));
+                }
+                if start == "restore" {
+                    faults.extend(starts_reclaim(&client, &id, &what).await.err());
+                }
                 if start == "restore" && class == "best_effort" {
                     restored_be = Some(id);
                 } else {
@@ -893,7 +907,13 @@ pub fn service_classes() -> Outcome {
             }
         }
         let id = restored_be.ok_or("no restored best-effort sandbox")?;
+        // A reclaim that finds nothing more stops by itself a minute later: the pause follows a
+        // reading that says it runs.
+        faults.extend((starts_reclaim(&client, &id, "before the pause").await).err());
         pause_resume(&client, &id, json!({})).await?;
+        if !reclaims(&client, &id).await? {
+            faults.push("resumed best_effort: the guest's reclaim no longer runs".to_owned());
+        }
         let record = node
             .sandbox_record(&id.to_string(), crate::node::TENANT)?
             .ok_or("no record of the resumed sandbox")?;

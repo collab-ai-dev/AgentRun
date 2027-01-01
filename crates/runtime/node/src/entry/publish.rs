@@ -19,7 +19,7 @@ use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_node_store::{BodyCodec, NodeTxn, NodeView, PublicationIntentRow, WriterUse};
 use agentrun_publication::retry::{Jitter, RetryPolicy};
 use agentrun_publication::{
-    ArtifactRow, CopyRepair, EncodeOrder, EncodedContent, FailureClass, LayoutEntry,
+    ArtifactRow, CopyRepair, DiskPlan, EncodeOrder, EncodedContent, FailureClass, LayoutEntry,
     PublicationOutcome, PublicationStep, SendOrder, SentCopy, StepClass, StepKind,
 };
 use agentrun_vmm_driver::Driver;
@@ -30,9 +30,10 @@ use snafu::ResultExt;
 
 use crate::engine::{Core, Engine, Wake};
 use crate::entry::create::load_checkpoint;
+use crate::entry::served_hold::{Beneath, HeldMemory, HeldServed, hold_served};
 use crate::error::{EngineError, RecordSnafu, Result, StoreSnafu};
 use crate::kp;
-use crate::metrics::{HandoffPhase, METRICS};
+use crate::metrics::{HandoffPhase, METRICS, PublishedBase};
 
 /// The table a job's record is encoded for.
 const TABLE: &str = "publication_intents";
@@ -148,6 +149,7 @@ impl PublicationOrder {
                 artifact: None,
                 memory: None,
                 disk: None,
+                written_drives: Vec::new(),
                 tools: None,
                 class: agentrun_publication::StepClass::Background,
             },
@@ -230,9 +232,17 @@ struct JobRecord {
     /// What the last commit of the sent root was refused for: the send owed stores new copies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     repair: Option<CopyRepair>,
+    /// The objects that the last send named and the origin holds no copy of: the next one stores
+    /// them, once the node holds them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lost: Vec<agentrun_publication::GrantedCopy>,
     /// How many commits of this attempt were refused so.
     #[serde(default, skip_serializing_if = "is_zero")]
     repairs: u32,
+    /// A send found nothing of what the encode laid out, and the encode was owed once more: a
+    /// second such send ends the job.
+    #[serde(default, skip_serializing_if = "is_false")]
+    encoded_again: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -267,6 +277,45 @@ impl PublicationStatus {
 }
 
 impl JobRecord {
+    /// The job owes its encode again, at once: nothing that the encode before answered stands.
+    fn owe_encode(&mut self) {
+        self.step = StepKind::Encode;
+        self.encoded = None;
+        self.repair = None;
+        self.copies.clear();
+        self.uploads.clear();
+        self.attempt = 0;
+        self.next_at_ms = 0;
+        self.reason = None;
+    }
+
+    /// The objects that the job's disk stands on and its memory lies over and its closure does not
+    /// carry, each at the copy the origin holds.
+    fn referenced(&self) -> impl Iterator<Item = &agentrun_publication::GrantedCopy> {
+        let disk: &[_] = match &self.encode.disk {
+            Some(DiskPlan::Local(local)) => local.referenced(),
+            _ => &[],
+        };
+        let memory = self.encode.memory.as_ref();
+        disk.iter()
+            .chain(memory.map_or(&[][..], |memory| memory.referenced()))
+    }
+
+    /// Whether the job hands its closure to the node's peers, who import it from this node, and
+    /// sends the origin nothing.
+    fn is_for_peers<D: Driver + 'static>(&self, core: &Core<D>) -> bool {
+        is_for_peers(core, self.kind, self.encode.class)
+    }
+
+    /// Has the closure carry the image of its disk's base from the next encode on; false where it
+    /// does already, or has no such image.
+    fn carry_base(&mut self) -> bool {
+        match &mut self.encode.disk {
+            Some(DiskPlan::Local(local)) => local.carry_base(),
+            _ => false,
+        }
+    }
+
     /// The image of each toolkit the checkpoint's guest mounts, at the copy its start named. One
     /// with no copy is in no origin: only the nodes that hold it serve it.
     fn toolkit_copies(&self) -> Vec<SentCopy> {
@@ -295,6 +344,44 @@ impl JobRecord {
 }
 
 impl Job {
+    /// A new job of `order` over `checkpoint`: it owes its encode.
+    fn ordered(order: PublicationOrder, checkpoint: crate::engine::CheckpointRecord) -> Job {
+        Job {
+            artifact_id: order.artifact_id,
+            phase: JobPhase::Encoding,
+            ended_at_ms: None,
+            record: JobRecord {
+                kind: order.kind,
+                operation_id: order.operation_id,
+                sandbox_id: checkpoint.sandbox_id,
+                directory: checkpoint.directory,
+                fence: 1,
+                attempt: 0,
+                next_at_ms: 0,
+                step: StepKind::Encode,
+                encode: order.encode,
+                encoded: None,
+                uploads: BTreeMap::new(),
+                location: None,
+                copies: Vec::new(),
+                held_root: None,
+                reason: None,
+                blocked_at_ms: None,
+                reclaimed: false,
+                repair: None,
+                lost: Vec::new(),
+                repairs: 0,
+                encoded_again: false,
+            },
+        }
+    }
+
+    /// Whether the node still owes the job work: a phase no build knows is one an operator looks
+    /// at.
+    fn owes(&self) -> bool {
+        JobPhase::OWED.contains(&self.phase)
+    }
+
     fn of(row: &PublicationIntentRow) -> Result<Job> {
         let record: JobRecord = row.body.decode(TABLE).context(StoreSnafu)?;
         Ok(Job {
@@ -516,7 +603,7 @@ const BLOB_MEDIA_TYPE: &str = "application/octet-stream";
 /// The closure of a sealed checkpoint as it lies: every regular file of its directory a blob,
 /// and the backend's checkpoint manifest (else the directory's one JSON file) stored as its
 /// canonical bytes. Memory and disk are published as the closure holds them.
-fn closure_row<D: Driver + 'static>(
+pub(crate) fn closure_row<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &crate::engine::CheckpointRecord,
 ) -> Result<ArtifactRow> {
@@ -533,10 +620,14 @@ fn closure_row<D: Driver + 'static>(
         .filter(|file| layout.iter().any(|(name, _)| name == file))
         .map(str::to_owned)
         .or_else(|| {
-            // A closure's served record is never its manifest.
-            let mut json = layout.iter().filter(|(name, _)| {
-                name.ends_with(".json") && name != crate::subsystems::SERVED_CLOSURE
-            });
+            // What the node writes beside a closure is not its manifest.
+            let beside = [
+                crate::subsystems::SERVED_CLOSURE,
+                crate::entry::carried_scratch::SCRATCH_DISKS,
+                crate::entry::carried_start::GUEST_START,
+            ];
+            let mut json = (layout.iter())
+                .filter(|(name, _)| name.ends_with(".json") && !beside.contains(&name.as_str()));
             match (json.next(), json.next()) {
                 (Some((name, _)), None) => Some(name.clone()),
                 _ => None,
@@ -656,6 +747,7 @@ fn memory_plan<D: Driver + 'static>(
         return Ok(Some(agentrun_publication::MemoryPlan::Sealed {
             file: layout.image,
             chain,
+            referenced: Vec::new(),
         }));
     }
     Ok(Some(agentrun_publication::MemoryPlan::Encode {
@@ -731,163 +823,29 @@ fn image_reads_of<D: Driver + 'static>(
     })
 }
 
-/// The disk's encode plan of a checkpoint whose hold keeps a drive's chain over the base the
-/// checkpoint keeps (`drive-<i>.img`): the chain encoded as the base's layer and one layer per
-/// sealed delta, holding only the ranges written, which the publication takes as the chain
-/// standing for the base file. The first drive whose disk states an ext4 filesystem through its
-/// chain is planned; none leaves every drive file a blob of the closure. Its document names no
-/// prefetch list: no restore recorded what its guest read of the disk.
-fn disk_plan<D: Driver + 'static>(
+/// Whether a publication of `kind` in `class` hands its closure to the node's peers.
+fn is_for_peers<D: Driver + 'static>(
     core: &Core<D>,
-    checkpoint: &crate::engine::CheckpointRecord,
-    row: &ArtifactRow,
-) -> Option<agentrun_publication::DiskPlan> {
-    let held: crate::subsystems::HeldChains =
-        serde_json::from_value(checkpoint.disk_chain.clone()?).ok()?;
-    let holds = core.hold_root(&held.hold).holds().join(&held.hold);
-    let directory = std::path::Path::new(&checkpoint.directory);
-    let mut drives = held.drives.clone();
-    drives.sort_by_key(|drive| drive.drive);
-    drives.into_iter().find_map(|drive| {
-        let file = agentrun_chains::names::image_name(drive.drive);
-        let size = row.entry(&file)?.size;
-        let base = directory.join(&file);
-        let chain = agentrun_chains::DiskChain::from_head(&holds, &drive.head).ok()?;
-        let deltas: Vec<std::path::PathBuf> = chain
-            .sealed()
-            .iter()
-            .map(|sealed| holds.join(&sealed.name))
-            .collect();
-        if deltas.is_empty() || chain.size() != size {
-            return None;
-        }
-        if let Err(error) = agentrun_publication::disk::chain_ext4_profile(&base, &deltas) {
-            tracing::debug!(checkpoint = %checkpoint.directory, drive = drive.drive, %error, "a drive is published as a blob");
-            return None;
-        }
-        Some(agentrun_publication::DiskPlan::Local(
-            agentrun_publication::LocalDisk {
-                file,
-                base: agentrun_publication::DiskBase::Image(base),
-                deltas,
-                compression: core.settings.rootfs.compression,
-                // A handoff's target imports the closure from a peer, which serves an object
-                // only by its digest.
-                content_names: true,
-                recorded: None,
-            },
-        ))
-    })
+    kind: PublicationKind,
+    class: StepClass,
+) -> bool {
+    kind == PublicationKind::Archive
+        && class == StepClass::Handoff
+        && core.archives.handoffs_to_peers()
 }
 
-/// How long a publication waits for the objects a served closure stands on.
-const SERVED_HOLD_BOUND_MS: i64 = 60_000;
-
-/// The served closure a checkpoint's layers lie over, held whole in the publication store: none
-/// for a checkpoint over no served device.
+/// The served closure a checkpoint's layers lie over, with what `beneath` asks of it held in the
+/// publication store: none for a checkpoint over no served device.
 fn served_closure<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &crate::engine::CheckpointRecord,
     artifact: ArtifactId,
-) -> Result<Option<crate::entry::served_hold::HeldServed>> {
-    let directory = std::path::Path::new(&checkpoint.directory);
-    let closure = crate::subsystems::ServedClosure::read(directory).map_err(|error| {
-        Core::<D>::subsystem("assembly", "read a checkpoint's served record", error)
-    })?;
-    let Some(closure) = closure else {
-        return Ok(None);
-    };
-    let deadline = u64::try_from(core.now_ms().saturating_add(SERVED_HOLD_BOUND_MS)).unwrap_or(0);
-    crate::entry::served_hold::hold_served(core, &closure, artifact.tenant(), deadline).map(Some)
-}
-
-/// The disk's encode plan of a checkpoint whose drive's held chain lies over a served disk: the
-/// sealed deltas over the chain the disk served, its layers referenced and the deltas encoded as
-/// new layers, standing for the drive's file, which the seal stood as a hole. None where no held
-/// chain lies over a served disk; a checkpoint over more than one, or one the seal stood no file
-/// for, is refused: its disk would be sent as that hole.
-fn served_disk_plan<D: Driver + 'static>(
-    core: &Core<D>,
-    checkpoint: &crate::engine::CheckpointRecord,
-    row: &ArtifactRow,
-    held: &crate::entry::served_hold::HeldServed,
-) -> Result<Option<agentrun_publication::DiskPlan>> {
-    let unavailable = |what: String| EngineError::ArtifactUnavailable {
-        what,
-        location: snafu::location!(),
-    };
-    let Some(chains) = checkpoint
-        .disk_chain
-        .clone()
-        .and_then(|value| serde_json::from_value::<crate::subsystems::HeldChains>(value).ok())
-    else {
-        return Ok(None);
-    };
-    let mut served: Vec<_> = chains
-        .drives
-        .iter()
-        .filter_map(|drive| held.disk(drive.drive).map(|document| (drive, document)))
-        .collect();
-    let Some((drive, document)) = served.pop() else {
-        return Ok(None);
-    };
-    if !served.is_empty() {
-        return Err(unavailable(format!(
-            "checkpoint {} lies over more than one served disk",
-            checkpoint.directory
-        )));
-    }
-    let file = agentrun_chains::names::image_name(drive.drive);
-    if row.entry(&file).is_none() {
-        return Err(unavailable(format!(
-            "checkpoint {} stands no file for its served disk {}",
-            checkpoint.directory, drive.drive
-        )));
-    }
-    let holds = core.hold_root(&chains.hold).holds().join(&chains.hold);
-    let chain = agentrun_chains::DiskChain::from_head(&holds, &drive.head).map_err(|error| {
-        unavailable(format!("the held chain of drive {}: {error}", drive.drive))
-    })?;
-    let deltas: Vec<std::path::PathBuf> = chain
-        .sealed()
-        .iter()
-        .map(|sealed| holds.join(&sealed.name))
-        .collect();
-    // The first reads the run recorded of the served disk, which the seal kept in the hold: the
-    // chain's prefetch list in place of its parent's hint.
-    let recorded = kept_disk_reads(&holds.join(crate::subsystems::drive_reads_name(drive.drive)));
-    Ok(Some(agentrun_publication::DiskPlan::Local(
-        agentrun_publication::LocalDisk {
-            file,
-            base: agentrun_publication::DiskBase::Chain(document.clone()),
-            deltas,
-            compression: core.settings.rootfs.compression,
-            // A handoff's target imports the closure from a peer, which serves an object
-            // only by its digest.
-            content_names: true,
-            recorded,
-        },
-    )))
-}
-
-/// The first reads a seal kept at `path`, as `[offset, length]` byte extents of the disk; none
-/// where the seal kept none, or its record does not read.
-fn kept_disk_reads(path: &std::path::Path) -> Option<Vec<[u64; 2]>> {
-    let bytes = std::fs::read(path).ok()?;
-    let record: agentrun_node_channel::records::backing::DiskReadRecord =
-        match serde_json::from_slice(&bytes) {
-            Ok(record) => record,
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "a kept read record does not read: the parent's hint stays");
-                return None;
-            }
-        };
-    let extents: Vec<[u64; 2]> = record
-        .extents()
-        .into_iter()
-        .map(|(offset, length)| [offset, length])
-        .collect();
-    (!extents.is_empty()).then_some(extents)
+    beneath: Beneath,
+) -> Result<Option<HeldServed>> {
+    let closure = crate::entry::served_hold::served_by::<D>(&checkpoint.directory)?;
+    closure
+        .map(|closure| hold_served(core, &closure, beneath, artifact.tenant(), u64::MAX))
+        .transpose()
 }
 
 /// The memory's encode plan of a checkpoint whose hold keeps memory layers over a served memory
@@ -898,13 +856,17 @@ fn served_memory_plan<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &crate::engine::CheckpointRecord,
     artifact: ArtifactId,
-    parent: agentrun_identity::ChainIdentity,
+    served: HeldMemory,
 ) -> Result<
     Option<(
         agentrun_publication::MemoryPlan,
         agentrun_identity::ChainIdentity,
     )>,
 > {
+    let HeldMemory {
+        chain: parent,
+        referenced,
+    } = served;
     let unavailable = |what: String| EngineError::ArtifactUnavailable {
         what,
         location: snafu::location!(),
@@ -944,6 +906,7 @@ fn served_memory_plan<D: Driver + 'static>(
             dir: &holds,
             head,
             base: &base,
+            beneath: None,
             regions: &regions,
             vmm: agentrun_artifact_format::VmmIdentity {
                 backend: layout.backend,
@@ -977,6 +940,7 @@ fn served_memory_plan<D: Driver + 'static>(
         agentrun_publication::MemoryPlan::Sealed {
             file: crate::subsystems::MEMORY_BASE.to_owned(),
             chain,
+            referenced,
         },
         chain,
     )))
@@ -1008,10 +972,11 @@ pub(crate) fn kept_memory_reads(
     (!runs.is_empty()).then_some(runs)
 }
 
-/// The memory's encode plan of a checkpoint whose memory its hold keeps as layers over a base:
-/// the lineage encoded here into the publication store as one generation, which the publication
-/// takes as a sealed chain standing for the base file. None leaves the memory a blob of the
-/// closure.
+/// The memory's encode plan of a checkpoint whose hold keeps memory layers over a base that is a
+/// file of this node: the layers encoded here as one generation over the chain the base is the
+/// image of, which the publication takes as a sealed chain standing for the base file. None where
+/// the hold keeps no memory layers. Layers that no plan takes are refused: the base alone is not
+/// the guest's memory.
 fn lineage_plan<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &crate::engine::CheckpointRecord,
@@ -1023,37 +988,28 @@ fn lineage_plan<D: Driver + 'static>(
     )>,
 > {
     let directory = std::path::Path::new(&checkpoint.directory);
-    let layout = match core.driver.memory_layers_layout(directory) {
-        Ok(Some(layout)) => layout,
-        Ok(None) => return Ok(None),
-        Err(error) => {
-            tracing::warn!(checkpoint = %checkpoint.directory, %error, "a checkpoint's memory is published as a blob");
-            return Ok(None);
-        }
-    };
     let Some(held) = core.assembly.held_memory(directory) else {
         return Ok(None);
     };
-    let (Some(newest), Some(file)) = (
-        held.layers.first(),
-        held.base
-            .strip_prefix(directory)
-            .ok()
-            .and_then(|name| name.to_str())
-            .map(str::to_owned),
-    ) else {
-        return Ok(None);
+    let unavailable = |what: String| EngineError::ArtifactUnavailable {
+        what: format!("the memory layers of {artifact}: {what}"),
+        location: snafu::location!(),
     };
-    // The publication leaves out the closure file the chain stands for: the base, a file of
-    // the checkpoint's.
-    if !std::fs::metadata(&held.base).is_ok_and(|meta| meta.is_file()) {
-        return Ok(None);
-    }
-    let (Some(dir), Some(head)) = (
-        newest.parent(),
-        newest.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return Ok(None);
+    let layout = core
+        .driver
+        .memory_layers_layout(directory)
+        .map_err(|error| unavailable(error.to_string()))?
+        .ok_or_else(|| unavailable("the checkpoint states no layout of them".to_owned()))?;
+    let newest = held.layers.first();
+    let dir = newest.and_then(|layer| layer.parent());
+    let head = newest.and_then(|layer| layer.file_name()?.to_str());
+    let file = (held.base.strip_prefix(directory).ok()).and_then(|name| name.to_str());
+    let is_file = std::fs::metadata(&held.base).is_ok_and(|meta| meta.is_file());
+    let (Some(dir), Some(head), Some(file), true) = (dir, head, file, is_file) else {
+        return Err(unavailable(format!(
+            "they lie over {}, which is no file of the checkpoint",
+            held.base.display()
+        )));
     };
     let regions: Vec<agentrun_artifact_format::Region> = layout
         .regions
@@ -1063,47 +1019,52 @@ fn lineage_plan<D: Driver + 'static>(
             len: *len,
         })
         .collect();
+    let vmm = agentrun_artifact_format::VmmIdentity {
+        backend: layout.backend,
+        snapshot_format: layout.snapshot_format,
+        cpu_template: checkpoint.cpu_template.clone(),
+    };
     let state = directory.join(&layout.state);
     let producer = format!("agentrun-node {}", env!("CARGO_PKG_VERSION"));
+    let compression = core.settings.memory_object_compression;
     let store = crate::entry::maintenance::publication_store(&core.settings)?;
-    let encoded = agentrun_publication::memory::encode_lineage(
+    let base = agentrun_publication::memory::SeedInput {
+        image: &held.base,
+        state: &state,
+        regions: &regions,
+        vmm: vmm.clone(),
+        compression,
+        subject: artifact,
+        producer: &producer,
+    };
+    let parent = crate::entry::memory_bases::chain_of(core, &store, &base)
+        .map_err(|error| unavailable(format!("the chain of their base: {error}")))?;
+    let encoded = agentrun_publication::memory::encode_layers_over(
         &store,
-        &agentrun_publication::memory::LineageInput {
-            seed: agentrun_publication::memory::SeedInput {
-                image: &held.base,
-                state: &state,
-                regions: &regions,
-                vmm: agentrun_artifact_format::VmmIdentity {
-                    backend: layout.backend,
-                    snapshot_format: layout.snapshot_format,
-                    cpu_template: checkpoint.cpu_template.clone(),
-                },
-                compression: core.settings.memory_object_compression,
-                subject: artifact,
-                producer: &producer,
-            },
+        &agentrun_publication::memory::LayersOver {
+            parent,
             dir,
             head,
+            base: &held.base,
+            beneath: Some(&held.base),
+            regions: &regions,
+            vmm,
+            state: &state,
+            compression,
+            subject: artifact,
+            producer: &producer,
         },
         &agentrun_publication::Stop::new(),
-    );
-    let encoded = match encoded {
-        Ok(encoded) => encoded,
-        Err(error) if agentrun_error::ErrorExt::is_retryable(&error) => {
-            return Err(EngineError::ArtifactUnavailable {
-                what: format!("the memory encode of {artifact}: {error}"),
-                location: snafu::location!(),
-            });
-        }
-        Err(error) => {
-            tracing::warn!(checkpoint = %checkpoint.directory, %error, "a checkpoint's memory layers are published as a blob");
-            return Ok(None);
-        }
-    };
+    )
+    .map_err(|error| unavailable(error.to_string()))?;
     let chain = encoded.identity();
-    tracing::info!(%artifact, %chain, "a checkpoint's memory layers are encoded as one generation");
+    tracing::info!(%artifact, %parent, %chain, "a checkpoint's memory layers are encoded over the chain of their base");
     Ok(Some((
-        agentrun_publication::MemoryPlan::Sealed { file, chain },
+        agentrun_publication::MemoryPlan::Sealed {
+            file: file.to_owned(),
+            chain,
+            referenced: Vec::new(),
+        },
         chain,
     )))
 }
@@ -1159,11 +1120,12 @@ impl<D: Driver + 'static> Engine<D> {
         // an image of this chain and never the diff: the build makes it from now, so that the
         // fallback finds it at once rather than a refusal that ends the move.
         core.flat_builds
-            .note_beside(chain, checkpoint.sandbox_id.tenant(), directory);
+            .note_whole(chain, checkpoint.sandbox_id.tenant(), directory);
         Ok(Some((
             agentrun_publication::MemoryPlan::Sealed {
                 file: layout.image,
                 chain,
+                referenced: Vec::new(),
             },
             chain,
         )))
@@ -1195,19 +1157,40 @@ impl<D: Driver + 'static> Engine<D> {
             row.image_reads = image_reads_of(core, order.artifact_id);
         }
         // A checkpoint whose layers lie over a served closure is sent as extensions of the
-        // closure's chains, which the node holds whole first: never as the holes the seal stood
-        // in their place, which no plan over a local base may take.
-        let served = served_closure(core, &checkpoint, order.artifact_id)?;
-        if let Some(held) = &served
-            && order.encode.disk.is_none()
-            && let Some(row) = order.encode.artifact.as_ref()
+        // closure's chains, never as the holes the seal stood in their place, which no plan over a
+        // local base may take. A peer reads those chains from this node, which holds them first;
+        // a closure at the origin names there what the origin holds.
+        let beneath = if is_for_peers(core, order.kind, order.encode.class)
+            || core.settings.durable_origin.is_none()
         {
-            order.encode.disk = served_disk_plan(core, &checkpoint, row, held)?;
-        }
+            Beneath::Carried
+        } else {
+            Beneath::Named
+        };
+        let served = served_closure(core, &checkpoint, order.artifact_id, beneath)?;
         if order.encode.disk.is_none()
             && let Some(row) = order.encode.artifact.as_ref()
         {
-            order.encode.disk = disk_plan(core, &checkpoint, row);
+            match crate::entry::disk_plan::plan(core, &checkpoint, row, served.as_ref()) {
+                Ok(disks) => {
+                    order.encode.disk = disks.plan;
+                    order.encode.written_drives = disks.written;
+                }
+                // No later ask finds another disk. An owner that is told of a failed job ends
+                // what the job was for; one that is refused would ask again.
+                Err(
+                    error @ (EngineError::Unsupported { .. }
+                    | EngineError::ArtifactUnavailable { .. }),
+                ) => {
+                    order.encode.artifact = None;
+                    let mut job = Job::ordered(order, checkpoint);
+                    job.phase = JobPhase::Failed;
+                    job.ended_at_ms = Some(core.now_ms());
+                    job.record.reason = Some(error.to_string());
+                    return insert_job(core, &job);
+                }
+                Err(error) => return Err(error),
+            }
         }
         // A capture owed over a running handoff's rounds holds only the pages written since the
         // last round: it is encoded over their chain before any plan that takes its file whole.
@@ -1219,7 +1202,9 @@ impl<D: Driver + 'static> Engine<D> {
             }
             order.encode.memory = Some(plan);
         }
-        if order.encode.memory.is_none() && served.is_none() {
+        // A closure may serve the disks alone: the guest booted over them, and its memory is its own.
+        let beneath = served.as_ref().and_then(|held| held.memory.clone());
+        if order.encode.memory.is_none() && beneath.is_none() {
             let plan = memory_plan(core, &checkpoint, order.artifact_id)?;
             // A recorded chain stands for the image: the row names it, as the encode checks.
             if let Some(agentrun_publication::MemoryPlan::Sealed { chain, .. }) = &plan
@@ -1229,18 +1214,22 @@ impl<D: Driver + 'static> Engine<D> {
             }
             order.encode.memory = plan;
         }
+        // What an encode here writes, and what it finds in the store, no job names yet: no reclaim
+        // of the store runs until this one's row does.
+        let mut _encoding = None;
         if order.encode.memory.is_none() {
+            let store = crate::entry::maintenance::publication_store(&core.settings)?;
+            _encoding = Some(encoding(&store).map_err(store_error::<D>("wait for its reclaim"))?);
             // A layered checkpoint's memory is encoded here, once per artifact; a second caller
             // waits and finds the job the first wrote.
             let flight = core.encodes.enter(order.artifact_id);
             let running = flight.lock();
             let found = read_job(core, &order.artifact_id);
-            let lineage = match (&found, served.as_ref().and_then(|held| held.memory)) {
+            let lineage = match (&found, beneath) {
                 (Ok(Some(_)) | Err(_), _) => Ok(None),
                 (Ok(None), Some(parent)) => {
                     served_memory_plan(core, &checkpoint, order.artifact_id, parent)
                 }
-                (Ok(None), None) if served.is_some() => Ok(None),
                 (Ok(None), None) => lineage_plan(core, &checkpoint, order.artifact_id),
             };
             drop(running);
@@ -1285,47 +1274,7 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             });
         }
-        let job = Job {
-            artifact_id: order.artifact_id,
-            phase: JobPhase::Encoding,
-            ended_at_ms: None,
-            record: JobRecord {
-                kind: order.kind,
-                operation_id: order.operation_id,
-                sandbox_id: checkpoint.sandbox_id,
-                directory: checkpoint.directory,
-                fence: 1,
-                attempt: 0,
-                next_at_ms: 0,
-                step: StepKind::Encode,
-                encode: order.encode,
-                encoded: None,
-                uploads: BTreeMap::new(),
-                location: None,
-                copies: Vec::new(),
-                held_root: None,
-                reason: None,
-                blocked_at_ms: None,
-                reclaimed: false,
-                repair: None,
-                repairs: 0,
-            },
-        };
-        let row = job.row(core.now_ms())?;
-        let found = write_job(core, &order.operation_id, |txn| {
-            if let Some(row) = txn.publication_intent(&order.artifact_id)? {
-                return Ok(Some(row));
-            }
-            txn.insert_publication_intent(&row)?;
-            Ok(None)
-        })?;
-        match found {
-            Some(row) => Ok(Job::of(&row)?.status()),
-            None => {
-                core.jobs.wake.nudge();
-                Ok(job.status())
-            }
-        }
+        insert_job(core, &Job::ordered(order, checkpoint))
     }
 
     /// The job of a checkpoint's publication, ended jobs included while they are kept.
@@ -1375,7 +1324,7 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let now = core.now_ms();
         let mut turned = 0;
-        for (_, job) in jobs {
+        for (moved_at, job) in jobs {
             if !job.due(now, core.started_ms) {
                 continue;
             }
@@ -1386,6 +1335,10 @@ impl<D: Driver + 'static> Engine<D> {
             else {
                 continue;
             };
+            let due_at = moved_at.max(job.record.next_at_ms);
+            let waited = u64::try_from(now.saturating_sub(due_at)).unwrap_or(0);
+            (METRICS.publication_turn_wait_seconds)
+                .observe_duration(std::time::Duration::from_millis(waited));
             let engine = self.clone();
             let spawned = std::thread::Builder::new()
                 .name("engine-publication".to_owned())
@@ -1405,7 +1358,8 @@ impl<D: Driver + 'static> Engine<D> {
         turned
     }
 
-    /// Cancels a job: it ends `cancelled`, and the step in flight is stopped.
+    /// Cancels a job: it ends `cancelled`, the step in flight is stopped, and what its sends left
+    /// open at the origin is aborted once nothing sends to it.
     pub fn cancel_publication(&self, artifact: ArtifactId) -> Result<Option<PublicationStatus>> {
         let core = &self.core;
         core.check_alive()?;
@@ -1422,8 +1376,12 @@ impl<D: Driver + 'static> Engine<D> {
             job.ended_at_ms = Some(core.now_ms());
             job.record.fence = fence.saturating_add(1);
             if swap(core, from, &job)? {
-                if let Err(error) = core.publication.cancel(artifact, fence) {
-                    tracing::warn!(%artifact, %error, "a cancelled publication's step did not stop");
+                match core.publication.cancel(artifact, fence) {
+                    Ok(()) => abort_left(core, artifact, &job.record.uploads),
+                    // The origin would keep a part that comes after the abort of its upload.
+                    Err(error) => {
+                        tracing::warn!(%artifact, %error, uploads = ?job.record.uploads.keys(), "a cancelled publication's step did not stop: its uploads stay open until the origin's own rule ends them");
+                    }
                 }
                 return Ok(Some(job.status()));
             }
@@ -1433,7 +1391,8 @@ impl<D: Driver + 'static> Engine<D> {
     /// Starts an ended job of `artifact` again under `operation`, as a fresh attempt: its steps
     /// run anew from `encode`, under a fence above every fence the job used, so the remote
     /// process answers no outcome of the earlier attempt. Answers false where no ended job is
-    /// known.
+    /// known. A job refused before it was planned has no steps to run: it goes, and the caller
+    /// orders the publication anew.
     pub(crate) fn restart_publication(
         &self,
         artifact: ArtifactId,
@@ -1446,6 +1405,12 @@ impl<D: Driver + 'static> Engine<D> {
         if !job.phase.is_ended() {
             return Ok(false);
         }
+        if job.record.encode.artifact.is_none() {
+            write_job(core, &operation, |txn| {
+                txn.delete_publication_intent(&artifact)
+            })?;
+            return Ok(false);
+        }
         let from = job.phase;
         job.phase = JobPhase::Encoding;
         job.ended_at_ms = None;
@@ -1456,14 +1421,20 @@ impl<D: Driver + 'static> Engine<D> {
         record.next_at_ms = 0;
         record.step = StepKind::Encode;
         record.encoded = None;
-        record.uploads.clear();
+        let left = std::mem::take(&mut record.uploads);
         record.location = None;
         record.copies.clear();
         record.reason = None;
         record.blocked_at_ms = None;
         record.repair = None;
         record.repairs = 0;
-        swap(core, from, &job)
+        record.lost.clear();
+        let started = swap(core, from, &job)?;
+        if started {
+            // Its sends store under a new plan's keys: nothing goes on with these.
+            abort_left(core, artifact, &left);
+        }
+        Ok(started)
     }
 
     /// The commit of a published root was refused: a condemnation took the copies it names of
@@ -1588,8 +1559,41 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Orders the job's owed step and records its outcome. Answers false where the row moved
     /// on before the outcome was recorded.
-    fn run_step(&self, job: Job) -> Result<bool> {
+    fn run_step(&self, mut job: Job) -> Result<bool> {
         let core = &self.core;
+        if !job.record.lost.is_empty() {
+            let (tenant, record) = (job.artifact_id.tenant(), &job.record);
+            let held =
+                crate::entry::served_hold::hold_lost(core, &record.directory, &record.lost, tenant);
+            if let Err(error) = held {
+                let from = job.phase;
+                let next = Next::Unanswered {
+                    retryable: agentrun_error::ErrorExt::is_retryable(&error),
+                    reason: error.to_string(),
+                };
+                return swap(core, from, &self.settle_step(job, next));
+            }
+            job.record.lost.clear();
+        }
+        // Held until the row says what the encode left. A publication is what lets the node drop
+        // its own copies, so it is admitted above the level that other work stops at, wherever the
+        // filesystem can hold what it writes beside what every capture and job is about to.
+        let _room = if job.phase == JobPhase::Encoding {
+            let need = encode_need(&job.record);
+            match core.ledger.relieving(&core.publication_dir(), &need) {
+                Ok(room) => Some(room),
+                Err(refused) => {
+                    let from = job.phase;
+                    let next = Next::Unanswered {
+                        retryable: true,
+                        reason: refused.to_string(),
+                    };
+                    return swap(core, from, &self.settle_step(job, next));
+                }
+            }
+        } else {
+            None
+        };
         let artifact = job.artifact_id;
         let operation = job.record.operation_id;
         let step = match job.phase {
@@ -1604,16 +1608,17 @@ impl<D: Driver + 'static> Engine<D> {
                 };
                 // A handoff moves no byte through the origin where its target imports the closure
                 // from this node.
-                let peers_only = job.record.kind == PublicationKind::Archive
-                    && job.record.encode.class == StepClass::Handoff
-                    && core.archives.handoffs_to_peers();
+                let peers_only = job.record.is_for_peers(core);
                 PublicationStep::Send(SendOrder {
                     artifact_id: artifact,
                     manifest_digest: content.manifest_digest,
                     uploads: job.record.uploads.clone(),
                     peers_only,
                     granted: if peers_only {
-                        crate::entry::served_hold::granted_copies::<D>(&job.record.directory)?
+                        let mut granted =
+                            crate::entry::served_hold::granted_copies::<D>(&job.record.directory)?;
+                        granted.extend(job.record.referenced().copied());
+                        granted
                     } else {
                         Vec::new()
                     },
@@ -1631,6 +1636,7 @@ impl<D: Driver + 'static> Engine<D> {
             .publication
             .publish(job.record.sandbox_id, artifact, fence, &value);
         kp::kp_pj2(&operation);
+        let heard = answered.is_ok();
         let next = match answered {
             Ok(value) => outcome_of(value),
             Err(error) => {
@@ -1661,17 +1667,18 @@ impl<D: Driver + 'static> Engine<D> {
         {
             crate::entry::flat_build::link_image(core, chain, &image);
         }
-        if recorded && let Err(error) = core.publication.acknowledge(artifact, fence) {
+        // An outcome that nobody heard is not acknowledged: what a send stored is found by its plan,
+        // which goes with a send that ended.
+        if recorded
+            && (heard || moved.phase == JobPhase::Failed)
+            && let Err(error) = core.publication.acknowledge(artifact, fence)
+        {
             tracing::debug!(%artifact, fence, %error, "a step's outcome was not forgotten");
         }
         // A job that failed for good releases what its sends left open: no step will finish
         // those uploads.
-        if recorded
-            && moved.phase == JobPhase::Failed
-            && !moved.record.uploads.is_empty()
-            && let Err(error) = core.publication.abort_uploads(&moved.record.uploads)
-        {
-            tracing::warn!(%artifact, %error, "a failed job's open uploads were not aborted");
+        if recorded && moved.phase == JobPhase::Failed {
+            abort_left(core, artifact, &moved.record.uploads);
         }
         Ok(recorded)
     }
@@ -1764,6 +1771,51 @@ impl<D: Driver + 'static> Engine<D> {
                 record.reason = None;
                 learn_held(core, record);
             }
+            // The origin holds no copy of an object that the closure names. The image of a
+            // registered layer is encoded, and the closure carries it from now on; what a served
+            // closure lies over is held here first, and the next send stores it.
+            Next::Outcome(PublicationOutcome::Unreferenced { names })
+                if moved.phase == JobPhase::Sending && moved.record.carry_base() =>
+            {
+                METRICS
+                    .publication_bases_total
+                    .with(PublishedBase::Lost)
+                    .inc();
+                tracing::warn!(artifact = %moved.artifact_id, layers = names.len(), first = ?names.first(), "the origin does not hold a registered layer that a publication named: the base is encoded");
+                moved.phase = JobPhase::Encoding;
+                moved.record.owe_encode();
+            }
+            Next::Outcome(PublicationOutcome::Unreferenced { names })
+                if moved.phase == JobPhase::Sending
+                    && (names.iter())
+                        .all(|name| moved.record.referenced().any(|copy| copy.name == *name)) =>
+            {
+                tracing::warn!(artifact = %moved.artifact_id, objects = names.len(), first = ?names.first(), "the origin does not hold what a checkpoint over a served closure named: the node gets it and stores it");
+                let record = &mut moved.record;
+                record.lost = (record.referenced())
+                    .filter(|copy| names.contains(&copy.name))
+                    .copied()
+                    .collect();
+                // A repair stays owed: a copy it was refused for is never bound again.
+                record.attempt = 0;
+                record.next_at_ms = 0;
+                record.reason = None;
+            }
+            // What the encode laid out is not here, or its record does not read, as after a host
+            // that lost its power: the checkpoint is encoded once more. A checkpoint that is gone
+            // too ends the job at that step.
+            Next::Outcome(PublicationOutcome::Gone)
+                if moved.phase == JobPhase::Sending && !moved.record.encoded_again =>
+            {
+                tracing::warn!(artifact = %moved.artifact_id, "a publication's send found nothing laid out: it is encoded once more");
+                moved.phase = JobPhase::Encoding;
+                let record = &mut moved.record;
+                record.encoded_again = true;
+                // The send after it stores the same objects, and goes on where this one stopped.
+                let uploads = std::mem::take(&mut record.uploads);
+                record.owe_encode();
+                record.uploads = uploads;
+            }
             Next::Outcome(PublicationOutcome::Gone) => fail(
                 &mut moved,
                 FailureClass::Terminal,
@@ -1791,6 +1843,46 @@ impl<D: Driver + 'static> Engine<D> {
     }
 }
 
+/// What the encode of a job writes into the publication store at most: the written bytes of its
+/// memory image and of its disk's deltas, or of its flat disk. The base of a disk is not counted:
+/// the store holds its layer from the first publication over it on.
+fn encode_need(record: &JobRecord) -> crate::ledger::Need {
+    use agentrun_publication::MemoryPlan;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+    let directory = Path::new(&record.directory);
+    let written = |path: &Path| {
+        std::fs::metadata(path).map_or(0u64, |meta| meta.blocks().saturating_mul(512))
+    };
+    let memory = match &record.encode.memory {
+        Some(MemoryPlan::Encode { image, .. }) => written(&directory.join(&image.image)),
+        _ => 0,
+    };
+    let disk = match &record.encode.disk {
+        Some(DiskPlan::Local(local)) => local.deltas.iter().map(|delta| written(delta)).sum(),
+        Some(DiskPlan::Cut(cut)) => cut.checkpoints.iter().map(|delta| written(delta)).sum(),
+        Some(DiskPlan::Flat(flat)) => written(&directory.join(&flat.blob)),
+        Some(DiskPlan::Blob) | None => 0u64,
+    };
+    crate::ledger::Need {
+        output: memory.saturating_add(disk),
+        ..crate::ledger::Need::default()
+    }
+}
+
+/// Aborts the uploads that the sends of an ended job left open at the origin.
+fn abort_left<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: ArtifactId,
+    uploads: &std::collections::BTreeMap<String, String>,
+) {
+    if !uploads.is_empty()
+        && let Err(error) = core.publication.abort_uploads(uploads)
+    {
+        tracing::warn!(%artifact, %error, uploads = ?uploads.keys(), "an ended job's open uploads were not aborted");
+    }
+}
+
 /// What a published job holds on the node: its manifest, the objects its root binds and the
 /// manifest's canonical bytes. None before its encode.
 fn held_of(
@@ -1805,9 +1897,11 @@ fn held_of(
     }
     let encoded = record.encoded.as_ref()?;
     let manifest = agentrun_identity::ObjectDigest::from_bytes(*encoded.manifest_digest.as_bytes());
+    // An object that the closure references is at the origin, not here.
     let objects = record
         .copies
         .iter()
+        .filter(|copy| copy.new || !record.referenced().any(|of| of.name == copy.name))
         .filter_map(|copy| match copy.name {
             agentrun_artifact_format::ObjectName::Content(digest) => Some(digest),
             agentrun_artifact_format::ObjectName::Assigned(_) => None,
@@ -2054,8 +2148,18 @@ fn store_error<D: Driver + 'static>(
     }
 }
 
+/// Holds the store for an encode, once a reclaim that runs ends.
+fn encoding(
+    store: &agentrun_publication::store::PublicationStore,
+) -> agentrun_publication::Result<agentrun_publication::store::Activity> {
+    use agentrun_publication::store::RECLAIM_WAIT;
+    store
+        .encoding_within(RECLAIM_WAIT, &agentrun_publication::Stop::new())?
+        .ok_or_else(agentrun_publication::PublicationError::reclaiming)
+}
+
 /// The publication store held by its reclaim alone, with who owns its files beside the
-/// publications that are reclaimed.
+/// publications that are reclaimed: those that still owe work among them.
 struct StoreAlone {
     store: agentrun_publication::store::PublicationStore,
     owners: crate::entry::owners::Owners,
@@ -2063,16 +2167,11 @@ struct StoreAlone {
 }
 
 impl StoreAlone {
-    /// Refused while a publication owes work, whose objects no record names yet, while an encoder
-    /// holds the store, or while the owners cannot be gathered.
+    /// Refused while an encoder holds the store, or while the owners cannot be gathered.
     fn take<D: Driver + 'static>(
         core: &Core<D>,
         reclaimed: &std::collections::BTreeSet<ArtifactId>,
     ) -> Result<StoreAlone> {
-        // Asked before the store is held: an encode need not wait for a reclaim that takes nothing.
-        if owes_work(core)? {
-            return Err(reclaim_refused("a publication owes work"));
-        }
         let store = agentrun_publication::store::PublicationStore::open(&core.publication_dir())
             .map_err(store_error::<D>("open the publication store"))?;
         let Some(_activity) = store
@@ -2088,7 +2187,7 @@ impl StoreAlone {
                 owners,
                 _activity,
             }),
-            crate::entry::owners::Gathered::Waits(why) => Err(reclaim_refused(why)),
+            crate::entry::owners::Gathered::Waits(wait) => Err(reclaim_refused(wait.why)),
         }
     }
 }
@@ -2199,43 +2298,118 @@ pub(crate) fn orphan_exports<D: Driver + 'static>(core: &Core<D>) -> Result<Vec<
 
 /// The paths, under the publication store, the node's publication records hold, but `skip`'s:
 /// `objects/<name>` of every copy a root binds and `roots/<digest>` of the root the store keeps
-/// for the artifact (a handoff's included); each chain an encode wrote that a send still owes,
-/// with the layers of other publications it stands on; and whether a job still owes work, whose
-/// objects no record names yet.
+/// for the artifact (a handoff's included), and of a job that still owes work what its encode
+/// reads and what it wrote ([`owed_paths`]). A job that never ends holds its own files and
+/// nothing else.
 pub(crate) fn publication_owners<D: Driver + 'static>(
     core: &Core<D>,
     skip: Option<&std::collections::BTreeSet<ArtifactId>>,
-) -> Result<(std::collections::BTreeSet<String>, bool)> {
+) -> Result<std::collections::BTreeSet<String>> {
+    use crate::entry::owners::unreadable;
     let mut names = std::collections::BTreeSet::new();
-    let mut owed = false;
     // The files are read once the store's state is let go.
     let mut roots = Vec::new();
-    let mut chains = Vec::new();
-    each_row(core, &JobPhase::ALL, |_, row| {
-        let job = Job::of(row)?;
-        let owes = JobPhase::OWED.contains(&job.phase);
-        owed |= owes;
-        if skip.is_some_and(|skip| skip.contains(&job.artifact_id)) {
-            return Ok(());
-        }
-        names.extend(stated_paths(&job));
-        roots.push(job.artifact_id);
-        if let Some(content) = &job.record.encoded
-            && owes
-        {
-            for chain in content.memory_chain.iter().chain(&content.rootfs_chain) {
-                let document = agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes());
-                chains.push((job.artifact_id, document));
+    let mut owing = Vec::new();
+    let mut outcome = Ok(());
+    let read = core.store.node().read(|view| {
+        // Whatever its phase says: a row of a phase no build knows holds its files too.
+        view.every_publication_intent(|row| {
+            if skip.is_some_and(|skip| skip.contains(&row.artifact_id)) {
+                return true;
             }
-        }
-        Ok(())
-    })?;
+            let job = match Job::of(&row) {
+                Ok(job) => job,
+                Err(error) => {
+                    let who = format!("the publication of {}", row.artifact_id);
+                    outcome = Err(unreadable(who, &error));
+                    return false;
+                }
+            };
+            names.extend(stated_paths(&job));
+            roots.push(job.artifact_id);
+            if job.owes() {
+                owing.push(job);
+            }
+            true
+        })
+    });
+    read.context(StoreSnafu)?;
+    outcome?;
     let published = core.publication_dir();
     names.extend(roots.iter().filter_map(|id| kept_root(&published, id)));
-    for (artifact, document) in chains {
-        names.extend(encoded_chain(&published, artifact, &document)?);
+    for job in &owing {
+        names.extend(owed_paths(&published, job)?);
     }
-    Ok((names, owed))
+    Ok(names)
+}
+
+/// What the step that `job` still owes reads in the publication store at `published`: the chains
+/// its encode stands on, and, once that encode committed its record there, every object it wrote
+/// with the layers its chains stand on. An encode that has committed nothing yet holds the
+/// store's activity lock while it writes, so no reclaim runs beside it.
+fn owed_paths(
+    published: &std::path::Path,
+    job: &Job,
+) -> Result<std::collections::BTreeSet<String>> {
+    use crate::entry::owners::{chain_paths, object_path, unreadable};
+    use agentrun_publication::{DiskBase, MemoryPlan};
+    let who = || format!("the publication of {}", job.artifact_id);
+    let mut paths = std::collections::BTreeSet::new();
+    let mut documents = std::collections::BTreeSet::new();
+    let mut chains = |of: [Option<agentrun_identity::ChainIdentity>; 2]| {
+        documents.extend(of.into_iter().flatten().map(|chain| *chain.as_bytes()));
+    };
+
+    let order = &job.record.encode;
+    let row = order.artifact.as_ref();
+    let sealed = match &order.memory {
+        Some(MemoryPlan::Sealed { chain, .. }) => Some(*chain),
+        _ => None,
+    };
+    chains([sealed, row.and_then(|row| row.memory_chain)]);
+    let image_reads = row.and_then(|row| row.image_reads.as_ref());
+    paths.extend(image_reads.map(|object| object_path(&object.name)));
+    let base = match &order.disk {
+        Some(DiskPlan::Local(local)) => match &local.base {
+            DiskBase::Chain(document) => Some(document),
+            DiskBase::Registered(base) => Some(&base.document),
+            DiskBase::Image(_) => None,
+        },
+        Some(DiskPlan::Cut(cut)) => Some(&cut.referenced),
+        _ => None,
+    };
+    if let Some(base) = base {
+        match std::fs::read_to_string(base) {
+            Ok(text) => {
+                let document = agentrun_identity::ObjectDigest::of_bytes(text.as_bytes());
+                let named = chain_paths(&text, &document);
+                paths.extend(named.ok_or_else(|| {
+                    unreadable(who(), &format!("{} does not decode", base.display()))
+                })?);
+            }
+            // The encode finds it gone too, and ends the job.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(unreadable(who(), &error)),
+        }
+    }
+
+    if let Some(content) = &job.record.encoded {
+        chains([content.memory_chain, content.rootfs_chain]);
+    }
+    let committed =
+        agentrun_publication::encode::EncodedPublication::read_in(published, &job.artifact_id)
+            .map_err(|error| unreadable(who(), &error))?;
+    if let Some(encoded) = committed {
+        let objects = encoded.objects();
+        paths.extend(objects.iter().map(|object| object_path(&object.name)));
+        let content = encoded.content();
+        chains([content.memory_chain, content.rootfs_chain]);
+    }
+    for document in documents {
+        let document = agentrun_identity::ObjectDigest::from_bytes(document);
+        paths.extend(encoded_chain(published, job.artifact_id, &document)?);
+    }
+    Ok(paths)
 }
 
 /// What the record of `job` names in the publication store at `published`, whatever it still
@@ -2271,20 +2445,7 @@ fn kept_root(published: &std::path::Path, artifact: &ArtifactId) -> Option<Strin
     Some(crate::entry::owners::root_path(&root))
 }
 
-/// Whether a publication still owes work.
-pub(crate) fn owes_work<D: Driver + 'static>(core: &Core<D>) -> Result<bool> {
-    let owed = core.store.node().read(|view| {
-        for phase in JobPhase::OWED {
-            if !view.publication_intents_in(phase.as_str())?.is_empty() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    });
-    owed.context(StoreSnafu)
-}
-
-/// What the chain document `document`, which the encode of `artifact` left in the publication
+/// What the chain document `document`, which the publication of `artifact` reads or wrote in the
 /// store at `published`, names. A document that is gone went with its publication.
 fn encoded_chain(
     published: &std::path::Path,
@@ -2357,7 +2518,7 @@ pub(crate) fn published_memory_chain<D: Driver + 'static>(
 }
 
 /// The memory chain of a checkpoint whose hold keeps memory layers over the served chain
-/// `parent`: the layers encoded here as one generation over it, as the checkpoint's publication
+/// `parent`, which the store holds whole: the layers encoded here as one generation over it, as the checkpoint's publication
 /// encodes them. None where the hold keeps no memory layers.
 pub(crate) fn layers_over_served<D: Driver + 'static>(
     core: &Core<D>,
@@ -2367,7 +2528,11 @@ pub(crate) fn layers_over_served<D: Driver + 'static>(
 ) -> Result<Option<agentrun_identity::ChainIdentity>> {
     let flight = core.encodes.enter(artifact);
     let running = flight.lock();
-    let encoded = served_memory_plan(core, checkpoint, artifact, parent);
+    let served = HeldMemory {
+        chain: parent,
+        referenced: Vec::new(),
+    };
+    let encoded = served_memory_plan(core, checkpoint, artifact, served);
     drop(running);
     core.encodes.leave(artifact, &flight);
     Ok(encoded?.map(|(_, chain)| chain))
@@ -2421,7 +2586,7 @@ fn own_image<D: Driver + 'static>(
             let chain = job.record.encoded.as_ref()?.memory_chain?;
             Some((chain, directory.join(&image.image)))
         }
-        Some(agentrun_publication::MemoryPlan::Sealed { file, chain })
+        Some(agentrun_publication::MemoryPlan::Sealed { file, chain, .. })
             if recorded_of(core, job.artifact_id) == Some(*chain) =>
         {
             Some((*chain, directory.join(file)))
@@ -2452,6 +2617,25 @@ pub(crate) fn own_images<D: Driver + 'static>(
         Err(error) => {
             tracing::warn!(%error, "the publications' own images were not read");
             Vec::new()
+        }
+    }
+}
+
+/// Writes the row of a new job; where another caller's stands already, that job is the answer.
+fn insert_job<D: Driver + 'static>(core: &Core<D>, job: &Job) -> Result<PublicationStatus> {
+    let row = job.row(core.now_ms())?;
+    let found = write_job(core, &job.record.operation_id, |txn| {
+        if let Some(row) = txn.publication_intent(&job.artifact_id)? {
+            return Ok(Some(row));
+        }
+        txn.insert_publication_intent(&row)?;
+        Ok(None)
+    })?;
+    match found {
+        Some(row) => Ok(Job::of(&row)?.status()),
+        None => {
+            core.jobs.wake.nudge();
+            Ok(job.status())
         }
     }
 }

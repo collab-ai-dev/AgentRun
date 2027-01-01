@@ -14,8 +14,8 @@ use std::sync::Arc;
 use crate::node::v1 as facts;
 use agentrun_identity::{ArtifactId, TenantId};
 use agentrun_scheduling::{
-    Holding, HoldingFlags, HostMemory, PressureLevel, ResourceName, ResourceVector, SharedMap,
-    StockKey, WarmKeyText, WarmStock,
+    Holding, HoldingFlags, HostCpu, HostMemory, PressureLevel, ResourceName, ResourceVector,
+    SharedMap, StockKey, WarmKeyText, WarmStock,
 };
 use snafu::ResultExt;
 
@@ -64,6 +64,8 @@ pub struct Host {
     pub pressure: PressureLevel,
     /// Measured host memory.
     pub host_memory: Option<HostMemory>,
+    /// How busy the host's CPUs are; none from a node that does not tell.
+    pub host_cpu: Option<HostCpu>,
     /// The network is degraded.
     pub traffic_degraded: bool,
     /// The node drains.
@@ -208,6 +210,10 @@ fn host(wire: &facts::HostState) -> Result<Host> {
         host_memory: wire.host_memory.map(|memory| HostMemory {
             total_mib: memory.total_mib,
             used_mib: memory.used_mib,
+        }),
+        host_cpu: wire.host_cpu.map(|cpu| HostCpu {
+            busy_64ths: cpu.busy_64ths,
+            threads_per_core: cpu.threads_per_core,
         }),
         traffic_degraded: wire.traffic_degraded,
         draining: wire.draining,

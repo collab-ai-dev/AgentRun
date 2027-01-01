@@ -362,7 +362,7 @@ every real node without one (a managed node's templates pin their own images). A
 `<drive>.manifest`, hashes the drive against its `tools_sha256`, reads the backend kernel's `<kernel>.manifest` (a `kernel_sha256` that is
 not the kernel's, or a revision that is not a whole number above 0 or `none`, fails the start; no attestation reads as no switcher), and
 builds the kit from them; a node without a drive registers no template, and the node file's templates register once inventory ended. A
-registration still takes no mount slot (no scratch base is prepared yet) and no whole-disk root, and its start is checked and kept in the row
+registration still takes no mount slot (no scratch base is prepared yet), and its start is checked and kept in the row
 but its application is not launched at boot (the engine sends no `StartApplication` from the start's shape yet).
 
 ### The form of a registered node's addresses
@@ -420,8 +420,8 @@ the policy and opens the gates before the VMM is lent its queue; the engine reco
 answered ([lifecycle/create.md](../lifecycle/create.md) step 11 against the engine's order). **Meanwhile**: a start whose VM has a NIC
 claims its run's slot, tells the network plane its facts and binds its policy before the VMM starts, and is lent a copy of the queue and
 the hub; its admission is placed in an egress worker group (a refusal is a retryable `network_unavailable`), recorded `open`, queued and
-its gates opened after the guest answered. Until then the guest's packets meet the closed gates. A VM with no NIC gets its run's slot at
-its admission. No `prepared` journal is written: a crash before the admission is recorded leaves no record of the slot, whose TAP the
+its gates opened after the guest answered. Until then the guest's packets meet the closed gates. A VM with no NIC has no slot and no
+admission: a restore of such a guest under a network is refused. No `prepared` journal is written: a crash before the admission is recorded leaves no record of the slot, whose TAP the
 next start reclaims (see the next entry).
 
 ### Slots a crashed control process held
@@ -513,8 +513,8 @@ agent's bytes. **Meanwhile**: unchanged; a disk build copies the attestation to 
 and `linux/aspace-switcher/0001-add-the-address-space-switcher.patch`, while the upstream series rule takes one flat list numbered
 from 0001, contiguous, and applies every patch in order. **Meanwhile**: `upstream/patches/linux/` holds
 `0001-ovl-an-ACL-of-a-file-on-a-read-only-lower-can-be-cha.patch` (every recipe on the pinned source),
-`0002-mm-answer-android-ashmem-ioctls-on-memfd-files.patch` (recipe `android`) and `0003-add-the-address-space-switcher.patch` (recipe
-`switcher`). No two touch a common file, so each applies alone and all apply together to the pinned commit.
+`0002-mm-answer-android-ashmem-ioctls-on-memfd-files.patch` (recipe `android`), `0003-add-the-address-space-switcher.patch` (recipe
+`switcher`) and `0004-binder-find-the-process-to-freeze-in-the-caller-s-PI.patch` (recipe `android`). No two touch a common file, so each applies alone and all apply together to the pinned commit.
 
 ### The switcher's hook lines
 
@@ -532,14 +532,6 @@ line, as the page says, so those two upstream lines change.
 `noexec`, so `do_mmap` refuses `PROT_EXEC` with `EPERM` before the device's `mmap` runs. **Meanwhile**: the answer is `EPERM`; the
 device's own check (and its `EINVAL`) stays for a mapping that reaches it, and no mapping of a space descriptor can become executable,
 since the device also clears `VM_MAYEXEC` (an `mprotect` to `PROT_EXEC` answers `EACCES`). The `page` self-test accepts either answer.
-
-### The local COW engine's settle inside Firecracker
-
-[vmm/firecracker.md](../vmm/firecracker.md#local-cow-engine) bounds a running cut's settle at 150 ms of draining completions, and
-the async engine keeps requests in flight. The engine `agentrun-cow` gives the VMM is synchronous: one request runs whole on the
-thread that serves its queue. **Meanwhile**: a `LocalCow` request completes before its queue thread takes the next one, so a drive
-that answers an update holds no request and the settle is immediate; the 150 ms bound only logs a warning when an update takes
-longer. No submission batching across requests of one queue.
 
 ### Seccomp rules the Firecracker page calls "none new"
 

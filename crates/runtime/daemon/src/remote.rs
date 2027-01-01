@@ -1,7 +1,7 @@
 //! The remote process (`agentrund remote --config FILE`): its start order ([`START_ORDER`]) over
 //! `agentrun-remote`, `READY=1` once the channel socket is bound, the socket kept in the unit's
 //! descriptor store so a dial waits in the backlog across a restart, a watchdog fed while the
-//! shared state answers its probe, and a stop that ends fetches and leaves every device started
+//! process makes progress, and a stop that ends fetches and leaves every device started
 //! for the next process: the rings serve them until the process ends, which tears nothing down.
 //!
 //! The process is composed by [`agentrun_remote::compose`]: the durable origin client and the
@@ -22,8 +22,10 @@ use agentrun_remote::compose::{Composed, Composition, compose, origin_config};
 use agentrun_remote::copies::CellCalls;
 use agentrun_remote::process::{
     ProcessLock, RemoteProcess, Runtimes, bind_socket, check_threads, descriptor_need,
-    mark_io_flusher, raise_descriptor_limit, size_descriptor_table,
+    forbid_dumps, mark_io_flusher, raise_descriptor_limit, reserve_block_descriptors,
+    size_descriptor_table, state_memory,
 };
+use agentrun_remote::service::{Phase, RemoteService};
 use agentrun_remote::settings::ProcessSettings;
 use agentrun_tls::{HopIdentity, IdentityFiles};
 use bytes::Bytes;
@@ -32,22 +34,23 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cell::CellClient;
 use crate::error::{DaemonError, Result, boxed};
-use crate::start::{LANDLOCK, Progress, RunMode, Step, not_composed, step};
+use crate::start::{LANDLOCK, Progress, RunMode, Step, step};
 use crate::systemd::Manager;
 
 /// The remote process's start order.
 pub const START_ORDER: &[Step] = &[
     step("take the descriptors systemd kept"),
     step("check the thread bound against the host's limits"),
+    step("claim the stores for this boot of the host"),
     step(LANDLOCK),
     step("lock the remote lock"),
     step("raise the descriptor limit and mark an I/O flusher"),
+    step("reserve the lowest descriptors for block devices"),
     step("build the serving and background runtimes"),
-    not_composed("reserve the lowest descriptors for block devices"),
     step("refuse a live backing of another channel major"),
     step("mint the device mark"),
     step("bind the channel socket or take the kept one; send READY=1"),
-    step("open the peer endpoint and the durable origin client"),
+    step("bind the peer endpoint, or try again beside the rest"),
     step("reopen every backing an earlier process left"),
     step("serve"),
     step("stop: end fetches, leave every device for the next process"),
@@ -58,6 +61,54 @@ pub const CHANNEL_SOCKET: &str = "remote";
 
 /// How long a serving stall the watchdog tolerates before it starves.
 pub const SERVING_STALL: Duration = Duration::from_secs(8);
+
+/// How long the watchdog tolerates that no further backing of an earlier process is reopened: one
+/// may wait for its chain at an origin that answers late, and a restart would only begin again.
+pub const REOPENING_STALL: Duration = Duration::from_secs(300);
+
+/// Whether the process makes progress, for which its watchdog is fed. The service manager counts
+/// from `READY=1`, which stands before the backings are reopened, so the judge does too.
+#[derive(Debug)]
+struct Progressing {
+    /// The backings reopened when their count last moved, and when that was.
+    moved: Mutex<(u64, tokio::time::Instant)>,
+}
+
+impl Progressing {
+    fn new() -> Self {
+        Progressing {
+            moved: Mutex::new((0, tokio::time::Instant::now())),
+        }
+    }
+
+    /// Of a process that serves, whether its shared state answers its probe; of one that reopens
+    /// its backings, whether their count moves.
+    fn judge(&self, phase: Phase, unanswered_ms: u64, reopened: u64) -> bool {
+        match phase {
+            Phase::Serving | Phase::Stopping => {
+                u128::from(unanswered_ms) < SERVING_STALL.as_millis()
+            }
+            Phase::Recovering => {
+                let mut moved = self.moved.lock();
+                if moved.0 != reopened {
+                    *moved = (reopened, tokio::time::Instant::now());
+                }
+                moved.1.elapsed() < REOPENING_STALL
+            }
+        }
+    }
+
+    /// As [`Progressing::judge`] for `service`; no further device command goes out of one that
+    /// is lost.
+    fn is_made_by(&self, service: &RemoteService) -> bool {
+        !service.is_lost()
+            && self.judge(
+                service.phase(),
+                service.status().unanswered_ms,
+                service.backings().reopened(),
+            )
+    }
+}
 
 /// What the remote process reads of the node file.
 pub fn settings(configuration: &NodeConfiguration) -> ProcessSettings {
@@ -122,19 +173,21 @@ fn device_plane(
     settings: &ProcessSettings,
     probes: Option<agentrun_capability::ProbeContext>,
 ) -> Result<
-    Option<agentrun_remote::driver::stock::StockedPlane<agentrun_remote::driver::ublk::UblkPlane>>,
+    Option<
+        agentrun_remote::driver::stocked::StockedPlane<agentrun_remote::driver::ublk::UblkPlane>,
+    >,
 > {
-    use agentrun_capability::{CapabilityFamily, HostCapabilities, HostProber, Process};
+    use agentrun_capability::{CAPABILITY_ENABLED, HostCapabilities, HostProber, Process};
     use agentrun_remote::driver::ahead::{AheadPlane, AheadSettings, StartedAhead};
-    use agentrun_remote::driver::stock::{PlaneStock, StockSettings, StockedPlane};
+    use agentrun_remote::driver::stock::{PlaneStock, StockSettings};
+    use agentrun_remote::driver::stocked::StockedPlane;
     let Some(probes) = probes else {
         return Ok(None);
     };
     let wanted = crate::backend::decided_capabilities(Process::Remote, None, configuration);
     let prober = HostProber::new(probes);
-    let host =
-        HostCapabilities::decide(Process::Remote, &wanted, &prober, &CapabilityFamily::new())
-            .map_err(boxed("qualify the host"))?;
+    let host = HostCapabilities::decide(Process::Remote, &wanted, &prober, &CAPABILITY_ENABLED)
+        .map_err(boxed("qualify the host"))?;
     let workers = configuration.remote.device_control_workers;
     let plane = agentrun_remote::driver::ublk::UblkPlane::on_host(
         u32::try_from(settings.bounds.device_ring_threads).unwrap_or(u32::MAX),
@@ -142,25 +195,19 @@ fn device_plane(
         (workers > 0).then_some(workers),
         &host,
         &configuration.pool.ublk.mark_directory,
+        &settings.unit.system_dir,
     )
     .map_err(boxed("start the ublk device plane"))?;
     let plane = std::sync::Arc::new(plane);
     let pool = &configuration.pool.ublk;
     let stock_settings =
         StockSettings::new(pool, configuration.remote_memory.device_queues, settings);
-    let ahead_settings = AheadSettings::new(
-        pool,
-        &stock_settings,
-        &plane.caps(),
-        &settings.unit.system_dir,
-    );
+    let ahead_settings = AheadSettings::new(pool, &stock_settings, &plane.caps());
     let stock = PlaneStock::open(
-        plane.stock_parts(),
+        plane.stock_parts(&settings.unit.run_dir),
         stock_settings.without_started(&ahead_settings),
     );
-    // Opened where a kind is kept, and where a gone process left devices started ahead: only
-    // its sweep stops those, whether or not this node keeps any.
-    let ahead = StartedAhead::open_where_needed(
+    let ahead = StartedAhead::open(
         std::sync::Arc::clone(&plane) as std::sync::Arc<dyn AheadPlane>,
         std::sync::Arc::clone(&stock),
         ahead_settings,
@@ -170,15 +217,24 @@ fn device_plane(
 
 /// The remote process's calls to its cell: a client of the API servers at
 /// `node.control_plane_url` with the node's identity token (`node.node_token_file`) and its
-/// `[tls]` identity, each call bounded by `node.control_request_timeout_secs`. The token is read
-/// at the start, which refuses a file outside the secret rules, and again when the cell answers
+/// `[tls]` identity, each call bounded by `node.control_request_timeout_secs`. The token and the
+/// identity are read at the start, by each call while they cannot be (no guest's device waits for
+/// the cell, so they keep the process from no start), and the token again when the cell answers
 /// `401`, so a rotation needs no restart.
 pub struct RemoteCell {
     url: String,
     token_file: PathBuf,
-    identity: Option<HopIdentity>,
+    identity: Option<IdentityFiles>,
     timeout: Duration,
-    current: Mutex<(String, CellClient)>,
+    current: Mutex<Option<Connected>>,
+}
+
+/// The client in use, and what it was made of.
+#[derive(Clone)]
+struct Connected {
+    token: String,
+    identity: Option<HopIdentity>,
+    client: CellClient,
 }
 
 impl std::fmt::Debug for RemoteCell {
@@ -208,28 +264,41 @@ impl RemoteCell {
                 "a managed node names node.control_plane_url and node.node_token_file",
             ));
         };
-        let identity = configuration
-            .tls
-            .as_ref()
-            .map(|tls| {
-                HopIdentity::load(&IdentityFiles {
-                    certificate: tls.cert_file.clone(),
-                    key: tls.key_file.clone(),
-                    ca: tls.ca_file.clone(),
-                })
-            })
-            .transpose()
-            .map_err(boxed("load the node's TLS identity"))?;
-        let timeout = Duration::from_secs(node.control_request_timeout_secs.max(1));
-        let token = read_token(token_file)?;
-        let client = CellClient::new(url, token.clone(), identity.clone(), timeout)?;
-        Ok(Some(RemoteCell {
+        let cell = RemoteCell {
             url: url.clone(),
             token_file: token_file.clone(),
+            identity: configuration.tls.as_ref().map(|tls| IdentityFiles {
+                certificate: tls.cert_file.clone(),
+                key: tls.key_file.clone(),
+                ca: tls.ca_file.clone(),
+            }),
+            timeout: Duration::from_secs(node.control_request_timeout_secs.max(1)),
+            current: Mutex::new(None),
+        };
+        if let Err(error) = cell.client() {
+            tracing::error!(error = ?error, "no client of the cell yet: each call to it tries again");
+        }
+        Ok(Some(cell))
+    }
+
+    /// The client in use, made now where there is none.
+    fn client(&self) -> Result<CellClient> {
+        let mut current = self.current.lock();
+        if let Some(connected) = current.as_ref() {
+            return Ok(connected.client.clone());
+        }
+        let identity = (self.identity.as_ref())
+            .map(HopIdentity::load)
+            .transpose()
+            .map_err(boxed("load the node's TLS identity"))?;
+        let token = read_token(&self.token_file)?;
+        let client = CellClient::new(&self.url, token.clone(), identity.clone(), self.timeout)?;
+        *current = Some(Connected {
+            token,
             identity,
-            timeout,
-            current: Mutex::new((token, client)),
-        }))
+            client: client.clone(),
+        });
+        Ok(client)
     }
 
     /// The client of the token the file holds now, where it changed since the last read.
@@ -242,17 +311,15 @@ impl RemoteCell {
             }
         };
         let mut current = self.current.lock();
-        if current.0 == token {
+        let connected = current.as_mut()?;
+        if connected.token == token {
             return None;
         }
-        match CellClient::new(
-            &self.url,
-            token.clone(),
-            self.identity.clone(),
-            self.timeout,
-        ) {
+        let identity = connected.identity.clone();
+        match CellClient::new(&self.url, token.clone(), identity, self.timeout) {
             Ok(client) => {
-                *current = (token, client.clone());
+                connected.token = token;
+                connected.client = client.clone();
                 Some(client)
             }
             Err(error) => {
@@ -271,7 +338,7 @@ type CellAnswer<'a> = std::pin::Pin<
 impl CellCalls for RemoteCell {
     fn post<'a>(&'a self, path: &'a str, body: &'a serde_json::Value) -> CellAnswer<'a> {
         Box::pin(async move {
-            let client = self.current.lock().1.clone();
+            let client = self.client().map_err(BoxError::new)?;
             let (status, answer) = client.post(path, body).await?;
             if status == http::StatusCode::UNAUTHORIZED
                 && let Some(client) = self.reread()
@@ -333,6 +400,7 @@ async fn serve_metrics(
     for collection in agentrun_remote::metrics::collections() {
         REGISTRY.register_collection(*collection);
     }
+    REGISTRY.register(&agentrun_capability::CAPABILITY_ENABLED);
     agentrun_tls::register_metrics(&REGISTRY);
     let listener = agentrun_telemetry::MetricsListener::bind(
         agentrun_telemetry::MetricsAddress::Tcp(listen),
@@ -384,6 +452,10 @@ pub fn run(
     mode: RunMode,
 ) -> Result<()> {
     let mut progress = Progress::new("remote", START_ORDER, &manager);
+    // Embedded, the process is a test runner's.
+    if mode.qualify_host {
+        forbid_dumps().map_err(boxed("forbid dumps of the process"))?;
+    }
     progress.enter("take the descriptors systemd kept");
     let kept = manager.take_inherited(CHANNEL_SOCKET);
     let settings = settings(configuration);
@@ -395,6 +467,14 @@ pub fn run(
         Err(error) if !mode.qualify_host => tracing::warn!(%error, "the thread bound is not held"),
         Err(error) => return Err(boxed("check the thread bound")(error)),
     }
+    state_memory(&settings.bounds).map_err(boxed("state the memory bound"))?;
+
+    // Before the ruleset: a store is moved aside in the directory it stands in, which may be out
+    // of the process's reach later. A second process that runs meanwhile finds them claimed.
+    progress.enter("claim the stores for this boot of the host");
+    let node = &configuration.node;
+    let host = crate::control::host_boot(&node.run_dir, node.instance_uid.as_deref())?;
+    crate::boot_stores::claim_for_remote(configuration, &host.boot_id)?;
 
     // What the probes know of the host's accounts, which the ruleset leaves out.
     let probes = mode
@@ -408,7 +488,7 @@ pub fn run(
     }
 
     progress.enter("lock the remote lock");
-    let _lock = ProcessLock::take(&settings.unit.lock_path()).map_err(boxed("take the lock"))?;
+    let lock = ProcessLock::take(&settings.unit.lock_path()).map_err(boxed("take the lock"))?;
 
     progress.enter("raise the descriptor limit and mark an I/O flusher");
     let descriptors = descriptor_need(configuration.node.max_sandboxes);
@@ -431,6 +511,14 @@ pub fn run(
         Err(error) => return Err(boxed("mark an I/O flusher")(error)),
     }
 
+    progress.enter("reserve the lowest descriptors for block devices");
+    match reserve_block_descriptors() {
+        Ok(()) => {}
+        // Embedded, the limit of descriptors may be below them.
+        Err(error) if !mode.qualify_host => tracing::warn!(%error, "no descriptor is reserved"),
+        Err(error) => return Err(boxed("reserve the lowest descriptors")(error)),
+    }
+
     progress.enter("build the serving and background runtimes");
     let runtimes = Runtimes::build(&settings.bounds).map_err(boxed("build the runtimes"))?;
     let metrics_access = agentrun_telemetry::MetricsAccess {
@@ -439,6 +527,7 @@ pub fn run(
     };
     let device_reads = runtimes.device_reads.handle().clone();
     let background = runtimes.background.handle().clone();
+    let watched = background.clone();
     let shared = &manager;
     let served: Result<()> = runtimes.serving.block_on(async move {
         let manager = shared;
@@ -463,11 +552,22 @@ pub fn run(
                 listener
             }
         };
+        let watchdog = CancellationToken::new();
+        let mut fed = None;
+        let ready = |service: &Arc<RemoteService>| {
+            manager.ready("the channel answers; reopening backings");
+            let (manager, service) = (Arc::clone(manager), Arc::clone(service));
+            let (progressing, stop) = (Progressing::new(), watchdog.clone());
+            fed = Some(tokio::spawn(async move {
+                let alive = move || progressing.is_made_by(&service);
+                manager.feed_watchdog(alive, stop).await;
+            }));
+        };
         let process = start(
             configuration,
             &settings,
             listener,
-            manager,
+            ready,
             probes,
             device_reads,
             background,
@@ -476,26 +576,18 @@ pub fn run(
 
         progress.enter("serve");
         manager.status("serving");
-        let watchdog = CancellationToken::new();
         tokio::spawn(agentrun_tls::keep_identities(
             watchdog.clone().cancelled_owned(),
         ));
-        let fed = {
-            let manager = Arc::clone(manager);
-            let service = Arc::clone(process.service());
-            let stop = watchdog.clone();
-            tokio::spawn(async move {
-                let alive =
-                    move || u128::from(service.status().unanswered_ms) < SERVING_STALL.as_millis();
-                manager.feed_watchdog(alive, stop).await;
-            })
-        };
+        tokio::spawn(agentrun_remote::lag::watch(watched, watchdog.clone()));
         stopped(stop, mode.signals).await;
 
         progress.enter("stop: end fetches, leave every device for the next process");
         manager.stopping("ending fetches; devices stay for the next process");
         watchdog.cancel();
-        let _ = fed.await;
+        if let Some(fed) = fed {
+            let _ = fed.await;
+        }
         // The listener takes no new scrape; one a scraper still reads is not waited for, so
         // it cannot hold the stop.
         if let Some((stop_metrics, _)) = metrics {
@@ -510,6 +602,8 @@ pub fn run(
         // and would drop the reads handed to them, which the rings would answer as failed
         // where the kernel hands an unanswered read to the next process.
         std::mem::forget(runtimes);
+        // The next process may take the devices once this one is gone, and no sooner.
+        std::mem::forget(lock);
     }
     served
 }
@@ -518,7 +612,7 @@ async fn start(
     configuration: &NodeConfiguration,
     settings: &ProcessSettings,
     listener: tokio::net::UnixListener,
-    manager: &Manager,
+    ready: impl FnOnce(&Arc<RemoteService>),
     probes: Option<agentrun_capability::ProbeContext>,
     device_reads: tokio::runtime::Handle,
     background: tokio::runtime::Handle,
@@ -553,12 +647,10 @@ async fn start(
         endpoint,
         serves_devices,
     } = composed.map_err(boxed("compose the remote process"))?;
-    tracing::info!(%endpoint, serves_devices, "the peer endpoint and the origin client are open");
-    RemoteProcess::start(parts, listener, || {
-        manager.ready("the channel answers; reopening backings");
-    })
-    .await
-    .map_err(boxed("start the remote process"))
+    tracing::info!(endpoint, serves_devices, "the remote process is composed");
+    RemoteProcess::start(parts, listener, ready)
+        .await
+        .map_err(boxed("start the remote process"))
 }
 
 /// What `remote-ask close-backings` did.

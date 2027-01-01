@@ -166,6 +166,7 @@ pub async fn publish(request: &PublishRequest) -> Result<Registration> {
                 copy,
                 size: blob.size,
                 resume: None,
+                minted: true,
             }
             .send(Arc::new(file), Arc::new(NoPermits))
             .await

@@ -4,15 +4,23 @@
 //!   context through DAMON's sysfs administration directory: it pages out file pages untouched
 //!   for that age, leaves anonymous pages alone, over every `System RAM` range of `/proc/iomem`
 //!   (ranges at most 1 GiB apart taken as one), with the node's quotas and watermarks and the
-//!   reclaim module's own intervals (sample 5 ms, aggregate 100 ms, update 1 s). A kernel
-//!   without DAMON's sysfs runs no reclaim, and the agent starts.
+//!   reclaim module's own intervals (sample 5 ms, aggregate 100 ms, update 1 s). A pass that has
+//!   more than its quota takes the longest untouched first. A kernel without DAMON's sysfs runs
+//!   no reclaim, and the agent starts.
 //! - **The pacer** takes whichever reclaim runs: the agent's context where one runs, otherwise
 //!   the kernel's reclaim module where it is enabled. It looks every 30 s on the blocking pool.
-//!   A running reclaim stops once it ran for at least its minimum age plus two looks and two
-//!   looks in a row each gave back less than 8 MiB. A stopped reclaim keeps its floor (the
-//!   lowest file pages seen since the stop) and starts again when file pages reach 16 MiB above
-//!   it, unless a capture's stop holds it until the next restore's seed. A stop or a start that
-//!   fails changes nothing, and the next look tries again; the first failure is logged once.
+//!   A look is quiet where it gave back less than 8 MiB, or the guest holds less than 16 MiB of
+//!   file pages: the agent's own pages then go and come back with each look. A running reclaim
+//!   stops after two quiet looks in a row, once it ran for at least twice its minimum age plus two
+//!   looks: the first pass over a page only marks it, and the one an age later takes it. A stopped
+//!   reclaim keeps its floor (the lowest file pages seen since the stop) and starts again when
+//!   file pages reach 16 MiB above it, unless a capture's stop holds it until the next restore's
+//!   seed. A stop or a start that fails changes nothing, and the next look tries again; the first
+//!   failure is logged once.
+//! - **What starts in the module's place** is a context over the module's range, with its age.
+//!   The module keeps its scheme between two runs, and with it the place where its quota ended
+//!   the last pass; the run after it waits for a target that is gone, reads as enabled and takes
+//!   nothing until the guest boots again. A snapshot would carry that to every restored guest.
 //!   A reclaim age a seed gives is written at the next look and takes effect at once where the
 //!   context runs, or at its start. The pacer's state lives in guest memory, so a snapshot
 //!   carries it to every restored guest.
@@ -32,6 +40,8 @@ pub const LOOK: Duration = Duration::from_secs(30);
 pub const QUIET_BYTES: u64 = 8 << 20;
 /// File pages this far above the floor start a stopped reclaim again.
 pub const RESTART_ABOVE_FLOOR: u64 = 16 << 20;
+/// A guest that holds less file pages than this has little to give back, whatever a look took.
+pub const FEW_FILE_PAGES: u64 = 16 << 20;
 /// The looks in a row that gave back little before a stop.
 const QUIET_LOOKS: u32 = 2;
 /// The context's sampling interval.
@@ -73,25 +83,41 @@ fn state(damon: &Path) -> PathBuf {
     damon.join("kdamonds/0/state")
 }
 
-/// The age of the scheme, in aggregation intervals, for an age in milliseconds.
+/// The age of the scheme, in aggregation intervals, for an age in milliseconds: at least one,
+/// since none matches pages in use.
 pub fn age_intervals(age_ms: u64) -> u64 {
-    age_ms.saturating_mul(1_000) / AGGREGATE_US
+    (age_ms.saturating_mul(1_000) / AGGREGATE_US).max(1)
 }
 
-/// Starts the agent's DAMON context over the ranges of `iomem` (the text of `/proc/iomem`), its
-/// scheme paging out file pages untouched for `age_ms`. A kernel without DAMON's sysfs runs no
-/// reclaim: `Ok(false)`. A write the kernel refuses fails the start.
+/// Starts the agent's DAMON context over `ranges`, its scheme paging out file pages untouched for
+/// `age_ms`. A kernel without DAMON's sysfs runs no reclaim: `Ok(false)`. A write the kernel
+/// refuses fails the start and leaves no context: a half of one would read as a stopped one, and
+/// may lack the filter that keeps it off anonymous pages.
 pub fn start_context(
     system: &dyn ReclaimSystem,
     damon: &Path,
-    iomem: &str,
+    ranges: &[(u64, u64)],
     age_ms: u64,
 ) -> std::io::Result<bool> {
-    let kdamonds = damon.join("kdamonds");
-    if system.read(&kdamonds.join("nr_kdamonds")).is_err() {
+    let count = damon.join("kdamonds/nr_kdamonds");
+    if system.read(&count).is_err() {
         return Ok(false);
     }
-    let ranges = crate::memory::reclaim_ranges(iomem);
+    write_context(system, damon, ranges, age_ms)
+        .inspect_err(|_| {
+            let _ = system.write(&count, "0");
+        })
+        .map(|()| true)
+}
+
+/// Writes the whole context, its state last.
+fn write_context(
+    system: &dyn ReclaimSystem,
+    damon: &Path,
+    ranges: &[(u64, u64)],
+    age_ms: u64,
+) -> std::io::Result<()> {
+    let kdamonds = damon.join("kdamonds");
     let write = |path: PathBuf, value: &str| system.write(&path, value);
     write(kdamonds.join("nr_kdamonds"), "1")?;
     let contexts = kdamonds.join("0/contexts");
@@ -113,7 +139,10 @@ pub fn start_context(
     write(context.join("schemes/nr_schemes"), "1")?;
     let scheme = scheme(damon);
     write(scheme.join("action"), "pageout")?;
+    // Every bound of every pattern: a new scheme's are 0, and a range of 0 matches no region.
     let pattern = scheme.join("access_pattern");
+    write(pattern.join("sz/min"), "4096")?;
+    write(pattern.join("sz/max"), &u64::MAX.to_string())?;
     write(pattern.join("nr_accesses/min"), "0")?;
     write(pattern.join("nr_accesses/max"), "0")?;
     write(pattern.join("age/min"), &age_intervals(age_ms).to_string())?;
@@ -125,6 +154,10 @@ pub fn start_context(
         quotas.join("reset_interval_ms"),
         &QUOTA_RESET_MS.to_string(),
     )?;
+    let weights = quotas.join("weights");
+    write(weights.join("sz_permil"), "0")?;
+    write(weights.join("nr_accesses_permil"), "0")?;
+    write(weights.join("age_permil"), "1")?;
     for (name, value) in WATERMARKS {
         write(scheme.join("watermarks").join(name), value)?;
     }
@@ -133,8 +166,7 @@ pub fn start_context(
     write(filters.join("nr_filters"), "1")?;
     write(filters.join("0/type"), "anon")?;
     write(filters.join("0/matching"), "Y")?;
-    write(state(damon), "on")?;
-    Ok(true)
+    write(state(damon), "on")
 }
 
 /// What the pacer keeps between looks.
@@ -202,6 +234,7 @@ impl Pacer {
     /// logged.
     pub fn start(&self) -> bool {
         let mut looks = self.looks.lock();
+        let _switching = self.hold.switching.lock();
         self.start_once(&mut looks)
     }
 
@@ -213,8 +246,8 @@ impl Pacer {
             return false;
         }
         looks.tried_start = true;
-        let iomem = self.system.read(&self.iomem).unwrap_or_default();
-        match start_context(self.system.as_ref(), &self.paths.damon, &iomem, age) {
+        let ranges = self.ram_ranges();
+        match start_context(self.system.as_ref(), &self.paths.damon, &ranges, age) {
             Ok(started) => {
                 if started {
                     looks.written_age = Some(age);
@@ -226,6 +259,31 @@ impl Pacer {
                 false
             }
         }
+    }
+
+    /// The guest's memory, as the ranges a context takes.
+    fn ram_ranges(&self) -> Vec<(u64, u64)> {
+        crate::memory::reclaim_ranges(&self.system.read(&self.iomem).unwrap_or_default())
+    }
+
+    /// Starts a context in the place of the stopped module: over its range, with its age.
+    fn replace_module(&self, looks: &mut Looks) -> std::io::Result<()> {
+        let bound = |name: &str| {
+            self.read(&self.paths.module.join(name))?
+                .parse::<u64>()
+                .ok()
+        };
+        let ranges = match (bound("monitor_region_start"), bound("monitor_region_end")) {
+            (Some(start), Some(end)) if start < end => vec![(start, end)],
+            _ => self.ram_ranges(),
+        };
+        let age = self.min_age_ms(Paced::Module, looks);
+        if !start_context(self.system.as_ref(), &self.paths.damon, &ranges, age)? {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        looks.written_age = Some(age);
+        looks.paced = Some(Paced::Context);
+        Ok(())
     }
 
     fn read(&self, path: &Path) -> Option<String> {
@@ -284,13 +342,14 @@ impl Pacer {
 
     /// Stops or starts the reclaim: answers whether the write landed.
     fn switch(&self, paced: Paced, on: bool, looks: &mut Looks) -> bool {
-        let (path, value) = match (paced, on) {
-            (Paced::Context, true) => (state(&self.paths.damon), "on"),
-            (Paced::Context, false) => (state(&self.paths.damon), "off"),
-            (Paced::Module, true) => (self.paths.module.join("enabled"), "Y"),
-            (Paced::Module, false) => (self.paths.module.join("enabled"), "N"),
+        let write = |path: PathBuf, value: &str| self.system.write(&path, value);
+        let switched = match (paced, on) {
+            (Paced::Context, true) => write(state(&self.paths.damon), "on"),
+            (Paced::Context, false) => write(state(&self.paths.damon), "off"),
+            (Paced::Module, true) => self.replace_module(looks),
+            (Paced::Module, false) => write(self.paths.module.join("enabled"), "N"),
         };
-        match self.system.write(&path, value) {
+        match switched {
             Ok(()) => true,
             Err(error) => {
                 if !looks.logged {
@@ -342,7 +401,9 @@ impl Pacer {
     /// grew past its floor.
     pub fn look(&self) {
         let mut looks = self.looks.lock();
-        // A module that a capture's stop stopped ran, whether or not a look saw it.
+        // A capture's stop, and the regions of a guest that grows, wait for the whole look.
+        let _switching = self.hold.switching.lock();
+        // A module that a stop stopped ran, whether or not a look saw it.
         let stopped = self.hold.module.load(Ordering::Relaxed);
         // A reclaim age a seed gave starts the context where no reclaim runs.
         let idle = match self.reclaim() {
@@ -380,15 +441,20 @@ impl Pacer {
                 _ => None,
             };
             looks.applied = applied;
+            let few = || self.file_pages().is_some_and(|file| file < FEW_FILE_PAGES);
             looks.quiet = match gave {
-                Some(bytes) if bytes < QUIET_BYTES => looks.quiet + 1,
+                Some(bytes) if bytes < QUIET_BYTES || few() => looks.quiet + 1,
                 _ => 0,
             };
             let ran = LOOK.saturating_mul(u32::try_from(looks.running_looks).unwrap_or(u32::MAX));
-            let due =
-                Duration::from_millis(self.min_age_ms(paced, &looks)).saturating_add(LOOK * 2);
+            let due = Duration::from_millis(self.min_age_ms(paced, &looks))
+                .saturating_add(LOOK)
+                .saturating_mul(2);
             if ran >= due && looks.quiet >= QUIET_LOOKS && self.switch(paced, false, &mut looks) {
                 looks.running = false;
+                if paced == Paced::Module {
+                    self.hold.module.store(true, Ordering::Relaxed);
+                }
                 self.hold
                     .floor
                     .store(self.file_pages().unwrap_or(0), Ordering::Relaxed);

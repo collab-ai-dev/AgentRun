@@ -108,6 +108,16 @@ pub enum IngressError {
         location: Location,
     },
 
+    #[snafu(display(
+        "the {what} is not at {listen}, where this process is configured: restart the unit to move it"
+    ))]
+    ListenerMoved {
+        what: &'static str,
+        listen: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the hot upgrade's peer broke the handoff: {reason}"))]
     Handoff {
         reason: String,
@@ -142,7 +152,7 @@ impl ErrorExt for IngressError {
             IngressError::Unsupported { .. } => {
                 StatusCode::Public(PublicCode::UnsupportedCombination.answer())
             }
-            IngressError::UpgradeRefused { .. } => {
+            IngressError::UpgradeRefused { .. } | IngressError::ListenerMoved { .. } => {
                 StatusCode::Public(PublicCode::LifecycleConflict.answer())
             }
             IngressError::Bind { .. }

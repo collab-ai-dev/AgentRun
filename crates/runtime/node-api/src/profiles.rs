@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::error::{DomainSnafu, EncodeSnafu, IdentitySnafu, NodeApiError, Result, StoreSnafu};
-use crate::start::{CREATE_WAIT, Native, PublicStart, SizeAsk, public_network_binding};
+use crate::start::{Native, PublicStart, SizeAsk, public_network_binding};
 
 /// The node database's metadata key the profiles are kept under.
 const PROFILES_KEY: &str = "standalone_warm_profiles";
@@ -203,7 +203,7 @@ fn engine_profile<D: Driver + 'static>(
             placement_operation_id: None,
             target_instance: None,
             not_after_ms: None,
-            budget: engine.settings().max_create_budget.min(CREATE_WAIT),
+            budget: engine.settings().create_wait(),
             digest: SemanticDigest::of_bytes(sandbox.to_string().as_bytes()),
             source: StartSource::Template {
                 reference: source.template,

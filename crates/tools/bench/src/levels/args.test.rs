@@ -110,6 +110,8 @@ fn each_level_s_target_is_its_design_goal() {
     assert_eq!(Level::Template.target_ms(), Some(500.0));
     assert_eq!(Level::Exec.target_ms(), Some(1.5));
     assert_eq!(Level::Supply.target_ms(), None);
+    // Each guest's system has a goal of its own, which the caller names.
+    assert_eq!(Level::Pause.target_ms(), None);
     let args = parse(&["--level", "template", "--target-ms", "250"]);
     assert_eq!(args.target(), Some(250.0));
 }
@@ -126,6 +128,19 @@ fn a_target_is_required_only_where_there_is_one() {
         Ok(())
     );
     assert!(refusal(&["--level", "warm", "--target-ms", "0"]).contains("--target-ms"));
+}
+
+#[test]
+fn a_guest_that_runs_is_named_to_the_levels_of_one_guest() {
+    let sandbox = "s";
+    for level in ["exec", "pause"] {
+        assert_eq!(
+            parse(&["--level", level, "--sandbox", sandbox]).check(),
+            Ok(())
+        );
+    }
+    let refused = refusal(&["--level", "warm", "--sandbox", sandbox]);
+    assert!(refused.contains("--level pause"), "{refused}");
 }
 
 #[test]
@@ -215,6 +230,8 @@ fn every_flag_of_the_surface_is_named() {
         "origin_template",
         "origin_concurrency",
         "density_settle_secs",
+        "density_start",
+        "cgroup",
         "arrival_rates",
         "pool_wait_secs",
         "output",
@@ -234,6 +251,7 @@ fn every_flag_of_the_surface_is_named() {
         "duration_secs",
         "warmup_secs",
         "ramp_secs",
+        "paused_secs",
         "target_ms",
         "require_target",
     ];
@@ -254,6 +272,15 @@ fn zero_samples_are_refused() {
         refusal(&["--level", "warm", "--create-timeout-secs", "0"]),
         "--create-timeout-secs must be greater than zero"
     );
+}
+
+#[test]
+fn a_restored_density_names_the_admin_s_bearer() {
+    let restored = ["--level", "density", "--density-start", "restore"];
+    assert!(refusal(&restored).contains("--admin-token-file"));
+    let args = parse(&[&restored[..], &["--admin-token-file", "/admin"]].concat());
+    assert_eq!(args.density_start, DensityStart::Restore);
+    assert!(refusal(&["--level", "warm", "--cgroup", "/sys/fs/cgroup/n"]).contains("density"));
 }
 
 #[test]

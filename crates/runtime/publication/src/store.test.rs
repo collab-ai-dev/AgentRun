@@ -22,6 +22,7 @@ fn a_closure_is_laid_out_once_and_answered_from_after() {
             &checkpoint.operation,
             &checkpoint.dir,
             &checkpoint.row.layout,
+            &[],
         )
         .unwrap();
     assert!(!laid.reused);
@@ -38,10 +39,49 @@ fn a_closure_is_laid_out_once_and_answered_from_after() {
             &operation(),
             &checkpoint.dir,
             &checkpoint.row.layout,
+            &[],
         )
         .unwrap();
     assert!(again.reused);
     assert_eq!(again.copied_bytes, 0);
+}
+
+#[test]
+fn a_file_that_a_chain_stands_for_is_not_copied() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let lay_out = |chained: &[&str]| {
+        store.lay_out(
+            &checkpoint.artifact,
+            &checkpoint.operation,
+            &checkpoint.dir,
+            &checkpoint.row.layout,
+            chained,
+        )
+    };
+    let laid = lay_out(&["memory.bin"]).unwrap();
+    assert!(!laid.dir.join("memory.bin").exists());
+    assert!(laid.dir.join("vmstate.bin").exists());
+    assert!(lay_out(&["memory.bin"]).unwrap().reused);
+    // A later plan that reads the file has it copied.
+    let whole = lay_out(&[]).unwrap();
+    assert!(!whole.reused && whole.copied_bytes > laid.copied_bytes);
+    assert_eq!(
+        fs::read(whole.dir.join("memory.bin")).unwrap(),
+        fs::read(checkpoint.dir.join("memory.bin")).unwrap()
+    );
+    assert!(lay_out(&["memory.bin"]).unwrap().reused);
+    // One whose checkpoint is gone too has no file to read, and the layout stays.
+    fs::remove_dir_all(&whole.dir).unwrap();
+    let laid = lay_out(&["memory.bin"]).unwrap();
+    fs::remove_dir_all(&checkpoint.dir).unwrap();
+    let error = lay_out(&[]).unwrap_err();
+    assert!(
+        matches!(error, crate::PublicationError::Gone { .. }),
+        "{error}"
+    );
+    assert!(laid.dir.join("vmstate.bin").exists());
 }
 
 #[test]
@@ -61,6 +101,7 @@ fn a_stale_staging_directory_is_removed_first() {
             &checkpoint.operation,
             &checkpoint.dir,
             &checkpoint.row.layout,
+            &[],
         )
         .unwrap();
     assert!(!staging.exists());
@@ -92,6 +133,7 @@ fn a_closure_unlike_its_seal_ends_the_step() {
                 &checkpoint.operation,
                 &checkpoint.dir,
                 &checkpoint.row.layout,
+                &[],
             )
             .unwrap_err();
         assert_eq!(error.class(), FailureClass::Terminal, "{change}: {error}");
@@ -114,6 +156,7 @@ fn a_gone_checkpoint_directory_is_gone() {
             &checkpoint.operation,
             &checkpoint.dir,
             &checkpoint.row.layout,
+            &[],
         )
         .unwrap_err();
     assert!(
@@ -203,6 +246,7 @@ fn a_release_takes_the_closure_and_leaves_the_objects() {
             &checkpoint.operation,
             &checkpoint.dir,
             &checkpoint.row.layout,
+            &[],
         )
         .unwrap();
     let blob = laid.dir.join("vmstate.bin");
@@ -233,4 +277,43 @@ fn a_kept_root_replaces_the_one_kept_before_and_goes_with_the_release() {
     assert!(!store.root_path(&second).exists());
     assert_eq!(store.kept_root(&artifact), None);
     assert_eq!(fs::read_dir(store.roots()).unwrap().count(), 0);
+}
+
+#[test]
+fn what_a_writer_left_half_made_is_told_once_it_is_old() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let day = Duration::from_secs(24 * 3600);
+    let aged = |path: PathBuf, age: Duration| {
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "staging")
+        {
+            fs::create_dir(&path).unwrap();
+        } else {
+            fs::write(&path, b"half").unwrap();
+        }
+        let file = File::open(&path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+        path
+    };
+    let staging = store.objects().join(".staging");
+    let old = 25 * day / 24;
+    let mut left = vec![
+        aged(staging.join("memory.1.partial"), old),
+        aged(staging.join("sha256:00.1.torn"), old),
+        aged(store.root().join(".a.b.staging"), old),
+        aged(store.root().join("a.encoded.1.partial"), old),
+        aged(store.roots().join("sha256:00.1.partial"), old),
+    ];
+    // What a writer may still be at, and what is whole.
+    aged(staging.join("memory.2.partial"), day / 24);
+    aged(store.root().join(".a.c.staging"), day / 24);
+    aged(store.root().join("a.encoded.json"), old);
+    aged(store.roots().join("sha256:01"), old);
+    aged(store.objects().join("sha256:02"), old);
+    let mut told = store.left_half_made(day).unwrap();
+    left.sort();
+    told.sort();
+    assert_eq!(told, left);
 }

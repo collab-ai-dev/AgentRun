@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::ops::Range;
+
 use agentrun_cow::delta::{BLOCK, Ownership, OwnershipMap};
 use agentrun_cow::{RunSource, RunTable};
 
@@ -107,14 +109,6 @@ fn a_layer_owns_its_zeros_between_its_data_and_zero_runs_join_over_base_holes() 
         Some(&blocks(8, 9)),
     );
     assert_eq!(runs_of(&data).len(), 3);
-}
-
-#[test]
-fn the_run_cap_is_a_function_of_the_memory_size() {
-    assert_eq!(super::run_cap(512 << 20), 1024);
-    assert_eq!(super::run_cap(4 << 30), 1024);
-    assert_eq!(super::run_cap(8 << 30), 2048);
-    assert_eq!(super::run_cap(64 << 30), 16_384);
 }
 
 /// Applies `plan` to `writer` as a seal does: copies made data, zero marks made zero.
@@ -338,4 +332,217 @@ fn a_parts_runs_map_its_device_at_each_range_s_packed_place() {
             (20, 2, RunSource::Layer(2), 5 * BLOCK),
         ]
     );
+}
+
+/// A number below `below`, the next of the sequence that `random` stands in.
+fn next(random: &mut u64, below: u64) -> u64 {
+    *random = random.wrapping_mul(0xD134_2543_DE82_EF95).wrapping_add(1);
+    (*random >> 33) % below
+}
+
+/// A sealed layer of the model: the pages that it owns, what each page of its file reads as, and
+/// whether a device that holds its ranges packed serves it.
+#[derive(Clone)]
+struct Layer {
+    map: OwnershipMap,
+    pages: Vec<u32>,
+    packed: bool,
+}
+
+/// The page `page` as the newest of `layers` that owns it holds it, else as the base does.
+fn walked(base: &[u32], layers: &[Layer], page: usize) -> u32 {
+    let owner = layers
+        .iter()
+        .find(|layer| layer.map.get(page as u64) != Some(Ownership::Inherit));
+    owner.map_or(base[page], |layer| layer.pages[page])
+}
+
+/// The guest's memory as a restore maps it by the table of `layers`, whose runs are counted.
+fn mapped(base: &[u32], base_data: Option<&[Range<u64>]>, layers: &[Layer]) -> (Vec<u32>, usize) {
+    const PAYLOAD: u64 = 1 << 30;
+    let maps: Vec<_> = layers.iter().map(|layer| layer.map.clone()).collect();
+    let places: Vec<_> = (layers.iter())
+        .map(|layer| match layer.packed {
+            true => super::Place::Packed(super::Packing::of(&layer.map)),
+            false => super::Place::Payload(PAYLOAD),
+        })
+        .collect();
+    let table = super::derive_placed(&maps, &places, base.len() as u64 * BLOCK, base_data);
+    // The rules that a table's reader checks: runs in order, none over another, none empty.
+    table.validate().unwrap();
+    let mut memory = base.to_vec();
+    for run in &table.runs {
+        for at in 0..run.length / BLOCK {
+            let page = (run.first / BLOCK + at) as usize;
+            memory[page] = match run.source {
+                RunSource::Zero => 0,
+                RunSource::Layer(number) => {
+                    let layer = &layers[number as usize - 1];
+                    if layer.packed {
+                        let device = super::Packing::of(&layer.map);
+                        let held = (0..base.len() as u64).find(|page| {
+                            device.device_block(*page) == Some(run.offset / BLOCK + at)
+                        });
+                        layer.pages[held.unwrap() as usize]
+                    } else {
+                        layer.pages[((run.offset - PAYLOAD) / BLOCK + at) as usize]
+                    }
+                }
+            };
+        }
+    }
+    (memory, table.runs.len())
+}
+
+/// The oldest `count` of `layers` as one, each page the newest of them's.
+fn folded(layers: &mut Vec<Layer>, count: usize) {
+    let oldest = layers.split_off(layers.len() - count);
+    let pages = oldest[0].pages.len();
+    let mut map = OwnershipMap::new(pages as u64 * BLOCK).unwrap();
+    for page in 0..pages as u64 {
+        let owner = (oldest.iter())
+            .map(|layer| layer.map.get(page).unwrap())
+            .find(|owner| *owner != Ownership::Inherit);
+        if let Some(owner) = owner {
+            map.set(page, owner).unwrap();
+        }
+    }
+    let pages = (0..pages).map(|page| walked(&vec![0; pages], &oldest, page));
+    layers.push(Layer {
+        pages: pages.collect(),
+        map,
+        packed: false,
+    });
+}
+
+/// The pages `pages` as ranges.
+fn ranges(pages: impl IntoIterator<Item = u64>) -> Vec<Range<u64>> {
+    let mut ranges = Vec::new();
+    for page in pages {
+        super::push_block(&mut ranges, page);
+    }
+    ranges
+}
+
+/// Captures of random pages, folds, publications and restores: after each, what the table maps is
+/// what a walk of the layers finds and what the guest had. A wrong run is a guest's memory lost
+/// in silence.
+#[test]
+fn a_guest_restored_by_the_table_has_the_memory_that_it_was_captured_with() {
+    const PAGES: u64 = 256;
+    for seed in 1..=48u64 {
+        let random = &mut seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let cap = 4 + next(random, 24);
+        let join = next(random, 6);
+        let mut base = vec![0u32; PAGES as usize];
+        for _ in 0..next(random, 12) {
+            let first = next(random, PAGES);
+            let end = (first + 1 + next(random, 24)).min(PAGES);
+            for page in first..end {
+                base[page as usize] = 1 + page as u32;
+            }
+        }
+        let base_data = ranges((0..PAGES).filter(|page| base[*page as usize] != 0));
+        let mut layers: Vec<Layer> = Vec::new();
+        let mut memory = base.clone();
+        let mut value = 1 << 16;
+        for step in 0..12 {
+            // The guest writes pages, zeros among them, and gives pages back.
+            let mut written = std::collections::BTreeMap::new();
+            let mut given = std::collections::BTreeSet::new();
+            for _ in 0..=next(random, 24) {
+                let first = next(random, PAGES);
+                let end = (first + 1 + next(random, 8)).min(PAGES);
+                let gives_back = next(random, 4) == 0;
+                for page in first..end {
+                    value += 1;
+                    let wrote = if next(random, 8) == 0 { 0 } else { value };
+                    if gives_back {
+                        written.remove(&page);
+                        given.insert(page);
+                    } else {
+                        given.remove(&page);
+                        written.insert(page, wrote);
+                        memory[page as usize] = wrote;
+                    }
+                }
+            }
+            // The seal of the capture.
+            let mut writer = OwnershipMap::new(PAGES * BLOCK).unwrap();
+            let mut pages = vec![0u32; PAGES as usize];
+            for (page, wrote) in &written {
+                writer.set(*page, Ownership::Data).unwrap();
+                pages[*page as usize] = *wrote;
+            }
+            let below: Vec<_> = layers.iter().map(|layer| layer.map.clone()).collect();
+            let given_back = ranges(given.iter().copied());
+            let plan = super::plan_with(&writer, &below, &base_data, PAGES, cap, join, &given_back);
+            for page in plan.copy.iter().cloned().flatten() {
+                assert!(
+                    !written.contains_key(&page),
+                    "seed {seed}: a written page is copied over"
+                );
+                pages[page as usize] = walked(&base, &layers, page as usize);
+            }
+            for page in plan.zero.iter().cloned().flatten() {
+                assert!(
+                    !written.contains_key(&page),
+                    "seed {seed}: a written page is zeroed"
+                );
+            }
+            layers.insert(
+                0,
+                Layer {
+                    map: applied(&writer, &plan),
+                    pages,
+                    packed: false,
+                },
+            );
+            let (restored, runs) = mapped(&base, Some(&base_data), &layers);
+            assert_eq!(
+                runs as u64, plan.runs,
+                "seed {seed} step {step}: the runs planned"
+            );
+            assert!(
+                runs as u64 <= cap,
+                "seed {seed} step {step}: {runs} runs over {cap}"
+            );
+            for page in 0..PAGES {
+                let at = page as usize;
+                let shown = restored[at];
+                assert_eq!(
+                    shown,
+                    walked(&base, &layers, at),
+                    "seed {seed} step {step} page {page}"
+                );
+                if given.contains(&page) {
+                    // Nobody relies on what it holds; it is never another guest's or an older page.
+                    assert!(
+                        shown == 0 || shown == base[at],
+                        "seed {seed} step {step} page {page}"
+                    );
+                } else {
+                    assert_eq!(shown, memory[at], "seed {seed} step {step} page {page}");
+                }
+            }
+            memory.clone_from(&restored);
+            // A fold of the oldest layers, and a publication, after which the oldest is served by a
+            // device: neither changes what a restore maps, with the base's holes known or not.
+            if layers.len() > 1 && next(random, 3) == 0 {
+                let count = 2 + next(random, layers.len() as u64 - 1) as usize;
+                folded(&mut layers, count);
+            }
+            if next(random, 3) == 0 {
+                layers.last_mut().unwrap().packed = true;
+            }
+            assert!(
+                mapped(&base, Some(&base_data), &layers).0 == memory,
+                "seed {seed} step {step}"
+            );
+            assert!(
+                mapped(&base, None, &layers).0 == memory,
+                "seed {seed} step {step}"
+            );
+        }
+    }
 }

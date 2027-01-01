@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use snafu::ensure;
 
 use crate::bounds::{
-    MAX_CHORDS, MAX_ELEMENT_TEXT_CHARS, MAX_TREE_DEPTH, MAX_TREE_ELEMENTS, MAX_TYPED_CHARS,
+    MAX_CHORDS, MAX_ELEMENT_TEXT_CHARS, MAX_SCROLL_PIXELS, MAX_TREE_DEPTH, MAX_TREE_ELEMENTS,
+    MAX_TYPED_CHARS,
 };
 use crate::codec::{Bounded, required};
 use crate::error::{AnswerMismatchSnafu, OutOfBoundsSnafu, Result};
@@ -109,6 +110,14 @@ pub enum AccessibilityRequest {
     Focus { element: ElementPath },
     /// Posts the text as Unicode key events, then each chord.
     Keys { text: String, chords: Vec<Chord> },
+    /// Turns the wheel where the pointer is, in pixels. The pointer route turns it so, once it
+    /// has placed the pointer: macOS scrolls a tenth of a line for a turn of the VM's mouse.
+    Scroll {
+        /// Towards the top.
+        up: i32,
+        /// Towards the right.
+        right: i32,
+    },
 }
 
 impl Bounded for AccessibilityRequest {
@@ -126,10 +135,12 @@ impl Bounded for AccessibilityRequest {
                     }
                 );
                 ensure!(
-                    *elements <= MAX_TREE_ELEMENTS,
+                    (1..=MAX_TREE_ELEMENTS).contains(elements),
                     OutOfBoundsSnafu {
                         what,
-                        reason: format!("{elements} elements are over {MAX_TREE_ELEMENTS}"),
+                        reason: format!(
+                            "{elements} elements are not between 1 and {MAX_TREE_ELEMENTS}"
+                        ),
                     }
                 );
             }
@@ -157,6 +168,20 @@ impl Bounded for AccessibilityRequest {
                     }
                 );
             }
+            AccessibilityRequest::Scroll { up, right } => {
+                let most = MAX_SCROLL_PIXELS.unsigned_abs();
+                let turns = [up, right].map(|turn| turn.unsigned_abs());
+                ensure!(
+                    turns != [0, 0] && turns.iter().all(|turn| *turn <= most),
+                    OutOfBoundsSnafu {
+                        what,
+                        reason: format!(
+                            "a scroll of {up} pixels up and {right} to the right is not 1 to \
+                             {MAX_SCROLL_PIXELS} either way"
+                        ),
+                    }
+                );
+            }
             AccessibilityRequest::Press { .. }
             | AccessibilityRequest::SetValue { .. }
             | AccessibilityRequest::Focus { .. } => {}
@@ -175,7 +200,16 @@ impl AccessibilityRequest {
             AccessibilityRequest::SetValue { .. } => "set_value",
             AccessibilityRequest::Focus { .. } => "focus",
             AccessibilityRequest::Keys { .. } => "keys",
+            AccessibilityRequest::Scroll { .. } => "scroll",
         }
+    }
+
+    /// Whether the request only reads: one whose outcome is not known may be sent again.
+    pub fn is_read(&self) -> bool {
+        matches!(
+            self,
+            AccessibilityRequest::Tree { .. } | AccessibilityRequest::ElementAt { .. }
+        )
     }
 
     /// Checks that `answer` is what this request is answered with: a tree read with its
@@ -236,7 +270,8 @@ impl AccessibilityRequest {
                 AccessibilityRequest::Press { .. }
                 | AccessibilityRequest::SetValue { .. }
                 | AccessibilityRequest::Focus { .. }
-                | AccessibilityRequest::Keys { .. },
+                | AccessibilityRequest::Keys { .. }
+                | AccessibilityRequest::Scroll { .. },
                 AccessibilityAnswer::Done {},
             ) => Ok(()),
             (request, answer) => AnswerMismatchSnafu {
@@ -278,6 +313,10 @@ pub struct Frame {
 pub struct Element {
     /// Where it is, with its role.
     pub path: ElementPath,
+    /// The name that its developer gave it, where there is one; cut to the text bound. It stays
+    /// when a language or a window changes a title and a place, and two elements may share one.
+    #[serde(deserialize_with = "required")]
+    pub identifier: Option<String>,
     /// Its subrole; cut to the text bound.
     #[serde(deserialize_with = "required")]
     pub subrole: Option<String>,
@@ -319,6 +358,7 @@ fn cut_owned(text: &mut Option<String>) {
 impl Element {
     /// Cuts every text the element reports to the bound, as a helper does before it answers.
     pub fn cut_texts(&mut self) {
+        cut_owned(&mut self.identifier);
         cut_owned(&mut self.subrole);
         cut_owned(&mut self.title);
         cut_owned(&mut self.description);
@@ -327,6 +367,7 @@ impl Element {
 
     fn check(&self) -> Result<()> {
         for (name, text) in [
+            ("identifier", &self.identifier),
             ("subrole", &self.subrole),
             ("title", &self.title),
             ("description", &self.description),

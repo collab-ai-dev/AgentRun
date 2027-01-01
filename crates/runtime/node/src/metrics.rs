@@ -5,15 +5,19 @@
 //! [`Timeline`], each phase a lap of it or a phase nested in one (a driver's steps, the agent's
 //! parts of readiness), and a `perf` line of its parts where `perf=debug` is on.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentrun_launch::RefusalCode;
+use agentrun_agent_link::{ServiceBound, Unready};
+use agentrun_guest_wire::operations::{ReclaimResult, ReclaimStep};
+use agentrun_launch::{HostObject, RefusalCode};
 use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
 use agentrun_node_store::NodeState;
 use agentrun_telemetry::{PhaseMetrics, PhaseTimer};
-use agentrun_vmm_driver::{StartStep, StartSteps};
+use agentrun_vmm_driver::{StartStep, StartSteps, VmUsage};
 
-use crate::subsystems::ReadyParts;
+use crate::store_sizes::StoreLabel;
+use crate::subsystems::{HookOutcome, HookPoint, ReadyParts};
 use crate::usage_series::{SandboxUsage, UsageSeries};
 
 /// A lane of the engine.
@@ -22,14 +26,52 @@ use crate::usage_series::{SandboxUsage, UsageSeries};
 pub enum LaneLabel {
     /// Gets, queries and metrics.
     Reads,
-    /// Kills, deletes, touches, pauses, snapshots and cancels.
+    /// Kills, deletes, cancels and fences.
+    Ends,
+    /// Touches, patches, resizes and network policies.
     Mutations,
+    /// Pauses, snapshots, fork sources and the pauses of moves.
+    Captures,
     /// Everything that starts a guest.
     Starts,
     /// Work after an answer.
     Background,
     /// Takes of disk versions.
     Versions,
+}
+
+/// Whether the log tells a slow start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "line")]
+pub enum SlowStartLine {
+    /// One line tells it with its stages.
+    Told,
+    /// Too many were slow at once.
+    LeftOut,
+}
+
+/// What the disk guard evicted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "kind")]
+pub enum EvictedLabel {
+    /// Decoded memory chains.
+    FlatMemory,
+    /// The filled parts of memory chains.
+    MemoryParts,
+    /// Entries of the chunk cache.
+    SparseChunks,
+    /// Objects filled whole, and what ended fills left staged.
+    Hydrated,
+    /// Disks laid out of a published closure.
+    LaidDisks,
+    /// Publications that landed.
+    Published,
+    /// The empty disks that scratch disks lie over.
+    ScratchBases,
+    /// Decoded images.
+    Images,
+    /// Checkpoints that an archive keeps too.
+    KeptCopies,
 }
 
 /// Why a disk version left its node.
@@ -138,6 +180,34 @@ pub enum VersionUploadRetry {
     Operator,
 }
 
+/// A background loop of the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "loop")]
+pub enum BackgroundLoop {
+    Sweep,
+    OwnPause,
+    Disk,
+    Probe,
+    Warm,
+    Refill,
+    Publish,
+    Archives,
+    Diagnostics,
+    Replicas,
+    VersionUpload,
+    VersionIndex,
+    Maintenance,
+    Hydration,
+    Networks,
+    Flat,
+    Chore,
+    Death,
+    Envd,
+    Settle,
+    Finish,
+    Meminfo,
+}
+
 /// Why a VMM's death ended its run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "reason")]
@@ -150,6 +220,18 @@ pub enum DeathReason {
     BackingLost,
 }
 
+/// Why a keeper of the remote process's backings ended a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum BackingEnd {
+    /// A device its backing reads through held requests and answered none for its limit.
+    Hung,
+    /// The backing ended.
+    Ended,
+    /// A serving replacement did not reopen it.
+    NotReopened,
+}
+
 /// What one probe of a guest agent found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "outcome")]
@@ -158,6 +240,22 @@ pub enum CheckOutcome {
     Answered,
     /// The agent did not answer within the probe's bound.
     Missed,
+}
+
+/// What a startup build did not do, though its checkpoint is right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "short")]
+pub enum StartupShort {
+    /// It runs no reclaim: no sandbox of the checkpoint gives back a file page it no longer reads.
+    NoReclaim,
+    /// It gave back fewer free pages than it was asked for: the checkpoint is larger.
+    PagesKept,
+    /// What a first restore reads was not recorded: every cold restore of the checkpoint waits
+    /// for each of its pages.
+    NoFirstReads,
+    /// The guest still read when the recording reached its bound: the list is longer than what
+    /// a first restore needs.
+    FirstReadsUnsettled,
 }
 
 /// Where a pushed startup checkpoint of the node's class stands.
@@ -237,6 +335,8 @@ pub enum Holder {
     Checkpoint,
     /// A decoded image.
     Image,
+    /// The chain of a memory base that a checkpoint was published over lately.
+    MemoryBase,
     /// A sandbox or a checkpoint whose guest mounts a toolkit, or a start that is about to.
     Toolkit,
     /// An import in custody.
@@ -250,6 +350,30 @@ pub enum Holder {
     DiskVersion,
     /// A file of the node's own stores.
     File,
+}
+
+/// What a due reclaim of the publication store's objects waits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum ReclaimWait {
+    /// An encoder writes to the store.
+    Encoding,
+    /// A maintenance job runs, whose output no row names yet.
+    Maintenance,
+    /// A record that names what it holds does not read.
+    Unreadable,
+    /// The store or the node's records did not answer.
+    Failed,
+}
+
+impl ReclaimWait {
+    /// Every one.
+    pub const ALL: [ReclaimWait; 4] = [
+        ReclaimWait::Encoding,
+        ReclaimWait::Maintenance,
+        ReclaimWait::Unreadable,
+        ReclaimWait::Failed,
+    ];
 }
 
 /// How one round of a sandbox's replica ended.
@@ -409,6 +533,16 @@ pub enum PolicyReadSource {
     Catalog,
 }
 
+/// What a hydration job fills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "kind")]
+pub enum FilledKind {
+    /// A memory chain's objects, or the hot part of one.
+    Memory,
+    /// A disk's layers, an image's, or a template that is pulled whole.
+    Disk,
+}
+
 /// What woke the archives' loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "by")]
@@ -423,11 +557,119 @@ pub enum ArchiveWake {
     Missed,
 }
 
+/// What a restore maps as its guest's memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "form")]
+pub enum RestoredMemory {
+    /// A flat image with the filled part of the chain's newer generations over it.
+    ImagePart,
+    /// A flat image with a device of the newer generations over it.
+    ImagePartDevice,
+    /// A flat image alone.
+    Image,
+    /// A device of a part alone.
+    PartDevice,
+    /// The checkpoint's layers over the device of its chain.
+    LayersDevice,
+    /// The device of its chain.
+    Device,
+    /// The checkpoint's layers over their base.
+    Layers,
+    /// The checkpoint's own memory file.
+    File,
+}
+
+impl RestoredMemory {
+    /// The form as a start's line names it.
+    pub const fn text(self) -> &'static str {
+        match self {
+            RestoredMemory::ImagePart => "image+part",
+            RestoredMemory::ImagePartDevice => "image+part-device",
+            RestoredMemory::Image => "image",
+            RestoredMemory::PartDevice => "part-device",
+            RestoredMemory::LayersDevice => "layers+device",
+            RestoredMemory::Device => "device",
+            RestoredMemory::Layers => "layers",
+            RestoredMemory::File => "file",
+        }
+    }
+}
+
+/// What a writable disk of a restore stands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "form")]
+pub enum RestoredDisk {
+    /// The device of its chain.
+    Device,
+    /// The layers that the node holds, over the device of the chain below them.
+    LayersDevice,
+    /// The layers that the node holds, over an image.
+    Layers,
+    /// One flat image.
+    Image,
+}
+
+/// How a delta ended that the rounds of a handoff filled at its target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "end")]
+pub enum RoundDiskEnd {
+    /// The restore took it as the closure's disk.
+    Used,
+    /// It was removed: an import failed, the stop's chain did not extend it, or no restore came.
+    Dropped,
+}
+
+/// What the target of a running handoff made of a round that its source offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "target")]
+pub enum RoundOffer {
+    /// It holds what the round names.
+    Held,
+    /// It refused the round, or could not be asked.
+    Missed,
+    /// It was still at work when the time of the round's call was over.
+    Late,
+}
+
+/// Why a running handoff ended before its guest stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "reason")]
+pub enum HandoffUnstopped {
+    /// Its rounds did not converge, and its plan aborts then.
+    NotConverging,
+    /// Its target did not take the last round.
+    TargetFailed,
+    /// The source could not take or keep what the stop needs.
+    SourceFailed,
+    /// The guest's `before_checkpoint` hook aborted, after the rounds.
+    HookAborted,
+}
+
+/// How a publication sends the registered image that a disk stands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "how")]
+pub enum PublishedBase {
+    /// Its layers are named, at the copies the origin holds, and not sent.
+    Referenced,
+    /// Encoded: the node was not told the image's chain.
+    Untold,
+    /// Encoded: the disk has another size than the image.
+    Resized,
+    /// Encoded: the node knows no copy of its layers.
+    NoCopies,
+    /// Encoded: its layers are at another origin than the node's, or the node has none.
+    OtherOrigin,
+    /// Encoded: its chain is so deep that a layer above it would be folded into it.
+    Deep,
+    /// Encoded after all: the origin no longer held a layer that the publication named.
+    Lost,
+}
+
 /// A phase of a handoff at its source, while the guest is stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "phase")]
 pub enum HandoffPhase {
-    /// From the guest's stop to the order of its publication.
+    /// From the call that stops the guest to the order of its publication: its capture and its seal.
     Seal,
     /// The encode of what the last round left.
     Encode,
@@ -457,10 +699,22 @@ pub enum ImageFetch {
     Failed,
 }
 
+/// 10 edges from 10 ms to an hour.
+pub const PUBLICATION_TURN_WAIT_EDGES: [f64; 10] = [
+    0.01, 0.1, 1.0, 5.0, 15.0, 60.0, 180.0, 600.0, 1800.0, 3600.0,
+];
+
 /// 12 edges from 1 ms to 60 s.
 pub const HANDOFF_PHASE_EDGES: [f64; 12] = [
     0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 20.0, 60.0,
 ];
+
+/// 10 edges from 5 ms, the exit of a small VMM, to 10 s.
+pub const EXIT_RELEASE_EDGES: [f64; 10] =
+    [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0];
+
+/// 7 edges from a hundredth of what was held to all of it, in thousandths.
+pub const WRITTEN_PERMILLE_EDGES: [f64; 7] = [10.0, 50.0, 100.0, 250.0, 500.0, 750.0, 1_000.0];
 
 /// 9 edges from 256 bytes to the frame bound of 4 MiB.
 pub const REPORT_BYTES_EDGES: [f64; 9] = [
@@ -529,6 +783,189 @@ pub enum EnvdClosed {
     NotUp,
 }
 
+/// A host object that the admitted launches hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ObjectLabel(pub HostObject);
+
+impl LabelSet for ObjectLabel {
+    const CARDINALITY: usize = HostObject::ALL.len();
+    const NAMES: &'static [&'static str] = &["object"];
+
+    fn index(&self) -> usize {
+        self.0 as usize
+    }
+
+    fn value(series: usize, _label: usize) -> &'static str {
+        HostObject::ALL
+            .get(series)
+            .map_or("", |object| object.as_str())
+    }
+}
+
+/// How the node's ask for a hook ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum HookEnd {
+    /// It ran, or the guest has none for the point.
+    Ran,
+    /// It failed or took too long, and the operation went on.
+    Ignored,
+    /// It failed or took too long, and the operation was given up for it.
+    Aborted,
+    /// The guest did not answer in time.
+    Unanswered,
+    /// The guest could not be asked.
+    Unreached,
+}
+
+impl HookEnd {
+    /// The label of a hook's run.
+    pub fn of<E>(ran: &Result<HookOutcome, E>) -> Self {
+        match ran {
+            Ok(HookOutcome::Ran) => HookEnd::Ran,
+            Ok(HookOutcome::Ignored) => HookEnd::Ignored,
+            Ok(HookOutcome::Aborted { .. }) => HookEnd::Aborted,
+            Ok(HookOutcome::Unanswered) => HookEnd::Unanswered,
+            Err(_) => HookEnd::Unreached,
+        }
+    }
+}
+
+/// Why a guest was not ready within its start's time, by the last connection to its agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "cause")]
+pub enum UnreadyLabel {
+    /// The VMM has no vsock socket.
+    NoSocket,
+    /// The VMM did not open the agent's port: nobody listens there.
+    VmmRefused,
+    /// The guest took the connection and said nothing.
+    Silent,
+    /// The connection ended before the agent was ready.
+    Closed,
+    /// The agent refused, or answered as another guest than the one expected.
+    Refused,
+    /// The agent sent what the wire does not hold.
+    Wire,
+}
+
+impl From<Unready> for UnreadyLabel {
+    fn from(cause: Unready) -> Self {
+        match cause {
+            Unready::NoSocket => UnreadyLabel::NoSocket,
+            Unready::VmmRefused => UnreadyLabel::VmmRefused,
+            Unready::Silent => UnreadyLabel::Silent,
+            Unready::Closed => UnreadyLabel::Closed,
+            Unready::Refused => UnreadyLabel::Refused,
+            Unready::Wire => UnreadyLabel::Wire,
+        }
+    }
+}
+
+/// The point of a hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "point")]
+pub enum HookAt {
+    /// Before a capture.
+    BeforeCheckpoint,
+    /// After a restore.
+    AfterRestore,
+    /// On a source whose capture went on with it running.
+    SourceResumed,
+}
+
+impl From<HookPoint> for HookAt {
+    fn from(point: HookPoint) -> Self {
+        match point {
+            HookPoint::BeforeCheckpoint => HookAt::BeforeCheckpoint,
+            HookPoint::AfterRestore => HookAt::AfterRestore,
+            HookPoint::SourceResumed => HookAt::SourceResumed,
+        }
+    }
+}
+
+/// One hook's run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+pub struct HookRun {
+    /// Where it ran.
+    pub point: HookAt,
+    /// How it ended.
+    pub outcome: HookEnd,
+}
+
+/// A step of a guest before its capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "step")]
+pub enum CaptureStepOf {
+    /// Its filesystems were written back.
+    Sync,
+    /// Its clean page cache was dropped.
+    DropCaches,
+    /// Its free memory was gathered into whole blocks.
+    CompactMemory,
+    /// The free blocks of its disks were discarded.
+    Fstrim,
+    /// Its reclaim was held until the restore.
+    StopReclaim,
+}
+
+/// How a step of a guest before its capture ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum CaptureStepEnd {
+    /// It ended within its budget.
+    Ran,
+    /// Its budget ran out.
+    TimedOut,
+    /// The guest's kernel cannot do it.
+    Unsupported,
+    /// The guest's kernel refused it.
+    Failed,
+    /// The guest's agent gave no answer.
+    Unanswered,
+}
+
+/// One step of a guest before its capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+pub struct CaptureStep {
+    /// The step.
+    pub step: CaptureStepOf,
+    /// How it ended.
+    pub outcome: CaptureStepEnd,
+}
+
+impl CaptureStep {
+    /// The labels of `step`, which the guest says ended as `outcome`; `None`: it said nothing.
+    pub fn of(step: ReclaimStep, outcome: Option<ReclaimResult>) -> CaptureStep {
+        CaptureStep {
+            step: match step {
+                ReclaimStep::Sync => CaptureStepOf::Sync,
+                ReclaimStep::DropCaches => CaptureStepOf::DropCaches,
+                ReclaimStep::CompactMemory => CaptureStepOf::CompactMemory,
+                ReclaimStep::Fstrim => CaptureStepOf::Fstrim,
+                ReclaimStep::StopReclaim => CaptureStepOf::StopReclaim,
+            },
+            outcome: match outcome {
+                Some(ReclaimResult::Ran) => CaptureStepEnd::Ran,
+                Some(ReclaimResult::TimedOut) => CaptureStepEnd::TimedOut,
+                Some(ReclaimResult::Unsupported) => CaptureStepEnd::Unsupported,
+                Some(ReclaimResult::Failed) => CaptureStepEnd::Failed,
+                None => CaptureStepEnd::Unanswered,
+            },
+        }
+    }
+}
+
+/// How an ask of a guest for its diagnostics ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "outcome")]
+pub enum DrainEnd {
+    /// It answered.
+    Answered,
+    /// It did not, or its answer could not be kept.
+    Failed,
+}
+
 /// 12 edges from 250 µs to 30 s.
 pub const ENVD_PHASE_EDGES: [f64; 12] = [
     0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.05, 0.25, 1.0, 5.0, 10.0, 30.0,
@@ -538,9 +975,22 @@ pub const ENVD_PHASE_EDGES: [f64; 12] = [
 pub const VERSION_IMPORT_EDGES: [f64; 10] =
     [0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 180.0, 600.0];
 
+/// 10 edges from 10 ms to two minutes.
+pub const IMAGE_DECODE_EDGES: [f64; 10] = [0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 10.0, 30.0, 120.0];
+
 /// 12 edges from 250 µs to a minute.
 pub const VERSION_TAKE_EDGES: [f64; 12] = [
     0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.025, 0.1, 0.5, 2.5, 10.0, 60.0,
+];
+
+/// 12 edges from a millisecond to the longest that a hook may take.
+pub const HOOK_EDGES: [f64; 12] = [
+    0.001, 0.005, 0.025, 0.1, 0.25, 0.5, 1.0, 5.0, 10.0, 30.0, 60.0, 600.0,
+];
+
+/// 10 edges from 250 µs to a check's bound.
+pub const AGENT_CHECK_EDGES: [f64; 10] = [
+    0.000_25, 0.000_5, 0.001, 0.002_5, 0.005, 0.01, 0.05, 0.25, 1.0, 5.0,
 ];
 
 /// 14 edges from 10 µs to 10 s.
@@ -630,6 +1080,8 @@ pub struct EngineMetrics {
     /// The size of each state report before it is deflated.
     #[metric(buckets = REPORT_BYTES_EDGES)]
     pub stream_report_bytes: Histogram<9, ReportKind, { ReportKind::CARDINALITY }>,
+    /// Startup builds whose guest did less than it was asked for, by what it did not do.
+    pub startup_builds_short_total: Counter<StartupShort, { StartupShort::CARDINALITY }>,
     /// Creates the node refused, by code: placed ones, and those of its own routes.
     pub create_refusals_total: Counter<CreateRefusal, { CreateRefusal::CARDINALITY }>,
     /// The restore gate's bound.
@@ -645,10 +1097,32 @@ pub struct EngineMetrics {
     /// Restores whose memory device, opened beside their disks, was not the one their layout
     /// maps: the early one was closed and the right one opened.
     pub memory_open_reopened_total: Counter,
+    /// The sandboxes whose recovery told nothing since the restart: each is recovered again.
+    pub sandboxes_unheld: Gauge,
+    /// The adopted sandboxes whose guest has not answered since the restart.
+    pub sandboxes_unsettled: Gauge,
+    /// The sandboxes with an operation that the restart interrupted and that is not finished.
+    pub sandboxes_unfinished: Gauge,
+    /// The times the whole recovery waited for a call that told nothing.
+    pub recovery_waits_total: Counter,
+    /// VMMs that a start left before it named them, ended by the next.
+    pub nameless_vmms_ended_total: Counter,
     /// Runs a VMM's death ended, by reason.
     pub vmm_deaths_total: Counter<DeathReason, { DeathReason::CARDINALITY }>,
+    /// Running rows that a sweep found with no VMM and no operation on them, ended by it.
+    pub runs_without_vmm_total: Counter,
+    /// Turns of the background loops that panicked, by loop.
+    pub background_panics_total: Counter<BackgroundLoop, { BackgroundLoop::CARDINALITY }>,
+    /// Runs a keeper of the remote process's backings ended, by why.
+    pub backing_ends_total: Counter<BackingEnd, { BackingEnd::CARDINALITY }>,
+    /// The longest a device of the remote process has held requests without answering one, as
+    /// of the keepers' last pass.
+    pub backing_oldest_unanswered_seconds: Gauge,
     /// Probes of guest agents, by outcome.
     pub agent_checks_total: Counter<CheckOutcome, { CheckOutcome::CARDINALITY }>,
+    /// The time that an agent took to answer its check.
+    #[metric(buckets = AGENT_CHECK_EDGES)]
+    pub agent_check_seconds: Histogram<10>,
     /// Running guests whose agent is reported unresponsive.
     pub agents_unresponsive: Gauge,
     /// Running sandboxes whose guest lacks a live mount, a scratch disk or its exports: the node
@@ -669,13 +1143,47 @@ pub struct EngineMetrics {
     pub envd_routes_closed: Gauge,
     /// How long the longest of them has been closed, as this process saw it.
     pub envd_route_closed_oldest_seconds: Gauge,
-    /// Steps of a guest before its capture (its sync, the drop of its page cache) that did not end
-    /// in time, or had no answer.
-    pub capture_steps_unfinished_total: Counter,
+    /// The memory that each restore mapped, by its form.
+    pub restore_memory_total: Counter<RestoredMemory, { RestoredMemory::CARDINALITY }>,
+    /// The writable disks that restores laid out, by what each stands on.
+    pub restore_disks_total: Counter<RestoredDisk, { RestoredDisk::CARDINALITY }>,
+    /// Flat images made of a template's layers: one for each image, however many starts wait.
+    pub images_decoded_total: Counter,
+    /// How long each took to decode, without the fetch of its layers.
+    #[metric(buckets = IMAGE_DECODE_EDGES)]
+    pub image_decode_seconds: Histogram<10>,
+    /// Decoded images that nothing wanted, taken by the disk guard.
+    pub decoded_images_evicted_total: Counter,
+    /// How long the deletion of objects that nothing names has been due and could not run, by
+    /// what it waits on now.
+    pub object_reclaim_waits_seconds: Gauge<ReclaimWait, { ReclaimWait::CARDINALITY }>,
+    /// Steps asked of guests before their captures (a sync, the drop of the page cache), by step and
+    /// by how each ended.
+    pub capture_steps_total: Counter<CaptureStep, { CaptureStep::CARDINALITY }>,
+    /// Pauses whose checkpoint was not recorded: their guests were given their pages and disks
+    /// back.
+    pub pauses_taken_back_total: Counter,
+    /// The bytes of guest memory that pauses held on the node's disks before they stopped their
+    /// guests: each guest's whole memory.
+    pub pause_memory_reserved_bytes_total: Counter,
+    /// The bytes of guest memory that those pauses wrote.
+    pub pause_memory_written_bytes_total: Counter,
+    /// What each of them wrote of the memory it held, in thousandths.
+    #[metric(buckets = WRITTEN_PERMILLE_EDGES)]
+    pub pause_memory_written_permille: Histogram<7>,
+    /// How long the room of a run that ended or was paused stayed with its VMM: from the commit of
+    /// the end to the VMM's exit. A create that takes the place of another waits that long.
+    #[metric(buckets = EXIT_RELEASE_EDGES)]
+    pub exit_release_seconds: Histogram<10>,
+    /// Pauses refused with their guests running, since a disk had no room for what they may write.
+    pub pauses_without_room_total: Counter,
     /// Own pauses that failed and wait for a retry.
     pub own_pause_failures_total: Counter,
     /// Own pauses waiting for their retry.
     pub own_pause_waiting: Gauge,
+    /// How long the own pause that is due the longest, waiting or running, has been due at the last
+    /// pass of the sweep.
+    pub own_pause_overdue_seconds: Gauge,
     /// Passes over the unclaimed checkpoints that were not whole, since a claim or a directory did
     /// not read.
     pub orphan_sweeps_incomplete_total: Counter,
@@ -686,9 +1194,22 @@ pub struct EngineMetrics {
     pub archive_wakes_total: Counter<ArchiveWake, { ArchiveWake::CARDINALITY }>,
     /// Commits of a published root refused for copies a condemnation took.
     pub publication_stale_copies_total: Counter,
+    /// Checkpoints not published since a disk's writes could not go with them.
+    pub publication_disks_refused_total: Counter,
+    /// Registered images under the disks of publications, by how each is sent.
+    pub publication_bases_total: Counter<PublishedBase, { PublishedBase::CARDINALITY }>,
+    /// The deltas that the rounds of inbound handoffs filled, by how each ended.
+    pub handoff_disks_total: Counter<RoundDiskEnd, { RoundDiskEnd::CARDINALITY }>,
+    /// The rounds that running handoffs offered to their targets, by what became of each.
+    pub handoff_rounds_total: Counter<RoundOffer, { RoundOffer::CARDINALITY }>,
+    /// Running handoffs that ended before their guest stopped.
+    pub handoffs_unstopped_total: Counter<HandoffUnstopped, { HandoffUnstopped::CARDINALITY }>,
     /// The phases of a handoff at its source, each while the guest is stopped.
     #[metric(buckets = HANDOFF_PHASE_EDGES)]
     pub handoff_phase_seconds: Histogram<12, HandoffPhase, { HandoffPhase::CARDINALITY }>,
+    /// From when a publication's job was due to when it began a turn.
+    #[metric(buckets = PUBLICATION_TURN_WAIT_EDGES)]
+    pub publication_turn_wait_seconds: Histogram<10>,
     /// Replica rounds, by how each ended.
     pub replica_rounds_total: Counter<ReplicaOutcome, { ReplicaOutcome::CARDINALITY }>,
     /// Replica rounds that began more than one period after they were due.
@@ -696,8 +1217,42 @@ pub struct EngineMetrics {
     /// The age of the oldest replica of a guest that did something since: 0 where every busy
     /// guest's replica is current.
     pub replica_age_seconds: Gauge,
-    /// Launches waiting for their VMM's exit before they are released.
+    /// VMMs that were killed and have not exited yet: each holds the memory and the host objects
+    /// of its launch.
     pub launch_release_waiting: Gauge,
+    /// How long the one of them that was killed first has not exited.
+    pub launch_release_oldest_wait_seconds: Gauge,
+    /// VMMs that exited later than the kill exit bound after their kill.
+    pub launch_release_slow_exits_total: Counter,
+    /// The host objects that the admitted launches hold.
+    pub launch_committed: Gauge<ObjectLabel, { ObjectLabel::CARDINALITY }>,
+    /// The host memory that the latest reading found available.
+    pub host_memory_available_bytes: Gauge,
+    /// The host memory that starts reserve until their guests have touched it.
+    pub host_memory_reserved_bytes: Gauge,
+    /// The logical CPUs of the host that are on.
+    pub host_cpus: Gauge,
+    /// How many of them ran something over the last 10 s, in thousandths of a CPU.
+    pub host_cpus_busy: Gauge,
+    /// The CPU time of every VMM of the node together, those that ended included.
+    #[metric(scale = 1_000_000)]
+    pub vmm_cpu_seconds_total: Counter,
+    /// The memory that every VMM of the node uses together.
+    pub vmm_memory_bytes: Gauge,
+    /// Guests that were not ready within their start's time, by what the last connection to
+    /// their agent met.
+    pub guest_ready_failures_total: Counter<UnreadyLabel, { UnreadyLabel::CARDINALITY }>,
+    /// Hooks asked of guests, by point and by how each ended.
+    pub hook_runs_total: Counter<HookRun, { HookRun::CARDINALITY }>,
+    /// The time that a guest took to answer for a hook, by point.
+    #[metric(buckets = HOOK_EDGES)]
+    pub hook_seconds: Histogram<12, HookAt, { HookAt::CARDINALITY }>,
+    /// Guests asked for the diagnostics they recorded.
+    pub diagnostics_drains_total: Counter<DrainEnd, { DrainEnd::CARDINALITY }>,
+    /// Samples of guests' diagnostics handed to the writer.
+    pub diagnostics_samples_total: Counter,
+    /// Answers of guests that the writer's full queue refused: the guest offers them again.
+    pub diagnostics_batches_refused_total: Counter,
     /// Launches admitted on the launch ledger.
     pub launch_plans: Gauge,
     /// 1 while the remote process serves, judged by its beats; 0 otherwise.
@@ -735,10 +1290,15 @@ pub struct EngineMetrics {
     pub toolkit_fetched_bytes_total: Counter,
     /// The bytes captures' trims had their guests discard.
     pub capture_trim_bytes_total: Counter,
+    /// Captures whose disk others read block for block, before which the guest did not sweep every
+    /// free extent.
+    pub capture_sweeps_unfinished_total: Counter,
     /// Captures' trims the guest did not run to their end (out of budget, unsupported, failed).
     pub capture_trims_unfinished_total: Counter,
     /// Captures' trims the guest did not answer.
     pub capture_trims_failed_total: Counter,
+    /// Captures that took the trim that ran already for their own.
+    pub capture_trims_joined_total: Counter,
     /// The disk's pressure: 0 normal, 1 elevated, 2 high, 3 critical.
     pub disk_pressure: Gauge,
     /// The disk's reading, in millionths used.
@@ -748,14 +1308,24 @@ pub struct EngineMetrics {
     pub data_dir_free_inodes: Gauge,
     /// The checkpoints of moved sandboxes that this node keeps until the sandbox runs elsewhere.
     pub handoff_exports_held: Gauge,
-    /// The bytes the disk guard evicted, of every kind.
-    pub disk_evicted_bytes_total: Counter,
+    /// What each of the node's stores holds of the disks, once a walk has seen all of it.
+    pub node_store_bytes: Gauge<StoreLabel, { StoreLabel::CARDINALITY }>,
+    /// What the entries of the chunk cache that readers held occupied when the disk guard last asked
+    /// the cache for room: it cannot free these.
+    pub sparse_held_bytes: Gauge,
+    /// The bytes the disk guard evicted, by what they were.
+    pub disk_evicted_bytes_total: Counter<EvictedLabel, { EvictedLabel::CARDINALITY }>,
     /// Delayed archives the disk's relief brought forward.
     pub disk_archived_early_total: Counter,
     /// Pauses the disk's relief deleted, frozen stock included.
     pub disk_paused_deleted_total: Counter,
     /// The bytes of the pauses the disk's relief deleted.
     pub disk_paused_deleted_bytes_total: Counter,
+    /// The bytes that the running sandboxes hold of the node's disks, each file with one name
+    /// alone, as each was last looked at.
+    pub sandbox_host_bytes: Gauge,
+    /// The bytes of the one of them that holds the most.
+    pub sandbox_host_bytes_largest: Gauge,
     /// Leases of flat memory images held by executions that map them.
     pub flat_memory_leases: Gauge,
     /// Decodes of flat memory images running.
@@ -773,12 +1343,15 @@ pub struct EngineMetrics {
     pub flat_memory_misses_total: Counter,
     /// Builds of flat memory images that failed, a cancelled decode included.
     pub flat_memory_build_failures_total: Counter,
+    /// Filled memory parts copied to the data directory of a run on another filesystem: one for
+    /// each part and data directory.
+    pub memory_part_copies_total: Counter,
     /// Maintenance jobs the maintenance ledger refused: no room, or a foreground job waiting.
     pub maintenance_ledger_refused_total: Counter,
     /// Hydration fills running.
-    pub hydration_fills: Gauge,
+    pub hydration_fills: Gauge<FilledKind, { FilledKind::CARDINALITY }>,
     /// Hydration jobs the last pass left waiting.
-    pub hydration_waiting: Gauge,
+    pub hydration_waiting: Gauge<FilledKind, { FilledKind::CARDINALITY }>,
     /// The bytes the last pass's jobs lacked.
     pub hydration_missing_bytes: Gauge,
     /// The bytes hydration fills brought in: objects filled whole and extents warmed.
@@ -798,8 +1371,10 @@ pub struct EngineMetrics {
     pub hot_entries: Gauge,
     /// The bytes the hot entries hold, each chunk once.
     pub hot_held_bytes: Gauge,
+    /// The bytes of the hot entries' records that their caps left out: a start waits for these.
+    pub hot_cut_bytes: Gauge,
     /// The bytes of the hot entries let go: not derived, idle, or beyond the budget.
-    pub hot_let_go_bytes_total: Counter,
+    pub hot_let_go_bytes_total: Counter<crate::hot::Gone, { crate::hot::Gone::CARDINALITY }>,
     /// The bytes withdrawing let-go hot entries handed back to the sparse cache.
     pub hot_reclaimed_bytes_total: Counter,
     /// Hot jobs not started because the ledger had no room for them.
@@ -814,6 +1389,10 @@ pub struct EngineMetrics {
     pub warm_creating: Gauge,
     /// The tenants' keys the node holds warm stock of.
     pub warm_keys: Gauge,
+    /// Starts that took as long as `node.slow_start_ms` or failed, by whether a line told them.
+    pub slow_starts_total: Counter<SlowStartLine, { SlowStartLine::CARDINALITY }>,
+    /// Runs whose network slot was gone: each was paused and resumed over another.
+    pub network_slots_lost_total: Counter,
     /// Takes that handed warm stock over.
     pub warm_takes_total: Counter,
     /// Takes that failed once they picked their stock: the stock destroyed or settled.
@@ -835,13 +1414,30 @@ pub struct EngineMetrics {
     pub sandbox_memory_bytes: UsageSeries<false>,
     /// The most memory a sandbox's VMM used since it started.
     pub sandbox_memory_peak_bytes: UsageSeries<false>,
+    /// The shadow page tables that KVM keeps for a sandbox's guest on a PVM host.
+    pub sandbox_shadow_page_table_bytes: UsageSeries<false>,
+    /// The most memory a sandbox's VMM may have, on a PVM host.
+    pub sandbox_memory_limit_bytes: UsageSeries<false>,
     /// The bytes a sandbox's VMM read from its devices since it started.
     pub sandbox_io_read_bytes_total: UsageSeries<true>,
     /// The bytes a sandbox's VMM wrote to its devices since it started.
     pub sandbox_io_write_bytes_total: UsageSeries<true>,
 }
 
+/// The CPU time of every VMM together that was counted last, in microseconds.
+static VMMS_CPU_USEC: AtomicU64 = AtomicU64::new(0);
+
 impl EngineMetrics {
+    /// This is what every VMM uses together from now on. The host counts their CPU time, over
+    /// this process's restarts too: what it counted since the last reading is added.
+    pub(crate) fn show_usage_of_all(&self, usage: &VmUsage) {
+        let before = VMMS_CPU_USEC.fetch_max(usage.cpu_usec, Ordering::AcqRel);
+        self.vmm_cpu_seconds_total
+            .add(usage.cpu_usec.saturating_sub(before));
+        self.vmm_memory_bytes
+            .set(i64::try_from(usage.memory_bytes).unwrap_or(i64::MAX));
+    }
+
     /// These are the VMMs' readings from now on.
     pub(crate) fn show_usage(&self, readings: &[SandboxUsage]) {
         self.sandbox_cpu_seconds_total
@@ -850,6 +1446,10 @@ impl EngineMetrics {
             .replace(readings, |usage| Some(usage.memory_bytes));
         self.sandbox_memory_peak_bytes
             .replace(readings, |usage| usage.memory_peak_bytes);
+        self.sandbox_shadow_page_table_bytes
+            .replace(readings, |usage| Some(usage.shadow_pages?.bytes));
+        self.sandbox_memory_limit_bytes
+            .replace(readings, |usage| usage.shadow_pages?.limit_bytes);
         self.sandbox_io_read_bytes_total
             .replace(readings, |usage| Some(usage.io?.read_bytes));
         self.sandbox_io_write_bytes_total
@@ -874,12 +1474,18 @@ pub enum PhaseLabel {
     Boot,
     /// The driver's restore.
     Restore,
+    /// The binding of a guest whose agent is a service of its own system: its boot is in it.
+    ServiceBind,
+    /// The part of the binding until the guest's port answered: the boot of its system, or the
+    /// return of its network stack after a restore.
+    ServiceConnect,
+    /// The part of the binding from the first request to the answer that binds: what the guest's
+    /// service does for it, its network above all.
+    ServiceAnswer,
     /// The wait for the guest's agent.
     Readiness,
     /// A capture (a frozen warm build's last phase).
     Capture,
-    /// A seal.
-    Seal,
     /// The start's mounts.
     Mount,
     /// The network lent to the start.
@@ -888,9 +1494,21 @@ pub enum PhaseLabel {
     NetworkAdmit,
     /// The wait until the run's egress worker serves it, before its guest mounts through it.
     NetworkServed,
+    /// What a start waited for before it was put to its lane: a placement worker.
+    QueueWait,
+    /// What a start waited for while the node fetched what it lacked.
+    FetchWait,
+    /// A start's wait for a place of its lane.
+    LaneWait,
+    /// A fork child's wait for a place of the restore gate.
+    GateWait,
+    /// The wait of a resume or a rollback for its sandbox's lock.
+    LockWait,
+    /// A resume's wait until its previous VMM gave its room back, within `preflight`.
+    ReleaseWait,
     /// The checks before anything is written.
     Preflight,
-    /// The row's `creating` commit.
+    /// The commit of the row before a VM starts: `creating`, `resuming`, `rolling_back`.
     CreatingCommit,
     /// The restore's description checked.
     Validate,
@@ -900,8 +1518,6 @@ pub enum PhaseLabel {
     RunningCommit,
     /// The resume of a restored guest, after the driver's.
     CreateResume,
-    /// The memory fence of a resume.
-    CreateMemoryFence,
     /// The network handed to the started VM.
     CreateNetworkActivate,
     /// The restored guest's I/O reconnected.
@@ -912,6 +1528,8 @@ pub enum PhaseLabel {
     CreateGuestSetup,
     /// The template's `after_restore` hook, within the guest's setup.
     CreateAfterRestore,
+    /// The wait until Android has booted, within the guest's setup.
+    CreateAndroidBoot,
     /// The scratch disks mounted, within the guest's setup.
     CreateScratchMount,
     /// The live, placeholder and toolkit mounts, within the guest's setup.
@@ -966,9 +1584,9 @@ pub enum PhaseLabel {
     TakePick,
     /// A kill's `killing` write.
     KillJournal,
-    /// A kill's end of the VMM.
+    /// The end of the VMM of a kill or a rollback.
     KillVmm,
-    /// A kill's network and mounts released.
+    /// The release of the network and mounts of a kill or a rollback.
     NetworkRelease,
     /// A kill's `ended` commit.
     EndedCommit,
@@ -978,13 +1596,9 @@ pub enum PhaseLabel {
     ApiCreateRequest,
     /// A route's create from its lane's return to its answer.
     ApiCreateAnswer,
-    /// A placed create's dispatch.
-    PlacedCreateDispatch,
-    /// A placed create's settle.
+    /// A placed create from its start's return to the channel writer taking its frame.
     PlacedCreateSettle,
-    /// The wait for the placement actor.
-    PlacementActorWait,
-    /// The placement actor's turn.
+    /// A turn of the placement actor that took a millisecond or more.
     PlacementActorTurn,
     /// A capture's trim of the guest's disks, asked before the capture.
     CaptureTrim,
@@ -994,32 +1608,35 @@ pub enum PhaseLabel {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "operation")]
 pub enum OperationLabel {
-    /// A create from a template, end to end.
-    VmmCreate,
-    /// A driver restore.
-    VmmRestore,
-    /// A kill.
-    VmmKill,
-    /// A checkpoint.
-    VmmCheckpoint,
-    /// A volume refill.
-    VolumeRefill,
-    /// A native network attach.
-    NativeNetworkAttach,
-    /// A native network release.
-    NativeNetworkRelease,
-    /// A root disk cut.
-    RootfsCut,
-    /// A checkpoint resolved.
-    CheckpointResolve,
-    /// A closure settled.
-    ClosureSettle,
-    /// A create from a checkpoint, a resume, end to end.
-    SandboxRestore,
-    /// A publication's encode.
-    PublicationEncode,
+    /// A create that boots its template.
+    TemplateCreate,
+    /// A create that restores the startup checkpoint of its template.
+    StartupCreate,
+    /// A create that restores a checkpoint.
+    CheckpointCreate,
+    /// A fork child.
+    ForkChild,
+    /// A resume of an archived sandbox.
+    ArchivedResume,
+    /// A resume of a paused sandbox.
+    Resume,
+    /// A rollback to a checkpoint.
+    Rollback,
+    /// A resume or a rollback that a restart interrupted, run again.
+    Recovery,
     /// A take of warm stock.
     WarmTake,
+    /// A build of warm stock.
+    WarmBuild,
+    /// A kill.
+    Kill,
+}
+
+impl OperationLabel {
+    /// The operation's text.
+    pub fn as_str(self) -> &'static str {
+        <Self as LabelSet>::value(self.index(), 0)
+    }
 }
 
 /// The node's phase and operation families.
@@ -1041,11 +1658,6 @@ pub type Timeline<'m> = PhaseTimer<
 
 /// The process's phase families.
 pub static PHASES: NodePhases = NodePhases::new();
-
-/// Starts the timeline of one `operation`.
-pub fn timeline(operation: OperationLabel) -> Timeline<'static> {
-    PHASES.start(operation)
-}
 
 /// The phase a driver's step is recorded as.
 const fn step_phase(step: StartStep) -> PhaseLabel {
@@ -1086,6 +1698,15 @@ pub fn record_ready(timeline: &mut Timeline<'_>, waited: Duration, parts: &Ready
         timeline.record_nested(PhaseLabel::AgentMarkReady, ready);
     }
     tracing::Span::current().record("attempts", parts.attempts);
+}
+
+/// Ends the lap of a guest service's binding, its two parts nested in it. A guest whose agent is
+/// its init has no binding, and records nothing.
+pub fn record_bound(timeline: &mut Timeline<'_>, bound: Option<&ServiceBound>) {
+    let Some(bound) = bound else { return };
+    timeline.record_nested(PhaseLabel::ServiceConnect, bound.connect);
+    timeline.record_nested(PhaseLabel::ServiceAnswer, bound.request);
+    timeline.lap(PhaseLabel::ServiceBind);
 }
 
 #[cfg(test)]

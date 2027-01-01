@@ -19,13 +19,20 @@ mod links;
 mod marks;
 mod metrics;
 mod names;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod namespace;
 pub mod nft;
+mod pace;
 mod plan;
 mod policy;
+mod prove;
+mod routes;
+mod starts;
 mod statistics;
 mod stock;
 mod sweep;
 pub mod sys;
+mod tables;
 mod threads;
 
 pub use admission::{
@@ -57,14 +64,16 @@ pub use flows::{
 pub use hub::{
     GATEWAY_MAC, GUEST_MAC, GuestLink, HUB_TABLE, HubLimits, HubSettings, HubTables, LISTENER4,
     LISTENER6, LiveBinding, STEER_TABLE, SlotElements, UPLINK_HUB_MAC, UPLINK_ROOT_MAC,
-    claim_install, host_gate, link_local,
+    claim_install, host_gate, link_local, seal_host_gates,
 };
 pub use ipam::{
-    Ipam, IpamCounts, IpamSettings, MAX_SUBNETS, SWEEP_HOLD, SlotGeneration, UplinkAddresses,
+    EARLY_REUSE, Ipam, IpamCounts, IpamSettings, MAX_SUBNETS, Retired, SWEEP_HOLD, SlotGeneration,
+    UplinkAddresses,
 };
 pub use joined::{BatchError, BatchSender, JoinedSocket, MAX_BATCH_MESSAGES};
 pub use links::{
-    DeleteLink, DeviceRoute, FwmarkRule, LinkSetup, NewDummy, NewVeth, VethPeer, exists, no_device,
+    DeleteLink, DeleteMulticastRoute, DeviceRoute, FwmarkRule, LinkSetup, NewDummy, NewVeth,
+    NoQueue, VethPeer, exists, no_device, no_route,
 };
 pub use marks::{
     ADMISSION_BIT, AdmissionMark, Claim, ClaimDecision, GENERATION_BASE, GenerationMark,
@@ -72,26 +81,41 @@ pub use marks::{
     Zone,
 };
 pub use metrics::{
-    AdmissionOutcome, ConnectionTable, GroupState, IpamFamily, IpamSlot, IpamState, NET_METRICS,
-    NetMetrics, PlaceState, RefusedFlow, WorkerCounts,
+    AdmissionOutcome, BATCH_EDGES, ConnectionTable, Doom, EndedStep, EndedTransaction, GroupState,
+    IpamFamily, IpamSlot, IpamState, NET_METRICS, NetMetrics, PlaceState, RefusedFlow, SlotCounts,
+    SlotPlace, SlotStep, StepEnd, Supplied, TRANSACTION_EDGES, TableSocket, TransactionEnd,
+    WorkerCounts,
 };
 pub use names::{
     CLAIM_TABLE_PREFIX, HostNames, HubTag, IFNAME_MAX, IfName, LOOPBACK, POLICY_TABLE_PREFIX,
     STEER, UPLINK_HUB,
 };
+pub use pace::{
+    BUILD_RECHECK, BUILDS_BESIDE_A_START, Backoff, BuildTicket, FIRST_BACKOFF, LAST_BACKOFF, Pace,
+    SLOW_BUILD, SLOW_FACTOR, Told,
+};
 pub use plan::{
     FragmentLimits, HubPlan, PlannedAddress, PlannedNeighbour, PlannedRoute, RouteTarget, Sysctl,
-    TPROXY_RULE_PRIORITY, TPROXY_TABLE,
+    TPROXY_RULE_PRIORITY, TPROXY_TABLE, TapSettings,
 };
 pub use policy::{
     CT_ESTABLISHED_RELATED, CT_INVALID_UNTRACKED, DENIED_DIALS, PolicyTable, PolicyTableSettings,
 };
+pub use prove::{NetworkProof, prove_network};
+pub use routes::{
+    DeleteRoute, HostRoute, RoutesBeside, judge_routes, parse_route, route_dump_request,
+};
+pub use starts::{RunningStarts, START_QUIET};
 pub use statistics::LinkView;
 pub use stock::{
-    DESTROY_PACE, DESTROY_URGENT, RELEASE_READY, ReleaseTicket, RunningStarts, SLOW_BUILD,
-    START_QUIET, SlotStock, StockSettings, TARGET_RELAX, Work, YIELD_MOST,
+    ATTACH_AGAIN, ATTACH_TRIES, Attaching, DESTROY_PACE, DESTROY_URGENT, Drained, RELEASE_READY,
+    ReleaseTicket, SPENT_RECHECK, SlotStock, StockSettings, Stray, TARGET_RELAX, Work, YIELD_MOST,
 };
 pub use sweep::{
     Halved, Purge, Purged, Refusal, SWEEP_AGE, SWEEP_APART, SWEEP_BATCH, SWEEP_RETRY,
     SWEEP_RETRY_MOST, SweepPass, in_halves, pass_due,
+};
+pub use tables::{
+    DroppingChain, chain_dump_request, parse_dropping_chain, parse_table, rule_dump_request,
+    rule_names, table_dump_request,
 };

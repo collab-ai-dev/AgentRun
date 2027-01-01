@@ -6,8 +6,6 @@ fn host() -> KernelHost {
     KernelHost {
         binary: PathBuf::from("/nonexistent/agentrun-sentry"),
         tree: PathBuf::from("/"),
-        children: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
-        reaped: Arc::new(tokio::sync::Notify::new()),
     }
 }
 
@@ -23,11 +21,9 @@ fn an_ended_sentrys_group_is_killed_reaped_and_waited_for() {
         .process_group(0);
     let mut child = command.spawn().unwrap();
     let pid = i32::try_from(child.id()).unwrap();
-    host.children.lock().insert(child.id());
     host.stop(pid);
     let group = Pid::from_raw(pid).unwrap();
     assert!(rustix::process::test_kill_process_group(group).is_err());
-    assert!(host.children.lock().is_empty());
     // The stop reaped the sentry: a wait finds no child.
     assert!(child.wait().is_err());
 }

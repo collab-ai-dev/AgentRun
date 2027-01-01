@@ -52,7 +52,7 @@ pub use acquisition::{
     ShapePressure, Signals, TICKETS_WITHIN, mechanism, reach,
 };
 pub use analysis::{
-    Assessment, BestOf, CreateDemand, Holding, HoldingFlags, HostMemory, Infeasibility,
+    Assessment, BestOf, CreateDemand, Holding, HoldingFlags, HostCpu, HostMemory, Infeasibility,
     LOCALITY_BUCKET_LIMIT, MountProvider, NodeContext, NodeSnapshot, NodeTraits, RestoreFormat,
     SampleWalk, Selection, Selector, StockKey, Unmet, WarmStock, assess, fill_rank, no_room_rank,
     ranks_whole_list, settled_by_traits, shape_digest, spread_places, unmet_constraint,
@@ -85,7 +85,7 @@ pub use fault::{
     HALF_LIFE_MS, LEVEL_ONE, NONE_BELOW, TRIAL_SPACING_MS, TRIP_AT,
 };
 pub use grant::{AdmissionGeneration, AdmissionGrant};
-pub use node::{KindAvailability, NodeKind, PressureLevel, VirtRequirement};
+pub use node::{NodeKind, PressureLevel, VirtRequirement};
 pub use operation::{
     AttemptKnowledge, ChargeEvent, ChargePhase, FailureClass, OperationState, RetryDecision,
 };

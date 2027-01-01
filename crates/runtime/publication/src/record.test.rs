@@ -34,7 +34,8 @@ fn a_blob_plan_is_a_bare_word() {
         "artifact_id": a.to_string(),
         "operation_id": operation().to_string(),
         "memory": "blob",
-        "disk": "blob"
+        "disk": "blob",
+        "written_drives": []
     });
     let PublicationStep::Encode(order) = PublicationStep::decode(&encode_json(order)).unwrap()
     else {
@@ -51,8 +52,10 @@ fn an_unknown_plan_or_field_is_refused() {
     let a = artifact().to_string();
     let op = operation().to_string();
     for order in [
-        json!({"step": "encode", "artifact_id": a, "operation_id": op, "disk": {"teleport": {}}}),
-        json!({"step": "encode", "artifact_id": a, "operation_id": op, "colour": "red"}),
+        json!({"step": "encode", "artifact_id": a, "operation_id": op, "written_drives": [], "disk": {"teleport": {}}}),
+        json!({"step": "encode", "artifact_id": a, "operation_id": op, "written_drives": [], "colour": "red"}),
+        // An order that does not say which drives hold writes is not one that says "none".
+        json!({"step": "encode", "artifact_id": a, "operation_id": op, "disk": "blob"}),
         json!({"step": "publish", "artifact_id": a}),
         json!({"step": "send", "artifact_id": a, "manifest_digest": "sha256:00", "uploads": {}}),
     ] {

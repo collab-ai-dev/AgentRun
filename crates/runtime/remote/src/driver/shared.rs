@@ -1,52 +1,56 @@
-//! Shared devices: one read-only memory device for each set of generations, whatever chain,
-//! checkpoint or tenant names them, and likewise one device for each image and each disk base.
-//! The first member founds the device (it reads under the founder's grants and tenant); a later
-//! open of the same key joins it; the last member to leave stops and deletes it.
+//! What the node's shared devices are keyed by, and a backing's membership of one.
 //!
-//! A shared device whose queue fails tells its members before it stops: its state moves to
-//! ended, each member's backing ends (its keeper ends the member's VM), no new start joins it,
-//! and the next open founds another device. The device's stop runs on a thread of its own: the
-//! delete waits for every open of the block device, which each member's VMM keeps until it is
-//! ended. An end is never turned back.
+//! One read-only memory device serves each set of generations, whatever chain, checkpoint or
+//! tenant names them, and likewise one device each image and each disk base. The first member
+//! founds the device (it reads under the founder's grants and tenant), a later open of the same
+//! key joins it, and it is stopped when the last member left. [`super::instances`] keeps them.
 //!
-//! A first open asks [`SharedDevices::not_founding`] before it takes a key's founding lock: where
-//! another open founds the key now it is answered [`RemoteError::FoundingElsewhere`], lets its
+//! An open asks [`SharedDevices::not_founding`] before it joins any device: where another open
+//! founds one of its keys now it is answered [`RemoteError::FoundingElsewhere`], lets its
 //! block-file place go, waits on the founding's end holding no thread, and opens again, joining
-//! the device by then standing. A reopen waits for the lock in place. One open founds a key at a
-//! time; it gives its block-file place back for a founding place where one is free.
+//! the device by then presented. A founding gives its block-file place back for a founding place
+//! where one is free.
 //!
 //! A device of a whole chain keeps one read record. The kernel's page cache answers a member's
 //! read of a page another member read before, so the record is the founder's: its flush
-//! publishes it, as `pager.reads` for a memory device and as `worker.reads` for a disk base, and
-//! another member's publishes nothing.
+//! publishes it, as `pager.reads` for a memory device and as `worker.reads` for a disk base.
+//! Another member's own reads are not known. Its flush publishes the recorded order that its
+//! memory device plays back, where it plays one, which is what its own chain began with; else
+//! nothing.
+//!
+//! A flush keeps what the member's directory has: a process that took a device back knows none of
+//! the reads before it, and adds its own to them. A process that leaves its devices to the next
+//! one flushes first.
 
-use std::collections::HashMap;
-use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use agentrun_artifact_format::{ChainObject, GenerationData, MemoryChainDocument};
+use agentrun_artifact_format::{
+    ChainObject, GenerationData, MAX_DISK_PREFETCH, MAX_MEMORY_PREFETCH, MemoryChainDocument,
+    PageRun,
+};
+use agentrun_node_channel::remote::v1::DeviceProgress;
+use agentrun_pager::PrefaultStop;
 use agentrun_pager::ReadRecord;
-use agentrun_ublk::{DeviceShape, DeviceState, Leave, MemoryDevice};
-use parking_lot::Mutex;
+use agentrun_ublk::{BlockFile, DeviceShape};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use super::PlaneDevice;
-use crate::backing::{
-    BackingEvents, ExpectedVmm, Liveness, OpenPlace, PresentedDevice, ServedBacking,
-};
-use crate::error::{FoundingElsewhereSnafu, RemoteError, Result};
-use crate::metrics::METRICS;
-use crate::records::RecordDir;
+use super::instances::{Gone, Member, Presented, SharedDevices};
+use crate::backing::{ExpectedVmm, Liveness, PresentedDevice, ServedBacking};
+use crate::error::{RemoteError, Result};
 use crate::records::RecordVersion;
 use crate::records::backing::{
-    DevicePart, DeviceRecord, DiskReadRecord, MEMORY_READS, MemoryReadRecord, ROOT_READS,
+    BackingDevices, DevicePart, DeviceRecord, DiskReadRecord, MEMORY_READS, MemoryReadRecord,
+    ROOT_READS,
 };
+use crate::records::{RecordDir, load};
 
-/// The reason a member's backing ends when its shared device fails.
-pub const DEVICE_FAILED: &str = "the shared device failed";
+/// How long a close waits for the devices that go with it: within the wait that its caller gives
+/// it. A device that something else has open goes later.
+pub const CLOSE_DEVICES: Duration = Duration::from_secs(8);
 
 /// The key of the memory device presenting `part` (or the whole chain) of `document` in
 /// `shape`: the first 16 bytes, in lowercase hex, of a SHA-256 over `part` or `whole`, the
@@ -147,11 +151,17 @@ fn key_of(
         .collect()
 }
 
-/// The one read record a shared device keeps, and what its founder's flush publishes it as.
+/// The one read record a shared device keeps, and what a flush publishes it as: a memory device's
+/// its founder's alone, a disk base's any member's.
 #[derive(Clone, Debug)]
 pub enum DeviceReads {
     /// A memory device's guests' first reads, in pages, published as `pager.reads`.
-    Memory(Arc<ReadRecord>),
+    Memory {
+        /// The record.
+        record: Arc<ReadRecord>,
+        /// What the device plays back is what an earlier guest was recorded with.
+        plays_recorded: bool,
+    },
     /// A disk base's first reads, in units of `block_bytes`, published as `worker.reads`, at
     /// most a disk chain's prefetch bound of runs.
     Disk {
@@ -163,19 +173,19 @@ pub enum DeviceReads {
 }
 
 impl DeviceReads {
-    /// Publishes the record into `records`.
-    fn publish(&self, records: &RecordDir) -> Result<()> {
+    /// Publishes the record into `records`, behind what stands there.
+    pub(super) fn publish(&self, records: &RecordDir) -> Result<()> {
         match self {
-            DeviceReads::Memory(reads) => {
+            DeviceReads::Memory { record: reads, .. } => {
+                let earlier = load::<MemoryReadRecord>(&records.path(MEMORY_READS)).record();
+                let (known, runs) = earlier.map_or((0, Vec::new()), |record| {
+                    (record.reads, page_runs(&record.runs))
+                });
                 let record = MemoryReadRecord {
                     version: RecordVersion::CURRENT,
-                    reads: u64::try_from(reads.reads()).unwrap_or(u64::MAX),
+                    reads: u64::try_from(reads.reads()).unwrap_or(u64::MAX).max(known),
                     full: reads.full(),
-                    runs: reads
-                        .runs()
-                        .iter()
-                        .map(|run| [run.first_page, run.pages])
-                        .collect(),
+                    runs: pairs(&reads.runs_after(&runs, MAX_MEMORY_PREFETCH)),
                 };
                 records.publish(MEMORY_READS, &record)
             }
@@ -183,53 +193,61 @@ impl DeviceReads {
                 record: reads,
                 block_bytes,
             } => {
+                let earlier = load::<DiskReadRecord>(&records.path(ROOT_READS)).record();
+                let (known, runs) = earlier
+                    .filter(|record| record.block_bytes == *block_bytes)
+                    .map_or((0, Vec::new()), |record| {
+                        (record.reads, page_runs(&record.runs))
+                    });
                 let record = DiskReadRecord {
                     version: RecordVersion::CURRENT,
-                    reads: u64::try_from(reads.reads()).unwrap_or(u64::MAX),
+                    reads: u64::try_from(reads.reads()).unwrap_or(u64::MAX).max(known),
                     full: reads.full(),
                     block_bytes: *block_bytes,
-                    runs: reads
-                        .runs_at_most(agentrun_artifact_format::MAX_DISK_PREFETCH)
-                        .iter()
-                        .map(|run| [run.first_page, run.pages])
-                        .collect(),
+                    runs: pairs(&reads.runs_after(&runs, MAX_DISK_PREFETCH)),
                 };
                 records.publish(ROOT_READS, &record)
             }
         }
     }
+
+    /// Publishes into `records`, for a member that did not found the device: of a disk base, the
+    /// record; of a memory device, the recorded order that it plays back, and nothing where it
+    /// plays none.
+    fn publish_joined(&self, records: &RecordDir) -> Result<()> {
+        if matches!(self, DeviceReads::Disk { .. }) {
+            return self.publish(records);
+        }
+        let DeviceReads::Memory {
+            record: reads,
+            plays_recorded: true,
+        } = self
+        else {
+            return Ok(());
+        };
+        if reads.plan().is_empty() {
+            return Ok(());
+        }
+        let played = MemoryReadRecord {
+            version: RecordVersion::CURRENT,
+            reads: 0,
+            full: false,
+            runs: pairs(reads.plan()),
+        };
+        records.publish(MEMORY_READS, &played)
+    }
 }
 
-/// A device a founder brought up: the device, its record, and its read record where it keeps one.
-#[derive(Debug)]
-pub struct Founded {
-    /// The device.
-    pub device: Box<dyn PlaneDevice>,
-    /// Its record.
-    pub record: DeviceRecord,
-    /// The record of its first reads.
-    pub reads: Option<DeviceReads>,
-    /// A part device's map.
-    pub part_map: Option<Arc<agentrun_cow::OwnershipMap>>,
+fn page_runs(pairs: &[[u64; 2]]) -> Vec<PageRun> {
+    let run = |[first_page, pages]: &[u64; 2]| PageRun {
+        first_page: *first_page,
+        pages: *pages,
+    };
+    pairs.iter().map(run).collect()
 }
 
-/// A backing that founds or joins a shared device.
-#[derive(Clone, Debug)]
-pub struct Member {
-    /// The backing's ID.
-    pub backing: u64,
-    /// Its records' directory.
-    pub records: RecordDir,
-    /// Its end.
-    pub events: BackingEvents,
-    /// Its liveness.
-    pub liveness: Arc<Liveness>,
-    /// The block-file place its open holds, which a founding trades.
-    pub place: OpenPlace,
-    /// Whether its open is a first open (not a reopen of a device an earlier process served):
-    /// one told another open founds the device lets its place go and waits holding no thread,
-    /// where a reopen waits in place.
-    pub first: bool,
+fn pairs(runs: &[PageRun]) -> Vec<[u64; 2]> {
+    runs.iter().map(|run| [run.first_page, run.pages]).collect()
 }
 
 /// The longest an open told another founds its device waits for that founding's end.
@@ -257,377 +275,165 @@ impl FoundingWait {
     }
 }
 
-/// A founding of one key in progress: its end is told as it is dropped, founded or not.
-struct FoundingNow<'a> {
-    devices: &'a SharedDevices,
-    key: &'a str,
-    ended: watch::Sender<bool>,
-}
-
-impl Drop for FoundingNow<'_> {
-    fn drop(&mut self) {
-        self.devices.in_progress.lock().remove(self.key);
-        let _ = self.ended.send(true);
-    }
-}
-
-/// One shared device: its state and members, and the device while it stands.
+/// One backing's membership of a shared device. It leaves once: as it is closed, or dropped by an
+/// open that fails.
 #[derive(Debug)]
-pub struct SharedDevice {
-    key: String,
-    record: DeviceRecord,
-    block: PathBuf,
-    reads: Option<DeviceReads>,
-    /// A part device's map, which each member's descriptor records.
-    part_map: Option<Arc<agentrun_cow::OwnershipMap>>,
-    state: Mutex<MemoryDevice<u64>>,
-    members: Mutex<HashMap<u64, BackingEvents>>,
-    device: Mutex<Option<Box<dyn PlaneDevice>>>,
+pub struct Membership {
+    devices: Arc<SharedDevices>,
+    name: String,
+    member: u64,
+    records: RecordDir,
+    liveness: Arc<Liveness>,
+    presented: Presented,
+    has_left: AtomicBool,
 }
 
-impl SharedDevice {
-    /// The device's key.
-    pub fn key(&self) -> &str {
-        &self.key
+impl Membership {
+    /// `member`, which the instance `name` of `devices` has among its own.
+    pub(super) fn new(
+        devices: &Arc<SharedDevices>,
+        name: String,
+        member: Member,
+        presented: Presented,
+    ) -> Self {
+        Membership {
+            devices: Arc::clone(devices),
+            name,
+            member: member.backing,
+            records: member.records,
+            liveness: member.liveness,
+            presented,
+            has_left: AtomicBool::new(false),
+        }
+    }
+
+    /// The instance's name.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// The device's record.
     pub fn record(&self) -> &DeviceRecord {
-        &self.record
+        &self.presented.record
     }
 
-    /// Where it stands.
-    pub fn state(&self) -> DeviceState {
-        self.state.lock().state()
+    /// Its block device.
+    pub fn block_path(&self) -> &Path {
+        &self.presented.block
     }
 
-    /// Its members.
-    pub fn members(&self) -> Vec<u64> {
-        self.state.lock().members().copied().collect()
+    /// Looks whether the device failed, which ends every member.
+    pub fn check(&self) {
+        self.devices.check_one(&self.name);
     }
 
-    fn failed(&self) -> bool {
-        self.device
-            .lock()
-            .as_ref()
-            .is_some_and(|device| device.failed())
+    /// Opens the block device.
+    pub fn open_block(&self) -> Result<BlockFile> {
+        open_block(&self.devices, &self.name)
     }
-}
 
-/// The process's shared devices of one kind, by key.
-#[derive(Debug, Default)]
-pub struct SharedDevices {
-    by_key: Mutex<HashMap<String, Arc<SharedDevice>>>,
-    founding: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    /// The keys an open founds now, each with the end its waiters watch.
-    in_progress: Mutex<HashMap<String, watch::Receiver<bool>>>,
-}
+    /// What tells a playback of what the device serves that the device stops; told already where
+    /// it goes now.
+    pub(super) fn played_back(&self) -> PrefaultStop {
+        let stop = PrefaultStop::default();
+        match self.devices.device(&self.name) {
+            Some(device) => device.plays_back(stop.clone()),
+            None => stop.stop(),
+        }
+        stop
+    }
 
-impl SharedDevices {
-    /// Answers [`RemoteError::FoundingElsewhere`] where another open founds `key` now: a first
-    /// open asks this before it takes the key's founding lock, and waits holding no thread.
-    pub fn not_founding(&self, key: &str) -> Result<()> {
-        match self.in_progress.lock().get(key) {
-            Some(ended) => FoundingElsewhereSnafu {
-                key: key.to_owned(),
-                wait: FoundingWait {
-                    ended: ended.clone(),
-                },
-            }
-            .fail(),
-            None => Ok(()),
+    /// The device and the requests it answered under this process.
+    pub fn answered(&self) -> DeviceProgress {
+        DeviceProgress {
+            device_id: self.presented.record.device_id,
+            disk_sequence: self.presented.record.disk_sequence,
+            answered: self.devices.answered(&self.name),
         }
     }
 
-    /// Whether an open founds `key` now.
-    pub fn founding(&self, key: &str) -> bool {
-        self.in_progress.lock().contains_key(key)
+    /// Publishes what the next process, which takes the device back, cannot know.
+    fn keep_reads(&self) {
+        if let Err(error) = self.flush_reads() {
+            tracing::warn!(name = self.name, %error, "a device's first reads are not kept for the next process");
+        }
     }
 
-    /// The shared device of `key` that a start may join now.
-    pub fn presented(&self, key: &str) -> Option<Arc<SharedDevice>> {
-        self.by_key
-            .lock()
-            .get(key)
-            .filter(|shared| shared.state() == DeviceState::Presented)
-            .cloned()
-    }
-
-    /// The shared device of `key` whose device is `dev_id`, as a replacement process found it.
-    fn presented_as(&self, key: &str, dev_id: u32) -> Option<Arc<SharedDevice>> {
-        self.presented(key)
-            .filter(|shared| shared.record.device_id == dev_id)
-    }
-
-    /// Joins `member` to `shared`: answers the member's backing, or none where the device
-    /// ended since it was found.
-    pub fn join(
-        self: &Arc<Self>,
-        shared: &Arc<SharedDevice>,
-        member: &Member,
-    ) -> Option<Box<dyn ServedBacking>> {
-        // The state's lock is held while the member is recorded, so an end that follows
-        // tells it.
-        let mut state = shared.state.lock();
-        if state.join(member.backing).is_err() {
+    /// Leaves; answers the device's end where it goes with this member.
+    fn part(&self) -> Option<Arc<Gone>> {
+        if self.has_left.swap(true, Ordering::AcqRel) {
             return None;
         }
-        shared
-            .members
-            .lock()
-            .insert(member.backing, member.events.clone());
-        drop(state);
-        Some(Box::new(Membership {
-            devices: Arc::clone(self),
-            shared: Arc::clone(shared),
-            member: member.backing,
-            records: member.records.clone(),
-            liveness: Arc::clone(&member.liveness),
-        }))
-    }
-
-    /// Founds the device of `key`, or joins the one founded meanwhile, under the key's own
-    /// lock: two opens of one set of generations never found two devices. `found` brings the
-    /// device up; it runs only where no presented device of the key stands. A first open asks
-    /// after a founding in progress again here, before it takes the key's lock: the opens of a
-    /// root backing's other devices took time since it first asked.
-    pub fn found_or_join(
-        self: &Arc<Self>,
-        key: &str,
-        member: Member,
-        resumed: Option<u32>,
-        found: impl FnOnce() -> Result<Founded>,
-    ) -> Result<Box<dyn ServedBacking>> {
-        let lock = Arc::clone(
-            self.founding
-                .lock()
-                .entry(key.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        );
-        if member.first && resumed.is_none() {
-            self.not_founding(key)?;
-        }
-        let asked = Instant::now();
-        let _founding = lock.lock();
-        METRICS
-            .device_found_lock_micros_total
-            .add(micros(asked.elapsed()));
-        let standing = match resumed {
-            Some(dev_id) => self.presented_as(key, dev_id),
-            None => self.presented(key),
-        };
-        if let Some(shared) = standing
-            && let Some(joined) = self.join(&shared, &member)
-        {
-            return Ok(joined);
-        }
-        let (ended, watched) = watch::channel(false);
-        self.in_progress.lock().insert(key.to_owned(), watched);
-        let now = FoundingNow {
-            devices: self,
-            key,
-            ended,
-        };
-        // The opens behind this one do not wait out its chain's open and its device's start.
-        if member.place.trade() {
-            METRICS.device_found_place_trades_total.inc();
-        }
-        let began = Instant::now();
-        let founded = found();
-        drop(now);
-        METRICS.device_founds_total.inc();
-        METRICS
-            .device_found_micros_total
-            .add(micros(began.elapsed()));
-        let Founded {
-            device,
-            record,
-            reads,
-            part_map,
-        } = founded?;
-        let block = device.block_path();
-        let mut members = HashMap::new();
-        members.insert(member.backing, member.events.clone());
-        let shared = Arc::new(SharedDevice {
-            key: key.to_owned(),
-            record,
-            block,
-            reads,
-            part_map,
-            state: Mutex::new(MemoryDevice::found(
-                key.to_owned(),
-                device.dev_id(),
-                member.backing,
-                resumed.is_none(),
-            )),
-            members: Mutex::new(members),
-            device: Mutex::new(Some(device)),
-        });
-        self.by_key
-            .lock()
-            .insert(key.to_owned(), Arc::clone(&shared));
-        Ok(Box::new(Membership {
-            devices: Arc::clone(self),
-            shared,
-            member: member.backing,
-            records: member.records,
-            liveness: member.liveness,
-        }))
-    }
-
-    /// Ends `shared`: its members are told, no start joins it, the next open founds another
-    /// device, and the device stops on a thread of its own. A second end tells nobody.
-    pub fn end(&self, shared: &Arc<SharedDevice>, reason: &str) {
-        let told = shared.state.lock().end();
-        if told.is_empty() {
-            return;
-        }
-        {
-            let mut by_key = self.by_key.lock();
-            if by_key
-                .get(&shared.key)
-                .is_some_and(|held| Arc::ptr_eq(held, shared))
-            {
-                by_key.remove(&shared.key);
-            }
-        }
-        tracing::warn!(key = %shared.key, members = told.len(), reason, "a shared device ended");
-        {
-            let members = shared.members.lock();
-            for member in told {
-                if let Some(events) = members.get(&member) {
-                    events.end(reason);
-                }
-            }
-        }
-        if let Some(device) = shared.device.lock().take() {
-            let spawned = std::thread::Builder::new()
-                .name("shared-device-stop".into())
-                .spawn(move || {
-                    if let Err(error) = device.take_down() {
-                        tracing::warn!(%error, "an ended shared device was not taken down");
-                    }
-                });
-            if let Err(error) = spawned {
-                tracing::warn!(%error, "no thread stops an ended shared device");
-            }
-        }
-    }
-
-    /// Ends every shared device whose queue failed.
-    pub fn check(&self) {
-        let devices: Vec<Arc<SharedDevice>> = self.by_key.lock().values().cloned().collect();
-        for shared in devices {
-            if shared.failed() {
-                self.end(&shared, DEVICE_FAILED);
-            }
-        }
-    }
-
-    /// The devices standing, by key.
-    pub fn standing(&self) -> Vec<Arc<SharedDevice>> {
-        self.by_key.lock().values().cloned().collect()
-    }
-
-    /// `member` leaves `shared`; the last member's leave answers the device, which the caller
-    /// stops or leaves started.
-    fn leave(&self, shared: &Arc<SharedDevice>, member: u64) -> Option<Box<dyn PlaneDevice>> {
-        let left = shared.state.lock().leave(&member);
-        shared.members.lock().remove(&member);
-        match left {
-            Leave::LastLeft => {
-                let mut by_key = self.by_key.lock();
-                if by_key
-                    .get(&shared.key)
-                    .is_some_and(|held| Arc::ptr_eq(held, shared))
-                {
-                    by_key.remove(&shared.key);
-                }
-                drop(by_key);
-                shared.device.lock().take()
-            }
-            Leave::Stay | Leave::NotMember => None,
-        }
+        self.devices.leave(&self.name, self.member)
     }
 }
 
-/// One member's backing over a shared device.
-#[derive(Debug)]
-struct Membership {
-    devices: Arc<SharedDevices>,
-    shared: Arc<SharedDevice>,
-    member: u64,
-    records: RecordDir,
-    liveness: Arc<Liveness>,
+impl Drop for Membership {
+    fn drop(&mut self) {
+        self.part();
+    }
 }
 
-impl Membership {
-    fn check(&self) {
-        if self.shared.failed() {
-            self.devices.end(&self.shared, DEVICE_FAILED);
-        }
+/// Leaves every device of `memberships`, then waits for those that go, [`CLOSE_DEVICES`] in all.
+pub(super) fn close_all(memberships: Vec<Membership>) -> Result<()> {
+    let deadline = Instant::now() + CLOSE_DEVICES;
+    let going: Vec<Arc<Gone>> = memberships.iter().filter_map(Membership::part).collect();
+    let mut first = Ok(());
+    for gone in going {
+        first = first.and(gone.wait(deadline));
     }
+    first
 }
 
 impl ServedBacking for Membership {
     fn device(&self) -> Option<PresentedDevice> {
         self.check();
         Some(PresentedDevice {
-            record: self.shared.record.clone(),
-            block_device: self.shared.block.clone(),
-            part_map: self.shared.part_map.clone(),
+            record: self.presented.record.clone(),
+            block_device: self.presented.block.clone(),
+            part_map: self.presented.part_map.clone(),
             base_device: None,
         })
     }
 
-    fn descriptor(&self) -> Result<Option<OwnedFd>> {
-        match self.shared.device.lock().as_ref() {
-            Some(device) => device.open_block().map(Some),
-            None => Err(RemoteError::refused(
-                "the shared device ended; it hands no descriptor over",
-                true,
-            )),
-        }
+    fn descriptor(&self) -> Result<Option<BlockFile>> {
+        self.open_block().map(Some)
     }
 
     fn expect_vmm(&self, _vmm: ExpectedVmm) -> Result<()> {
         Ok(())
     }
 
-    /// Publishes the device's read record as the founder's; a member that did not found the
-    /// device, or a device that keeps none, publishes nothing.
+    /// Publishes the device's read record as the founder's. A member that did not found the device
+    /// publishes the recorded order that it plays back; a device that keeps no record, nothing.
     fn flush_reads(&self) -> Result<()> {
-        let Some(reads) = &self.shared.reads else {
-            return Ok(());
-        };
-        if *self.shared.state.lock().founder() != self.member {
-            return Ok(());
-        }
-        reads.publish(&self.records)
-    }
-
-    fn in_flight(&self) -> u64 {
-        self.check();
-        self.shared
-            .device
-            .lock()
-            .as_ref()
-            .map_or(0, |device| device.in_flight())
-    }
-
-    fn close(self: Box<Self>) -> Result<()> {
-        self.liveness.end();
-        match self.devices.leave(&self.shared, self.member) {
-            Some(device) => device.take_down(),
+        match self.devices.reads_of(&self.name, self.member) {
+            Some((reads, true)) => reads.publish(&self.records),
+            Some((reads, false)) => reads.publish_joined(&self.records),
             None => Ok(()),
         }
     }
 
-    fn leave(self: Box<Self>) {
-        self.liveness.end();
-        if let Some(device) = self.devices.leave(&self.shared, self.member) {
-            device.leave();
+    fn devices(&self) -> BackingDevices {
+        BackingDevices {
+            device: Some(self.name.clone()),
+            ..BackingDevices::default()
         }
+    }
+
+    fn progress(&self) -> Vec<DeviceProgress> {
+        vec![self.answered()]
+    }
+
+    fn close(self: Box<Self>) -> Result<()> {
+        self.liveness.end();
+        close_all(vec![*self])
+    }
+
+    fn leave(self: Box<Self>) {
+        self.keep_reads();
+        self.liveness.end();
+        self.part();
     }
 }
 
@@ -636,9 +442,9 @@ impl ServedBacking for Membership {
 #[derive(Debug)]
 pub struct Paired {
     /// The membership of the part's device.
-    pub part: Box<dyn ServedBacking>,
+    pub part: Membership,
     /// The membership of the device below it.
-    pub base: Box<dyn ServedBacking>,
+    pub base: Membership,
 }
 
 impl ServedBacking for Paired {
@@ -649,7 +455,7 @@ impl ServedBacking for Paired {
         Some(part)
     }
 
-    fn descriptor(&self) -> Result<Option<OwnedFd>> {
+    fn descriptor(&self) -> Result<Option<BlockFile>> {
         self.part.descriptor()
     }
 
@@ -663,24 +469,40 @@ impl ServedBacking for Paired {
         self.base.flush_reads()
     }
 
-    fn in_flight(&self) -> u64 {
-        self.part.in_flight().saturating_add(self.base.in_flight())
+    fn devices(&self) -> BackingDevices {
+        BackingDevices {
+            device: Some(self.part.name.clone()),
+            base: Some(self.base.name.clone()),
+            ..BackingDevices::default()
+        }
+    }
+
+    fn progress(&self) -> Vec<DeviceProgress> {
+        vec![self.part.answered(), self.base.answered()]
     }
 
     fn close(self: Box<Self>) -> Result<()> {
-        let part = self.part.close();
-        let base = self.base.close();
-        part.and(base)
+        self.part.liveness.end();
+        let Paired { part, base } = *self;
+        close_all(vec![part, base])
     }
 
     fn leave(self: Box<Self>) {
-        self.part.leave();
-        self.base.leave();
+        self.base.keep_reads();
+        self.part.liveness.end();
+        self.part.part();
+        self.base.part();
     }
 }
 
-fn micros(duration: Duration) -> u64 {
-    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+fn open_block(devices: &SharedDevices, name: &str) -> Result<BlockFile> {
+    match devices.device(name) {
+        Some(device) => device.open_block(),
+        None => Err(RemoteError::refused(
+            "the shared device serves nothing now; it hands no descriptor over",
+            true,
+        )),
+    }
 }
 
 #[cfg(test)]

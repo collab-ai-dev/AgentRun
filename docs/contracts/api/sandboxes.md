@@ -73,6 +73,7 @@ state accepts.
 | `data_disk`, `disk_versions` | A disk of its own that keeps disk versions, and their rules ([Disk versions](#disk-versions)) |
 | `diagnostics` | `{enabled, period_secs?, top_n?, watermark_percent?, include_cmdline?}` |
 | `memory_guard.early_kill` | Absent: the node's default |
+| `idle_reclaim` | `{after_secs, min_growth_mib?, max_cpu_millicores?}`: once the workload rested for `after_secs` (1 to 86,400; 0 is never, as where the field is absent), using at most `max_cpu_millicores` (50; 1 to 1,000,000), the guest gives back what its kernel cached for it since, where that is at least `min_growth_mib` (32; 1 to 1,048,576). The next command that reads the same files is slower. A resume, a rollback and a fork's child keep it; a restore of a snapshot has its own create's. Warm stock serves it. A Windows or macOS guest, or one whose tools image is older than the field, is `unsupported_combination` ([guest/linux-agent.md](../../guest/linux-agent.md#a-resting-guest)) |
 | `source_policy` | Refused, `unsupported_combination`: no node keeps a start off a class of source. A snapshot restore's `remote_memory` and `root` name the backends it may use: each must be one the tenant may use (`400` names the one that is not), and on any other source they are `400` |
 
 | Answer | When |
@@ -141,11 +142,13 @@ A kill of a sandbox that never moved writes no tombstone ([lifecycle/delete-expi
 | `retention` | `node_local` or `archived`; absent: the tenant's archive policy |
 | `archive_after_secs` | 1 or more: a local pause that the node archives this many seconds after the seal, in place of the tenant's delay. It needs the tenant's archive target `object_storage` (else `409`) and no `retention` (else `unsupported_combination`); absent: the tenant's delay |
 | `memory_compression` | `none`, `lz4`, `zstd` |
-| `hook_timeout_ms` | The `before_checkpoint` hook's bound |
+| `hook_timeout_ms` | The `before_checkpoint` hook's bound, 100 to 600000 |
 | `drop_page_cache` | Default `false` |
 
 `200` with the record for a local pause (no store write); `202` with an operation for an archived pause (the node commits the archive).
 A request that names no `retention` gets either, by the tenant's policy: with the default policy, which archives at once, it is `202`.
+A guest that no archive can hold (every one but Linux: [guest/README.md](../../guest/README.md)) then stays on its node and answers
+`200`, and `retention: archived` is refused with `400 unsupported_combination`.
 A pause of a paused sandbox answers the record (an archived pause of a local one starts its archive).
 
 `POST /v1/sandboxes/{id}:resume {restart_application?, placement?: local|any, remote_memory?, root?, vcpus?, mem_mib?}` answers `200` with
@@ -199,7 +202,7 @@ A first launch whose check passed reads `ready`: the guest reports its first lau
 sandbox's launch passed the node's check before its row ran; a restart's readiness is the guest's own.
 `POST /v1/sandboxes/{id}/application/restart {expected_epoch, expected_revision, expected_generation, timeout_ms?}`, with an idempotency key,
 requires a running sandbox and complete environment delivery, and answers `200` with `ready` or `failed`. An unknown result blocks other
-lifecycle mutations and environment updates until an identical retry fetches it; a kill stays available.
+lifecycle mutations and environment updates until an identical retry fetches it, at most until 10 s after the restart's own limit; a kill stays available.
 
 ## Network policy
 

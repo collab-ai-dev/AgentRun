@@ -14,6 +14,8 @@ mod fold;
 pub mod journal;
 pub mod memory;
 mod metrics;
+mod mount_reads;
+mod phases;
 mod record;
 pub mod retry;
 pub mod rounds;
@@ -25,13 +27,14 @@ pub mod store;
 pub mod target;
 pub mod version;
 
+pub use agentrun_artifact_format::Compression;
 pub use error::{FailureClass, PublicationError, Result, SourceError};
-pub use metrics::{ENCODE_METRICS, EncodeMetrics, METRICS, PublicationMetrics};
+pub use metrics::{ENCODE_METRICS, EncodeMetrics, METRICS, PublicationMetrics, PublicationPhase};
 pub use record::{
-    AnyCompressor, ArtifactRow, Compression, CopyRepair, CutDisk, DiskBase, DiskPlan, EncodeOrder,
+    AnyCompressor, ArtifactRow, ChainBase, CopyRepair, CutDisk, DiskBase, DiskPlan, EncodeOrder,
     EncodedContent, FlatDisk, GrantedCopy, LayoutEntry, LocalDisk, MemoryImage, MemoryPlan,
-    PublicationOutcome, PublicationStep, RoundOrder, SendOrder, SentCopy, StepClass, StepKind,
-    StepRecord, StopOrder, ToolsDrive,
+    PublicationOutcome, PublicationStep, RegisteredBase, RoundOrder, SendOrder, SentCopy,
+    StepClass, StepKind, StepRecord, StopOrder, ToolsDrive,
 };
 pub use stop::Stop;
 

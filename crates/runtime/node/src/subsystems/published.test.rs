@@ -382,6 +382,79 @@ fn a_chained_memory_file_with_no_chain_is_unavailable() {
     );
 }
 
+/// A root of `artifact` whose memory is the chain `document`, which it carries.
+fn root_over_memory(artifact: ArtifactId, document: &[u8]) -> (PublicationRoot, Vec<u8>) {
+    let files: &[(&str, &[u8])] = &[("manifest.json", b"{}")];
+    let (mut root, _) = root_of(artifact, files, &[], None);
+    let identity = ChainIdentity::of_bytes(document);
+    let name = ObjectName::Content(ObjectDigest::from_bytes(*identity.as_bytes()));
+    root.closure = Closure::Directory {
+        manifest: "manifest.json".to_owned(),
+        memory_image: Some(ChainedFile {
+            name: "memory.img".to_owned(),
+            size: 4 * 4096,
+        }),
+        rootfs: None,
+    };
+    root.memory_chain = Some(ChainRef {
+        document: identity,
+        objects: Vec::new(),
+    });
+    root.copies.push(CopyEntry { name, copy: copy() });
+    root.copies.sort_by_key(|entry| entry.name);
+    root.bundle.push(SizedObject {
+        name,
+        size: document.len() as u64,
+    });
+    let stored = root.encode(&[document]).unwrap();
+    (root, stored)
+}
+
+/// A document is named by its bytes: one that breaks a rule does on every node, and one of a
+/// later version may be read by a node of a later build.
+#[test]
+fn a_document_that_breaks_a_rule_is_no_outage() {
+    use agentrun_error::{InternalCode, StatusCode};
+    let artifact = ArtifactId::new_v7(false, tenant());
+    let document = memory_document(artifact);
+    let text = std::str::from_utf8(&document).unwrap();
+    let code_of = |text: &str| {
+        let (root, stored) = root_over_memory(artifact, text.as_bytes());
+        let (_, reader) = reader_of(stored);
+        let error = reader.checkpoint(&asked(artifact, &root)).unwrap_err();
+        assert!(!error.is_retryable() || error.status_code() != code(InternalCode::Unsupported));
+        error.status_code()
+    };
+    fn code(code: InternalCode) -> StatusCode {
+        StatusCode::Internal(code)
+    }
+    let broken = text.replace("\"page_size\":4096", "\"page_size\":8192");
+    assert_ne!(broken, text);
+    assert_eq!(code_of(&broken), code(InternalCode::Unsupported));
+    let later = text.replacen("\"major\":2", "\"major\":3", 1);
+    assert_ne!(later, text);
+    assert_eq!(code_of(&later), code(InternalCode::NodeInfeasible));
+}
+
+#[test]
+fn no_guest_is_restored_from_the_chain_of_a_handoffs_round() {
+    let artifact = ArtifactId::new_v7(false, tenant());
+    let document =
+        agentrun_artifact_format::MemoryChainDocument::decode(&memory_document(artifact)).unwrap();
+    let mut round = document.document().clone();
+    round.vmm = agentrun_artifact_format::VmmIdentity::rounds();
+    round.state.size = 0;
+    let round = round.freeze().unwrap();
+    let (root, stored) = root_over_memory(artifact, round.bytes());
+    let (_, reader) = reader_of(stored);
+    let error = reader.checkpoint(&asked(artifact, &root)).unwrap_err();
+    assert_eq!(
+        error.status_code(),
+        agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::Unsupported)
+    );
+    assert!(error.to_string().contains("a handoff's round"), "{error}");
+}
+
 #[test]
 fn a_chained_disk_takes_its_document_from_the_bundle_or_fetches_it_by_its_copy() {
     let node = FakeNode::new();
@@ -505,16 +578,23 @@ fn holders_are_seeded_before_the_root_is_read() {
         direct_addresses: vec!["10.0.0.1:7443".parse().unwrap()],
     }];
     let mut asked = asked(artifact, &root);
+    let named = ObjectDigest::of_bytes(b"the root");
+    let location = format!("origin://drill/roots/{named}.0190f1e2d3c47a5b8c6d7e8f90a1b2c3");
+    asked.location = &location;
     asked.holders = &holders;
     asked.memory_chain = None;
     reader.checkpoint(&asked).unwrap();
     let seeds = reads.seeds.lock().clone();
     assert_eq!(seeds.len(), 1);
     assert_eq!(seeds[0].peers, holders);
-    assert_eq!(
-        seeds[0].digests,
-        vec![ObjectDigest::from_bytes(*root.manifest_digest().as_bytes())]
-    );
+    // The root is read first, so its digest comes first.
+    let manifest = ObjectDigest::from_bytes(*root.manifest_digest().as_bytes());
+    assert_eq!(seeds[0].digests, [named, manifest]);
+    // A capture that holds its root names it itself.
+    let held = ObjectDigest::of_bytes(b"the root that is held");
+    asked.held_root = Some(held);
+    let seed = super::seed_of(&asked, 1_000).unwrap();
+    assert_eq!(seed.digests, [held, manifest]);
     // A descriptor that names no holder seeds nothing.
     let (reads, reader) = reader_of(root.encode(&[]).unwrap());
     reader.checkpoint(&asked_plain(artifact, &root)).unwrap();
@@ -568,4 +648,26 @@ fn a_root_only_peers_hold_is_read_where_the_hold_imported_it() {
     // An imported root that is not its name is refused.
     std::fs::write(roots.join(name.to_string()), b"another root").unwrap();
     assert!(reader.checkpoint(&held).is_err());
+}
+
+/// A restart of the control process asks the origin for no root it read before.
+#[test]
+fn a_root_read_before_a_restart_is_read_from_its_file() {
+    let artifact = ArtifactId::new_v7(false, tenant());
+    let files: &[(&str, &[u8])] = &[("manifest.json", b"{}")];
+    let (root, stored) = root_of(artifact, files, &[], None);
+    let name = agentrun_artifact_format::root_name(&stored);
+    let location = format!("origin://drill/roots/{name}.01");
+    let published = tempfile::tempdir().unwrap();
+    let restart = || {
+        let (reads, reader) = reader_of(stored.clone());
+        (reads, reader.with_store(published.path().to_path_buf()))
+    };
+    for read in [1, 0] {
+        let (reads, reader) = restart();
+        let mut asked = asked(artifact, &root);
+        asked.location = &location;
+        reader.checkpoint(&asked).unwrap();
+        assert_eq!(reads.roots_read.load(Ordering::SeqCst), read);
+    }
 }

@@ -1,8 +1,8 @@
 ---
 id: 94
-title: "Desktops have no client surface: no desktop calls in the SDK or the CLI, and no browser page for the gateway"
+title: "No client was ever run against a desktop: the page, the screen, the pointer and accessibility are tested against fakes"
 type: feature
-labels: [type/feature, area/guest, priority/p3]
+labels: [type/feature, area/guest, priority/p3, needs/x86-kvm]
 status: open
 opened: 2026-12-11
 milestone: M8
@@ -10,7 +10,7 @@ milestone: M8
 
 ## Summary
 
-The server side of desktops is built: the guest helpers, the desktop protocol, the gateway, and the owner ingress's screen and pointer routes. The client side is not. The Rust SDK and the CLI have no desktop call, and nothing builds the page the gateway serves. A client can open no Windows desktop, read no screen and send no pointer action, accessibility request, native RDP tunnel or browser session through AgentRun's own clients, so `r4.desktops` has no way in.
+Both sides of desktops are built. The SDK and the CLI open, inspect and close a Windows desktop, tunnel a native RDP client to it, make a browser's link, read the screen, send the pointer, ask for the accessibility tree and collect the Windows diagnostics; the gateway serves its page. Each is tested against a fake node, agent or guest. No image of a desktop guest exists here ([issue 0093](0093-windows-and-macos-guests-have-no-node-path.md)), so none of it met a guest: that Windows PowerShell takes the diagnostics' script from its standard input, that the page's component draws under the gateway's content policy, and that macOS takes the pointer's plan are not shown.
 
 ## Motivation
 
@@ -18,11 +18,11 @@ The design describes the capability and a scenario or a release depends on it; w
 
 ## Current behavior
 
-Desktops have no client surface: no desktop calls in the SDK or the CLI, and no browser page for the gateway.
+`r4.desktops` reports "not run", with the reason.
 
 ## Proposed solution
 
-Build the missing parts the summary lists, each with unit tests, and run the scenario that names this issue on a real backend.
+Once a prepared image exists, a drill that opens a Windows desktop with a native client and in a browser, reads its screen, clicks, collects the diagnostics, closes it, and forks a guest with an open desktop; and one that reads the screen, clicks and asks for the accessibility tree of a macOS guest.
 
 ## Alternatives considered
 
@@ -30,7 +30,7 @@ None.
 
 ## Acceptance criteria
 
-- [ ] `r4.desktops` runs on a real backend without a fault naming issue 0094.
+- [ ] That drill passes on a KVM host with a Windows and a macOS image.
 - [ ] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References

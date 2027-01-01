@@ -5,7 +5,7 @@
 
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::{fs, iter, thread};
+use std::{fs, thread};
 
 use agentrun_cow::PositionalIo;
 use agentrun_cow::delta::{DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache};
@@ -77,14 +77,37 @@ fn queue(disk: &LocalCowDisk) -> Box<dyn AsyncIo> {
 /// Dispatches what `io` admitted and takes the one completion.
 fn complete(io: &mut dyn AsyncIo) -> AsyncIoCompletion {
     io.dispatch();
-    let completion = io.next_completed_request().unwrap();
+    let completion = next(io);
     assert!(io.next_completed_request().is_none());
     completion
 }
 
+/// The next completion, waited for on the queue's notifier as the device does.
+fn next(io: &mut dyn AsyncIo) -> AsyncIoCompletion {
+    loop {
+        let mut wait = libc::pollfd {
+            fd: io.notifier().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd of this frame.
+        assert_eq!(unsafe { libc::poll(&raw mut wait, 1, 10_000) }, 1);
+        io.notifier().read().unwrap();
+        if let Some(completion) = io.next_completed_request() {
+            // What is left is still to be woken for.
+            io.notifier().write(1).unwrap();
+            return completion;
+        }
+    }
+}
+
+/// The result of a write: a refused one answers -1.
 fn write(io: &mut dyn AsyncIo, offset: u64, data: Vec<u8>) -> i32 {
     let op = AsyncIoOperation::write_from_vec(offset as i64, OwnedIoBuffer::from_vec(data), 1);
-    io.submit_data_operation(op).unwrap();
+    if io.submit_data_operation(op).is_err() {
+        assert!(io.next_completed_request().is_none());
+        return -1;
+    }
     complete(io).result
 }
 
@@ -199,7 +222,7 @@ fn zeros_and_discards_read_as_zero_and_flushes_complete() {
 }
 
 #[test]
-fn requests_run_in_the_order_they_were_admitted() {
+fn requests_that_overlap_run_in_the_order_they_were_admitted() {
     let drive = drive();
     let disk = LocalCowDisk::open(&options(&drive.link)).unwrap();
     let mut io = queue(&disk);
@@ -213,12 +236,51 @@ fn requests_run_in_the_order_they_were_admitted() {
     // Nothing runs before the dispatch.
     assert!(io.next_completed_request().is_none());
     io.dispatch();
-    let order: Vec<u64> = iter::from_fn(|| io.next_completed_request())
-        .map(|c| c.user_data)
-        .collect();
-    assert_eq!(order, [10, 11, 12, 13]);
+    let order: Vec<u64> = (0..4).map(|_| next(io.as_mut()).user_data).collect();
+    let place = |id| order.iter().position(|seen| *seen == id).unwrap();
+    assert!(place(10) < place(11), "{order:?}");
+    assert!(order.contains(&12) && order.contains(&13), "{order:?}");
     assert_eq!(read(io.as_mut(), 0, 4096), vec![0; 4096]);
     assert_eq!(read(io.as_mut(), 4096, 4096), vec![2; 4096]);
+}
+
+/// Writes of every block of the disk in flight at once, their memory kept
+/// until each ended; the queue is dropped with some of them unfinished.
+#[test]
+fn a_queue_runs_its_requests_at_once_and_ends_them_before_it_goes() {
+    let drive = drive();
+    let disk = LocalCowDisk::open(&options(&drive.link)).unwrap();
+    let mut io = queue(&disk);
+    let blocks = QUEUE_SLOTS as u64;
+    for round in 0..4u8 {
+        for block in 0..blocks {
+            let data = OwnedIoBuffer::from_vec(vec![round ^ block as u8; 4096]);
+            let op = AsyncIoOperation::write_from_vec((block * BLOCK) as i64, data, block);
+            io.submit_data_operation(op).unwrap();
+        }
+        assert!(!io.has_room());
+        io.dispatch();
+        let mut ended: Vec<u64> = (0..blocks)
+            .map(|_| {
+                let completion = next(io.as_mut());
+                assert_eq!(completion.result, 4096);
+                completion.user_data
+            })
+            .collect();
+        ended.sort_unstable();
+        assert_eq!(ended, (0..blocks).collect::<Vec<u64>>());
+    }
+    for block in 0..blocks {
+        let data = OwnedIoBuffer::from_vec(vec![0x5a; 4096]);
+        let op = AsyncIoOperation::write_from_vec((block * BLOCK) as i64, data, block);
+        io.submit_data_operation(op).unwrap();
+    }
+    io.dispatch();
+    drop(io);
+    let mut other = queue(&disk);
+    for block in [0, 77, blocks - 1] {
+        assert_eq!(read(other.as_mut(), block * BLOCK, 4096), vec![0x5a; 4096]);
+    }
 }
 
 #[test]

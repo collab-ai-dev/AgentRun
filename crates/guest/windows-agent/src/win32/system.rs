@@ -5,7 +5,7 @@ use std::os::windows::io::AsRawHandle;
 use std::ptr::{null, null_mut};
 
 use agentrun_guest_wire::AgentError;
-use windows_sys::Win32::Foundation::SYSTEMTIME;
+use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, SYSTEMTIME};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeInformationW,
     GetVolumeNameForVolumeMountPointW, OPEN_EXISTING,
@@ -60,7 +60,8 @@ pub fn generation_counter() -> Result<Generation, AgentError> {
     let raw = unsafe {
         CreateFileW(
             path.as_ptr(),
-            0,
+            // The control code demands both of the handle.
+            GENERIC_READ | GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             null(),
             OPEN_EXISTING,
@@ -68,8 +69,14 @@ pub fn generation_counter() -> Result<Generation, AgentError> {
             null_mut(),
         )
     };
-    let device =
-        owned(raw).map_err(|error| io_refusal("open the VM generation counter", &error))?;
+    let device = owned(raw).map_err(|error| {
+        let refused = io_refusal("open the VM generation counter", &error);
+        AgentError {
+            // Its driver may start after the service.
+            retryable: error.kind() == io::ErrorKind::NotFound,
+            ..refused
+        }
+    })?;
     let mut counter = [0u8; VM_GENERATION_BYTES];
     let mut returned = 0u32;
     // SAFETY: the device is open; the output buffer holds the 16 bytes it is said to.

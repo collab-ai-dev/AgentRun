@@ -270,6 +270,11 @@ node_metric() { # <family>: one unlabelled family of the control process's metri
   curl -sS --max-time 10 -H "Authorization: Bearer $(cat "${secrets}/control-token")" \
     "${endpoint}/metrics" 2>/dev/null | awk -v name="$1" '$1 == name { printf "%.0f\n", $2; exit }'
 }
+node_metric_sum() { # <family>: the sum of a labelled family of the control process's metrics
+  curl -sS --max-time 10 -H "Authorization: Bearer $(cat "${secrets}/control-token")" \
+    "${endpoint}/metrics" 2>/dev/null \
+    | awk -v name="$1{" 'index($1, name) == 1 { sum += $2; seen = 1 } END { if (seen) printf "%.0f\n", sum }'
+}
 remote_metric() { # <family>: one unlabelled family of the remote process's own listener
   curl -sS --max-time 10 "$(acc_metrics_url "${node_toml}" remote)/metrics" 2>/dev/null \
     | awk -v name="$1" '$1 == name { printf "%.0f\n", $2; exit }'
@@ -831,7 +836,7 @@ fill_to() { # <fraction>
 pressured() { # <evicted bytes before>: the disk is, or was, above the eviction watermark
   local level evicted
   level=$(node_metric agentrun_disk_pressure)
-  evicted=$(node_metric agentrun_disk_evicted_bytes_total)
+  evicted=$(node_metric_sum agentrun_disk_evicted_bytes_total)
   [[ -n ${level} && ${level} != 0 ]] || [[ -n ${evicted} && ${evicted} != "$1" ]]
 }
 
@@ -1015,11 +1020,11 @@ step_1() {
   pause_sealed first "${first}" || return 1
   publish first || return 1
   if (( layered )); then
-    encoded=$(log_count "${node_log}" "a checkpoint's memory layers are encoded as one generation")
+    encoded=$(log_count "${node_log}" "a checkpoint's memory layers are encoded over the chain of their base")
     if (( encoded >= 1 )); then
-      acc_pass "step 1: the checkpoint's memory layers are encoded as one generation"
+      acc_pass "step 1: the checkpoint's memory layers are encoded over the chain of their base"
     else
-      acc_fail "step 1: no line says the checkpoint's memory layers were encoded as one generation"
+      acc_fail "step 1: no line says the checkpoint's memory layers were encoded over the chain of their base"
     fi
   fi
   release first || return 1
@@ -1546,7 +1551,7 @@ step_18() {
   local guest_id="${extra_guests[0]:-}" image inode evicted deadline installed copy
   image=$(held_images | head -n 1)
   inode=$(stat -c %i "${image}" 2>/dev/null)
-  evicted=$(node_metric agentrun_disk_evicted_bytes_total)
+  evicted=$(node_metric_sum agentrun_disk_evicted_bytes_total)
   fill_to 0.88
   # The sweep that finds the disk above the watermark evicts what the node can fetch again and
   # reports the level it leaves, which may be below the watermark again: either says it was above.

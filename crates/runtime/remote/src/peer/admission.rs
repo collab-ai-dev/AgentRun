@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 
@@ -45,6 +46,7 @@ struct State {
     background: u32,
     buffered: u64,
     consumers: HashMap<String, u32>,
+    leaving: bool,
     draining: bool,
 }
 
@@ -96,7 +98,7 @@ impl ProviderAdmission {
     }
 
     /// The room to serve now: the reads it admits, the buffer bytes they may take, and whether
-    /// it drains.
+    /// no reader is to be sent here: it leaves or drains.
     pub fn room(&self) -> (u32, u64, bool) {
         let state = self.state.lock();
         (
@@ -104,8 +106,14 @@ impl ProviderAdmission {
             self.limits
                 .max_buffered_bytes
                 .saturating_sub(state.buffered),
-            state.draining,
+            state.leaving || state.draining,
         )
+    }
+
+    /// Starts or stops leaving: a leaving provider says in its statements that it drains, so no
+    /// hint names it, and serves whoever is sent to it by name: the target of a move of its own.
+    pub fn set_leaving(&self, leaving: bool) {
+        self.state.lock().leaving = leaving;
     }
 
     /// Starts or stops draining: a draining provider admits nothing and grants 0.
@@ -170,7 +178,7 @@ impl ProviderAdmission {
             state: Arc::clone(&self.state),
             consumer: consumer.to_string(),
             background,
-            bytes,
+            bytes: AtomicU64::new(bytes),
             granted,
         })
     }
@@ -187,7 +195,7 @@ pub struct ServePlace {
     state: Arc<Mutex<State>>,
     consumer: String,
     background: bool,
-    bytes: u64,
+    bytes: AtomicU64,
     granted: u32,
 }
 
@@ -198,10 +206,11 @@ impl ServePlace {
     }
 
     /// Gives back `bytes` of the buffer it held: the part already sent.
-    pub fn release_bytes(&mut self, bytes: u64) {
-        let bytes = bytes.min(self.bytes);
-        self.bytes -= bytes;
+    pub fn release_bytes(&self, bytes: u64) {
         let mut state = self.state.lock();
+        let held = self.bytes.load(Ordering::Relaxed);
+        let bytes = bytes.min(held);
+        self.bytes.store(held - bytes, Ordering::Relaxed);
         state.buffered = state.buffered.saturating_sub(bytes);
     }
 }
@@ -213,7 +222,7 @@ impl Drop for ServePlace {
         if self.background {
             state.background = state.background.saturating_sub(1);
         }
-        state.buffered = state.buffered.saturating_sub(self.bytes);
+        state.buffered = (state.buffered).saturating_sub(self.bytes.load(Ordering::Relaxed));
         if let Some(n) = state.consumers.get_mut(&self.consumer) {
             *n = n.saturating_sub(1);
             if *n == 0 {

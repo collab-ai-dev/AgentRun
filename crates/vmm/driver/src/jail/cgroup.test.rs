@@ -55,24 +55,40 @@ fn a_share_is_due_at_the_answer_or_the_deadline() {
     let now = Instant::now();
     let mut schedule = ShareSchedule::default();
     schedule.claim("a", CpuShare::Weight(200), now);
-    schedule.claim("b", CpuShare::Idle, now);
+    schedule.claim("b", CpuShare::Weight(400), now);
     schedule.claim("c", CpuShare::Weight(100), now);
     assert!(schedule.take_due(now).is_empty());
     schedule.answered(&"a");
     schedule.ended(&"c");
+    assert_eq!(schedule.next_due(now), Some(now));
     assert_eq!(schedule.take_due(now), [("a", CpuShare::Weight(200))]);
     assert!(
         schedule
             .take_due(now + Duration::from_millis(1999))
             .is_empty()
     );
+    // The settled claims' deadlines are passed over.
+    assert_eq!(schedule.next_due(now), Some(now + SHARE_DEADLINE));
     assert_eq!(
         schedule.take_due(now + SHARE_DEADLINE),
-        [("b", CpuShare::Idle)]
+        [("b", CpuShare::Weight(400))]
     );
+    assert_eq!(schedule.next_due(now), None);
     assert_eq!(schedule.pending(), 0);
     schedule.adopted("d", CpuShare::Weight(300));
     assert_eq!(schedule.take_due(now), [("d", CpuShare::Weight(300))]);
+}
+
+#[test]
+fn a_best_effort_claim_is_idle_at_once_and_its_answer_writes_nothing_more() {
+    let now = Instant::now();
+    let mut schedule = ShareSchedule::default();
+    schedule.claim("a", CpuShare::Idle, now);
+    assert_eq!(schedule.next_due(now), Some(now));
+    assert_eq!(schedule.take_due(now), [("a", CpuShare::Idle)]);
+    schedule.answered(&"a");
+    assert!(schedule.take_due(now + SHARE_DEADLINE).is_empty());
+    assert_eq!(schedule.next_due(now), None);
 }
 
 #[test]
@@ -221,21 +237,21 @@ fn keeper(target: usize, fail_removals: bool) -> (Arc<LeafKeeper<u64>>, Arc<Mute
     let made = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let removed = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&removed);
-    let keeper = LeafKeeper::new(
-        target,
-        Box::new(move || {
+    let work = LeafWork {
+        make: Box::new(move || {
             let n = made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok((BackendId::new(BackendKind::Firecracker, 7, n).unwrap(), n))
         }),
-        Box::new(move |leaf: &u64| {
+        remove: Box::new(move |leaf: &u64| {
             if fail_removals {
                 return Err(io::Error::other("busy"));
             }
             log.lock().push(*leaf);
             Ok(())
         }),
-    );
-    (keeper, removed)
+        share: Box::new(|_, _| Ok(())),
+    };
+    (LeafKeeper::new(target, work), removed)
 }
 
 #[test]
@@ -286,9 +302,8 @@ fn a_keepers_thread_fills_the_stock_and_wakes_on_a_take_and_a_retirement() {
 fn a_keeper_whose_makes_fail_leaves_the_creates_to_make_their_own() {
     let refuse = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let refused = Arc::clone(&refuse);
-    let keeper = LeafKeeper::new(
-        1,
-        Box::new(move || {
+    let work = LeafWork {
+        make: Box::new(move || {
             if refused.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(io::Error::other("cpu.weight refused"));
             }
@@ -297,8 +312,10 @@ fn a_keeper_whose_makes_fail_leaves_the_creates_to_make_their_own() {
                 1u64,
             ))
         }),
-        Box::new(|_: &u64| Ok(())),
-    );
+        remove: Box::new(|_: &u64| Ok(())),
+        share: Box::new(|_, _| Ok(())),
+    };
+    let keeper = LeafKeeper::new(1, work);
     assert!(keeper.run_pass());
     assert_eq!(keeper.take(), None);
     assert_eq!(keeper.failed_makes(), 1);
@@ -311,13 +328,115 @@ fn a_keeper_whose_makes_fail_leaves_the_creates_to_make_their_own() {
     assert!(keeper.take().is_some());
 }
 
+/// What a keeper wrote: each leaf and its share, in order.
+type Shares = Arc<Mutex<Vec<(u64, CpuShare)>>>;
+
+/// A keeper that makes no leaf, whose leaf 13 takes no share and whose leaf 14 panics at it.
+fn share_keeper() -> (Arc<LeafKeeper<u64>>, Shares) {
+    let written = Shares::default();
+    let log = Arc::clone(&written);
+    let work = LeafWork {
+        make: Box::new(|| Err(io::Error::other("no make is planned"))),
+        remove: Box::new(|_: &u64| Ok(())),
+        share: Box::new(move |leaf: &u64, share| match leaf {
+            13 => Err(io::Error::other("cpu.weight refused")),
+            14 => panic!("a test's write"),
+            leaf => {
+                log.lock().push((*leaf, share));
+                Ok(())
+            }
+        }),
+    };
+    (LeafKeeper::new(0, work), written)
+}
+
+#[test]
+fn a_keeper_writes_every_share_due_before_its_other_work_and_none_of_a_retired_leaf() {
+    let (keeper, written) = share_keeper();
+    let weight = CpuShare::Weight(200);
+    for leaf in [1, 2, 3, 13, 14] {
+        keeper.owe_share(leaf, weight);
+    }
+    assert!(!keeper.run_pass(), "nothing is due yet");
+    keeper.owe_share(4, CpuShare::Idle);
+    for leaf in [13, 14, 2, 1] {
+        keeper.guest_answered(&leaf);
+    }
+    keeper.guest_answered(&3);
+    keeper.retire(3, false);
+    // One that fails and one that panics hold back none after them, nor the removal.
+    assert!(keeper.run_pass());
+    assert_eq!(
+        *written.lock(),
+        [(4, CpuShare::Idle), (2, weight), (1, weight)]
+    );
+    assert_eq!(keeper.retired(), 0);
+    keeper.adopt_share(9, weight);
+    keeper.adopt_share(10, weight);
+    keeper.forget_share(&10);
+    assert!(keeper.run_pass());
+    assert_eq!(written.lock().last(), Some(&(9, weight)));
+    assert_eq!(written.lock().len(), 4);
+}
+
+#[test]
+fn an_answer_wakes_the_keeper_s_thread_and_a_deadline_does_too() {
+    let (keeper, written) = share_keeper();
+    keeper.start("test-leaves").unwrap();
+    let until = |leaves: &[u64], bound: Duration| {
+        let started = Instant::now();
+        while written
+            .lock()
+            .iter()
+            .map(|(leaf, _)| *leaf)
+            .ne(leaves.iter().copied())
+        {
+            assert!(started.elapsed() < bound, "{:?}", written.lock());
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    };
+    keeper.owe_share(1, CpuShare::Weight(200));
+    keeper.owe_share(2, CpuShare::Weight(300));
+    std::thread::sleep(Duration::from_millis(20));
+    keeper.guest_answered(&2);
+    // Long before the deadline that the thread waited for.
+    until(&[2], SHARE_DEADLINE / 2);
+    until(&[2, 1], Duration::from_secs(10));
+    keeper.stop();
+}
+
+#[test]
+fn a_make_that_panics_is_a_failed_one_and_the_next_is_tried() {
+    let tries = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let count = Arc::clone(&tries);
+    let work = LeafWork {
+        make: Box::new(move || {
+            let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(n > 0, "a test's make");
+            Ok((BackendId::new(BackendKind::Firecracker, 7, n).unwrap(), n))
+        }),
+        remove: Box::new(|_: &u64| panic!("a test's removal")),
+        share: Box::new(|_, _| Ok(())),
+    };
+    let keeper = LeafKeeper::new(1, work);
+    assert!(keeper.run_pass());
+    assert_eq!((keeper.failed_makes(), keeper.ready()), (1, 0));
+    std::thread::sleep(MAKE_HOLD + Duration::from_millis(5));
+    assert!(keeper.run_pass());
+    assert_eq!(keeper.ready(), 1);
+    keeper.retire(5, false);
+    keeper.run_pass();
+    assert_eq!(keeper.retired(), 1, "it is tried again");
+}
+
 #[test]
 fn a_removal_of_a_leaf_already_gone_counts_it_removed() {
-    let keeper = LeafKeeper::new(
-        0,
-        Box::new(|| Err(io::Error::other("no make is planned"))),
-        Box::new(|_: &u64| Err(io::Error::from(io::ErrorKind::NotFound))),
-    );
+    let work = LeafWork {
+        make: Box::new(|| Err(io::Error::other("no make is planned"))),
+        remove: Box::new(|_: &u64| Err(io::Error::from(io::ErrorKind::NotFound))),
+        share: Box::new(|_, _| Ok(())),
+    };
+    let keeper = LeafKeeper::new(0, work);
     keeper.retire(3, false);
     assert!(keeper.run_pass());
     assert_eq!((keeper.retired(), keeper.abandoned()), (0, 0));
@@ -391,6 +510,24 @@ impl FakeCgroupFs {
             }
         }
     }
+}
+
+#[test]
+fn a_leaf_s_tasks_are_bounded_where_the_controller_is_there() {
+    let fs = FakeCgroupFs::new();
+    let leaf = fs
+        .tree()
+        .leaf(BackendId::new(BackendKind::Firecracker, 1, 1).unwrap());
+    std::fs::create_dir_all(leaf.path()).unwrap();
+    leaf.write_pids_max().unwrap();
+    let bound = leaf.path().join("pids.max");
+    assert!(
+        !bound.exists(),
+        "a tree without the controller gets no file"
+    );
+    std::fs::write(&bound, "").unwrap();
+    leaf.write_pids_max().unwrap();
+    assert_eq!(fs.read(&bound), "1024");
 }
 
 #[test]

@@ -107,6 +107,7 @@ fn node() -> TestNode {
         |settings, _| {
             settings.guest = Some(GuestKit {
                 runtime: GuestRuntime::linux(GuestArch::X86_64),
+                root_runtime: None,
                 tools: ToolsDrive {
                     image: ImageFile {
                         path: HostPath::new(format!(

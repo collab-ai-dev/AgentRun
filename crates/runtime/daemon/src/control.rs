@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use agentrun_agent_link::LinkConfig;
 use agentrun_capability::{
-    CapabilityFamily, DoctorReport, HostCapabilities, HostCapability, HostProber, Process,
+    CAPABILITY_ENABLED, HostCapabilities, HostCapability, HostProber, Prober, Process,
 };
 use agentrun_error::BoxError;
 use agentrun_identity::{InstanceId, NodeId, Uuid};
@@ -22,9 +22,9 @@ use agentrun_launch::{
 use agentrun_metrics::{ExportSettings, Exporter, PeriodicExport, Registry};
 use agentrun_node::egress::EgressSupervisor;
 use agentrun_node::subsystems::{
-    ArchiveAuthority, GuestAgent, LinkedGuest, LocalAssembly, LocalSettings, NetPlane, NoLink,
-    PublishedReader, RemoteBackings, RemoteChannel, RemoteHealth, RemotePublication, RoundEncoder,
-    StartAssembly,
+    ArchiveAuthority, GuestAgent, LinkedGuest, LocalAssembly, LocalSettings, MemoryOpen, NetPlane,
+    NoLink, PublishedReader, RemoteBackings, RemoteChannel, RemoteHealth, RemotePublication,
+    RoundEncoder, StartAssembly,
 };
 use agentrun_node::{Background, Engine, EngineParts, EngineSettings, LaneBounds, NodeIdentity};
 use agentrun_node_api::{
@@ -36,7 +36,9 @@ use agentrun_node_config::{
 use agentrun_node_store::{NodeStore, RowObserver, StoreConfig, StoreIdentity};
 use agentrun_ticket::{IssuerKey, KeyId, TicketIssuer};
 use agentrun_tls::{HopIdentity, HopListener, IdentityFiles, ListenerMode, ListenerSettings};
+use agentrun_vmm_driver::PageReporting;
 use agentrun_vmm_driver::cpu_template::{CatalogFile, CpuTemplateCatalog};
+use agentrun_vmm_driver::mappings::mapping_bound_mib;
 use snafu::IntoError as _;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -57,7 +59,7 @@ use crate::topology::SlotTopology;
 pub const START_ORDER: &[Step] = &[
     step("load the configuration"),
     step("validate the configuration"),
-    step("raise the open-descriptor limit and size the table"),
+    step("raise the open-descriptor limit"),
     step("take the listeners systemd kept"),
     step("start the progress marks and the watchdog feed"),
     step("derive what the node sells and check the units' memory protection"),
@@ -122,103 +124,6 @@ pub fn cpu_catalog(configuration: &NodeConfiguration) -> Result<Option<CpuTempla
     CpuTemplateCatalog::read(&files)
         .map(Some)
         .map_err(boxed("read cpu.templates"))
-}
-
-/// `agentrund --doctor`: every probe run once, one line per feature (or JSON); answers the
-/// report's text and whether no feature refuses the host.
-pub fn doctor(configuration: Option<&NodeConfiguration>, json: bool) -> (String, bool) {
-    let prober = HostProber::new(probe_context(configuration));
-    let mut report = DoctorReport::run_all(&prober, |_| None);
-    if let Some(configuration) = configuration.filter(|_| cfg!(target_os = "linux")) {
-        let host = crate::setup::HostState::of_this_host();
-        report
-            .warnings
-            .extend(crate::setup::unmet(configuration, &host));
-    }
-    let text = if json {
-        report
-            .to_json()
-            .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
-    } else {
-        report.lines().join("\n")
-    };
-    (text, report.passed())
-}
-
-/// The directories whose files the node trusts without reading them again: the decoded images of
-/// each data directory and the scratch bases of the first.
-fn boot_caches(configuration: &NodeConfiguration) -> Vec<PathBuf> {
-    let data_dirs = configuration.node.data_dirs();
-    let mut dirs: Vec<PathBuf> = data_dirs.iter().map(|dir| dir.join("decoded")).collect();
-    if let Some(first) = data_dirs.first() {
-        dirs.push(first.join(agentrun_mounts::scratch::SCRATCH_BASES_DIR));
-    }
-    dirs
-}
-
-/// Claims each cache of the node for the boot `boot` of the host, before a driver is made and
-/// before anything lists or fills one. A cache of another boot is moved aside whole, since a
-/// file that a reset cut short can have its length and pages of zeros, and is removed on a
-/// thread of its own, with what an earlier start left of such a removal.
-pub fn claim_caches(configuration: &NodeConfiguration, boot: &str) -> Result<()> {
-    let dirs = boot_caches(configuration);
-    for dir in &dirs {
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| DaemonError::io("create", parent, error))?;
-        }
-        let claimed = agentrun_chains::claim_for_boot(dir, boot)
-            .map_err(boxed("claim a cache for this boot of the host"))?;
-        if let agentrun_chains::Claimed::Discarded { discarded } = claimed {
-            tracing::warn!(
-                dir = %dir.display(),
-                discarded = %discarded.display(),
-                "a cache of another boot of the host is discarded: its files are made again"
-            );
-        }
-    }
-    // The version stores of each delta root: one that another boot filled is not listed, sent
-    // or started from.
-    let mut dirs = dirs;
-    for data_dir in configuration.node.data_dirs() {
-        let versions = agentrun_chains::DataDirectory::open(&data_dir)
-            .and_then(|data| data.delta_root())
-            .and_then(|root| root.versions())
-            .map_err(boxed("open the version stores"))?;
-        let claimed = agentrun_node::versions::claim_stores(&versions, boot)
-            .map_err(boxed("claim the version stores for this boot of the host"))?;
-        if let Some((counted, discarded)) = claimed.filter(|(counted, _)| counted.stores > 0) {
-            // A durable one is at the origin still, and a new node reads it there.
-            agentrun_node::METRICS
-                .disk_versions_dropped_total
-                .with(agentrun_node::VersionDropLabel::HostReset)
-                .add(counted.local + counted.uploading + counted.unreadable);
-            tracing::warn!(
-                dir = %versions.display(),
-                discarded = %discarded.display(),
-                stores = counted.stores,
-                local = counted.local,
-                uploading = counted.uploading,
-                durable = counted.durable,
-                unreadable = counted.unreadable,
-                "the disk versions of another boot of the host are discarded: only a durable version outlives its node"
-            );
-        }
-        dirs.push(versions);
-    }
-    let spawned = std::thread::Builder::new()
-        .name("discard-caches".to_owned())
-        .spawn(move || {
-            for dir in &dirs {
-                if let Err(error) = agentrun_chains::remove_discarded(dir) {
-                    tracing::warn!(dir = %dir.display(), %error, "a discarded cache was not removed; the next start removes it");
-                }
-            }
-        });
-    if let Err(error) = spawned {
-        tracing::warn!(%error, "the discarded caches are not removed now; the next start removes them");
-    }
-    Ok(())
 }
 
 /// The node's incarnation and the host's boot: kept in the run directory, which a host reset
@@ -439,26 +344,49 @@ pub(crate) fn guest_volumes(
 }
 
 /// The host as the node measures it at start: its memory, its CPUs and the guest volume,
-/// measured from `dirs` by `filesystem_of`.
+/// measured from `dirs` by `filesystem_of`. A node with real guests refuses to start where one
+/// of them cannot be measured: what stood in for it would be sold and not be there. The
+/// simulated backend, whose guests take nothing of the host, goes on with what it has.
 fn launch_facts_over(
     configuration: &NodeConfiguration,
     kind: BackendKind,
     dirs: &[PathBuf],
     filesystem_of: &dyn Fn(&Path) -> Option<Filesystem>,
-) -> agentrun_launch::HostFacts {
-    let physical_memory_mib = std::fs::read_to_string("/proc/meminfo")
+) -> Result<agentrun_launch::HostFacts> {
+    let real = kind != BackendKind::Simulated;
+    let measured = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .as_deref()
-        .and_then(agentrun_node::parse_meminfo)
-        .map_or(16 * 1_024, |reading| reading.total_bytes >> 20);
+        .and_then(agentrun_node::parse_meminfo);
+    let physical_memory_mib = match measured {
+        Some(reading) => reading.total_bytes >> 20,
+        None if real => {
+            return Err(DaemonError::refused(
+                "the host's memory cannot be read from /proc/meminfo".to_owned(),
+            ));
+        }
+        None => 16 * 1_024,
+    };
     let logical_cpus = std::thread::available_parallelism()
         .map_or(1, |cpus| u32::try_from(cpus.get()).unwrap_or(u32::MAX));
+    if let Some(dir) = (dirs.iter()).find(|dir| real && filesystem_of(dir).is_none()) {
+        return Err(DaemonError::refused(format!(
+            "the filesystem of the data directory {} cannot be measured",
+            dir.display()
+        )));
+    }
     let mut guest_volumes = guest_volumes(configuration, dirs, filesystem_of);
-    // A node that measured no filesystem sells as a default volume would.
     if guest_volumes.is_empty() {
+        if real {
+            return Err(DaemonError::refused(
+                "no data directory is on a volume that sells: capacity.disk.volumes names each \
+                 `internal`"
+                    .to_owned(),
+            ));
+        }
         guest_volumes.push(GuestVolume::default_mixed(100 * 1_024));
     }
-    agentrun_launch::HostFacts {
+    Ok(agentrun_launch::HostFacts {
         physical_memory_mib,
         logical_cpus,
         guest_volumes,
@@ -468,7 +396,7 @@ fn launch_facts_over(
         // The simulated backend's guests hold no memory of the host.
         free_page_reporting: kind == BackendKind::Simulated
             || configuration.machine.balloon_free_page_reporting,
-    }
+    })
 }
 
 /// What the node sells, derived from the host and the node file.
@@ -546,20 +474,110 @@ fn derive_sellable_over(
         },
     };
     Sellable::derive(
-        &launch_facts_over(configuration, kind, dirs, filesystem_of),
+        &launch_facts_over(configuration, kind, dirs, filesystem_of)?,
         &settings,
     )
     .map_err(boxed("derive what the node sells"))
 }
 
-/// The threads of the control process that may spawn a VMM at once: every blocking thread
-/// (every lane at its bound, 16 archive calls, 2 handoff prefetches, 8 template pulls, 8 restore
-/// closures laid out ahead and the 17 resident loops) and every refill worker. The spawn block
-/// holds two slots for each.
+/// The blocking threads the control process may need at once: every lane at its bound, 16
+/// archive calls, 2 handoff prefetches, 8 template pulls, 8 restore closures laid out ahead and
+/// the 18 resident loops.
+pub fn blocking_threads(lanes: &LaneBounds) -> usize {
+    lanes.total() + 16 + 2 + 8 + 8 + 18
+}
+
+/// The threads of the control process that may spawn a VMM at once: every blocking thread and
+/// every refill worker. The spawn block holds two slots for each.
 pub fn spawn_threads(configuration: &NodeConfiguration, lanes: &LaneBounds) -> usize {
-    let blocking = lanes.total() + 16 + 2 + 8 + 8 + 17;
     let refill = usize::try_from(configuration.pool.refill_concurrency).unwrap_or(usize::MAX);
-    blocking.saturating_add(refill)
+    blocking_threads(lanes).saturating_add(refill)
+}
+
+/// The most blocking threads the runtime makes: a call that holds a lane's place never waits for
+/// a thread, however large the lanes are set. The runtime's own default stands below that.
+pub fn runtime_blocking_threads(lanes: &LaneBounds) -> usize {
+    const RUNTIME_DEFAULT: usize = 512;
+    blocking_threads(lanes).max(RUNTIME_DEFAULT)
+}
+
+/// The threads the control process may run, by what they are for.
+pub fn thread_bound(
+    configuration: &NodeConfiguration,
+    lanes: &LaneBounds,
+    cpus: u32,
+) -> agentrun_remote::ThreadBound {
+    let count = |threads: usize| u64::try_from(threads).unwrap_or(u64::MAX);
+    agentrun_remote::ThreadBound {
+        terms: vec![
+            (
+                "runtime workers",
+                u64::from(configuration.node.runtime_threads.max(1)),
+            ),
+            ("blocking threads", count(blocking_threads(lanes))),
+            (
+                "placement workers",
+                u64::from(configuration.node.placement_workers(cpus)),
+            ),
+            (
+                "pool refill",
+                u64::from(configuration.pool.refill_concurrency),
+            ),
+            (
+                "network stock refill",
+                u64::from(configuration.pool.slot.refill_workers),
+            ),
+            ("hydration waiters", 8),
+            ("template pulls' images", 40),
+            ("diagnostics", 5),
+            ("the watch thread and its chores", 7),
+            ("the node's own pauses", 4),
+            ("launch release", 32),
+            ("guests asked at the settling", 16),
+            ("handoff publications", 16),
+            // Each capture or move waits for its guest or its target on one thread more, which a
+            // kill leaves behind; the last few are the captures of builds and of the sweep.
+            (
+                "waits that a kill cuts short",
+                count(lanes.captures + lanes.starts + lanes.background + 8),
+            ),
+            // Each guest that is told that it runs on after its capture, on a thread that nobody
+            // waits for.
+            ("guests told that they run on", count(lanes.captures)),
+            // The exits, the leaves, the read-ahead and the read advice, and the 32 that close the
+            // KVM VMs held of released VMMs.
+            ("the VMM driver's own", 36),
+            ("threads of every process", 8),
+        ],
+    }
+}
+
+/// The mappings a process of this host may hold, as the kernel has it now and not as a setup
+/// wrote it. `None` where the kernel states no count.
+fn map_count() -> Option<u64> {
+    let count = std::fs::read_to_string("/proc/sys/vm/max_map_count").ok()?;
+    count.trim().parse().ok()
+}
+
+/// Has `settings` follow what `count` mappings hold: the largest guest, and the blocks that a
+/// guest reports where the node file names no order.
+fn settle_mappings(
+    settings: &mut EngineSettings,
+    configuration: &NodeConfiguration,
+    kind: BackendKind,
+    count: u64,
+) {
+    if settings.page_reporting == PageReporting::BySize(None) {
+        settings.page_reporting = PageReporting::BySize(Some(count));
+    }
+    let reports = match kind {
+        // Firecracker maps a zero block in the place of each that its guest gives back.
+        BackendKind::Firecracker => {
+            (configuration.machine.balloon_free_page_reporting).then_some(settings.page_reporting)
+        }
+        BackendKind::CloudHypervisor | BackendKind::Simulated => None,
+    };
+    settings.mapping_bound_mib = mapping_bound_mib(count, reports);
 }
 
 /// The lanes of `configuration` on this host, as the engine resolves them.
@@ -569,11 +587,28 @@ pub fn host_lanes(configuration: &NodeConfiguration) -> LaneBounds {
     LaneBounds::of(&configuration.node, cpus)
 }
 
-/// The descriptors the control process needs at most: eight for each sandbox, 4,096 besides,
-/// and two for each thread that may spawn (the spawn block's slots).
+/// The descriptors the control process needs at most: eight for each sandbox, 4,096 besides, two
+/// for each thread that may spawn (the spawn block's slots), and what its pools hold at their
+/// fullest.
 pub fn descriptor_need(configuration: &NodeConfiguration, lanes: &LaneBounds) -> u64 {
     let threads = u64::try_from(spawn_threads(configuration, lanes)).unwrap_or(u64::MAX);
-    8 * configuration.node.max_sandboxes + 4_096 + 2 * threads
+    8 * configuration.node.max_sandboxes + 4_096 + 2 * threads + pool_descriptors(configuration)
+}
+
+/// The descriptors of full pools: three for each pooled VMM (its pidfd, its leaf's limit, its TAP
+/// queue), one for each stocked network slot and each worker that builds one, and one for each
+/// ready cgroup leaf. The process pool holds its high watermark, or the floors of its partitions
+/// where they are more.
+fn pool_descriptors(configuration: &NodeConfiguration) -> u64 {
+    let pool = &configuration.pool;
+    let low = u64::from(pool.process.low_watermark);
+    let resizable = low.saturating_mul(u64::from(pool.process.resizable_percent)) / 100;
+    let floors = 2 * low + 2 * resizable;
+    let vmms = u64::from(pool.process.high_watermark).max(floors);
+    3 * vmms
+        + u64::from(pool.slot.high_watermark)
+        + u64::from(pool.slot.refill_workers)
+        + u64::from(pool.process.ready_leaves)
 }
 
 /// Raises the open-descriptor limit to its hard limit; refused where the hard limit is below
@@ -705,6 +740,61 @@ fn tenant_token(source: &TokenSource) -> Result<String> {
     }
 }
 
+/// The writers and the folds that `local_cow` asks for.
+fn apply_disk_settings(
+    local: &mut LocalSettings,
+    configuration: &NodeConfiguration,
+) -> agentrun_chains::Result<()> {
+    let cow = &configuration.local_cow;
+    local.writer.allocate_ahead =
+        agentrun_chains::writer::allocate_ahead_shift(cow.allocate_ahead_kib)?;
+    local.fold = agentrun_chains::FoldPolicy::new(cow.fold_fanin as usize, cow.hold_most as usize)?;
+    Ok(())
+}
+
+/// The settings that a guest's memory depends on, in one line with their values: the density
+/// bench copies it from the node's log into its report, where it proves what ran.
+fn memory_settings(configuration: &NodeConfiguration, lower_dax: bool) -> String {
+    let machine = &configuration.machine;
+    let order = (machine.page_reporting_order)
+        .map_or_else(|| "by_size".to_owned(), |order| order.to_string());
+    format!(
+        "what a guest's memory depends on: machine.page_reporting_order={order} \
+         machine.trim_free_lists_secs={} machine.given_back_huge_pages={} \
+         remote_block.lower_dax={lower_dax}",
+        machine.trim_free_lists_secs, machine.given_back_huge_pages
+    )
+}
+
+/// How a restore opens the memory that the remote process serves: a device of the shape that
+/// process keeps started ahead, which it reads from the same settings.
+fn memory_open(configuration: &NodeConfiguration) -> MemoryOpen {
+    use agentrun_node_channel::records::backing::Playback as Played;
+    use agentrun_node_config::Playback;
+    let memory = &configuration.remote_memory;
+    let device = &configuration.remote_block.device;
+    let playback_mib = match memory.playback_budget_mib {
+        0 => 1_024,
+        mib => mib,
+    };
+    MemoryOpen {
+        queues: u16::try_from(memory.device_queues).unwrap_or(u16::MAX),
+        queue_depth: u16::try_from(device.queue_depth).unwrap_or(u16::MAX),
+        max_io_bytes: u32::try_from(device.max_io_bytes).unwrap_or(u32::MAX),
+        fault_deadline_ms: configuration
+            .remote_read
+            .guest_read_deadline_secs
+            .saturating_mul(1_000),
+        playback: match memory.playback {
+            Playback::Off => Played::Off,
+            Playback::NewestGeneration => Played::NewestGeneration,
+            Playback::Recorded => Played::Recorded,
+            Playback::RecordedOrNewest => Played::RecordedOrNewest,
+        },
+        playback_budget_pages: playback_mib.saturating_mul((1 << 20) / 4_096),
+    }
+}
+
 /// The standalone node's ticket signer: the seed `auth.ticket_seed_file` holds, under
 /// `auth.ticket_kid`; none on a managed node. A node whose `auth.ticket_keys` does not list
 /// the public half of its seed under that kid refuses to start: no verifier would accept its
@@ -721,6 +811,10 @@ pub fn ticket_issuer(configuration: &NodeConfiguration) -> Result<Option<TicketI
     let kid = KeyId::parse(kid).map_err(boxed("read auth.ticket_kid"))?;
     let issuer =
         TicketIssuer::from_seed_text(kid, &text).map_err(boxed("read auth.ticket_seed_file"))?;
+    let lives = u32::try_from(auth.ticket_ttl_secs).unwrap_or(u32::MAX);
+    let issuer = issuer
+        .with_connect_ttl_secs(lives)
+        .map_err(boxed("read auth.ticket_ttl_secs"))?;
     let own = issuer.issuer_key();
     let listed = auth
         .ticket_keys
@@ -844,7 +938,6 @@ fn api_host_facts(real: bool) -> agentrun_node_api::HostFacts {
         kvm: real && Path::new("/dev/kvm").exists(),
         page_size: rustix::param::page_size() as u64,
         soft_dirty: real && Path::new("/proc/self/clear_refs").exists(),
-        vhost_vsock: real && Path::new("/dev/vhost-vsock").exists(),
     }
 }
 
@@ -888,12 +981,16 @@ pub fn set_default_network(
 fn control_metrics<B: Backend>() -> &'static Registry {
     REGISTRY.register_collection(&agentrun_node::METRICS);
     REGISTRY.register_collection(&agentrun_node::PHASES);
+    REGISTRY.register_collection(&crate::preemption::METRICS);
+    REGISTRY.register(&CAPABILITY_ENABLED);
     for collection in B::metric_collections() {
         REGISTRY.register_collection(*collection);
     }
     REGISTRY.register_collection(&agentrun_node_store::METRICS);
     REGISTRY.register_collection(&agentrun_net::NET_METRICS);
     REGISTRY.register_collection(&agentrun_mounts::METRICS);
+    REGISTRY.register_collection(&agentrun_publication::METRICS);
+    REGISTRY.register_collection(&agentrun_publication::ENCODE_METRICS);
     agentrun_tls::register_metrics(&REGISTRY);
     &REGISTRY
 }
@@ -1070,12 +1167,22 @@ fn qualify(kind: BackendKind, configuration: &NodeConfiguration) -> Result<Quali
         real => decided_capabilities(Process::Control, Some(real), configuration),
     };
     let mut prober = HostProber::new(probe_context(Some(configuration)));
+    // The proofs boot the node's guest kernel, and a host whose KVM is refused boots none.
+    if kind != BackendKind::Simulated && prober.probe(HostCapability::Kvm).present {
+        let pvm = crate::guest_kernel::is_pvm_host();
+        if let Some(refusal) = crate::guest_kernel::refusal(kind, configuration, pvm) {
+            return Err(DaemonError::refused(refusal));
+        }
+    }
     // The backend's own proofs that need no node host answer before the decision, as its
     // probes.
     prove_at_start(kind, &mut prober, &wanted, configuration);
     let capabilities =
-        HostCapabilities::decide(Process::Control, &wanted, &prober, &CapabilityFamily::new())
+        HostCapabilities::decide(Process::Control, &wanted, &prober, &CAPABILITY_ENABLED)
             .map_err(boxed("qualify the host"))?;
+    for warning in prober.warnings() {
+        tracing::warn!("{warning}");
+    }
     if kind == BackendKind::Simulated {
         return Ok(Qualified {
             capabilities,
@@ -1083,6 +1190,7 @@ fn qualify(kind: BackendKind, configuration: &NodeConfiguration) -> Result<Quali
             netns: PathBuf::new(),
         });
     }
+    crate::preemption::look();
     Ok(Qualified {
         capabilities,
         host: Some(HostFacts::read(
@@ -1102,7 +1210,7 @@ pub struct ControlProcess<B: Backend> {
     draining: CancellationToken,
     stop_drain: Duration,
     background: Option<Background>,
-    recovery: Option<JoinHandle<()>>,
+    recovery: Option<JoinHandle<Result<()>>>,
     net: Arc<NetPlane>,
     topology: Arc<SlotTopology>,
     egress: Option<Arc<EgressSupervisor>>,
@@ -1154,15 +1262,22 @@ pub fn control_listener(
         listener_mode(transport),
         agentrun_tls::PeerCertificates::Required,
     );
-    let kept = kept.filter(|kept| {
-        let same = kept.local_addr().is_ok_and(|bound| {
-            bound == listen || (listen.port() == 0 && bound.ip() == listen.ip())
-        });
-        if !same {
+    let is_wanted = |kept: &std::net::TcpListener| {
+        kept.local_addr()
+            .is_ok_and(|bound| bound == listen || (listen.port() == 0 && bound.ip() == listen.ip()))
+    };
+    let mut moved = false;
+    let kept = match kept {
+        Some(kept) if !is_wanted(&kept) => {
+            moved = true;
             tracing::info!("the kept control listener is not api.listen: it is let go");
+            drop(kept);
+            // Left in the store, it would come back at every start in place of the new one.
+            manager.forget(CONTROL_LISTENER);
+            None
         }
-        same
-    });
+        kept => kept,
+    };
     let listener = match kept {
         Some(kept) => kept,
         None => {
@@ -1170,8 +1285,14 @@ pub fn control_listener(
                 .mode
                 .check(listen, identity.as_ref())
                 .map_err(boxed("bind a listener"))?;
-            let fresh = std::net::TcpListener::bind(listen)
-                .map_err(|error| DaemonError::refused(format!("bind {listen}: {error}")))?;
+            let bind = || std::net::TcpListener::bind(listen);
+            let fresh = if moved {
+                agentrun_owner_ingress::bind_once_closed(bind)
+            } else {
+                bind()
+            };
+            let fresh =
+                fresh.map_err(|error| DaemonError::refused(format!("bind {listen}: {error}")))?;
             manager.store(CONTROL_LISTENER, fresh.as_fd());
             fresh
         }
@@ -1237,10 +1358,48 @@ impl<B: Backend> ControlProcess<B> {
         // Each directory and volume is judged by the filesystem it is on, once they exist.
         resolve_filesystems(&configuration, &filesystem_of)?;
         let ceiling = sellable(&configuration, B::KIND, &data_dir)?;
+        let machine = &configuration.machine;
+        if !machine.fits_sellable(ceiling.vcpu_millicores(), ceiling.memory_mib()) {
+            tracing::warn!(
+                max_vcpus = machine.max_vcpus,
+                max_mem_mib = machine.max_mem_mib,
+                sellable_vcpu_millicores = ceiling.vcpu_millicores(),
+                sellable_memory_mib = ceiling.memory_mib(),
+                "one sandbox of the largest shape does not fit this node, which refuses it for good"
+            );
+        }
         let cpus = std::thread::available_parallelism()
             .map_or(1, |cpus| u32::try_from(cpus.get()).unwrap_or(u32::MAX));
         let mut settings = EngineSettings::from_control(&configuration.control(), cpus, ceiling)
             .map_err(boxed("settle the engine's settings"))?;
+        if B::KIND == BackendKind::Firecracker && crate::guest_kernel::is_pvm_host() {
+            let overhead = configuration.capacity.overhead;
+            settings.charge_policy = settings
+                .charge_policy
+                .with_shadow_pages(overhead.pvm_shadow_charge_per_guest_gib_mib);
+        }
+        // A simulated guest maps nothing.
+        let count = (B::KIND != BackendKind::Simulated)
+            .then(map_count)
+            .flatten();
+        if let Some(count) = count {
+            settle_mappings(&mut settings, &configuration, B::KIND, count);
+            let bound = settings.mapping_bound_mib;
+            if count < crate::setup::MAP_COUNT {
+                tracing::warn!(
+                    count,
+                    wanted = crate::setup::MAP_COUNT,
+                    "vm.max_map_count is below what the host setup writes: guests give back less memory, and one that booted on a node with the whole count may not run here"
+                );
+            }
+            if bound < machine.max_mem_mib {
+                tracing::warn!(
+                    mapping_bound_mib = bound,
+                    max_mem_mib = machine.max_mem_mib,
+                    "vm.max_map_count holds no guest of the largest size: a larger one than the bound is refused"
+                );
+            }
+        }
         // The node's own templates boot from its guest kit: its tools drive and its kernel,
         // read and checked against their attestations once, at start.
         settings.guest = guest_kit(&configuration, B::KIND)?;
@@ -1266,8 +1425,11 @@ impl<B: Backend> ControlProcess<B> {
         settings.hydration_automatic = configuration.hydration.automatic;
         settings.hydration_max_fills =
             usize::try_from(configuration.hydration.max_fills).unwrap_or(usize::MAX);
+        settings.hydration_disk_delay =
+            std::time::Duration::from_secs(configuration.hydration.disk_delay_secs);
         settings.hydration_max_bytes = configuration.hydration.max_bytes;
-        settings.hydration_hot_cap_bytes = configuration.hydration.hot_cap_bytes;
+        settings.hydration_hot_memory_cap_bytes = configuration.hydration.hot_memory_cap_bytes;
+        settings.hydration_hot_disk_cap_bytes = configuration.hydration.hot_disk_cap_bytes;
         settings.hydration_hot_image_cap_bytes = configuration.hydration.hot_image_cap_bytes;
         settings.hydration_hot_budget_bytes = configuration.hydration.hot_budget_bytes;
         settings.hydration_hot_idle = std::time::Duration::from_secs(
@@ -1280,18 +1442,14 @@ impl<B: Backend> ControlProcess<B> {
             .map(|dir| dir.join(agentrun_remote::compose::IMPORTS_DIR));
         // The disk guard evicts from the sparse chunk cache the remote process reads and fills.
         settings.sparse_cache_dir = Some(crate::remote::sparse_cache_dir(&configuration));
+        settings.sparse_cache_max_bytes = configuration.remote_block.sparse_cache_max_bytes;
 
-        progress.enter("raise the open-descriptor limit and size the table");
+        progress.enter("raise the open-descriptor limit");
         let descriptors = descriptor_need(&configuration, &settings.lanes);
         match raise_descriptor_limit(descriptors) {
             Ok(_) => {}
             Err(error) if !real => tracing::warn!(%error, "the development profile runs on"),
             Err(error) => return Err(error),
-        }
-        // Sized while the process has one thread: a table that grows later stands every thread
-        // still for a grace period of the kernel's read-copy-update.
-        if let Err(error) = agentrun_remote::process::size_descriptor_table(descriptors) {
-            tracing::warn!(%error, "the descriptor table keeps its size");
         }
 
         progress.enter("take the listeners systemd kept");
@@ -1303,7 +1461,9 @@ impl<B: Backend> ControlProcess<B> {
 
         progress.enter("start the progress marks and the watchdog feed");
         // Until the engine exists, a start that walks its steps makes progress; from then on
-        // the engine's own verdict feeds the watchdog.
+        // the engine's own verdict feeds the watchdog: that it runs, and that no mark stands.
+        let marks = Arc::new(agentrun_node::progress::Progress::new());
+        progress.mark(Arc::clone(&marks));
         let verdict: Arc<std::sync::OnceLock<Verdict>> = Arc::new(std::sync::OnceLock::new());
         let watchdog = CancellationToken::new();
         // A start that fails stops feeding.
@@ -1369,6 +1529,7 @@ impl<B: Backend> ControlProcess<B> {
         // A template's overlay images are pmem devices mounted with DAX where the node decided
         // `lower_dax`: the VMM attaches pmem and the node holds each image decoded.
         settings.lower_dax = qualified.capabilities.is_enabled(HostCapability::LowerDax);
+        tracing::info!("{}", memory_settings(&configuration, settings.lower_dax));
 
         progress.enter("read the credentials, resolve the instance, load the owner lease key");
         let node_id = NodeId::parse(if node.node_id.is_empty() {
@@ -1395,19 +1556,40 @@ impl<B: Backend> ControlProcess<B> {
         let tickets = ticket_issuer(&configuration)?;
 
         progress.enter("claim the node's marks and install the native policy table");
-        let native_host =
-            crate::native::NativeHost::claim(&configuration, &node_id, settings.native_marks)?;
-        if native_host.is_some() {
-            // Said and not set: a host's settings are the setup's, and a node with few guests
-            // loses nothing by them.
-            let host = crate::setup::HostState::of_this_host();
-            for line in crate::setup::unmet(&configuration, &host) {
-                tracing::warn!("{line}");
-            }
-        }
+        let native_host = {
+            let (configuration, node_id) = (configuration.clone(), node_id.clone());
+            let marks = settings.native_marks;
+            // It waits for the start of another node of this host, and for the kernel.
+            tokio::task::spawn_blocking(move || {
+                let host = crate::native::NativeHost::claim(&configuration, &node_id, marks)?;
+                if let Some(host) = &host {
+                    // Said and not set: a host's settings are the setup's, and a node with few
+                    // guests loses nothing by them.
+                    let state = crate::setup::HostState::of_this_host();
+                    let unmet = crate::setup::unmet(&configuration, &state);
+                    let dropped = crate::native::dropped_forwards(host.names());
+                    for line in unmet.iter().chain(&dropped) {
+                        tracing::warn!("{line}");
+                    }
+                }
+                Ok::<_, DaemonError>(host)
+            })
+            .await
+            .map_err(|error| DaemonError::refused(format!("the claim ended: {error}")))??
+        };
 
         progress.enter("prepare the VMM driver");
-        claim_caches(&configuration, &identity.boot_id)?;
+        {
+            let configuration = configuration.clone();
+            let boot = identity.boot_id.clone();
+            let was_reset = store.open_report().was_reset;
+            // The first start after a reset reads the tools pool, which takes as long as its bytes.
+            tokio::task::spawn_blocking(move || {
+                crate::boot_stores::claim(&configuration, &boot, was_reset)
+            })
+            .await
+            .map_err(|error| DaemonError::refused(format!("the stores' claim ended: {error}")))??;
+        }
         if real {
             // A VMM's ruleset grants a store only where it exists at the VMM's spawn, and a
             // stocked VMM is spawned before the node first fills one.
@@ -1469,12 +1651,19 @@ impl<B: Backend> ControlProcess<B> {
         local.layered_memory = B::LAYERED_MEMORY;
         local.served_pmem_images = settings.served_pmem_images;
         local.data_dirs = settings.data_dirs.clone();
+        apply_disk_settings(&mut local, &configuration)
+            .map_err(|error| DaemonError::component("read [local_cow]", BoxError::new(error)))?;
+        local.served_memory = memory_open(&configuration);
+        local.probe_file_systems = real;
         let assembly: Arc<dyn StartAssembly> = Arc::new(
             LocalAssembly::open(local)
                 .map_err(|error| DaemonError::component("open the local assembly", error))?
                 .with_backings(Arc::new(backings)),
         );
-        let net = Arc::new(NetPlane::new(&settings.system_dir, Arc::new(NoLink)));
+        let net = Arc::new(
+            NetPlane::new(&settings.system_dir, Arc::new(NoLink))
+                .of_guests(settings.guest_profile()),
+        );
         net.seed(&store.live_rows());
         store.observe(Arc::clone(&net) as Arc<dyn RowObserver>);
         let remote = RemoteChannel::new(&remote_socket).with_health(Arc::clone(&health));
@@ -1562,11 +1751,7 @@ impl<B: Backend> ControlProcess<B> {
         parts.disk = disk;
         parts.cpu_catalog = cpu_catalog;
         // The host's memory as it stands now: the first admission reads no placeholder.
-        if let Some(reading) = std::fs::read_to_string("/proc/meminfo")
-            .ok()
-            .as_deref()
-            .and_then(agentrun_node::parse_meminfo)
-        {
+        if let Some(reading) = agentrun_node::read_host_memory(None) {
             parts.memory = reading;
         }
         parts.network = match &native {
@@ -1600,6 +1785,7 @@ impl<B: Backend> ControlProcess<B> {
             parts.version_index = Arc::new(index);
         }
         parts.policies.clone_from(&policies);
+        parts.progress = Arc::clone(&marks);
         let engine = Engine::new(parts).map_err(boxed("build the engine"))?;
         RoundEncoder::report_holes(&rounds_dir);
         mounts.bind(&engine)?;
@@ -1607,7 +1793,13 @@ impl<B: Backend> ControlProcess<B> {
         verdict
             .set(Box::new({
                 let engine = engine.clone();
-                move || engine.is_alive()
+                move || {
+                    if let Some(stall) = engine.stalled() {
+                        tracing::error!(%stall, "the control process hangs");
+                        return false;
+                    }
+                    engine.is_alive()
+                }
             }))
             .map_err(|_| DaemonError::refused("the watchdog's verdict was set twice"))?;
 
@@ -1715,10 +1907,11 @@ impl<B: Backend> ControlProcess<B> {
             ));
         }
         api_settings.object_checks = Some(Arc::new(object_checks));
-        api_settings.resolver = Some(Arc::new(
-            PublishedResolver::new(published)
-                .with_node(&api_settings.agent_wires, &api_settings.cpu_template),
-        ));
+        api_settings.resolver = Some(Arc::new(PublishedResolver::new(published).with_node(
+            &api_settings.agent_wires,
+            &api_settings.cpu_template,
+            engine.restore_format(),
+        )));
         tracing::info!(agent_wires = %api_settings.agent_wires.join(","), "the guest agent wires the node speaks");
         let api = NodeApi::new(engine.clone(), api_settings, credentials, tickets)
             .map_err(boxed("build the node's interfaces"))?;
@@ -1786,15 +1979,23 @@ impl<B: Backend> ControlProcess<B> {
                     );
                 }
                 told.status("serving");
+                Ok(())
             }
-            Err(error) => tracing::error!(%error, "recovery failed"),
+            // What waits only for a call to succeed waited for it: another process may do better
+            // with what is left, and the service manager's restart count shows it.
+            Err(error) => {
+                tracing::error!(%error, "recovery failed");
+                Err(boxed("recover the node")(error))
+            }
         });
+        tokio::spawn(tell_recovery(engine.clone(), Arc::clone(&manager)));
 
         progress.enter("start the link to the network process");
         crate::native::spawn_link(
             Arc::clone(&net),
             crate::net::channel_socket(&node.run_dir),
-            crate::native::resume_answer(engine.clone()),
+            agentrun_node::answer_wakes(engine.clone(), tokio::runtime::Handle::current()),
+            configuration.network.native.net_uid,
             draining.clone(),
         )
         .map_err(|error| DaemonError::io("start the link to", &node.run_dir, error))?;
@@ -1802,9 +2003,11 @@ impl<B: Backend> ControlProcess<B> {
         progress.enter("start the control-plane client and the placement owners");
         // A managed node keeps its remote process's view of the cell's range members.
         if let Some(client) = &cell {
+            let drained = engine.clone();
             tokio::spawn(crate::cell::keep_members(
                 client.clone(),
                 peer_endpoint.clone(),
+                move || crate::cell::provider_policy(&drained),
                 node.run_dir.join("remote.range-members.json"),
                 draining.clone(),
             ));
@@ -1820,17 +2023,28 @@ impl<B: Backend> ControlProcess<B> {
             .start_background()
             .map_err(boxed("start the background loops"))?;
         // The keepers judge the remote process's backings every second.
+        let retried = api.clone();
         tokio::spawn(crate::keepers::keep(
             crate::keepers::BackingKeepers::new(
-                RemoteChannel::new(node.run_dir.join("remote.sock")),
-                agentrun_remote::keeper::KeeperSettings::default(),
+                RemoteChannel::new(node.run_dir.join("remote.sock"))
+                    .with_health(Arc::clone(&health)),
+                agentrun_remote::keeper::KeeperSettings {
+                    worker_stall: Duration::from_secs(
+                        configuration.remote_block.device.worker_stall_secs,
+                    ),
+                    guest_read_deadline: Duration::from_secs(
+                        configuration.remote_read.guest_read_deadline_secs,
+                    ),
+                },
             ),
             engine.clone(),
+            move || retried.remote_serves(),
             draining.clone(),
         ));
         if configuration.network.native.enabled {
             tokio::spawn(probe.keep(configuration.network.probes, draining.clone()));
         }
+        progress.finish();
         // The other spare groups, and a version offered later, are prepared off the start's path.
         if let (Some(supervisor), Some(versions)) = (&egress, &versions) {
             // Apart: a stop the service manager does not answer holds no spare group back.
@@ -1915,6 +2129,21 @@ impl<B: Backend> ControlProcess<B> {
         }
     }
 
+    /// Waits for a recovery that fails for good, and answers why. The node would run on with no
+    /// sandbox reachable: the process is to end. It never returns where the node serves.
+    pub async fn recovery_failed(&mut self) -> DaemonError {
+        let failed = match self.recovery.as_mut() {
+            Some(recovery) => recovery.await,
+            None => std::future::pending().await,
+        };
+        self.recovery = None;
+        match failed {
+            Ok(Ok(())) => std::future::pending().await,
+            Ok(Err(error)) => error,
+            Err(error) => DaemonError::refused(format!("the recovery ended: {error}")),
+        }
+    }
+
     /// Stops: `STOPPING=1`; the listeners stop accepting and the exchanges in flight get
     /// `node.stop_drain_secs`; the background loops stop; the engine halts; the metrics are
     /// written to the exit snapshot. The VMMs run on and the next start adopts them.
@@ -1931,17 +2160,12 @@ impl<B: Backend> ControlProcess<B> {
             }
         }
         self.watchdog.cancel();
+        // One that waits for a call to tell something gives up; the next start takes it again.
+        self.engine.stop_recovery();
         self.recovered().await;
         if let Some(background) = self.background.take() {
             let _ = tokio::task::spawn_blocking(move || background.stop()).await;
         }
-        // The slots are recorded first, those of pooled processes as stocked; then the VMM
-        // stock ends, so the next start finds every recorded TAP free.
-        if let Some(native) = self.native.take() {
-            let _ = tokio::task::spawn_blocking(move || native.stop()).await;
-        }
-        let engine = self.engine.clone();
-        let _ = tokio::task::spawn_blocking(move || engine.end_process_stock()).await;
         // The starts still in flight are cancelled, and the stop waits, for what is left of
         // its drain and at least a second, until every lane's calls return: a call still
         // running when the runtime shuts down would find its timers gone.
@@ -1960,6 +2184,20 @@ impl<B: Backend> ControlProcess<B> {
                 self.engine.halt();
             }
         }
+        // No start runs now. The network gives out no slot any more, then the stocked VMM processes
+        // end and give theirs back, and what is left is recorded: the next start finds every
+        // recorded TAP free.
+        let (native, engine) = (self.native.take(), self.engine.clone());
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(native) = &native {
+                native.close();
+            }
+            engine.end_process_stock();
+            if let Some(native) = &native {
+                native.record();
+            }
+        })
+        .await;
         let exporter = self.exporter.take();
         let engine = self.engine.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -1982,9 +2220,33 @@ pub async fn serve<B: Backend>(
         control = %process.control_addr(),
         "agentrund serves"
     );
-    stop.cancelled().await;
+    run(process, stop).await
+}
+
+/// Runs `process` until `stop` or until its recovery fails for good, and stops it.
+async fn run<B: Backend>(mut process: ControlProcess<B>, stop: CancellationToken) -> Result<()> {
+    let failed = tokio::select! {
+        () = stop.cancelled() => None,
+        error = process.recovery_failed() => Some(error),
+    };
     process.stop().await;
-    Ok(())
+    failed.map_or(Ok(()), Err)
+}
+
+/// Tells the service manager what a recovery waits for, until the node serves.
+async fn tell_recovery<B: Backend>(engine: Engine<B>, manager: Arc<Manager>) {
+    let mut told = None;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    while engine.is_alive() && engine.phase() != agentrun_node::Phase::Serving {
+        tick.tick().await;
+        let at = engine.progress().at(agentrun_node::progress::RECOVERY);
+        if at != told
+            && let Some(at) = &at
+        {
+            manager.status(&format!("recovery: {at}"));
+        }
+        told = at;
+    }
 }
 
 #[cfg(test)]

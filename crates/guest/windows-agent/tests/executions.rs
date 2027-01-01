@@ -55,14 +55,7 @@ fn input_is_taken_once_by_offset_and_ends_with_eof() {
     client.send_binary(input(0, b"hello ", false));
     // A resend of taken bytes is skipped.
     client.send_binary(input(3, b"lo world", false));
-    client.send(&HostFrame::ExecutionInput(
-        agentrun_guest_wire::operations::ExecutionInputFrame {
-            execution_id: id,
-            offset: Some(11),
-            data: Some("IQ==".to_string()),
-            eof: Some(true),
-        },
-    ));
+    client.send_binary(input(11, b"!", true));
     let (stdout, _, code) = client.until_exit(id);
     assert_eq!((stdout.as_slice(), code), (&b"hello world!"[..], 0));
 }
@@ -86,9 +79,19 @@ fn a_gap_in_the_input_is_refused_with_the_offset_taken() {
             _ => continue,
         }
     }
+    // Nothing in a Windows guest asks a process to end by itself: a grace is refused, and the
+    // process runs on.
     client.send(&HostFrame::KillExecution(KillExecutionFrame {
         execution_id: id,
         grace_ms: Some(10),
+    }));
+    let Some(Received::Control(GuestFrame::Error(refused))) = client.next() else {
+        panic!("a grace that nobody gives was taken");
+    };
+    assert_eq!(refused.error.code, AgentErrorCode::Unsupported);
+    client.send(&HostFrame::KillExecution(KillExecutionFrame {
+        execution_id: id,
+        grace_ms: None,
     }));
     let (_, _, code) = client.until_exit(id);
     assert_ne!(code, 0);
@@ -113,16 +116,20 @@ fn a_retry_under_the_same_key_attaches_from_the_first_byte() {
 
 #[test]
 fn a_named_execution_runs_once_while_it_runs() {
-    let (_agent, mut client) = ready();
+    let (agent, mut client) = ready();
     let named = request(json!({
         "operation": "execute",
         "payload": {"argv": ["/bin/sleep", "30"], "name": "server"}
     }));
     let (fresh, id) = started(client.call("one", named.clone()));
     assert!(fresh);
-    let (fresh, again) = started(client.call("two", named));
-    assert!(!fresh);
-    assert_eq!(again, id);
+    // Whoever asks again gets its ID, and takes its output from nobody.
+    let mut other = connect(&agent, Port::Agent);
+    other.hello().1.unwrap();
+    for key in ["two", "two"] {
+        let (fresh, again) = started(other.call(key, named.clone()));
+        assert_eq!((fresh, again), (false, id));
+    }
     client.send(&HostFrame::KillExecution(KillExecutionFrame {
         execution_id: id,
         grace_ms: None,
@@ -168,4 +175,135 @@ fn a_missing_program_is_refused_before_anything_starts() {
     assert_eq!(missing.unwrap_err().code, AgentErrorCode::Internal);
     let relative = client.call("r", exec(&["program"]));
     assert_eq!(relative.unwrap_err().code, AgentErrorCode::InvalidRequest);
+}
+
+/// A guest short of memory refuses a thread: each such start would else keep its place for good.
+#[test]
+fn a_start_whose_threads_do_not_start_gives_its_place_back() {
+    let (agent, mut client) = ready();
+    let named = request(json!({
+        "operation": "execute",
+        "payload": {"argv": ["/bin/sleep", "30"], "name": "server"}
+    }));
+    for refused_at in 0..4 {
+        *agent.platform().refuse_thread.lock() = Some(refused_at);
+        let answer = client.call(&format!("k{refused_at}"), named.clone());
+        assert_eq!(answer.unwrap_err().code, AgentErrorCode::Indeterminate);
+        assert_eq!(agent.running_executions(), 0, "thread {refused_at}");
+    }
+    let (fresh, _) = started(client.call("last", named));
+    assert!(fresh);
+    agent.end_executions();
+}
+
+fn kill(execution_id: u64) -> HostFrame {
+    HostFrame::KillExecution(KillExecutionFrame {
+        execution_id,
+        grace_ms: None,
+    })
+}
+
+/// A client cannot know that a process ended meanwhile: neither its kill nor its input is an error,
+/// and the connection goes on.
+#[test]
+fn a_late_frame_about_a_process_ends_nothing() {
+    let (_agent, mut client) = ready();
+    let input = |offset| {
+        host_envelope::Payload::ExecutionInput(pb::ExecutionInput {
+            execution_id: 999,
+            data: Bytes::from_static(b"late"),
+            eof: false,
+            offset,
+        })
+    };
+    client.send(&kill(999));
+    client.send_binary(input(0));
+    client.send_binary(input(4));
+    let Some(Received::Control(GuestFrame::InputRefused(refused))) = client.next() else {
+        panic!("not refused");
+    };
+    assert_eq!((refused.execution_id, refused.ended), (999, Some(true)));
+    // It is told once.
+    let probe = client.request("probe", request(json!({"operation": "probe"})));
+    let Some(Received::Control(GuestFrame::Response(response))) = client.next() else {
+        panic!("no answer to the probe");
+    };
+    assert_eq!(response.request_id, probe);
+}
+
+#[test]
+fn an_output_goes_as_far_as_its_client_takes_it() {
+    let (_agent, mut client) = ready();
+    let print = request(json!({
+        "operation": "execute",
+        "payload": {"argv": ["/bin/sh", "-c", "head -c 300000 /dev/zero"], "output_window": 1000}
+    }));
+    let (_, id) = started(client.call("print", print));
+    // Neither what waits nor its client holds up another request.
+    let mut taken = 0;
+    while taken < 1000 {
+        let Some(Received::Output { data, .. }) = client.next() else {
+            panic!("no output");
+        };
+        taken += data.len();
+    }
+    assert_eq!(taken, 1000);
+    assert!(
+        client
+            .call("probe", request(json!({"operation": "probe"})))
+            .is_ok()
+    );
+    client.send_binary(host_envelope::Payload::OutputCredit(pb::OutputCredit {
+        process: Some(pb::output_credit::Process::ExecutionId(id)),
+        stream: pb::OutputStream::Stdout as i32,
+        up_to: u64::MAX,
+    }));
+    let (rest, _, code) = client.until_exit(id);
+    assert_eq!((rest.len(), code), (299_000, 0));
+}
+
+#[test]
+fn the_exit_can_be_waited_for_beside_the_client() {
+    let (agent, mut client) = ready();
+    let (_, id) = started(client.call("cat", exec(&["/bin/cat"])));
+    let mut waiting = connect(&agent, Port::Agent);
+    waiting.hello().1.unwrap();
+    let attach = request(json!({
+        "operation": "attach",
+        "payload": {"kind": "execution", "id": id, "exit_only": true}
+    }));
+    let Ok(AgentResponse::Attached(attached)) = waiting.call("wait", attach) else {
+        panic!("not attached");
+    };
+    assert_eq!((attached.exit_code, attached.input_credit), (None, None));
+    client.send_binary(host_envelope::Payload::ExecutionInput(pb::ExecutionInput {
+        execution_id: id,
+        data: Bytes::from_static(b"mine"),
+        eof: true,
+        offset: 0,
+    }));
+    let (stdout, _, code) = client.until_exit(id);
+    assert_eq!((stdout.as_slice(), code), (&b"mine"[..], 0));
+    let Some(Received::Control(GuestFrame::Exit(exit))) = waiting.next() else {
+        panic!("no exit alone");
+    };
+    assert_eq!(exit.result.execution_id, id);
+}
+
+#[test]
+fn the_connection_before_hears_that_it_lost_a_process() {
+    let (agent, mut client) = ready();
+    let (_, id) = started(client.call("cat", exec(&["/bin/cat"])));
+    let mut other = connect(&agent, Port::Agent);
+    other.hello().1.unwrap();
+    let attach = request(json!({
+        "operation": "attach", "payload": {"kind": "execution", "id": id}
+    }));
+    other.call("take", attach).unwrap();
+    let Some(Received::Control(GuestFrame::Detached(detached))) = client.next() else {
+        panic!("not told");
+    };
+    assert_eq!(detached.id, id);
+    other.send(&kill(id));
+    assert_eq!(other.until_exit(id).2, 137);
 }

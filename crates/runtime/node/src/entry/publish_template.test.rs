@@ -5,10 +5,13 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use agentrun_artifact_format::{FilesystemProfile, Manifest, RootRole, VersionImages};
-use agentrun_error::BoxError;
+use agentrun_artifact_format::{
+    DiskChainDocument, FilesystemProfile, Manifest, RootRole, VersionImages,
+};
+use agentrun_error::{BoxError, Disposition};
 use agentrun_identity::{ArtifactId, SandboxId};
 use agentrun_image_builder::erofs::write_image;
 use agentrun_image_builder::{
@@ -16,11 +19,15 @@ use agentrun_image_builder::{
     RemoteImage, StagingTree,
 };
 use agentrun_internal_api::models as internal;
+use agentrun_vmm_ir::HostPath;
 use parking_lot::Mutex;
 use tar::{EntryType, Header};
 
 use super::{GUEST_PENDING, LayerPlan, LayerReport, PublishTools, TemplateOrder};
-use crate::entry::registered::{RegisteredRoot, RegisteredTemplate, decoded_path};
+use crate::entry::registered::{
+    RegisteredRoot, RegisteredTemplate, decoded_path, localize_overlay,
+};
+use crate::entry::{SnapshotRequest, decoded};
 use crate::error::EngineError;
 use crate::kp::{Crash, Point, hook};
 use crate::testing::{FakeNode, TEMPLATE, mutation};
@@ -32,6 +39,8 @@ struct Tools {
     change: Vec<u8>,
     stored: Mutex<Vec<String>>,
     plans: Mutex<Vec<LayerPlan>>,
+    /// The inode of the base that each encode read.
+    bases: Mutex<Vec<u64>>,
 }
 
 impl Tools {
@@ -42,6 +51,7 @@ impl Tools {
             change,
             stored: Mutex::new(Vec::new()),
             plans: Mutex::new(Vec::new()),
+            bases: Mutex::new(Vec::new()),
         }
     }
 }
@@ -61,7 +71,8 @@ impl PublishTools for Tools {
                 .join(plan.disk.head.as_ref().unwrap())
                 .is_file()
         );
-        assert!(plan.disk.base.exists());
+        let base = fs::metadata(&plan.disk.base).unwrap();
+        self.bases.lock().push(base.ino());
         self.plans.lock().push(plan.clone());
         fs::write(out, &self.change).unwrap();
         fs::write(
@@ -90,14 +101,7 @@ impl PublishTools for Tools {
         Ok(())
     }
 
-    fn store(
-        &self,
-        key: &str,
-        path: &Path,
-        _size: u64,
-        _digest: &str,
-        _bound: Duration,
-    ) -> Result<(), BoxError> {
+    fn store(&self, key: &str, path: &Path, _size: u64, _bound: Duration) -> Result<(), BoxError> {
         fs::copy(path, self.origin.join(key)).unwrap();
         self.stored.lock().push(key.to_owned());
         Ok(())
@@ -222,7 +226,7 @@ fn source(node: &FakeNode) -> RegisteredRoot {
             copies,
             lower_manifests: vec![serde_json::from_slice(encoded.manifest.bytes()).unwrap()],
             tools: None,
-            kernel: None,
+            kernels: Vec::new(),
             start_vm: None,
         },
         root: upper.document.bytes().to_vec(),
@@ -335,6 +339,43 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
     let upper: serde_json::Value = serde_json::to_value(&published.manifest).unwrap();
     assert_eq!(upper["artifact_id"], order.version.to_string());
 
+    // The node holds each image that it built as its document decodes, so the version's first
+    // start here reads none from the origin.
+    let documents = published.lower_manifests.iter().skip(2).map(|lower| {
+        let lower = serde_json::to_value(lower).unwrap();
+        Manifest::from_json(&lower).unwrap()
+    });
+    let documents = documents.chain([Manifest::from_json(&upper).unwrap()]);
+    for manifest in documents {
+        let mut blobs = manifest.document().blobs.iter();
+        let named = blobs.find(|blob| blob.name == "chain").unwrap().digest;
+        let object = |name: String| {
+            let copy = published.copies.iter().find(|c| c.name == name).unwrap();
+            let file = format!("objects/{name}.{}", copy.copy);
+            node.dir.path().join("origin").join(file)
+        };
+        let chain = fs::read(object(named.to_string())).unwrap();
+        let chain = DiskChainDocument::decode(&chain).unwrap().into_parts().0;
+        let held = decoded_path(&node.settings.data_dir, &chain);
+        let layers = chain.lowers.iter();
+        let layers: Vec<_> = layers.map(|l| object(l.name.to_string())).collect();
+        let again = node.dir.path().join("again");
+        decoded::decode_chain(&chain, &layers, &again).unwrap();
+        // The disk is sparse, with all that it holds at its start.
+        let start = |path: &Path| {
+            let file = fs::File::open(path).unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(&file, 1 << 20), &mut bytes)
+                .unwrap();
+            (file.metadata().unwrap().len(), bytes)
+        };
+        assert!(start(&held) == start(&again));
+        fs::remove_file(&again).unwrap();
+    }
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+    let work = node.settings.data_dir.join("publications");
+    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+
     // What it answers is one version as a registration states one: its images name each other, and
     // its copies are of the objects they read and of no other.
     let lowers = published.lower_manifests.iter().map(|lower| {
@@ -366,6 +407,43 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
         .unwrap()
         .unwrap();
     assert_eq!(node.engine().publication_outcome(&entry), Some(published));
+}
+
+#[test]
+fn a_publication_decodes_the_source_s_images_that_its_node_does_not_hold() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let order = order(&node, id);
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    let layer = DiskChainDocument::decode(&order.source.images[0]).unwrap();
+    let held = decoded_path(&node.settings.data_dir, layer.document());
+    let image = fs::read(&held).unwrap();
+    fs::remove_file(&held).unwrap();
+
+    // The origin does not serve it: the guest is never asked to freeze.
+    let refused = node.engine().publish_template(&order, &tools).unwrap_err();
+    assert_eq!(
+        refused.disposition(),
+        Disposition::NotApplied,
+        "{refused:?}"
+    );
+    assert!(node.guest.script.lock().freezes.is_empty());
+    assert_eq!(cut_rows(&node), 0);
+
+    let name = layer.document().lowers[0].name.to_string();
+    let copy = &order.source.template.copies[&name];
+    let object = find_object(node.dir.path(), &name);
+    let key = format!("objects/{name}.{copy}");
+    node.remote.objects.lock().insert(key, object);
+    node.engine().publish_template(&order, &tools).unwrap();
+    assert!(fs::read(&held).unwrap() == image);
+}
+
+/// The file of the object `name` that [`source`] encoded under `dir`.
+fn find_object(dir: &Path, name: &str) -> PathBuf {
+    let sources = fs::read_dir(dir).unwrap();
+    let mut files = sources.map(|source| source.unwrap().path().join("objects").join(name));
+    files.find(|file| file.is_file()).unwrap()
 }
 
 #[test]
@@ -503,6 +581,179 @@ fn a_publication_with_its_source_s_memory_refuses_a_scratch_disk_untouched() {
     assert!(node.guest.script.lock().freezes.is_empty());
 }
 
+/// A template that the node was configured with is decoded in its home, which may be the data
+/// directory of any disk.
+#[test]
+fn the_source_s_images_are_found_in_the_data_directory_of_any_disk() {
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.data_dirs = vec![settings.data_dir.clone(), settings.data_dir.join("data-2")];
+    });
+    let id = node.create();
+    let order = order(&node, id);
+    let second = &node.settings.data_dirs[1];
+    for bytes in &order.source.images {
+        let image = DiskChainDocument::decode(bytes).unwrap();
+        let home = decoded_path(second, image.document());
+        fs::create_dir_all(home.parent().unwrap()).unwrap();
+        fs::rename(
+            decoded_path(&node.settings.data_dir, image.document()),
+            home,
+        )
+        .unwrap();
+    }
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    node.engine().publish_template(&order, &tools).unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+}
+
+/// A running sandbox of `version`, whose guest has the version's images mounted.
+fn create_over(node: &FakeNode, version: &RegisteredRoot) -> SandboxId {
+    use crate::subsystems::StartAssembly as _;
+
+    let mut template = node.assembly.resolve_template(TEMPLATE).unwrap();
+    let artifact = version.template.artifact.clone();
+    template.reference.clone_from(&artifact);
+    template.spec.overlay.as_mut().unwrap().images = (version.images.iter())
+        .map(|bytes| {
+            let image = DiskChainDocument::decode(bytes).unwrap();
+            let image = image.document();
+            agentrun_vmm_ir::ImageFile {
+                path: HostPath::from_path(&decoded_path(&node.settings.data_dir, image)).unwrap(),
+                digest: image.subject,
+                size_bytes: image.virtual_size,
+            }
+        })
+        .collect();
+    node.assembly.pulled.lock().push((template, None));
+    let id = crate::testing::sandbox();
+    let request = node.template_request(id, &artifact);
+    node.engine().create(request).unwrap();
+    id
+}
+
+#[test]
+fn a_version_with_its_source_s_memory_is_of_the_images_that_its_guest_has_mounted() {
+    let node = FakeNode::new();
+    let mut version = source(&node);
+    version.template.artifact = ArtifactId::new_v7(false, crate::testing::tenant()).to_string();
+    let id = create_over(&node, &version);
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    let order = TemplateOrder {
+        source: version.clone(),
+        source_memory: true,
+        ..order(&node, id)
+    };
+    let before = node.host.calls().len();
+    let published = node.engine().publish_template(&order, &tools).unwrap();
+
+    // The guest ran on: no cut, no freeze, and nothing was encoded or uploaded.
+    assert_eq!(node.host.calls()[before..], [] as [&str; 0]);
+    assert!(node.guest.script.lock().freezes.is_empty());
+    assert!(tools.plans.lock().is_empty() && tools.stored.lock().is_empty());
+
+    // The version is its own, over its source's images and writable disk under the copies that
+    // the source has.
+    let root = serde_json::to_value(&published.manifest).unwrap();
+    assert_eq!(root["artifact_id"], order.version.to_string());
+    assert_ne!(
+        published.manifest_digest,
+        version.template.manifest.to_string()
+    );
+    let lowers: Vec<_> = (published.lower_manifests.iter())
+        .map(|lower| serde_json::to_value(lower).unwrap())
+        .collect();
+    assert_eq!(lowers, version.template.lower_manifests);
+    let copies: BTreeMap<_, _> = (published.copies.iter())
+        .inspect(|copy| assert_eq!(copy.new, Some(false)))
+        .map(|copy| (copy.name.clone(), copy.copy.clone()))
+        .collect();
+    assert_eq!(copies, version.template.copies);
+    assert_eq!(
+        published.durable_location,
+        format!("origin://o/{}", version.template.root_key)
+    );
+    let images = VersionImages::check(
+        Manifest::from_json(&root).unwrap(),
+        &version.root,
+        (lowers.iter())
+            .map(|lower| Manifest::from_json(lower).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    assert_eq!(images.digest().to_string(), published.manifest_digest);
+    assert_eq!(images.virtual_size(), published.virtual_size);
+
+    // The one capture is its checkpoint. A node that has never held the template finds each
+    // image that the checkpoint's VM names among the version's: from the device that serves it,
+    // and from its file once it is decoded there.
+    let checkpoint = ArtifactId::new_v7(false, crate::testing::tenant());
+    let request = SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    node.engine()
+        .snapshot_source(
+            id,
+            request,
+            checkpoint,
+            ArtifactId::new_v7(false, crate::testing::tenant()),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+    let core = &node.engine().core;
+    let captured = crate::entry::create::load_checkpoint(core, &checkpoint).unwrap();
+    let described = crate::restore::describe(core, Path::new(&captured.directory)).unwrap();
+    let mut overlay = described.spec().overlay.clone().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let text = |bytes: &Vec<u8>| String::from_utf8(bytes.clone()).unwrap();
+    let closure = crate::subsystems::ServedClosure {
+        source: "sha256:source".to_owned(),
+        artifact: None,
+        grants: Vec::new(),
+        memory: None,
+        disks: Vec::new(),
+        images: (version.images.iter())
+            .map(|bytes| crate::subsystems::ServedImage {
+                manifest: text(bytes),
+                grants: Vec::new(),
+            })
+            .collect(),
+        image_reads: None,
+    };
+    let served = crate::subsystems::served::images_to_serve(
+        &closure,
+        Some(&overlay),
+        elsewhere.path(),
+        true,
+    );
+    assert_eq!(served.unwrap().unwrap().places, [0]);
+    let layer = DiskChainDocument::decode(&version.images[0]).unwrap();
+    let decoded = decoded_path(elsewhere.path(), layer.document());
+    fs::create_dir_all(decoded.parent().unwrap()).unwrap();
+    fs::write(&decoded, b"decoded").unwrap();
+    let left = localize_overlay(Some(&mut overlay), &[elsewhere.path().to_path_buf()]);
+    assert!(left.is_empty());
+    assert_eq!(overlay.images[0].path.as_path(), decoded);
+}
+
+#[test]
+fn a_sandbox_over_other_images_than_the_version_s_publishes_none_with_its_memory() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    let order = TemplateOrder {
+        source_memory: true,
+        ..order(&node, id)
+    };
+    let refused = node.engine().publish_template(&order, &tools).unwrap_err();
+    assert!(
+        matches!(refused, EngineError::InvalidRequest { .. }),
+        "{refused:?}"
+    );
+    assert!(refused.to_string().contains("runs over the images"));
+    assert!(!node.host.calls().contains(&"snapshot"));
+}
+
 #[test]
 fn a_crash_at_each_point_of_the_frozen_cut_leaves_the_guest_running_and_thawed() {
     for label in ["TP1", "TP2", "TP3", "TP4"] {
@@ -631,15 +882,8 @@ impl PublishTools for RealTools {
             .map_err(BoxError::new)
     }
 
-    fn store(
-        &self,
-        key: &str,
-        path: &Path,
-        size: u64,
-        digest: &str,
-        bound: Duration,
-    ) -> Result<(), BoxError> {
-        self.inner.store(key, path, size, digest, bound)
+    fn store(&self, key: &str, path: &Path, size: u64, bound: Duration) -> Result<(), BoxError> {
+        self.inner.store(key, path, size, bound)
     }
 }
 
@@ -702,8 +946,8 @@ fn a_real_ext4_disk_publishes_through_the_encoder() {
 }
 
 /// Publishes the next version from a sandbox whose root the remote process serves from a
-/// device; answers the base the encode read the cut over.
-fn publish_served(node: &FakeNode, id: SandboxId) -> PathBuf {
+/// device; answers the base the encode read the cut over, and its inode.
+fn publish_served(node: &FakeNode, id: SandboxId) -> (PathBuf, u64) {
     let order = order(node, id);
     let tools = Tools::new(&node.dir.path().join("origin"), change());
     node.engine().publish_template(&order, &tools).unwrap();
@@ -711,14 +955,14 @@ fn publish_served(node: &FakeNode, id: SandboxId) -> PathBuf {
     assert_eq!(cut_rows(node), 0, "the row is discharged");
     assert_eq!(pins(node), 0, "the pin goes with the publication");
     let plans = tools.plans.lock();
-    plans[0].disk.base.clone()
+    (plans[0].disk.base.clone(), tools.bases.lock()[0])
 }
 
 #[test]
 fn a_publication_of_a_root_served_from_a_device_reads_the_device_through_its_pin() {
     let node = FakeNode::served();
     let (id, drive, _) = node.restore_served_root();
-    let base = publish_served(&node, id);
+    let (base, _) = publish_served(&node, id);
     // No realization of the device's chain is on the node: the encode read the device, kept
     // under its alias in the pin.
     assert_eq!(
@@ -745,16 +989,15 @@ fn a_publication_of_a_root_served_from_a_device_reads_its_decoded_realization() 
     .size;
     fs::create_dir_all(decoded.parent().unwrap()).unwrap();
     fs::File::create(&decoded).unwrap().set_len(size).unwrap();
-    let base = publish_served(&node, id);
-    // The decoded store holds the chain the device serves: the encode read that file,
-    // retained as the cut's base.
+    let (base, read) = publish_served(&node, id);
+    // The decoded store holds the chain the device serves: the encode read that file, which the
+    // pin retained as the cut's base.
     assert_eq!(base.file_name().unwrap().to_string_lossy(), descriptor);
-    let inode = fs::metadata(&decoded).unwrap().ino();
-    let retained = fs::read_dir(node.settings.data_dir.join("retained-bases"))
-        .unwrap()
-        .flatten()
-        .any(|entry| entry.metadata().unwrap().ino() == inode);
-    assert!(retained, "the realization is retained as a file base");
+    let decoded = fs::metadata(&decoded).unwrap();
+    assert_eq!(read, decoded.ino());
+    assert_eq!(decoded.nlink(), 1, "the retained base goes with the pin");
+    let retained = fs::read_dir(node.settings.data_dir.join("retained-bases")).unwrap();
+    assert_eq!(retained.count(), 0);
 }
 
 /// Tools of a host whose disk builder is not proven.
@@ -792,15 +1035,8 @@ impl PublishTools for NoDiskBuilder {
         self.0.build_disk(stream, out, size, uuid, time)
     }
 
-    fn store(
-        &self,
-        key: &str,
-        path: &Path,
-        size: u64,
-        digest: &str,
-        bound: Duration,
-    ) -> Result<(), BoxError> {
-        self.0.store(key, path, size, digest, bound)
+    fn store(&self, key: &str, path: &Path, size: u64, bound: Duration) -> Result<(), BoxError> {
+        self.0.store(key, path, size, bound)
     }
 }
 
@@ -846,12 +1082,14 @@ fn a_compression_has_one_spelling_wherever_it_is_named() {
         let object: internal::ObjectCompression = serde_json::from_value(value.clone()).unwrap();
         let memory: internal::MemoryCompression = serde_json::from_value(value).unwrap();
         assert_eq!((&object.to_string(), &memory.to_string()), (text, text));
-        assert_eq!(&capture(text).unwrap().as_str(), text);
+        assert_eq!(&capture(text).unwrap().to_string(), text);
         let image = image(text).unwrap();
         assert!(!images.contains(&image), "{text}");
         images.push(image);
     }
-    for text in ["", "LZ4", "zstd", "zstd:", "zstd:0", "zstd:23", "gzip"] {
+    for text in [
+        "", "LZ4", "zstd", "zstd:", "zstd:0", "zstd:23", "zstd:03", "gzip",
+    ] {
         let value = serde_json::Value::from(text);
         serde_json::from_value::<internal::ObjectCompression>(value.clone()).unwrap_err();
         serde_json::from_value::<internal::MemoryCompression>(value).unwrap_err();

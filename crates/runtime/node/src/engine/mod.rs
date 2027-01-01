@@ -6,10 +6,13 @@ mod accepted;
 mod attempts;
 mod book;
 mod chores;
+pub(crate) mod counterparts;
 mod fence;
 mod guards;
+pub(crate) mod haste;
 mod identity;
 pub(crate) mod journal;
+mod kept_chains;
 mod lanes;
 mod live;
 mod locks;
@@ -19,21 +22,24 @@ mod revisions;
 mod shares;
 mod stock;
 mod tasks;
+pub(crate) mod timing;
 mod unrecorded;
 mod wake;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentrun_domain::SandboxClass;
-use agentrun_identity::{ArtifactId, BackendId, ExecutionGeneration, OperationId, SandboxId};
+use agentrun_identity::{
+    ArtifactId, BackendId, ExecutionGeneration, ExecutionId, OperationId, SandboxId,
+};
 use agentrun_launch::{
-    Addition, AdmitConditions, BackendFit, Charge, HostMemoryAdmission, HostPressure, LaunchLease,
-    LaunchLedger, LaunchPlan, MemoryReading, MemoryReservation, MemorySources, NodeFacts,
-    PlanConditions, Planes, PressureLevel, PressureThresholds, Refusal, Resolution, RestoreGate,
-    RootRealization, RootSources, StartKind as PlanStart, plan,
+    Addition, AdmitConditions, BackendFit, GateEntry, HostMemoryAdmission, HostObject,
+    HostPressure, LaunchLease, LaunchLedger, LaunchPlan, MemoryReading, MemoryReservation,
+    MemorySources, NodeFacts, PlanConditions, Planes, PressureThresholds, Refusal, Resolution,
+    RestoreGate, RootRealization, RootSources, StartKind as PlanStart, plan,
 };
 use agentrun_node_store::{
     Begun, NodeState, NodeStore, OperationDraft, PreparedOperation, PreparedRow, RowDraft,
@@ -47,7 +53,8 @@ use parking_lot::Mutex;
 use snafu::ResultExt;
 
 pub use accepted::{AcceptedCreate, HeldStock, PlacedCreate};
-pub use attempts::{AttemptGuard, AttemptJoin, Attempts, Entered};
+pub(crate) use attempts::Patience;
+pub use attempts::{AttemptGuard, AttemptJoin, Attempts, Cancels, Entered, Starts};
 pub use book::{EngineBook, HostStanding, Intent, RoomStanding, RowTally};
 pub use chores::{Chores, Exit};
 pub use fence::{AdmissionFence, DrainProgress, FenceReason};
@@ -58,12 +65,14 @@ pub use journal::{
     HandoffRecord, OperationRequest, RootfsSection, SNAPSHOT_KIND, TimingSection, VersionedDisk,
 };
 pub use lanes::{Lane, LaneError, LaneKind, Lanes};
+pub(crate) use live::holds_after_restore;
 pub use live::{Launch, Live, LiveVm};
-pub use locks::{Access, GateState, RecoveryGate, SandboxGuard, SandboxLocks};
+pub use locks::{Access, GateState, HeldBack, RecoveryGate, SandboxGuard, SandboxLocks};
 pub use moves::Moves;
 pub(crate) use origin_reads::{AdmittedReads, ObjectRead, OriginRead, OriginReads, Untrusted};
 pub(crate) use stock::{BuildGuard, Pick};
 pub use stock::{StockClaim, StockCount, StockView, WarmStock};
+pub use timing::Received;
 pub use unrecorded::{UnrecordedKill, UnrecordedKills};
 
 pub use book::scratch_mib_of;
@@ -77,7 +86,8 @@ pub(crate) use wake::Wake;
 use crate::clock::{Clock, SystemClock};
 use crate::error::{EngineError, HaltedSnafu, IoSnafu, Result, StoreSnafu, SubsystemSnafu};
 use crate::kp;
-use crate::metrics::{METRICS, RowState};
+use crate::metrics::{EvictedLabel, METRICS, ObjectLabel, RowState};
+use crate::progress::{Mark, Progress, SETTLING, Stall, stall_of};
 use crate::settings::EngineSettings;
 use crate::subsystems::{
     ArchiveAuthority, GuestAgent, GuestTarget, MountPlane, NetworkPlane, NoArchives, NoMounts,
@@ -115,8 +125,15 @@ impl Phase {
 pub struct ProbeState {
     /// Probes missed in a row.
     pub misses: u32,
-    /// Since when the agent is reported unresponsive, in Unix milliseconds.
+    /// Since when the agent is reported unresponsive, in Unix milliseconds: the first check it
+    /// missed.
     pub unresponsive_since_ms: Option<i64>,
+    /// The first of the checks missed in a row.
+    pub(crate) first_miss_ms: Option<i64>,
+    /// When the agent was asked last.
+    pub(crate) asked_at: Option<Instant>,
+    /// Whether it is asked now.
+    pub(crate) asking: bool,
 }
 
 /// An own pause that left its VM running, waiting for its retry.
@@ -130,6 +147,8 @@ pub struct OwnPauseRetry {
     pub attempt: u32,
     /// When the next attempt is due, in Unix milliseconds.
     pub next_at_ms: i64,
+    /// When the attempt before failed, in Unix milliseconds.
+    pub failed_at_ms: i64,
 }
 
 /// What the engine is built from.
@@ -169,6 +188,8 @@ pub struct EngineParts<D: Driver> {
     /// The catalog of the tenants' network policies, where the node keeps one: what a run's
     /// network is judged by after it opened.
     pub policies: Option<crate::policies::PolicyCatalog>,
+    /// The marks of what must move while the process is healthy.
+    pub progress: Arc<Progress>,
     /// The sampler's first reading of host memory.
     pub memory: MemoryReading,
     /// The disk guard's measurement of the filesystems that hold node data.
@@ -208,6 +229,7 @@ impl<D: Driver> EngineParts<D> {
             version_origin: Arc::new(origin),
             version_index: Arc::new(crate::versions::NoVersionIndex),
             policies: None,
+            progress: Arc::new(Progress::new()),
             memory: MemoryReading {
                 total_bytes: u64::MAX / 2,
                 available_bytes: u64::MAX / 2,
@@ -234,6 +256,17 @@ pub(crate) fn part_after(held: usize, total: usize) -> Option<(u32, u32)> {
         return None;
     }
     Some((u32::try_from(held).ok()?, u32::try_from(total - 1).ok()?))
+}
+
+/// Whether generations `first` to `last` of `document` hold a page of data: a part device presents
+/// those pages, and one of generations that own nothing, or zeros only, would present none. A chain
+/// over such a part is restored over the device of the whole chain.
+pub(crate) fn holds_data(
+    document: &agentrun_artifact_format::MemoryChainDocument,
+    (first, last): (u32, u32),
+) -> bool {
+    (document.generations.iter().zip(0u32..))
+        .any(|(generation, at)| (first..=last).contains(&at) && generation.data_pages() > 0)
 }
 
 /// The engine's state, shared by every call and thread.
@@ -265,6 +298,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) pressure: Mutex<HostPressure>,
     /// The size of the host's memory, in bytes.
     pub(crate) host_memory_bytes: std::sync::atomic::AtomicU64,
+    /// How busy the host's CPUs are, as the sampler read them last.
+    pub(crate) host_cpu: Mutex<Option<crate::host_cpu::HostCpu>>,
     /// The host memory reserved for each placed create the node accepted and did not start yet.
     pub(crate) accepted_memory: Mutex<AHashMap<OperationId, MemoryReservation>>,
     /// Told of everything the node reports that moves.
@@ -272,14 +307,22 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) revision_floor: revisions::RevisionFloor,
     /// The disk's last reading, in millionths used.
     pub(crate) disk_used_ppm: std::sync::atomic::AtomicU64,
-    pub(crate) restore_gate: RestoreGates,
+    /// The walk that measures the node's stores: only the disk's measurement takes it.
+    pub(crate) store_walk: parking_lot::Mutex<crate::store_sizes::StoreWalk>,
+    pub(crate) restore_gate: Arc<RestoreGates>,
     pub(crate) chores: Chores,
+    /// The exits that may be deaths, each waiting for its sandbox's lock.
+    pub(crate) deaths: Chores,
     /// The SDK daemons the node watches, and the replacements due.
     pub(crate) envd: Arc<crate::envd::EnvdWatches>,
     pub(crate) unrecorded: UnrecordedKills,
     pub(crate) unrecorded_at_start: Mutex<Vec<UnrecordedKill>>,
+    /// The deaths whose end the store did not take.
+    pub(crate) unrecorded_deaths: Mutex<AHashMap<SandboxId, crate::entry::death::UnrecordedDeath>>,
+    /// The running rows that the last sweep found with no VMM, each with the VMM it names.
+    pub(crate) without_vmm: Mutex<AHashMap<SandboxId, BackendId>>,
     pub(crate) phase: Mutex<Phase>,
-    /// The resumes and rollbacks a restart found half done, not finished yet.
+    /// The operations a restart found half done, not finished yet.
     pub(crate) unfinished: Mutex<Vec<crate::recovery::finish::Unfinished>>,
     /// The running sandboxes whose network is owed something.
     pub(crate) network_mends: crate::entry::network_mend::NetworkMends,
@@ -290,17 +333,41 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) alive: AtomicBool,
     pub(crate) cpu_templates: CpuTemplateSet,
     pub(crate) probes: Mutex<AHashMap<SandboxId, ProbeState>>,
+    /// The agents asked now.
+    pub(crate) agents_asked: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) own_pauses: Mutex<AHashMap<SandboxId, OwnPauseRetry>>,
+    /// The own pauses that are due and those that run.
+    pub(crate) own_tasks: crate::entry::own_pauses::OwnTasks,
+    /// The trims that guests run before their captures.
+    pub(crate) trims: crate::entry::trim::Trims,
     /// When the last whole pass over the unclaimed checkpoints ended.
     pub(crate) orphans_swept: Mutex<Instant>,
     pub(crate) unreserved: Mutex<AHashSet<SandboxId>>,
     /// The memory encodes running, one for each artifact.
     pub(crate) encodes: crate::entry::encode::EncodeFlights,
+    /// The chains of the memory bases that checkpoints were published over lately.
+    pub(crate) memory_bases: crate::entry::memory_bases::MemoryBases,
     pub(crate) unaccounted: Mutex<AHashSet<BackendId>>,
+    /// The VMMs that ended while an inventory runs: it owes no one an account of them.
+    pub(crate) ended_vmms: Mutex<AHashSet<BackendId>>,
+    /// The admissions that are retired and whose record the next commit of their row writes.
+    pub(crate) cut_admissions: Mutex<AHashMap<SandboxId, crate::entry::admit::CutAdmission>>,
+    /// What must move while the process is healthy.
+    pub(crate) progress: Arc<Progress>,
+    /// Whether a recovery that waits is to give up: the process stops.
+    pub(crate) recovery_stopped: AtomicBool,
+    /// When the last lifecycle sweep ended.
+    pub(crate) swept: Mutex<Option<Instant>>,
     pub(crate) lanes: Lanes,
     pub(crate) started_ms: i64,
     pub(crate) stock: WarmStock,
     pub(crate) warm_profiles: Mutex<Vec<crate::entry::WarmProfile>>,
+    /// Which of their builds wait after a guest that failed.
+    pub(crate) refill_waits: Mutex<crate::entry::RefillWaits>,
+    /// The retirement of the publication store's objects, where it is due and waits.
+    pub(crate) retirement: crate::entry::maintenance::Retirement,
+    /// The templates that the cell's last push names; none until one was heard.
+    pub(crate) pushed_templates: Mutex<Option<ahash::AHashSet<String>>>,
     /// The templates whose startup build runs.
     pub(crate) startup_builds: Mutex<AHashSet<String>>,
     /// The node file's templates whose registration has not ended: the node serves before it.
@@ -319,14 +386,22 @@ pub(crate) struct Core<D: Driver> {
     /// The VMs held paused at a running handoff's stop, the room held for inbound moves, and
     /// the replica rounds.
     pub(crate) mobility: crate::entry::handoff::Mobility<D::Vm>,
+    /// The sandboxes whose captures wait for nothing more.
+    pub(crate) haste: haste::Haste,
+    /// The guests that are told that they run on after a capture.
+    pub(crate) counterparts: Arc<counterparts::Counterparts>,
     /// The flat memory catalog.
     pub(crate) flat: Arc<crate::flat::FlatCatalog>,
     /// The memory chains of the checkpoints restored here lately.
     pub(crate) checkpoint_chains: crate::flat::CheckpointChains,
     /// The chains the flat memory build wants.
     pub(crate) flat_builds: crate::flat::Builds,
+    /// The memory chains' documents read last.
+    kept_chains: kept_chains::KeptChains,
     /// The pushed startup checkpoints laid out here, and the fills of their jobs.
     pub(crate) hydration: crate::entry::hydration::Hydration,
+    /// Holds the lines of slow starts to a few a second.
+    pub(crate) slow_starts: agentrun_telemetry::LogRate,
     /// The settling of served disks: the closures' locks and what was laid out.
     pub(crate) disk_settling: crate::entry::disk_settle::DiskSettling,
     /// The manifests the node holds, and where telling the remote process them stands.
@@ -335,14 +410,23 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) parts: Arc<crate::flat::PartStore>,
     /// The layers the rounds of inbound running handoffs fill.
     pub(crate) round_parts: crate::entry::round_part::RoundParts,
+    /// The disks that the rounds of inbound handoffs fill.
+    pub(crate) round_disks: crate::entry::round_disk::RoundDisks,
     /// The disk guard's measurement.
     pub(crate) disk: Arc<dyn crate::flat::DiskMeter>,
+    /// The last reading of each data directory: where new work is placed.
+    pub(crate) disk_readings: Arc<crate::flat::DiskReadings>,
     /// The delta roots of the data directories.
     pub(crate) shards: agentrun_chains::Shards,
-    /// The bytes the maintenance jobs hold, and the room they are admitted by.
+    /// The bytes that the maintenance jobs and the pauses hold, and the room they are admitted by.
     pub(crate) ledger: crate::ledger::MaintenanceLedger,
     /// The shards the templates being decoded are homed in.
     pub(crate) homes: crate::entry::home::TemplateHomes,
+    /// Wakes the lifecycle sweep before its period.
+    pub(crate) sweeps: Wake<()>,
+    /// Wakes the loop that decodes memory images and lays disks out: a fill ended, or a push asks
+    /// for an image.
+    pub(crate) flats: Wake<()>,
     /// What the node reads from its origin now, and what it may read there no more.
     pub(crate) reads: Arc<crate::engine::OriginReads>,
     /// One condemnation is held or let go at a time.
@@ -359,6 +443,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) stopped_guests: crate::entry::StoppedGuests,
     /// The stores whose versions wait for the origin.
     pub(crate) uploads: crate::versions::Lanes,
+    /// What each running sandbox holds of the node's disks.
+    pub(crate) host_bytes: Mutex<crate::entry::host_bytes::HostBytes>,
     /// What the cell was told of the disk versions here, and what it is told next.
     pub(crate) reports: Arc<crate::versions::Reports>,
     /// When this process began, by the engine's clock: a commit of a version that the process
@@ -433,6 +519,7 @@ impl<D: Driver + 'static> Engine<D> {
             version_origin,
             version_index,
             policies,
+            progress,
             memory,
             disk,
             cpu_catalog,
@@ -470,11 +557,15 @@ impl<D: Driver + 'static> Engine<D> {
         let host_memory = HostMemoryAdmission::new(settings.host_memory, &memory)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
         let thresholds = PressureThresholds {
+            memory_elevated_used_ppm: settings.memory_pressure.elevated_used_ppm,
+            memory_elevated_stall_centipercent: settings
+                .memory_pressure
+                .elevated_stall_centipercent,
+            memory_high_used_ppm: settings.memory_pressure.high_used_ppm,
             memory_min_available_mib: settings.host_memory.min_available_mib,
             disk_evict_above_ppm: settings.disk_watermarks.evict_above_ppm,
             disk_high_above_ppm: settings.disk_pressure_ppm.0,
             disk_refuse_above_ppm: settings.disk_pressure_ppm.1,
-            ..PressureThresholds::default()
         };
         let mut pressure = HostPressure::new(thresholds)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
@@ -518,13 +609,18 @@ impl<D: Driver + 'static> Engine<D> {
                 what: "open the data directories' delta roots",
             },
         )?;
-        assembly.judge_room_by(crate::flat::DiskRoom::new(
+        let disk_readings = Arc::new(crate::flat::DiskReadings::new(
             Arc::clone(&disk),
+            &settings.shard_dirs(),
+        ));
+        assembly.judge_room_by(crate::flat::DiskRoom::new(
+            Arc::clone(&disk_readings) as _,
             settings.disk_pressure_ppm.1,
         ));
         // Each shard keeps the flat images of its own snapshots.
         let flat = crate::flat::FlatCatalog::open(&settings.shard_dirs())?;
-        let parts = crate::flat::PartStore::open(&settings.data_dir)?;
+        let parts = crate::flat::PartStore::open(&settings.shard_dirs())?;
+        assembly.take_parts_from(Arc::clone(&parts));
         let replica_tasks = crate::entry::replica_tasks::ReplicaTasks::of(&store)?;
         let envd = Arc::new(crate::envd::EnvdWatches::new());
         // What waits for the owner's word on a closed SDK route is due when it comes.
@@ -538,30 +634,44 @@ impl<D: Driver + 'static> Engine<D> {
             flat,
             checkpoint_chains: crate::flat::CheckpointChains::default(),
             flat_builds: crate::flat::Builds::default(),
+            kept_chains: kept_chains::KeptChains::default(),
             hydration: crate::entry::hydration::Hydration::default(),
+            slow_starts: agentrun_telemetry::LogRate::new(timing::SLOW_START_GAP),
             disk_settling: crate::entry::disk_settle::DiskSettling::default(),
             held: crate::entry::held::HeldLedger::new(u64::try_from(started_ms).unwrap_or(1)),
             parts,
             round_parts: crate::entry::round_part::RoundParts::default(),
+            round_disks: crate::entry::round_disk::RoundDisks::default(),
             ledger: crate::ledger::MaintenanceLedger::new(
                 Arc::clone(&disk),
                 settings.disk_watermarks,
+                settings.disk_pressure_ppm.1,
             ),
             disk,
+            disk_readings,
             shards,
             homes: crate::entry::home::TemplateHomes::new(settings.sweep_interval),
+            sweeps: Wake::new(),
+            flats: Wake::new(),
             launch_ledger: Mutex::new(LaunchLedger::new(facts)),
             host_memory,
             pressure: Mutex::new(pressure),
             host_memory_bytes: std::sync::atomic::AtomicU64::new(memory.total_bytes),
+            host_cpu: Mutex::new(None),
             accepted_memory: Mutex::new(AHashMap::new()),
             revision_floor,
             disk_used_ppm: std::sync::atomic::AtomicU64::new(0),
-            restore_gate: RestoreGates::new(restore_gate),
+            store_walk: parking_lot::Mutex::new(crate::store_sizes::StoreWalk::new(
+                crate::store_sizes::stores_of(&settings),
+            )),
+            restore_gate: Arc::new(RestoreGates::new(restore_gate)),
             chores: Chores::new(),
+            deaths: Chores::new(),
             envd,
             unrecorded,
             unrecorded_at_start: Mutex::new(entries),
+            unrecorded_deaths: Mutex::new(AHashMap::new()),
+            without_vmm: Mutex::new(AHashMap::new()),
             phase: Mutex::new(Phase::Inventory),
             unfinished: Mutex::new(Vec::new()),
             network_mends: crate::entry::network_mend::NetworkMends::default(),
@@ -570,16 +680,28 @@ impl<D: Driver + 'static> Engine<D> {
             alive: AtomicBool::new(true),
             cpu_templates,
             probes: Mutex::new(AHashMap::new()),
+            agents_asked: Arc::default(),
             own_pauses: Mutex::new(AHashMap::new()),
+            own_tasks: crate::entry::own_pauses::OwnTasks::default(),
+            trims: crate::entry::trim::Trims::default(),
             orphans_swept: Mutex::new(Instant::now()),
             unreserved: Mutex::new(AHashSet::new()),
             encodes: crate::entry::encode::EncodeFlights::default(),
+            memory_bases: crate::entry::memory_bases::MemoryBases::default(),
             unaccounted: Mutex::new(AHashSet::new()),
+            ended_vmms: Mutex::new(AHashSet::new()),
+            cut_admissions: Mutex::new(AHashMap::new()),
+            progress,
+            recovery_stopped: AtomicBool::new(false),
+            swept: Mutex::new(None),
             lanes,
             started_ms,
             stock: WarmStock::telling(moves.clone()),
             moves,
             warm_profiles: Mutex::new(Vec::new()),
+            refill_waits: Mutex::default(),
+            retirement: crate::entry::maintenance::Retirement::default(),
+            pushed_templates: Mutex::new(None),
             startup_builds: Mutex::new(AHashSet::new()),
             registering: Mutex::new(AHashSet::new()),
             jobs: crate::entry::publish::JobTurns::new(),
@@ -592,6 +714,8 @@ impl<D: Driver + 'static> Engine<D> {
                 settings.native_marks.1,
             )?,
             mobility: crate::entry::handoff::Mobility::default(),
+            haste: haste::Haste::default(),
+            counterparts: Arc::default(),
             diagnostics: crate::entry::diagnostics::Recorder::open(&settings),
             settings,
             store,
@@ -625,6 +749,7 @@ impl<D: Driver + 'static> Engine<D> {
             compactions: crate::versions::CompactQueue::default(),
             stopped_guests: crate::entry::StoppedGuests::default(),
             uploads: crate::versions::Lanes::default(),
+            host_bytes: Mutex::default(),
             reports: Arc::default(),
             began_ms,
             take_turns: crate::entry::disk_versions::TakeTurns::default(),
@@ -674,15 +799,17 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// One pass of the disk guard: each filesystem above `capacity.disk.evict_above` gives up,
-    /// toward `capacity.disk.evict_to`, the hydration store's redundant objects, then idle flat
-    /// memory images, then idle filled parts, then the sparse chunk cache's entries no reader
+    /// toward `capacity.disk.evict_to`, the hydration store's redundant objects, then unused
+    /// scratch bases, then idle flat memory images, then idle filled parts, then the sparse chunk cache's entries no reader
     /// holds, least recently used first, then the store's other objects that nothing keeps,
-    /// then the disks settles laid out of served closures, those a distribution asked last.
+    /// then the disks settles laid out of served closures, those a distribution asked last, then
+    /// landed publications, then the decoded images and the templates that nothing wants.
     /// The lifecycle sweep runs it.
     pub fn guard_disk(&self) -> crate::flat::DiskGuardReport {
         let core = &self.core;
         // Redundant hydrated objects go first, other hydrated objects after the flat images.
         let redundant = self.guard_hydration(crate::hydrated::Standing::Redundant);
+        let scratch = self.guard_scratch_bases();
         let mut report = if core.flat.reconciled() {
             crate::flat::guard(
                 &core.flat,
@@ -701,31 +828,52 @@ impl<D: Driver + 'static> Engine<D> {
         report.laid_evicted = laid.closures;
         report.laid_evicted_bytes = laid.bytes;
         (report.landed_evicted, report.landed_evicted_bytes) = self.guard_landed();
-        let evicted = [
-            report.evicted_bytes,
-            report.parts_evicted_bytes,
-            report.sparse_evicted_bytes,
-            report.hydrated_evicted_bytes,
-            report.laid_evicted_bytes,
-            report.landed_evicted_bytes,
-        ]
-        .into_iter()
-        .fold(0u64, u64::saturating_add);
-        if evicted > 0 {
-            crate::metrics::METRICS
-                .disk_evicted_bytes_total
-                .add(evicted);
+        (report.scratch_evicted, report.scratch_evicted_bytes) = scratch;
+        let images = self.guard_images();
+        report.images_evicted = images.images;
+        report.images_evicted_bytes = images.bytes;
+        report.templates_evicted = images.templates;
+        for (kind, bytes) in [
+            (EvictedLabel::FlatMemory, report.evicted_bytes),
+            (EvictedLabel::MemoryParts, report.parts_evicted_bytes),
+            (EvictedLabel::SparseChunks, report.sparse_evicted_bytes),
+            (EvictedLabel::Hydrated, report.hydrated_evicted_bytes),
+            (EvictedLabel::LaidDisks, report.laid_evicted_bytes),
+            (EvictedLabel::Published, report.landed_evicted_bytes),
+            (EvictedLabel::ScratchBases, report.scratch_evicted_bytes),
+            (EvictedLabel::Images, report.images_evicted_bytes),
+        ] {
+            METRICS.disk_evicted_bytes_total.with(kind).add(bytes);
         }
         report
     }
 
-    /// Reads the disk after the guard's eviction and sets its pressure: the data directories'
+    /// One turn of the disk's measurement: sets the pressure, wakes the sweep where it rose, since
+    /// only the sweep frees anything, sums the shards' snapshots that are due and goes on with the
+    /// walk round the node's stores.
+    pub(crate) fn measure_disk(&self) {
+        let core = &self.core;
+        let change = self.observe_disk_pressure();
+        if change.is_some_and(|change| change.after > change.before) {
+            core.sweeps.nudge();
+        }
+        core.homes.measure(&core.settings.shard_dirs());
+        core.store_walk.lock().turn(
+            std::time::Instant::now(),
+            crate::store_sizes::ENTRIES_PER_TURN,
+            crate::store_sizes::show,
+        );
+    }
+
+    /// Reads the disk, keeps each data directory's reading for what is placed until the next, and
+    /// sets the pressure: the data directories'
     /// filesystems summed (each counted once), and the system directory's filesystem alone where
     /// it is none of theirs; the reading is the fuller of the two. Nothing measured keeps the
     /// level; a change of level is answered and logged.
     pub fn observe_disk_pressure(&self) -> Option<agentrun_launch::LevelChange> {
         use std::os::unix::fs::MetadataExt;
         let core = &self.core;
+        core.disk_readings.refresh();
         let settings = &core.settings;
         let dirs = if settings.data_dirs.is_empty() {
             std::slice::from_ref(&settings.data_dir)
@@ -800,6 +948,19 @@ impl<D: Driver + 'static> Engine<D> {
         &self.core.driver
     }
 
+    /// The name of the link the node gives its guests; none on a node with no native network.
+    pub fn guest_link(&self) -> Option<String> {
+        self.core.network.native_guest()?.nic.link_key()
+    }
+
+    /// The restore format the node writes and reads now, with the link its guests hold.
+    pub fn restore_format(&self) -> agentrun_internal_api::models::RestoreFormat {
+        agentrun_internal_api::models::RestoreFormat {
+            guest_link: self.guest_link(),
+            ..crate::entry::restore_format_of(&self.core.driver.restore_format_key())
+        }
+    }
+
     /// The CPU templates the node runs under: the one a create pins and every one it qualified.
     pub fn cpu_templates(&self) -> &CpuTemplateSet {
         &self.core.cpu_templates
@@ -843,7 +1004,8 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// States in the engine's gauges what the node holds now: its rows by state, its warm
-    /// stock, the restores that wait, its network process and its condemnations. It reads what
+    /// stock, the restores that wait, its network process, its condemnations, what its launches
+    /// hold of the host and the killed VMMs that have not exited. It reads what
     /// the engine keeps in memory and no database. A scrape calls it before it renders, the
     /// warm tick each second for the metrics file, and the stop before the exit snapshot.
     pub fn note_state(&self) {
@@ -863,6 +1025,27 @@ impl<D: Driver + 'static> Engine<D> {
         METRICS.condemnations_held.set(
             i64::try_from(self.core.condemnations.load(Ordering::Relaxed)).unwrap_or(i64::MAX),
         );
+        let (waiting, oldest) = self.core.live.outliving();
+        METRICS.launch_release_waiting.set(gauge(waiting));
+        METRICS
+            .launch_release_oldest_wait_seconds
+            .set_duration(oldest);
+        let committed = self.core.launch_ledger.lock().committed();
+        for object in HostObject::ALL {
+            METRICS
+                .launch_committed
+                .with(ObjectLabel(object))
+                .set(i64::try_from(committed.get(object)).unwrap_or(i64::MAX));
+        }
+        let bytes = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        let memory = &self.core.host_memory;
+        (METRICS.host_memory_available_bytes).set(bytes(memory.available_bytes()));
+        (METRICS.host_memory_reserved_bytes).set(bytes(memory.reserved_bytes()));
+        if let Some(cpu) = self.host_cpu() {
+            let busy = u64::from(cpu.busy_ppm) * u64::from(cpu.cpus) / 1_000;
+            METRICS.host_cpus.set(i64::from(cpu.cpus));
+            METRICS.host_cpus_busy.set(bytes(busy));
+        }
         self.note_warm_stock();
     }
 
@@ -876,11 +1059,11 @@ impl<D: Driver + 'static> Engine<D> {
         self.core.with_book(f)
     }
 
-    /// Whether the node serves published closures from the remote process's devices now: a
-    /// served root and device memory are offered only while it does. The answer may ask the
-    /// remote process, so it blocks for at most that exchange.
-    pub fn serves_remote(&self) -> bool {
-        self.core.assembly.serves_remote()
+    /// Whether the node starts sandboxes over the remote process's devices now: a served root
+    /// and device memory are offered only while it serves and the host has room for devices. The
+    /// answer may ask the remote process, so it blocks for at most that exchange.
+    pub fn offers_remote(&self) -> bool {
+        self.core.assembly.offers_remote()
     }
 
     /// The launches the launch ledger holds.
@@ -896,6 +1079,28 @@ impl<D: Driver + 'static> Engine<D> {
     /// The sandboxes whose VM handles the node holds.
     pub fn live_vms(&self) -> Vec<(SandboxId, BackendId, ExecutionGeneration)> {
         self.core.live.sandboxes()
+    }
+
+    /// Takes the place of a restore in the restore gate, for a caller that asks before the restore
+    /// waits for its lane, holds it until the restore ends and says so
+    /// (`StartOptions::place_held`). Refused at once past the bound, as capacity: another node may
+    /// have room.
+    pub fn hold_restore(&self) -> Result<RestorePlace> {
+        RestorePlace::enter(&self.core.restore_gate, GateEntry::Restore)
+            .map_err(EngineError::refused)
+    }
+
+    /// [`Engine::hold_restore`] for a take that waits for its guest.
+    pub fn hold_take(&self) -> Result<RestorePlace> {
+        RestorePlace::enter(&self.core.restore_gate, GateEntry::Take).map_err(EngineError::refused)
+    }
+
+    /// [`Engine::hold_restore`] for a fork's child, which its coordinator named this node for: it
+    /// waits for its place until `deadline`, on no thread.
+    pub async fn hold_child(&self, deadline: Instant) -> Result<RestorePlace> {
+        RestorePlace::child(&self.core.restore_gate, deadline)
+            .await
+            .map_err(EngineError::refused)
     }
 
     /// The restores the restore gate holds.
@@ -941,9 +1146,21 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
-    /// The host's pressure level.
+    /// Records how busy the host's CPUs are. The node states it at its next beat; nothing is
+    /// admitted or refused by it.
+    pub fn record_cpu(&self, reading: crate::host_cpu::HostCpu) {
+        *self.core.host_cpu.lock() = Some(reading);
+    }
+
+    /// How busy the host's CPUs are; none before the sampler's second reading.
+    pub fn host_cpu(&self) -> Option<crate::host_cpu::HostCpu> {
+        *self.core.host_cpu.lock()
+    }
+
+    /// The pressure level the node reports.
     pub fn pressure(&self) -> agentrun_launch::PressureLevel {
-        self.core.pressure_now(|pressure| pressure.level())
+        let full = self.core.with_book(|book| book.view().is_full());
+        self.core.pressure.lock().reported_level(full)
     }
 
     /// The signal of everything the node reports that moves.
@@ -956,8 +1173,14 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn node_standing(&self, stopped: bool) -> (HostStanding, RoomStanding) {
         let core = &self.core;
         let total_mib = core.host_memory_bytes.load(Ordering::Relaxed) >> 20;
-        let (pressure, used_mib) =
-            core.pressure_now(|pressure| (pressure.level(), pressure.reported_used_mib(total_mib)));
+        let full = core.with_book(|book| book.view().is_full());
+        let (pressure, used_mib) = {
+            let pressure = core.pressure.lock();
+            (
+                pressure.reported_level(full),
+                pressure.reported_used_mib(total_mib),
+            )
+        };
         let host = HostStanding {
             pressure,
             memory: used_mib
@@ -1037,6 +1260,12 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
+    /// Whether a checkpoint is left on the node; one is taken to be where the store does not say.
+    pub fn keeps_checkpoints(&self) -> bool {
+        let rows = self.core.store.node().read(|view| view.artifacts());
+        rows.map_or(true, |rows| !rows.is_empty())
+    }
+
     /// Ends the driver's process stock: the node's stop, once the network recorded its slots.
     pub fn end_process_stock(&self) {
         self.core.driver.end_pool();
@@ -1055,15 +1284,15 @@ impl<D: Driver + 'static> Engine<D> {
         *self.core.phase.lock() = Phase::Stopping;
         self.core.lanes.close();
         self.core.chores.stop();
+        self.core.deaths.stop();
         self.core.envd.stop();
     }
 
-    /// Stops the engine as [`Engine::halt`] does, once it cancels every create and restore in
-    /// flight, then waits until no call holds a place of a lane or `until` passes: a call still
+    /// Stops the engine as [`Engine::halt`] does, once it cancels every start in flight, then waits until no call holds a place of a lane or `until` passes: a call still
     /// running when the runtime shuts down would find its timers gone. Its VMMs run on. Answers
     /// the calls still in flight. It blocks: run it off the runtime's workers.
     pub fn halt_and_drain(&self, until: std::time::Instant) -> usize {
-        let cancelled = self.core.attempts.cancel_all();
+        let cancelled = self.core.attempts.close();
         if cancelled > 0 {
             tracing::info!(cancelled, "the stop cancelled the starts in flight");
         }
@@ -1080,6 +1309,43 @@ impl<D: Driver + 'static> Engine<D> {
     /// Whether the engine runs.
     pub fn is_alive(&self) -> bool {
         self.core.alive.load(Ordering::SeqCst)
+    }
+
+    /// The marks of what must move while the process is healthy.
+    pub fn progress(&self) -> &Arc<Progress> {
+        &self.core.progress
+    }
+
+    /// How long ago the last lifecycle sweep ended.
+    pub fn last_sweep(&self) -> Option<std::time::Duration> {
+        self.core.swept.lock().map(|ended| ended.elapsed())
+    }
+
+    /// Has a recovery that waits for a call to tell something give up, and cancels every start:
+    /// the process stops. A restore that is cancelled so leaves its row as it is, and the next
+    /// start of the process restores it again.
+    pub fn stop_recovery(&self) {
+        self.core.recovery_stopped.store(true, Ordering::Release);
+        self.core.attempts.close();
+    }
+
+    /// What has not moved for `node.progress_stall_secs`: a mark of the process, or the oldest try
+    /// that recovers a sandbox or asks its guest. Each such try ends by itself, answered or not,
+    /// so the number of silent guests is no stall. None while the process makes progress.
+    pub fn stalled(&self) -> Option<Stall> {
+        self.stalled_at(Instant::now())
+    }
+
+    pub(crate) fn stalled_at(&self, now: Instant) -> Option<Stall> {
+        let core = &self.core;
+        let tried = core.gate.oldest_try().map(|(sandbox, moved)| Mark {
+            name: SETTLING,
+            subject: format!("sandbox {sandbox}"),
+            moved,
+        });
+        (tried.into_iter().chain(core.progress.oldest()))
+            .min_by_key(|mark| mark.moved)
+            .and_then(|mark| stall_of(mark, core.settings.progress_stall, now))
     }
 }
 
@@ -1194,6 +1460,23 @@ impl<D: Driver + 'static> Core<D> {
         }
     }
 
+    /// Enters the start of another run of `sandbox`, whose lock the caller holds or which nobody
+    /// else asks anything of, for at most `budget`. `run` is the one a caller can name. One that a
+    /// kill waits for is cancelled.
+    pub(crate) fn enter_start(
+        &self,
+        sandbox: SandboxId,
+        run: Option<ExecutionId>,
+        budget: Duration,
+    ) -> AttemptGuard {
+        let attempt = (self.attempts).enter_held(sandbox, run, Instant::now() + budget);
+        // Asked after it entered: a kill hurries first and cancels then.
+        if self.haste.cuts(&sandbox) {
+            attempt.cancel_flag().cancel();
+        }
+        attempt
+    }
+
     /// Takes the sandbox's lock for `access`.
     pub(crate) fn lock(&self, sandbox: SandboxId, access: Access) -> Result<SandboxGuard> {
         self.check_alive()?;
@@ -1221,9 +1504,34 @@ impl<D: Driver + 'static> Core<D> {
         Ok(Some(guard))
     }
 
+    /// Files a VM's handle, which an operation held or a start made. The exit of a VMM that ended
+    /// meanwhile found no handle filed, so whether it was a death is asked from here.
+    pub(crate) fn file(&self, sandbox: SandboxId, live: LiveVm<D::Vm>) -> Option<LiveVm<D::Vm>> {
+        let (backend_id, generation) = (live.backend_id, live.generation);
+        let ended = self.driver.when_ended(&live.vm);
+        let before = self.live.file(sandbox, live);
+        if let Some(status) = ended.status() {
+            self.deaths.push(Exit {
+                sandbox,
+                backend_id,
+                generation,
+                status,
+            });
+        }
+        before
+    }
+
     /// The live row of a sandbox.
     pub(crate) fn row(&self, sandbox: &SandboxId) -> Option<Arc<SandboxEntry>> {
         self.store.row(sandbox)
+    }
+
+    /// Whether the VMM `backend` shows a display: its driver named the framebuffer in its run
+    /// directory before the VM ran.
+    pub(crate) fn shows_display(&self, backend: BackendId) -> bool {
+        agentrun_vmm_driver::jail::run_dir::RunDir::new(&self.settings.system_dir, backend)
+            .framebuffer()
+            .exists()
     }
 
     /// The row of a sandbox, ended rows included.
@@ -1302,6 +1610,10 @@ impl<D: Driver + 'static> Core<D> {
             && self.store.row(&sandbox).is_some_and(|entry| {
                 matches!(entry.state, NodeState::Paused | NodeState::Archiving)
             });
+        let paused = row
+            .as_ref()
+            .is_some_and(|row| row.draft().state == NodeState::Paused);
+        let cut = self.cut_admissions.lock().get(&sandbox).copied();
         kp::before_commit(operation);
         let written = self.store.shard_for(&sandbox).write(use_, |txn| {
             if let Some(intent) = intent {
@@ -1311,7 +1623,9 @@ impl<D: Driver + 'static> Core<D> {
             if ended {
                 // No admission opens over an ended run's again: its retired record goes in the
                 // write that ends it.
-                crate::entry::admit::drop_retired(txn, &sandbox)?;
+                crate::entry::admit::drop_retired(txn, &sandbox, cut)?;
+            } else if let Some(cut) = cut.filter(|_| paused) {
+                crate::entry::admit::retire_cut(txn, &sandbox, cut)?;
             }
             for operation in operations {
                 txn.put_operation(operation)?;
@@ -1321,6 +1635,9 @@ impl<D: Driver + 'static> Core<D> {
         match written {
             Ok(entry) => {
                 kp::after_commit(operation);
+                if cut.is_some() && (ended || paused) {
+                    self.cut_admissions.lock().remove(&sandbox);
+                }
                 if archived {
                     self.archive_tasks.wake.notify(sandbox);
                 }
@@ -1487,6 +1804,7 @@ impl<D: Driver + 'static> Core<D> {
             generation,
             backend_id,
             vsock: RunDir::new(&self.settings.system_dir, backend_id).vsock_socket(),
+            agent_port: self.settings.agent_port(),
             gateway: self.network.gateway(),
         }
     }
@@ -1553,70 +1871,12 @@ impl<D: Driver + 'static> Core<D> {
         class: SandboxClass,
         guest_mib: u64,
     ) -> std::result::Result<MemoryReservation, Refusal> {
-        self.reserve_memory_beside(None, class, guest_mib)
-    }
-
-    /// As [`Core::reserve_memory`], for a start whose room the offer `held` keeps: what the node
-    /// promised it does not count against it.
-    pub(crate) fn reserve_memory_beside(
-        &self,
-        held: Option<&OperationId>,
-        class: SandboxClass,
-        guest_mib: u64,
-    ) -> std::result::Result<MemoryReservation, Refusal> {
-        let level = self.pressure_beside(held, |pressure| {
-            pressure
-                .admits(Addition::Start(class))
-                .map(|()| pressure.level())
-        })?;
+        let level = {
+            let pressure = self.pressure.lock();
+            pressure.admits(Addition::Start(class))?;
+            pressure.level()
+        };
         self.host_memory.reserve(class, level, guest_mib)
-    }
-
-    /// Reads the host's pressure with the ledger's reading taken now, so a node that just gave
-    /// room back no longer reads as full.
-    pub(crate) fn pressure_now<R>(&self, read: impl FnOnce(&HostPressure) -> R) -> R {
-        self.pressure_beside(None, read)
-    }
-
-    /// As [`Core::pressure_now`], with the room of the offer `held` read as free.
-    fn pressure_beside<R>(
-        &self,
-        held: Option<&OperationId>,
-        read: impl FnOnce(&HostPressure) -> R,
-    ) -> R {
-        let (reached, beside) = self.with_book(|book| {
-            let reached = book.view().any_ceiling_reached();
-            let beside = held.map(|offer| book.view_beside(offer).any_ceiling_reached());
-            (reached, beside)
-        });
-        self.pressure_with(reached, beside.unwrap_or(reached), read)
-    }
-
-    /// The host's pressure as a start meets it that holds the room `own` already: its own room
-    /// is no pressure to it.
-    pub(crate) fn pressure_beside_own(&self, own: &Charge) -> PressureLevel {
-        let (reached, beside) = self.with_book(|book| {
-            let view = book.view();
-            (
-                view.any_ceiling_reached(),
-                view.any_ceiling_reached_beside(own),
-            )
-        });
-        self.pressure_with(reached, beside, HostPressure::level)
-    }
-
-    /// Reads the pressure with the ledger's reading `beside`, and leaves it at `reached`.
-    fn pressure_with<R>(
-        &self,
-        reached: bool,
-        beside: bool,
-        read: impl FnOnce(&HostPressure) -> R,
-    ) -> R {
-        let mut pressure = self.pressure.lock();
-        pressure.observe_ledger(beside);
-        let read = read(&pressure);
-        pressure.observe_ledger(reached);
-        read
     }
 
     /// Records the launch a started VMM holds and arms the watch of its exit.
@@ -1647,9 +1907,6 @@ impl<D: Driver + 'static> Core<D> {
                 sealing: false,
             },
         );
-        METRICS
-            .launch_release_waiting
-            .set(i64::try_from(self.live.launch_count()).unwrap_or(i64::MAX));
         let weak: Weak<Core<D>> = Arc::downgrade(self);
         self.driver.when_ended(vm).on_exit(move |status| {
             if let Some(core) = weak.upgrade()
@@ -1675,6 +1932,10 @@ impl<D: Driver + 'static> Core<D> {
         vm: &D::Vm,
     ) {
         let backend_id = vm.backend_id();
+        // A try of the recovery before this one may have.
+        if self.live.with_launch(&backend_id, |_| ()).is_some() {
+            return;
+        }
         self.launched(sandbox, generation, vm, self.adopted(backend_id));
         match self.driver.tap_queues(vm) {
             Ok(queues) if queues.is_empty() => {}
@@ -1691,13 +1952,21 @@ impl<D: Driver + 'static> Core<D> {
     /// Releases what an exited VMM held: its launch ledger lease, its host memory reservation,
     /// what its start laid out, and the charge it kept while it exited.
     pub(crate) fn release_exit(&self, exit: &Exit) {
+        // Before what it held goes, by which a running inventory knows it.
+        self.note_ended(exit.backend_id);
         if let Some(launch) = self.live.exited(&exit.backend_id) {
             self.release_launch(exit.backend_id, launch);
         }
         self.with_book(|book| book.release_exited(exit.backend_id));
-        METRICS
-            .launch_release_waiting
-            .set(i64::try_from(self.live.launch_count()).unwrap_or(i64::MAX));
+        self.live.is_released(&exit.backend_id);
+    }
+
+    /// Notes a VMM that ended, where an inventory runs and may have found it before.
+    fn note_ended(&self, backend: BackendId) {
+        let takes_inventory = *self.phase.lock() == Phase::Inventory;
+        if takes_inventory {
+            self.ended_vmms.lock().insert(backend);
+        }
     }
 
     /// Gives back what an exited VMM's launch held: its lease, its reservation, its layout.
@@ -1766,11 +2035,11 @@ impl<D: Driver + 'static> Core<D> {
     ) -> Option<crate::flat::Offer> {
         let chain = chain?;
         let root = directory.and_then(|directory| self.flat.root_for(directory));
-        let offer = self.chain_document(chain).and_then(|(_, document)| {
-            self.empty_base(chain, &document, root);
+        let offer = self.chain_document(chain).and_then(|held| {
+            self.empty_base(chain, &held.document, root);
             self.flat
                 .offers_any()
-                .then(|| self.offer_of(chain, &document, part_device, root))
+                .then(|| self.offer_of(chain, &held.document, part_device, root))
                 .flatten()
         });
         if offer.is_none() {
@@ -1805,21 +2074,8 @@ impl<D: Driver + 'static> Core<D> {
     pub(crate) fn chain_document(
         &self,
         chain: agentrun_identity::ChainIdentity,
-    ) -> Option<(String, agentrun_artifact_format::MemoryChainDocument)> {
-        let name = agentrun_artifact_format::ObjectName::Content(
-            agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
-        )
-        .to_string();
-        let bytes = self
-            .chain_object_dirs()
-            .iter()
-            .find_map(|dir| std::fs::read(dir.join(&name)).ok())?;
-        let frozen = agentrun_artifact_format::MemoryChainDocument::decode(&bytes).ok()?;
-        if frozen.identity() != chain {
-            return None;
-        }
-        let (document, _) = frozen.into_parts();
-        Some((String::from_utf8(bytes).ok()?, document))
+    ) -> Option<Arc<kept_chains::ChainDocument>> {
+        self.kept_chains.read(&self.chain_object_dirs(), chain)
     }
 
     /// Installs the empty base of the length of `chain`, whose document is `document`, where the
@@ -1880,17 +2136,19 @@ impl<D: Driver + 'static> Core<D> {
         if !self.assembly.lays_parts() {
             return None;
         }
-        match self.parts.find(chain, first, last) {
+        match self.parts.find(chain, first, last, root) {
             Some(part) => Some(crate::flat::Offer {
                 part: Some(part),
                 ..offer
             }),
             // The part from its device over the image: the mapped source of the older
             // generations, and the device of the newer ones only.
-            None if part_device => Some(crate::flat::Offer {
-                remote: Some(crate::flat::RemotePart { chain, first, last }),
-                ..offer
-            }),
+            None if part_device && holds_data(document, (first, last)) => {
+                Some(crate::flat::Offer {
+                    remote: Some(crate::flat::RemotePart { chain, first, last }),
+                    ..offer
+                })
+            }
             None => None,
         }
     }
@@ -1904,15 +2162,17 @@ impl<D: Driver + 'static> Core<D> {
         checkpoint: &std::path::Path,
     ) -> Option<crate::flat::Offer> {
         let part = self.assembly.held_part_over_device(checkpoint)?;
-        let (_, document) = self.chain_document(part.chain)?;
-        let generations = crate::flat::GenerationNames::of_chain(&document);
+        let held = self.chain_document(part.chain)?;
+        let generations = crate::flat::GenerationNames::of_chain(&held.document);
         let below = generations.get(..usize::try_from(part.first).ok()?)?;
         let offer = match self.flat.root_for(checkpoint) {
             Some(root) => self.flat.offer_in(below, root),
             None => self.flat.offer(below),
         }?;
         (offer.generations == below.len()).then(|| crate::flat::Offer {
-            part: self.parts.find(part.chain, part.first, part.last),
+            part: self
+                .parts
+                .find(part.chain, part.first, part.last, Some(checkpoint)),
             remote: None,
             under_hold: true,
             ..offer
@@ -1930,50 +2190,126 @@ impl<D: Driver + 'static> Core<D> {
         if !self.assembly.lays_parts() {
             return None;
         }
-        let (_, document) = self.chain_document(chain)?;
-        let generations = crate::flat::GenerationNames::of_chain(&document);
+        let of_chain = self.chain_document(chain)?;
+        let generations = crate::flat::GenerationNames::of_chain(&of_chain.document);
         let held = self
             .hydration
             .pushed_chains()
             .into_iter()
             .filter(|pushed| *pushed != chain)
             .filter_map(|pushed| {
-                let (_, template) = self.chain_document(pushed)?;
-                let below = crate::flat::GenerationNames::of_chain(&template);
-                (template.regions == document.regions && generations.starts_with(&below))
-                    .then_some(below.len())
+                let template = self.chain_document(pushed)?;
+                let below = crate::flat::GenerationNames::of_chain(&template.document);
+                let is_alike = template.document.regions == of_chain.document.regions;
+                (is_alike && generations.starts_with(&below)).then_some(below.len())
             })
             .max()?;
         let (first, last) = part_after(held, generations.len())?;
         Some(crate::flat::RemotePart { chain, first, last })
     }
 
-    /// Takes the lease of the image a restore's plan chose, before the start's admission. An
-    /// image gone since the plan fails the start, retryable, and the start tries no other source.
+    /// [`Core::template_part`] where a device can present it.
+    pub(crate) fn template_part_device(
+        &self,
+        chain: agentrun_identity::ChainIdentity,
+    ) -> Option<crate::flat::RemotePart> {
+        let part = self.template_part(chain)?;
+        let held = self.chain_document(chain)?;
+        holds_data(&held.document, (part.first, part.last)).then_some(part)
+    }
+
+    /// The filled part `part` where a run in the data directory of `beside` can link it: itself, or
+    /// where it lies on another filesystem the one copy of it that data directory keeps. A copy
+    /// that finds no room is refused, retryable: the start finds its part on another node, or here
+    /// once the disk has room.
+    pub(crate) fn part_beside(
+        &self,
+        part: &crate::flat::FilledPart,
+        beside: &std::path::Path,
+    ) -> Result<crate::flat::FilledPart> {
+        let root = self.parts.root_for(beside);
+        if !self.parts.is_apart(part, root) {
+            return Ok(part.clone());
+        }
+        let copy = self.parts.bring(part, root, |bytes| {
+            let need = crate::ledger::Need {
+                staging: 0,
+                output: bytes,
+                pins: Vec::new(),
+            };
+            self.ledger.background(root, &need).ok()
+        })?;
+        copy.ok_or_else(|| EngineError::ArtifactUnavailable {
+            what: format!(
+                "a copy of the filled memory part {} in {}",
+                part.path.display(),
+                root.display()
+            ),
+            location: snafu::location!(),
+        })
+    }
+
+    /// The image that `plan` offers a restore, under its lease, before the start's admission. An
+    /// image, or its filled part, that went between the two is not offered again: `plan` is asked
+    /// anew, and the restore maps what else the node holds. One that finds each of its offers gone
+    /// fails, retryable.
+    pub(crate) fn plan_and_lease(
+        &self,
+        plan: &dyn Fn() -> Option<crate::flat::Offer>,
+    ) -> Result<Option<LeasedImage>> {
+        const TRIES: usize = 3;
+        let mut gone = None;
+        for _ in 0..TRIES {
+            let Some(offer) = plan() else {
+                return Ok(None);
+            };
+            if let Some((lease, image)) = self.lease_flat(&offer)? {
+                return Ok(Some(LeasedImage {
+                    offer,
+                    lease,
+                    image,
+                }));
+            }
+            gone = Some(offer.id);
+        }
+        Err(EngineError::ArtifactUnavailable {
+            what: format!(
+                "each flat memory image that the restore chose went before it was held, {} last",
+                gone.map_or_else(String::new, |id| id.to_string())
+            ),
+            location: snafu::location!(),
+        })
+    }
+
+    /// Takes the lease of the image `offer`; none where the image or its filled part is gone. A
+    /// filled part on another filesystem than the image is copied beside the image first.
     pub(crate) fn lease_flat(
         &self,
         offer: &crate::flat::Offer,
-    ) -> Result<(crate::flat::FlatLease, crate::flat::MappedImage)> {
-        let leased = self
-            .flat
-            .lease(offer.id)
-            .and_then(|lease| match &offer.part {
-                Some(part) => self.parts.lease(part).map(|part| lease.with_part(part)),
-                None => Some(lease),
-            });
-        match leased {
-            Some(lease) => Ok((lease, crate::flat::MappedImage::of(offer))),
-            None => {
-                METRICS.flat_memory_misses_total.inc();
-                Err(EngineError::ArtifactUnavailable {
-                    what: format!(
-                        "the flat memory image {} the restore chose, or its filled part, is gone",
-                        offer.id
-                    ),
-                    location: snafu::location!(),
-                })
-            }
+    ) -> Result<Option<(crate::flat::FlatLease, crate::flat::MappedImage)>> {
+        let mut mapped = crate::flat::MappedImage::of(offer);
+        let mut leased = self.flat.lease(offer.id);
+        // Both are held where they lie before the part is looked at: an eviction took it whole.
+        let part = match (&leased, &mut mapped.part) {
+            (Some(_), Some(part)) => Some((self.parts.lease(part), part)),
+            _ => None,
+        };
+        if let Some((held, part)) = part {
+            leased = match held {
+                Some(_held) => {
+                    *part = self.part_beside(part, &offer.image)?;
+                    leased
+                        .zip(self.parts.lease(part))
+                        .map(|(lease, part)| lease.with_part(part))
+                }
+                None => None,
+            };
         }
+        if leased.is_none() {
+            METRICS.flat_memory_misses_total.inc();
+            tracing::debug!(image = %offer.id, "a flat memory image, or its filled part, went before a restore held it");
+        }
+        Ok(leased.map(|lease| (lease, mapped)))
     }
 
     /// Holds the launch release of a VMM a capture ends until the guard drops, after the seal
@@ -1999,17 +2335,23 @@ impl<D: Driver + 'static> Core<D> {
             vm,
             backend_id,
             generation,
+            hooks,
         } = live;
         match self.driver.kill(operation, vm) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.note_ended(backend_id);
+                Ok(())
+            }
             Err(back) => {
                 let handle = back.vm.map(|vm| LiveVm {
                     vm,
                     backend_id,
                     generation,
+                    hooks,
                 });
                 if handle.is_none() {
                     // No VM remains to address.
+                    self.note_ended(backend_id);
                     return Ok(());
                 }
                 let error = crate::error::DriverSnafu { operation: "kill" }.into_error(back.error);
@@ -2063,6 +2405,7 @@ impl<D: Driver + 'static> Core<D> {
             return;
         };
         if kept > self.settings.kill_exit_bound {
+            METRICS.launch_release_slow_exits_total.inc();
             tracing::warn!(
                 %backend_id,
                 after_ms = u64::try_from(kept.as_millis()).unwrap_or(u64::MAX),
@@ -2093,6 +2436,17 @@ impl<D: Driver + 'static> Core<D> {
     }
 }
 
+/// A flat memory image that a restore holds from its plan on.
+#[derive(Debug)]
+pub(crate) struct LeasedImage {
+    /// What the plan offered.
+    pub(crate) offer: crate::flat::Offer,
+    /// The hold on it.
+    pub(crate) lease: crate::flat::FlatLease,
+    /// What the restore maps.
+    pub(crate) image: crate::flat::MappedImage,
+}
+
 /// A seal's hold on its VMM's launch release: the launch of a VMM that exited while it held is
 /// released when it drops.
 pub(crate) struct ReleaseHold<'a, D: Driver + 'static> {
@@ -2107,9 +2461,7 @@ impl<D: Driver + 'static> Drop for ReleaseHold<'_, D> {
         };
         if let Some(launch) = self.core.live.let_release(&backend_id) {
             self.core.release_launch(backend_id, launch);
-            METRICS
-                .launch_release_waiting
-                .set(i64::try_from(self.core.live.launch_count()).unwrap_or(i64::MAX));
+            self.core.live.is_released(&backend_id);
         }
     }
 }

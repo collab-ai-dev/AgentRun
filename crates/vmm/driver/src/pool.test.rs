@@ -438,7 +438,19 @@ fn a_pool_that_shares_only_cpus_builds_with_the_cpus_hot_work_leaves() {
     for _ in 0..6 {
         pool.begin_hot_work();
     }
-    assert_eq!(pool.parallel_builds(start), 1);
+    // No burst takes the refill below two builds, and nor does a slow build.
+    assert_eq!(pool.parallel_builds(start), 2);
+    for took in [10, 200, 200] {
+        let reservation = pool.plan_build(start).unwrap();
+        let took = Duration::from_millis(took);
+        pool.settle(reservation, BuildOutcome::Built { slot: 0, took }, start);
+    }
+    assert_eq!(pool.parallel_builds(start), 2);
+    for _ in 0..14 {
+        let reservation = pool.plan_build(start).unwrap();
+        let took = Duration::from_millis(10);
+        pool.settle(reservation, BuildOutcome::Built { slot: 0, took }, start);
+    }
     for _ in 0..9 {
         pool.end_hot_work(start);
     }
@@ -448,6 +460,51 @@ fn a_pool_that_shares_only_cpus_builds_with_the_cpus_hot_work_leaves() {
     let mut one: ProcessPool<u32> = ProcessPool::new(config, &[ISOLATED], start).unwrap();
     one.begin_hot_work();
     assert_eq!(one.parallel_builds(start), 1);
+}
+
+#[test]
+fn an_all_but_empty_partition_refills_at_full_width_beside_hot_work() {
+    let now = Instant::now();
+    let config = PoolConfig {
+        low_watermark: 64,
+        high_watermark: 128,
+        resizable_percent: 50,
+        refill_concurrency: 8,
+        ..PoolConfig::default()
+    };
+    // Beside more starts than CPUs, a pool that shares only the CPUs keeps two builds.
+    for (pace, beside) in [(HotPace::OneBuild, 1), (HotPace::FreeCpus(4), 2)] {
+        let mut pool: ProcessPool<u32> =
+            ProcessPool::new(config, &[ISOLATED, JAILED], now).unwrap();
+        pool.pace_hot_work(pace);
+        for _ in 0..9 {
+            pool.begin_hot_work();
+        }
+        // Nothing is ready: both partitions build as if no start ran.
+        let planned = pool.plan_builds(now);
+        assert_eq!(planned.len(), 8, "{pace:?}");
+        let (one, other): (Vec<_>, Vec<_>) =
+            (planned.into_iter()).partition(|reservation| reservation.shape() == ISOLATED);
+        assert_eq!((one.len(), other.len()), (4, 4));
+        // A sixteenth of one partition's floor of 64 is ready, and nothing of the other's.
+        let took = Duration::from_millis(5);
+        for reservation in one {
+            assert!(
+                pool.settle(reservation, BuildOutcome::Built { slot: 0, took }, now)
+                    .is_none()
+            );
+        }
+        for reservation in other {
+            pool.settle(reservation, BuildOutcome::Deferred, now);
+        }
+        assert_eq!(pool.ready(ISOLATED), 4);
+        // The other one backs off, and what is no longer urgent keeps the pace beside the starts.
+        assert_eq!(pool.plan_builds(now).len(), beside, "{pace:?}");
+        assert!(!pool.wants_build(now));
+        assert!(pool.wants_build(now + DEFERRED_BACKOFF));
+        let urgent = pool.plan_builds(now + DEFERRED_BACKOFF);
+        assert_eq!(urgent.len(), 8 - beside, "{pace:?}");
+    }
 }
 
 #[test]
@@ -497,4 +554,101 @@ fn a_deferred_build_backs_its_partition_off_without_a_failure() {
         now + DEFERRED_BACKOFF,
     );
     assert_eq!(pool.ready(JAILED), 1);
+}
+
+#[test]
+fn a_partition_that_keeps_finding_nothing_looks_less_often_until_something_comes_back() {
+    let now = Instant::now();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(small(), &[JAILED], now).unwrap();
+    let mut at = now;
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        let (one, two) = (pool.plan_build(at).unwrap(), pool.plan_build(at).unwrap());
+        // Builds that looked together double it once.
+        pool.settle(one, BuildOutcome::Deferred, at);
+        pool.settle(two, BuildOutcome::Deferred, at);
+        let next = pool.next_change(at).unwrap();
+        waits.push((next - at).as_millis());
+        at = next;
+    }
+    assert_eq!(waits, [50, 100, 200, 400, 400]);
+    let one = pool.plan_build(at).unwrap();
+    pool.settle(one, BuildOutcome::Deferred, at);
+    assert!(!pool.wants_build(at));
+    pool.end_deferral();
+    assert!(pool.wants_build(at));
+}
+
+#[test]
+fn a_take_passes_over_dead_units_and_only_a_live_one_is_a_hit() {
+    let now = Instant::now();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(small(), &[ISOLATED], now).unwrap();
+    let mut n = 0;
+    fill(&mut pool, now, || {
+        n += 1;
+        n
+    });
+    let target = pool.target(ISOLATED);
+    let (taken, dead) = pool.take_live(ISOLATED, now, |slot| *slot > 2);
+    assert_eq!((taken, dead), (Take::Slot(3), vec![1, 2]));
+    assert_eq!(pool.target(ISOLATED), target, "it was no miss");
+    // The dead ones are in no partition: their places are built again.
+    assert_eq!(pool.ready(ISOLATED), 1);
+    assert!(pool.wants_build(now));
+    let (taken, dead) = pool.take_live(ISOLATED, now, |_| false);
+    assert_eq!((taken, dead), (Take::Miss, vec![4]));
+}
+
+#[test]
+fn a_dead_unit_leaves_its_partition_by_its_ticket_once() {
+    let now = Instant::now();
+    let mut pool: ProcessPool<u32> =
+        ProcessPool::new(small(), &[ISOLATED, ISOLATED_RESIZABLE], now).unwrap();
+    let mut n = 0;
+    fill(&mut pool, now, || {
+        n += 1;
+        n
+    });
+    assert_eq!(pool.last_ticket(), 5);
+    let gone = pool.remove_dead(3).unwrap();
+    assert_eq!(pool.ready(ISOLATED) + pool.ready(ISOLATED_RESIZABLE), 4);
+    assert_eq!(pool.remove_dead(3), None);
+    assert!(pool.wants_build(now));
+    // The others are still taken in their order.
+    let mut left = Vec::new();
+    for shape in [ISOLATED, ISOLATED_RESIZABLE] {
+        while let Take::Slot(slot) = pool.take(shape, now) {
+            left.push(slot);
+        }
+    }
+    assert!(!left.contains(&gone), "{left:?} {gone}");
+    assert_eq!(left.len(), 4);
+}
+
+#[test]
+fn a_pool_tells_when_time_alone_changes_its_plan() {
+    let start = Instant::now();
+    let mut pool: ProcessPool<u32> = ProcessPool::new(small(), &[ISOLATED], start).unwrap();
+    // There is work now, and nothing waits for a time.
+    assert!(pool.wants_build(start));
+    assert_eq!(pool.next_change(start), None);
+    fill(&mut pool, start, || 1);
+    assert!(!pool.wants_build(start));
+    assert_eq!(pool.next_change(start), None, "full, and at its floor");
+    // A raised target falls back once no take came for its time.
+    for _ in 0..5 {
+        let _ = pool.take(ISOLATED, start);
+    }
+    fill(&mut pool, start, || 1);
+    let falls = start + small().idle_fallback;
+    assert_eq!(pool.next_change(start), Some(falls));
+    assert!(!pool.tick(falls).is_empty());
+    assert_eq!(pool.next_change(falls), None);
+    // A failure is waited out.
+    let _ = pool.take(ISOLATED, falls);
+    let failed = pool.plan_build(falls).unwrap();
+    pool.settle(failed, BuildOutcome::Failed, falls);
+    assert_eq!(pool.next_change(falls), Some(falls + small().backoff_min));
+    let _ = pool.drain();
+    assert_eq!(pool.next_change(falls), None);
 }

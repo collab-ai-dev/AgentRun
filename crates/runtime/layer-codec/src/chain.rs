@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use agentrun_artifact_format::{DiskChainDocument, Extent, ObjectName};
+use agentrun_artifact_format::{DiskChainDocument, DiskLayer, Extent, ObjectName};
 
 use crate::decoded::{DecodedBlocks, KeptBlocks};
 use crate::error::{Refusal, Result, refuse};
 use crate::lsmt::{LSMT_SLOT, LsmtLayer, MAPPING_BYTES, SECTOR, SegmentMapping};
-use crate::source::{ByteSource, Window, read_at, read_held_at};
+use crate::source::{ByteSource, Window, again, read_at, read_held_at, withdraw_at};
 use crate::zfile::{ReadScratch, ZFile};
 
 const ZFILE_MAGIC: &[u8; 8] = b"ZFile\0\x01\0";
@@ -36,12 +36,61 @@ impl<S: ByteSource> OpenLayer<S> {
 
     /// Opens a layer whose layer file is `payload` of its object (a tar archive's member):
     /// parses the ZFile's records and jump table where it is one, then the LSMT header,
-    /// trailer and index.
+    /// trailer and index. A layer file refused is parsed once more after the source let go of
+    /// its first and last bytes, which decide what it is. A layer file that is its whole object
+    /// and checks every byte itself is told to the source ([`ByteSource::format_checked`]).
     pub fn open_payload(source: S, payload: Extent) -> Result<Self> {
+        OpenLayer::open_as(source, payload, None)
+    }
+
+    /// Opens the layer that a disk's chain document names as `described`: what the object says
+    /// of its layer file's size, of its index and of its disk, the document's `virtual_size`,
+    /// must be what the document says, which is compared before the index is read. An object may
+    /// claim an index of any size; the document's is bounded.
+    pub fn open_described(source: S, described: &DiskLayer, virtual_size: u64) -> Result<Self> {
+        if source.len() != described.encoded_size {
+            return refuse(
+                "a disk chain",
+                Refusal::Layout,
+                "an object of another size than its document names",
+            );
+        }
+        OpenLayer::open_as(source, described.payload, Some((described, virtual_size)))
+    }
+
+    fn open_as(source: S, payload: Extent, described: Option<(&DiskLayer, u64)>) -> Result<Self> {
         if payload.end().is_none_or(|end| end > source.len()) {
             return refuse("a layer", Refusal::Layout, "a payload past its object");
         }
-        let window = Window::new(&source, payload.offset, payload.length);
+        let (zfile, lsmt) = again(
+            || OpenLayer::parse(&source, payload, described),
+            || {
+                let ends = LSMT_SLOT.min(payload.length);
+                withdraw_at(&source, payload.offset, ends)?;
+                withdraw_at(&source, payload.offset + payload.length - ends, ends)
+            },
+        )?;
+        let whole = payload.offset == 0 && payload.length == source.len();
+        if whole && zfile.as_ref().is_some_and(ZFile::checks_itself) {
+            source.format_checked();
+        }
+        Ok(OpenLayer {
+            source,
+            payload,
+            zfile,
+            lsmt,
+            kept: None,
+        })
+    }
+
+    /// The ZFile that `payload` of `source` is, if it is one, and its LSMT index: of the layer
+    /// and the disk `described` where a document describes it.
+    fn parse(
+        source: &S,
+        payload: Extent,
+        described: Option<(&DiskLayer, u64)>,
+    ) -> Result<(Option<ZFile>, LsmtLayer)> {
+        let window = Window::new(source, payload.offset, payload.length);
         let mut magic = [0u8; 8];
         if payload.length >= 8 {
             read_at(&window, 0, &mut magic)?;
@@ -59,25 +108,38 @@ impl<S: ByteSource> OpenLayer<S> {
                 "shorter than its two records",
             );
         }
+        if described.is_some_and(|(described, _)| described.layer_size != len) {
+            return refuse(
+                "a disk chain",
+                Refusal::Layout,
+                "a layer of another size than its document names",
+            );
+        }
         let mut scratch = ReadScratch::new();
         let mut read = |offset: u64, buf: &mut [u8]| {
-            read_decoded(&source, payload, zfile.as_ref(), offset, buf, &mut scratch)
+            read_decoded(source, payload, zfile.as_ref(), offset, buf, &mut scratch)
         };
         let mut header = vec![0u8; LSMT_SLOT as usize];
         read(0, &mut header)?;
         let mut trailer = vec![0u8; LSMT_SLOT as usize];
         read(len - LSMT_SLOT, &mut trailer)?;
         let record = LsmtLayer::check_records(&header, &trailer, len)?;
+        if let Some((described, virtual_size)) = described {
+            if record.index_offset != described.index.offset
+                || record.index_entries != described.index_entries
+            {
+                return refuse(
+                    "a disk chain",
+                    Refusal::Index,
+                    "a sealed trailer that disagrees with the document's index",
+                );
+            }
+            check_disk(record.virtual_size, virtual_size)?;
+        }
         let mut index = vec![0u8; (record.index_entries * MAPPING_BYTES) as usize];
         read(record.index_offset, &mut index)?;
         let lsmt = LsmtLayer::from_index(&record, &index)?;
-        Ok(OpenLayer {
-            source,
-            payload,
-            zfile,
-            lsmt,
-            kept: None,
-        })
+        Ok((zfile, lsmt))
     }
 
     /// The layer reading through `cache`, its blocks keyed by `object`, the object its chain
@@ -205,6 +267,19 @@ impl<S: ByteSource> OpenLayer<S> {
     }
 }
 
+/// Refuses a layer of another disk than its chain's: one of a smaller disk would leave the
+/// chain's end to whatever lies beneath it.
+fn check_disk(layer: u64, chain: u64) -> Result<()> {
+    if layer != chain {
+        return refuse(
+            "a disk chain",
+            Refusal::VirtualSize,
+            format!("a layer of a disk of {layer} bytes in the chain of one of {chain}"),
+        );
+    }
+    Ok(())
+}
+
 fn read_decoded<S: ByteSource>(
     source: &S,
     payload: Extent,
@@ -234,8 +309,8 @@ pub struct ChainReader<S> {
 }
 
 impl<S: ByteSource> ChainReader<S> {
-    /// Opens the chain `document` describes; `sources[i]` holds the object of layer `i`. Each
-    /// layer's sealed trailer must agree with the document's index extent.
+    /// Opens the chain `document` describes; `sources[i]` holds the object of layer `i`, which
+    /// must be the layer the document describes ([`OpenLayer::open_described`]).
     pub fn open(document: &DiskChainDocument, sources: Vec<S>) -> Result<Self> {
         if sources.len() != document.lowers.len() {
             return refuse(
@@ -250,31 +325,11 @@ impl<S: ByteSource> ChainReader<S> {
         }
         let mut layers = Vec::with_capacity(sources.len());
         for (source, described) in sources.into_iter().zip(&document.lowers) {
-            if source.len() != described.encoded_size {
-                return refuse(
-                    "a disk chain",
-                    Refusal::Layout,
-                    "an object of another size than its document names",
-                );
-            }
-            let layer = OpenLayer::open_payload(source, described.payload)?;
-            if layer.layer_size() != described.layer_size {
-                return refuse(
-                    "a disk chain",
-                    Refusal::Layout,
-                    "a layer of another size than its document names",
-                );
-            }
-            if layer.lsmt().index() != described.index
-                || layer.lsmt().index_entries() != described.index_entries
-            {
-                return refuse(
-                    "a disk chain",
-                    Refusal::Index,
-                    "a sealed trailer that disagrees with the document's index",
-                );
-            }
-            layers.push(layer);
+            layers.push(OpenLayer::open_described(
+                source,
+                described,
+                document.virtual_size,
+            )?);
         }
         ChainReader::from_layers(document.virtual_size, layers)
     }
@@ -297,26 +352,24 @@ impl<S: ByteSource> ChainReader<S> {
     }
 
     /// Opens a chain of open layers, base first, for a disk of `virtual_size` bytes.
-    pub fn from_layers(virtual_size: u64, layers: Vec<OpenLayer<S>>) -> Result<Self> {
+    pub fn from_layers(virtual_size: u64, mut layers: Vec<OpenLayer<S>>) -> Result<Self> {
         if layers.is_empty() || layers.len() > usize::from(u8::MAX) + 1 {
             return refuse("a disk chain", Refusal::Layout, "no layer, or above 256");
         }
-        let mut view: Vec<SegmentMapping> = Vec::new();
-        for (position, layer) in layers.iter().enumerate() {
-            if layer.lsmt().virtual_size() > virtual_size {
-                return refuse(
-                    "a disk chain",
-                    Refusal::VirtualSize,
-                    "a layer of a larger disk than the chain's",
-                );
-            }
+        let mut views = Vec::with_capacity(layers.len());
+        for (position, layer) in layers.iter_mut().enumerate() {
+            check_disk(layer.lsmt().virtual_size(), virtual_size)?;
             let tag = u8::try_from(position).unwrap_or(u8::MAX);
-            view = overlay(&view, layer.lsmt().mappings(), tag);
+            let mut own = layer.lsmt.take_mappings();
+            for mapping in &mut own {
+                *mapping = mapping.with_tag(tag);
+            }
+            views.push(own);
         }
         Ok(ChainReader {
             virtual_size,
             layers,
-            view,
+            view: merged(views),
         })
     }
 
@@ -328,6 +381,12 @@ impl<S: ByteSource> ChainReader<S> {
     /// The merged view, in disk order; each mapping's tag is its layer's position.
     pub fn view(&self) -> &[SegmentMapping] {
         &self.view
+    }
+
+    /// The bytes that its merged view and its layers' jump tables take.
+    pub fn index_bytes(&self) -> usize {
+        let tables = self.layers.iter().filter_map(|layer| layer.zfile.as_ref());
+        std::mem::size_of_val(self.view.as_slice()) + tables.map(ZFile::index_bytes).sum::<usize>()
     }
 
     /// The open layers, base first.
@@ -574,12 +633,29 @@ impl<S: ByteSource> ChainReader<S> {
     }
 }
 
-/// Lays `new` (ordered, disjoint) over `old` (ordered, disjoint), tagging `new` with `tag`.
-fn overlay(old: &[SegmentMapping], new: &[SegmentMapping], tag: u8) -> Vec<SegmentMapping> {
+/// Lays `views`, each ordered and disjoint, over one another, the first at the bottom. The two
+/// neighbours that are smallest together are merged first, so many small layers over a large one
+/// go over the large one once and not once each.
+fn merged(mut views: Vec<Vec<SegmentMapping>>) -> Vec<SegmentMapping> {
+    while views.len() > 1 {
+        let together = |at: &usize| views.iter().skip(*at).take(2).map(Vec::len).sum::<usize>();
+        let at = (0..views.len() - 1).min_by_key(together).unwrap_or(0);
+        let upper = views.remove(at + 1);
+        if let Some(lower) = views.get_mut(at) {
+            *lower = overlay(lower, &upper);
+        }
+    }
+    let mut view = views.pop().unwrap_or_default();
+    view.shrink_to_fit();
+    view
+}
+
+/// Lays `new` (ordered, disjoint) over `old` (ordered, disjoint).
+fn overlay(old: &[SegmentMapping], new: &[SegmentMapping]) -> Vec<SegmentMapping> {
     let mut out = Vec::with_capacity(old.len() + new.len());
     let mut rest = old.iter().copied();
     let mut current = rest.next();
-    for b in new.iter().map(|m| m.with_tag(tag)) {
+    for b in new.iter().copied() {
         while let Some(a) = current {
             if a.end() <= b.offset() {
                 out.push(a);

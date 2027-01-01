@@ -6,21 +6,87 @@ use std::time::Duration;
 use agentrun_domain::SandboxClass;
 use agentrun_launch::{
     BackendProfile, Charge, ChargePolicy, HostMemorySettings, MAX_SANDBOXES_LIMIT, Overcommit,
-    Overhead,
+    Overhead, PressureThresholds,
 };
 use agentrun_node_config::ControlSection;
-use agentrun_vmm_driver::{BootLine, KernelFeatures};
+use agentrun_vmm_driver::{BootLine, KernelFeatures, PageReporting};
 use snafu::ResultExt;
 
-use crate::error::{LaunchSnafu, Result};
+use crate::error::{EngineError, LaunchSnafu, Result};
+
+/// How much longer than its hook may run the node waits for a guest's answer. The agent ends a hook
+/// that used all of its time (2 s from its `SIGTERM` to its `SIGKILL`, and 2 s for what it still
+/// writes) and answers then: a node that gave up with the hook would never learn that it timed out.
+pub const HOOK_ANSWER_MARGIN: Duration = Duration::from_secs(10);
+
+/// The sizes a guest of this node may have (`[machine]`): what a create boots, the most its boot
+/// may grow to, and what a resize asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SizeBounds {
+    /// The fewest and the most vCPUs.
+    pub vcpus: (u32, u32),
+    /// The least and the most memory, in MiB.
+    pub mem_mib: (u64, u64),
+}
+
+impl SizeBounds {
+    /// Every size: a managed node runs what its cell admitted.
+    pub const ANY: SizeBounds = SizeBounds {
+        vcpus: (1, u32::MAX),
+        mem_mib: (1, u64::MAX),
+    };
+
+    /// Refuses `vcpus` and `mem_mib` of `what` outside the bounds.
+    pub fn check(&self, what: &str, vcpus: u32, mem_mib: u64) -> Result<()> {
+        let (fewest, most) = self.vcpus;
+        if !(fewest..=most).contains(&vcpus) {
+            return Err(EngineError::invalid(format!(
+                "{what} has {vcpus} vCPUs: this node runs {fewest} to {most}"
+            )));
+        }
+        let (least, most) = self.mem_mib;
+        if !(least..=most).contains(&mem_mib) {
+            return Err(EngineError::invalid(format!(
+                "{what} has {mem_mib} MiB of memory: this node runs {least} to {most}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Where the host's memory is under pressure (`capacity.memory`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryPressureSettings {
+    /// The used share above which pressure is elevated, in millionths.
+    pub elevated_used_ppm: u64,
+    /// The stall above which it is, in hundredths of a percent.
+    pub elevated_stall_centipercent: u32,
+    /// The used share above which it is high, in millionths.
+    pub high_used_ppm: u64,
+}
+
+impl Default for MemoryPressureSettings {
+    fn default() -> Self {
+        let thresholds = PressureThresholds::default();
+        MemoryPressureSettings {
+            elevated_used_ppm: thresholds.memory_elevated_used_ppm,
+            elevated_stall_centipercent: thresholds.memory_elevated_stall_centipercent,
+            high_used_ppm: thresholds.memory_high_used_ppm,
+        }
+    }
+}
 
 /// The places of each lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneBounds {
     /// Reads: gets, queries, metrics.
     pub reads: usize,
-    /// Mutations: kill, delete, touch, pause, snapshot, cancel.
+    /// What ends a run: kill, delete, cancel, fence.
+    pub ends: usize,
+    /// Mutations that wait for the host alone: touch, patch, resize, network policy.
     pub mutations: usize,
+    /// Pauses, snapshots, fork sources and the pauses of moves: each waits for its guest's hook.
+    pub captures: usize,
     /// Everything that starts a guest.
     pub starts: usize,
     /// Work after an answer.
@@ -35,7 +101,9 @@ impl LaneBounds {
     pub fn of(node: &agentrun_node_config::NodeSettings, cpus: u32) -> Self {
         LaneBounds {
             reads: count(node.lanes.reads),
+            ends: count(node.lanes.ends),
             mutations: count(node.lanes.mutations),
+            captures: count(node.lanes.captures),
             starts: count(node.starts_lane(cpus)),
             background: count(node.lanes.background),
             versions: count(node.lanes.versions),
@@ -44,7 +112,13 @@ impl LaneBounds {
 
     /// The places of every lane together.
     pub fn total(&self) -> usize {
-        self.reads + self.mutations + self.starts + self.background + self.versions
+        self.reads
+            + self.ends
+            + self.mutations
+            + self.captures
+            + self.starts
+            + self.background
+            + self.versions
     }
 }
 
@@ -52,7 +126,9 @@ impl Default for LaneBounds {
     fn default() -> Self {
         LaneBounds {
             reads: 16,
+            ends: 32,
             mutations: 64,
+            captures: 64,
             starts: 32,
             background: 8,
             versions: 64,
@@ -118,13 +194,19 @@ pub struct EngineSettings {
     pub hydration_dirs: Vec<PathBuf>,
     /// `hydration.automatic`: whether each running guest's chains are filled.
     pub hydration_automatic: bool,
-    /// `hydration.max_fills`: the fills that run at once.
+    /// `hydration.max_fills`: the fills of memory chains that run at once, and as many others.
     pub hydration_max_fills: usize,
+    /// `hydration.disk_delay_secs`: how long a running guest's disk waits before its fill.
+    pub hydration_disk_delay: Duration,
     /// `hydration.max_bytes`: what the hydration store may hold beyond the objects running
     /// guests read; 0 is a quarter of its filesystems, at most 1 TiB.
     pub hydration_max_bytes: u64,
-    /// The most bytes one hot fill warms of its chain's plan (`hydration.hot_cap_bytes`).
-    pub hydration_hot_cap_bytes: u64,
+    /// The most bytes one hot fill warms of a memory chain's plan
+    /// (`hydration.hot_memory_cap_bytes`).
+    pub hydration_hot_memory_cap_bytes: u64,
+    /// The most bytes one hot fill warms of a disk chain's read record
+    /// (`hydration.hot_disk_cap_bytes`).
+    pub hydration_hot_disk_cap_bytes: u64,
     /// The most bytes one hot fill warms of an overlay image's recorded first reads
     /// (`hydration.hot_image_cap_bytes`).
     pub hydration_hot_image_cap_bytes: u64,
@@ -143,12 +225,20 @@ pub struct EngineSettings {
     pub lanes: LaneBounds,
     /// `lifecycle.terminal_retention_secs`.
     pub terminal_retention: Duration,
+    /// `capacity.disk.usage_refresh_secs`: how often the node's filesystems are measured.
+    pub disk_measure_period: Duration,
     /// `lifecycle.sweep_interval_secs`.
     pub sweep_interval: Duration,
     /// `lifecycle.agent_probe_period_secs`.
     pub agent_probe_period: Duration,
     /// The bound of one probe of an agent.
     pub agent_probe_check_bound: Duration,
+    /// `vmm.cloud_hv.guest_boot_timeout_secs`: how long a firmware guest's boot may take until
+    /// its agent answers; none on a node whose guests boot its kernel.
+    pub guest_boot_timeout: Option<Duration>,
+    /// `lifecycle.guest_answer_timeout_secs`: how long the first answer of a guest on the node's
+    /// kernel may take after its boot or its restore.
+    pub guest_answer_timeout: Duration,
     /// Missed probes in a row after which an agent is reported unresponsive.
     pub agent_probe_misses: u32,
     /// `lifecycle.orphan_age_guard_secs`: unclaimed files younger than this stay.
@@ -166,12 +256,19 @@ pub struct EngineSettings {
     pub settle_deadline: Duration,
     /// Guests the settling phase asks at once.
     pub settle_concurrency: usize,
+    /// `node.progress_stall_secs`: a start step, a settling check or the backing keeper that has
+    /// not moved for this long fails `/livez` and the watchdog.
+    pub progress_stall: Duration,
+    /// `node.slow_start_ms`: a start that took this long is told in the log with its stages.
+    pub slow_start: Duration,
     /// How long a resume waits for the release of its previous VMM's launch.
     pub resume_release_wait: Duration,
     /// Attempts of a seal's preparation.
     pub seal_attempts: u32,
     /// The gap between two attempts of a seal's preparation.
     pub seal_retry_gap: Duration,
+    /// The pauses that the node makes by itself at once.
+    pub own_pauses_at_once: usize,
     /// The longest an own pause waits for the guest's hook.
     pub own_pause_hook_wait: Duration,
     /// The first wait before an own pause that left its VM running is tried again.
@@ -190,6 +287,8 @@ pub struct EngineSettings {
     pub kill_exit_bound: Duration,
     /// The bound of a capture's hook where the request names none.
     pub hook_bound: Duration,
+    /// `reclaim.steps`: the guest's shed of memory before a pause that keeps memory.
+    pub reclaim_steps: Vec<agentrun_guest_wire::operations::ReclaimStep>,
     /// `reclaim.step_budget_ms`: each step of the guest's shed of memory before a capture.
     pub reclaim_step_budget: Duration,
     /// `mounts.workload_hold_budget_ms`: how long a pause may take to stop the workload and write
@@ -211,6 +310,11 @@ pub struct EngineSettings {
     pub launch_profile: BackendProfile,
     /// The largest guest whose mappings fit the host's map count, in MiB.
     pub mapping_bound_mib: u64,
+    /// How the order of the free blocks that a guest reports is picked.
+    pub page_reporting: PageReporting,
+    /// `machine.trim_free_lists_secs`: how often a guest gives back what its CPUs' free lists
+    /// hold; 0 is never.
+    pub trim_free_lists_secs: u32,
     /// `warm.max_fraction`: idle and building stock's share of the vCPUs and memory the node
     /// sells.
     pub warm_max_fraction: f64,
@@ -286,6 +390,10 @@ pub struct EngineSettings {
     /// The persistent root-disk checkpoints: their backlog's bounds, the maintenance loop's
     /// period and how their layers are stored.
     pub rootfs: crate::entry::RootfsSettings,
+    /// The sizes a guest may have.
+    pub sizes: SizeBounds,
+    /// Where the host's memory is under pressure.
+    pub memory_pressure: MemoryPressureSettings,
     /// `capacity.disk.evict_above` and `evict_to`: the disk guard's watermarks.
     pub disk_watermarks: crate::flat::DiskWatermarks,
     /// `capacity.disk.high_above` and `refuse_above`, in millionths: above the first the disk's
@@ -298,6 +406,9 @@ pub struct EngineSettings {
     /// `remote_memory.sparse_cache_dir`, else `<system_dir>/sparse-chunks`), whose entries no
     /// reader holds the disk guard evicts under pressure; none on a node that keeps no cache.
     pub sparse_cache_dir: Option<PathBuf>,
+    /// `remote_block.sparse_cache_max_bytes`: what the sparse chunk cache may hold beside the hot
+    /// entries; 0 is a tenth of its filesystem, at most 32 GiB.
+    pub sparse_cache_max_bytes: u64,
 }
 
 /// The diagnostics store and its drain: what the store keeps, how often the guests that asked
@@ -348,8 +459,10 @@ impl EngineSettings {
             hydration_dirs: Vec::new(),
             hydration_automatic: true,
             hydration_max_fills: 8,
+            hydration_disk_delay: Duration::from_secs(30),
             hydration_max_bytes: 0,
-            hydration_hot_cap_bytes: 32 << 20,
+            hydration_hot_memory_cap_bytes: 128 << 20,
+            hydration_hot_disk_cap_bytes: 128 << 20,
             hydration_hot_image_cap_bytes: 256 << 20,
             hydration_hot_budget_bytes: 10 << 30,
             hydration_hot_idle: Duration::from_secs(10 * 24 * 60 * 60),
@@ -358,9 +471,12 @@ impl EngineSettings {
             max_concurrent_restores: 1_024,
             lanes: LaneBounds::default(),
             terminal_retention: Duration::from_secs(86_400),
+            disk_measure_period: Duration::from_secs(5),
             sweep_interval: Duration::from_secs(10),
             agent_probe_period: Duration::from_secs(60),
             agent_probe_check_bound: Duration::from_millis(5_000),
+            guest_boot_timeout: None,
+            guest_answer_timeout: Duration::from_secs(30),
             agent_probe_misses: 3,
             orphan_age_guard: Duration::from_secs(600),
             default_ttl_secs: 86_400,
@@ -369,9 +485,12 @@ impl EngineSettings {
             create_operation_lifetime: Duration::from_secs(3_600),
             settle_deadline: Duration::from_secs(30),
             settle_concurrency: 16,
+            progress_stall: Duration::from_secs(300),
+            slow_start: Duration::from_secs(1),
             resume_release_wait: Duration::from_millis(5_000),
             seal_attempts: 3,
             seal_retry_gap: Duration::from_millis(200),
+            own_pauses_at_once: 4,
             own_pause_hook_wait: Duration::from_millis(30_000),
             own_pause_retry_first: Duration::from_secs(10),
             own_pause_retry_max: Duration::from_secs(300),
@@ -380,6 +499,7 @@ impl EngineSettings {
             resize_bound: Duration::from_secs(60),
             kill_exit_bound: Duration::from_secs(2),
             hook_bound: Duration::from_secs(600),
+            reclaim_steps: vec![agentrun_guest_wire::operations::ReclaimStep::Sync],
             reclaim_step_budget: Duration::from_millis(500),
             workload_hold_budget: Duration::from_secs(10),
             workload_hold_budget_max: Duration::from_secs(60),
@@ -394,6 +514,8 @@ impl EngineSettings {
                 ..BackendProfile::default()
             },
             mapping_bound_mib: u64::MAX,
+            page_reporting: PageReporting::default(),
+            trim_free_lists_secs: 10,
             warm_max_fraction: 0.25,
             warm_probe_period: Duration::from_secs(30),
             warm_probe_bound: Duration::from_secs(5),
@@ -423,10 +545,13 @@ impl EngineSettings {
             memory_object_compression: agentrun_publication::Compression::MEMORY_DEFAULT,
             startup_build: crate::entry::StartupBuildSettings::default(),
             rootfs: crate::entry::RootfsSettings::default(),
+            sizes: SizeBounds::ANY,
+            memory_pressure: MemoryPressureSettings::default(),
             disk_watermarks: crate::flat::DiskWatermarks::default(),
             disk_pressure_ppm: (900_000, 950_000),
             data_dirs: Vec::new(),
             sparse_cache_dir: None,
+            sparse_cache_max_bytes: 0,
         }
     }
 
@@ -445,6 +570,12 @@ impl EngineSettings {
         settings.managed = node.managed;
         settings.max_sandboxes = node.max_sandboxes.min(MAX_SANDBOXES_LIMIT);
         settings.max_concurrent_restores = node.max_concurrent_restores.max(1);
+        if let Some(order) = control.machine.page_reporting_order {
+            settings.page_reporting = PageReporting::Fixed(order);
+        }
+        settings.trim_free_lists_secs = control.machine.trim_free_lists_secs;
+        settings.progress_stall = Duration::from_secs(node.progress_stall_secs);
+        settings.slow_start = Duration::from_millis(node.slow_start_ms);
         if control.network.native.enabled {
             settings.max_network_slots = control.admission.max_network_slots;
         }
@@ -455,14 +586,17 @@ impl EngineSettings {
         settings.terminal_retention = Duration::from_secs(lifecycle.terminal_retention_secs);
         settings.sweep_interval = Duration::from_secs(lifecycle.sweep_interval_secs);
         settings.agent_probe_period = Duration::from_secs(lifecycle.agent_probe_period_secs);
+        settings.guest_boot_timeout = control.vmm.cloud_hv.guest_boot_timeout();
         settings.orphan_age_guard = Duration::from_secs(lifecycle.orphan_age_guard_secs);
         settings.default_ttl_secs = lifecycle.expire_ttl.secs();
         settings.default_idle_secs = lifecycle.idle_pause_ttl.secs();
         settings.max_create_budget = Duration::from_secs(lifecycle.max_create_budget_secs);
+        settings.guest_answer_timeout = Duration::from_secs(lifecycle.guest_answer_timeout_secs);
         settings.create_operation_lifetime =
             Duration::from_secs(lifecycle.create_operation_lifetime_secs);
         settings.publication_deadline = Duration::from_secs(lifecycle.publication_deadline_secs);
         settings.kept_copy_max_age = Duration::from_secs(lifecycle.kept_copy_max_age_secs);
+        settings.reclaim_steps = crate::entry::shed_steps("reclaim.steps", &control.reclaim.steps)?;
         settings.reclaim_step_budget = Duration::from_millis(control.reclaim.step_budget_ms.max(1));
         settings.workload_hold_budget =
             Duration::from_millis(u64::from(control.mounts.workload_hold_budget_ms));
@@ -474,10 +608,26 @@ impl EngineSettings {
             true => reach,
             false => reach.min(agentrun_domain::OPEN_FLOWS_CEILING),
         };
+        if !node.managed {
+            let machine = control.machine;
+            settings.sizes = SizeBounds {
+                vcpus: (machine.min_vcpus, machine.max_vcpus),
+                mem_mib: (machine.min_mem_mib, machine.max_mem_mib),
+            };
+        }
+        settings.memory_pressure = MemoryPressureSettings {
+            elevated_used_ppm: ppm(capacity.memory.elevated_used_ratio),
+            // A percentage of at most 100 with two decimals: the cast loses nothing else.
+            elevated_stall_centipercent: (capacity.memory.elevated_stall_percent.clamp(0.0, 100.0)
+                * 100.0)
+                .round() as u32,
+            high_used_ppm: ppm(capacity.memory.high_used_ratio),
+        };
         settings.disk_watermarks = crate::flat::DiskWatermarks {
             evict_above_ppm: ppm(capacity.disk.evict_above),
             evict_to_ppm: ppm(capacity.disk.evict_to),
         };
+        settings.disk_measure_period = Duration::from_secs(capacity.disk.usage_refresh_secs.max(1));
         settings.disk_pressure_ppm = (
             ppm(capacity.disk.high_above),
             ppm(capacity.disk.refuse_above),
@@ -503,18 +653,10 @@ impl EngineSettings {
         settings.replicas = ReplicaRounds::of(control.replica);
         settings.publication_retry_after =
             Duration::from_secs(control.publication.retry_after_secs.max(1));
-        let compression = |compression| match compression {
-            agentrun_node_config::Compression::Lz4 => agentrun_publication::Compression::Lz4,
-            agentrun_node_config::Compression::Zstd(level) => {
-                agentrun_publication::Compression::Zstd(level)
-            }
-            agentrun_node_config::Compression::None => agentrun_publication::Compression::None,
-        };
-        settings.memory_object_compression =
-            compression(control.snapshot.memory_object_compression);
+        settings.memory_object_compression = control.snapshot.memory_object_compression;
         settings.rootfs = crate::entry::RootfsSettings::from_config(
             control.remote_block,
-            compression(control.snapshot.disk_object_compression),
+            control.snapshot.disk_object_compression,
         );
         let diagnostics = control.diagnostics;
         let reserve_cap = match capacity.disk.node_reserve_mib {
@@ -572,9 +714,40 @@ impl EngineSettings {
         self.run_dir.join("unrecorded-kills")
     }
 
+    /// The profile of the node's guests; a node that names no guest of its own runs Linux ones.
+    pub fn guest_profile(&self) -> &'static agentrun_artifact_format::GuestProfile {
+        (self.guest_base.as_ref()).map_or(&agentrun_artifact_format::profile::LINUX, |base| {
+            base.runtime.profile()
+        })
+    }
+
+    /// The port at which its guests' agents answer the node: one of the node's own, whose places no
+    /// client can take. A guest whose agent is a service takes its binding there alone.
+    pub(crate) fn agent_port(&self) -> u32 {
+        match self.guest_profile().bootstrap.is_service() {
+            true => agentrun_guest_wire::transport::AGENT_PORT,
+            false => agentrun_guest_wire::transport::MANAGEMENT_PORT,
+        }
+    }
+
+    /// Whether the node's guests run Android, whose boot goes on after its agent answers.
+    pub(crate) fn boots_android(&self) -> bool {
+        self.guest_profile().bootstrap == agentrun_artifact_format::Bootstrap::AndroidInit
+    }
+
+    /// How long a create of the node's own API waits where its caller does not say: a minute, and
+    /// what the boot of a firmware guest may take before, or that of Android after.
+    pub fn create_wait(&self) -> Duration {
+        let boot = match self.boots_android() {
+            true => crate::android_guest::ANDROID_BOOT,
+            false => self.guest_boot_timeout.unwrap_or_default(),
+        };
+        (Duration::from_secs(60) + boot).min(self.max_create_budget)
+    }
+
     /// What a cold boot of a sandbox of `class` takes on its line after the layout's words: the
-    /// class's reclaim age and the node's kernel features (none kept where the node has no
-    /// guest base). The guest link is the network plane's, which the engine adds.
+    /// class's reclaim age, the node's rule for the blocks a guest reports and the node's kernel
+    /// features (none kept where the node has no guest base). The guest link is the network plane's, which the engine adds.
     pub fn boot_line(&self, class: SandboxClass) -> BootLine {
         let kernel_features = match (&self.guest_base, &self.guest) {
             (Some(base), _) => base.kernel_features,
@@ -584,15 +757,16 @@ impl EngineSettings {
         BootLine {
             reclaim_min_age_ms: self.classes.of(class).reclaim_min_age_ms,
             kernel_features,
+            page_reporting: self.page_reporting,
             network: None,
         }
     }
 
-    /// The reclaim age a restored guest of `class` takes in its hello: a best-effort guest's
-    /// class's age, and none for a latency-sensitive guest, which keeps the age its line booted
-    /// with.
-    pub fn restored_reclaim_age(&self, class: SandboxClass) -> Option<u64> {
-        (class == SandboxClass::BestEffort).then(|| self.classes.of(class).reclaim_min_age_ms)
+    /// The reclaim age that the hello of a restore says to a guest of `class`: its class's. The
+    /// guest's memory holds the age of the guest that was captured, which may have been of
+    /// another class or on a node of another age.
+    pub fn restored_reclaim_age(&self, class: SandboxClass) -> u64 {
+        self.classes.of(class).reclaim_min_age_ms
     }
 }
 

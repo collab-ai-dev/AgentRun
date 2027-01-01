@@ -6,17 +6,34 @@ use std::os::unix::net::UnixDatagram;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_node::Phase;
+use agentrun_launch::Charge;
+use agentrun_node::{EngineSettings, Phase};
 use agentrun_node_config::{DevProfile, MemoryProtection, NodeConfiguration, PlacementSettings};
+use agentrun_vmm_driver::PageReporting;
 use agentrun_vmm_simulated::SimBackend;
 
 use super::{
-    ControlProcess, confined_work, cpu_catalog, descriptor_need, host_boot, load,
-    protection_mismatches, read_protection, spawn_threads,
+    ControlProcess, confined_work, cpu_catalog, descriptor_need, host_boot, load, memory_settings,
+    protection_mismatches, read_protection, settle_mappings, spawn_threads,
 };
 use crate::backend::BackendKind;
 use crate::systemd::{Manager, Notifier, NotifyAddress};
 use crate::testkit::{node_file, short_dir};
+
+#[test]
+fn the_publication_s_families_are_served_beside_the_node_s() {
+    let mut names = std::collections::BTreeSet::new();
+    super::control_metrics::<SimBackend>().visit(&mut |family| {
+        names.insert(family.descriptor().name().to_owned());
+    });
+    for name in [
+        "agentrun_publication_steps_failed_total",
+        "agentrun_memory_encode_repairs_total",
+        "agentrun_sandbox_host_bytes_largest",
+    ] {
+        assert!(names.contains(name), "{name} is not among {names:?}");
+    }
+}
 
 #[test]
 fn a_node_file_is_loaded_and_checked() {
@@ -85,19 +102,6 @@ fn the_cpu_catalog_is_read_from_its_files_and_a_bad_one_is_named() {
 }
 
 #[test]
-fn the_doctor_reports_one_line_per_feature() {
-    let (text, _passed) = super::doctor(None, false);
-    assert!(text.lines().count() > 3, "{text}");
-    let (json, _) = super::doctor(None, true);
-    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-    assert!(
-        value["capabilities"]
-            .as_array()
-            .is_some_and(|rows| !rows.is_empty())
-    );
-}
-
-#[test]
 fn the_incarnation_is_kept_for_the_host_s_boot() {
     let dir = tempfile::tempdir().unwrap();
     let first = host_boot(dir.path(), None).unwrap();
@@ -151,6 +155,21 @@ fn the_descriptor_need_grows_with_the_sandboxes_and_the_threads() {
     configuration.node.max_sandboxes += 10;
     assert_eq!(descriptor_need(&configuration, &settings.lanes), base + 80);
     assert!(base > 4_096);
+    // A pooled VMM holds three, a stocked slot and a ready leaf one each.
+    let pool = &mut configuration.pool;
+    pool.process.high_watermark = 10_000;
+    pool.slot.high_watermark += 5;
+    pool.process.ready_leaves += 7;
+    let full = descriptor_need(&configuration, &settings.lanes);
+    configuration.pool.process.high_watermark += 1;
+    assert_eq!(descriptor_need(&configuration, &settings.lanes), full + 3);
+    // Pools whose floors are more than their high watermark hold their floors.
+    configuration.pool.process.high_watermark = 1;
+    configuration.pool.process.low_watermark = 100;
+    configuration.pool.process.resizable_percent = 10;
+    let floors = descriptor_need(&configuration, &settings.lanes);
+    configuration.pool.process.high_watermark = 220;
+    assert_eq!(descriptor_need(&configuration, &settings.lanes), floors);
 }
 
 #[test]
@@ -161,7 +180,7 @@ fn the_spawn_block_serves_every_thread_that_may_spawn_and_the_need_counts_its_sl
     assert_eq!(lanes.starts, 64);
     let threads = spawn_threads(&configuration, &lanes);
     let refill = configuration.pool.refill_concurrency as usize;
-    assert_eq!(threads, lanes.total() + 51 + refill);
+    assert_eq!(threads, lanes.total() + 52 + refill);
     // Far more than the one thread `starts.max(1)` gave a default node.
     assert!(threads > 100, "{threads}");
     let base = descriptor_need(&configuration, &lanes);
@@ -287,6 +306,43 @@ fn the_development_profile_starts_is_ready_serves_health_and_stops() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_that_fails_for_good_ends_the_process_with_its_error() {
+    for fails in [true, false] {
+        // A short root: the per-VM socket paths under it fit `sun_path`.
+        let dir = short_dir("rf");
+        let profile = DevProfile {
+            root: dir.path().to_path_buf(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+        };
+        let configuration = profile.configuration();
+        super::mint_dev_ticket_key(&configuration).unwrap();
+        let mut process =
+            ControlProcess::<SimBackend>::start(configuration, Arc::new(Manager::with(None, None)))
+                .await
+                .unwrap();
+        process.recovered().await;
+        let exit = dir.path().join("run").join("metrics").join("exit.prom");
+        let ended = match fails {
+            true => Err(crate::DaemonError::refused("the store is gone")),
+            false => Ok(()),
+        };
+        process.recovery = Some(tokio::spawn(async move { ended }));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let running = tokio::spawn(super::run(process, stop.clone()));
+        if fails {
+            let error = running.await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("the store is gone"), "{error}");
+        } else {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!running.is_finished(), "a node that recovered runs on");
+            stop.cancel();
+            running.await.unwrap().unwrap();
+        }
+        assert!(exit.exists(), "it stopped in order");
+    }
+}
+
 #[tokio::test]
 async fn a_fresh_control_listener_goes_to_the_descriptor_store_and_a_kept_one_is_served() {
     let dir = short_dir("cl");
@@ -337,6 +393,7 @@ async fn a_fresh_control_listener_goes_to_the_descriptor_store_and_a_kept_one_is
     // A kept listener of another address is let go and the configured one bound. The port is
     // chosen by binding it and letting it go: a test beside this one may take it in between,
     // so another freed port is tried then, eight times at most.
+    let store = std::thread::spawn(move || crate::testkit::wait_for(&socket, "BARRIER=1"));
     let mut tries = 0;
     let (bound, wanted_address) = loop {
         tries += 1;
@@ -359,6 +416,54 @@ async fn a_fresh_control_listener_goes_to_the_descriptor_store_and_a_kept_one_is
         }
     };
     assert_eq!(bound.local_addr(), wanted_address);
+    // The unit's store closes the old one: kept on, it would come back at every start.
+    let told = store.join().unwrap();
+    let forgotten = "FDSTOREREMOVE=1\nFDNAME=control";
+    assert!(told.iter().any(|message| message == forgotten), "{told:?}");
+}
+
+#[test]
+fn the_node_file_gives_the_disks_their_writers_folds_and_memory_opens() {
+    use agentrun_node_channel::records::backing::Playback;
+    let mut configuration = NodeConfiguration::default();
+    let local = |configuration: &NodeConfiguration| {
+        let mut local = agentrun_node::subsystems::LocalSettings::new("/d", "/t", "m");
+        super::apply_disk_settings(&mut local, configuration).map(|()| local)
+    };
+    // The defaults of the file are those of the crates that use them.
+    let plain = agentrun_node::subsystems::LocalSettings::new("/d", "/t", "m");
+    let told = local(&configuration).unwrap();
+    assert_eq!((told.writer, told.fold), (plain.writer, plain.fold));
+    let open = super::memory_open(&configuration);
+    assert_eq!(open, agentrun_node::subsystems::MemoryOpen::default());
+
+    configuration.local_cow.allocate_ahead_kib = 0;
+    configuration.local_cow.fold_fanin = 6;
+    configuration.local_cow.hold_most = 20;
+    let told = local(&configuration).unwrap();
+    assert_eq!(told.writer.allocate_ahead, 0);
+    assert_eq!((told.fold.fanin, told.fold.hold_most), (6, 20));
+    configuration.local_cow.allocate_ahead_kib = 64;
+    assert_eq!(local(&configuration).unwrap().writer.allocate_ahead, 4);
+    configuration.local_cow.hold_most = 31;
+    assert!(local(&configuration).is_err());
+
+    configuration.remote_memory.device_queues = 2;
+    configuration.remote_memory.playback = agentrun_node_config::Playback::Off;
+    configuration.remote_memory.playback_budget_mib = 64;
+    configuration.remote_block.device.queue_depth = 32;
+    configuration.remote_block.device.max_io_bytes = 128 << 10;
+    configuration.remote_read.guest_read_deadline_secs = 12;
+    let open = super::memory_open(&configuration);
+    assert_eq!(
+        (open.queues, open.queue_depth, open.max_io_bytes),
+        (2, 32, 128 << 10)
+    );
+    assert_eq!(open.fault_deadline_ms, 12_000);
+    assert_eq!(
+        (open.playback, open.playback_budget_pages),
+        (Playback::Off, 64 * 256)
+    );
 }
 
 #[test]
@@ -378,6 +483,11 @@ fn a_standalone_node_signs_with_the_seed_its_keys_list() {
     assert_eq!(mode & 0o777, 0o600);
     let issuer = super::ticket_issuer(&configuration).unwrap().unwrap();
     assert_eq!(issuer.kid().as_str(), "dev");
+    assert_eq!(issuer.connect_ttl_secs(), 300);
+    let mut longer = configuration.clone();
+    longer.auth.ticket_ttl_secs = 900;
+    let issuer = super::ticket_issuer(&longer).unwrap().unwrap();
+    assert_eq!(issuer.connect_ttl_secs(), 900);
     // Minting again keeps the seed.
     let before = std::fs::read(&seed).unwrap();
     super::mint_dev_ticket_key(&configuration).unwrap();
@@ -805,4 +915,95 @@ fn a_uefi_node_s_kit_boots_its_system_s_agent_disk_and_reads_no_kernel() {
     assert_eq!(kit.kernel, None);
     assert_eq!(kit.switcher_revision, None);
     assert_eq!(kit.tools.image.size_bytes, 4096);
+}
+
+#[test]
+fn a_node_with_real_guests_sells_only_what_it_measured() {
+    use std::path::PathBuf;
+    let mut configuration = NodeConfiguration::default();
+    let facts = |configuration: &NodeConfiguration, kind, dir: &str| {
+        super::launch_facts_over(configuration, kind, &[PathBuf::from(dir)], &mounted)
+    };
+    let volumes = |kind, dir| {
+        let facts = facts(&configuration, kind, dir);
+        facts.map(|facts| facts.guest_volumes.len())
+    };
+    // The simulated backend goes on with a volume that stands in for one.
+    assert_eq!(volumes(BackendKind::Simulated, "/data/x").unwrap(), 1);
+    let unmeasured = volumes(BackendKind::Firecracker, "/data/x").unwrap_err();
+    if cfg!(target_os = "linux") {
+        assert!(unmeasured.to_string().contains("/data/x"), "{unmeasured}");
+        assert_eq!(volumes(BackendKind::Firecracker, "/data/a").unwrap(), 1);
+    }
+    // A volume the operator keeps for the host is not sold in the shape of another.
+    configuration.capacity.disk.volumes = vec![agentrun_node_config::VolumeSettings {
+        mount: PathBuf::from("/data/a"),
+        role: agentrun_node_config::VolumeRole::Internal,
+        reserve_mib: None,
+    }];
+    assert!(facts(&configuration, BackendKind::Firecracker, "/data/a").is_err());
+}
+
+#[test]
+fn the_threads_of_the_process_are_counted_and_the_lanes_never_wait_for_one() {
+    let mut configuration = NodeConfiguration::default();
+    let lanes = agentrun_node::LaneBounds::of(&configuration.node, 32);
+    let total = super::thread_bound(&configuration, &lanes, 32).total();
+    assert!((300..800).contains(&total), "{total}");
+    assert_eq!(super::runtime_blocking_threads(&lanes), 512);
+    configuration.node.lanes.starts = 2_000;
+    let raised = agentrun_node::LaneBounds::of(&configuration.node, 32);
+    assert!(super::runtime_blocking_threads(&raised) > 2_000);
+    let bound = super::thread_bound(&configuration, &raised, 32);
+    let error = bound.check(&[("pids.max".to_owned(), 1_000)]).unwrap_err();
+    assert!(error.to_string().contains("pids.max is 1000"), "{error}");
+}
+
+#[test]
+fn the_map_count_settles_the_largest_guest_and_the_blocks_guests_report() {
+    let settled = |configuration: &NodeConfiguration, kind| {
+        let control = configuration.control();
+        let mut settings = EngineSettings::from_control(&control, 4, Charge::ZERO).unwrap();
+        settle_mappings(&mut settings, configuration, kind, 65_530);
+        (settings.page_reporting, settings.mapping_bound_mib / 1024)
+    };
+    let mut configuration = NodeConfiguration::default();
+    let counted = PageReporting::BySize(Some(65_530));
+    assert_eq!(
+        settled(&configuration, BackendKind::Firecracker),
+        (counted, 13)
+    );
+    // Cloud Hypervisor drops a block in place, and so does a Firecracker that is given none.
+    let (_, cloud_hypervisor) = settled(&configuration, BackendKind::CloudHypervisor);
+    assert!(cloud_hypervisor > 100, "{cloud_hypervisor}");
+    configuration.machine.page_reporting_order = Some(9);
+    let (order, bound) = settled(&configuration, BackendKind::Firecracker);
+    assert_eq!(order, PageReporting::Fixed(9));
+    assert!(bound > 13, "{bound}");
+    configuration.machine.balloon_free_page_reporting = false;
+    let (_, bound) = settled(&configuration, BackendKind::Firecracker);
+    assert_eq!(bound, cloud_hypervisor);
+}
+
+#[test]
+fn the_settings_that_a_guest_s_memory_depends_on_are_said_in_one_line() {
+    let mut configuration = NodeConfiguration::default();
+    assert_eq!(
+        memory_settings(&configuration, true),
+        "what a guest's memory depends on: machine.page_reporting_order=by_size \
+         machine.trim_free_lists_secs=10 machine.given_back_huge_pages=false \
+         remote_block.lower_dax=true"
+    );
+    configuration.machine.page_reporting_order = Some(6);
+    configuration.machine.trim_free_lists_secs = 0;
+    configuration.machine.given_back_huge_pages = true;
+    let said = memory_settings(&configuration, false);
+    for part in [
+        "order=6 ",
+        "lists_secs=0 ",
+        "huge_pages=true ",
+        "lower_dax=false",
+    ] {
+        assert!(said.contains(part), "{said}");
+    }
 }

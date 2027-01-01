@@ -33,7 +33,7 @@ fn a_bitmap_of_whole_rank_blocks_ranks_its_end() {
 fn a_bit_past_the_end_a_bad_crc_or_length_is_refused() {
     let mut bytes = GenerationBitmap::new(70).encode();
     bytes[8] = 0x80;
-    let crc = crc32c::crc32c(&bytes[..16]);
+    let crc = crate::crc32c(&bytes[..16]);
     bytes[16..].copy_from_slice(&crc.to_le_bytes());
     assert_eq!(
         GenerationBitmap::decode(&bytes, 70).unwrap_err().refusal(),
@@ -66,4 +66,43 @@ fn every_page_sets_each_page_and_ranks_as_set_bit_by_bit() {
             full
         );
     }
+}
+
+#[test]
+fn a_bitmap_contains_another_page_by_page_and_not_by_count() {
+    let of = |pages: &[u64]| {
+        let mut bitmap = GenerationBitmap::new(130);
+        pages.iter().for_each(|&page| bitmap.set(page));
+        bitmap
+    };
+    let owned = of(&[5, 64, 129]);
+    for inside in [of(&[]), of(&[5]), of(&[64, 129]), owned.clone()] {
+        assert!(owned.contains(&inside));
+    }
+    assert!(
+        !owned.contains(&of(&[0])),
+        "fewer pages, and not one of these"
+    );
+    assert!(!owned.contains(&of(&[5, 128])));
+    assert!(
+        !owned.contains(&GenerationBitmap::new(131)),
+        "of another image"
+    );
+}
+
+#[test]
+fn words_make_the_bitmap_that_its_bits_make() {
+    let mut bits = GenerationBitmap::new(1_100);
+    for page in (0..1_100).filter(|page| page % 7 == 0 || page % 64 == 63) {
+        bits.set(page);
+    }
+    let words = |bitmap: &GenerationBitmap| (0..18).map(|w| bitmap.word(w)).collect::<Vec<_>>();
+    assert_eq!(GenerationBitmap::from_words(1_100, words(&bits)), bits);
+    // Too few words are zeros, bits past the end and words past it are none.
+    let short = GenerationBitmap::from_words(130, [u64::MAX]);
+    assert_eq!(short.count_ones(), 64);
+    let long = GenerationBitmap::from_words(130, [u64::MAX; 9]);
+    assert_eq!(long, GenerationBitmap::every_page(130));
+    assert_eq!((long.word(2), long.word(3)), (3, 0));
+    assert_eq!(long.rank(130), 130);
 }

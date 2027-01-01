@@ -97,8 +97,6 @@ pub struct UploadOpen {
     pub create: bool,
     /// Whether an in-place upload first cuts the file.
     pub truncate: bool,
-    /// The transfer, which names an atomic upload's file beside the target.
-    pub transfer_id: u64,
 }
 
 /// An upload's file. Its calls block; one writer calls them at a time.
@@ -154,7 +152,7 @@ pub trait Platform: Send + Sync + 'static {
     /// Applies a native network to the guest's one NIC.
     fn apply_network(&self, plan: &NetworkPlan) -> Result<(), AgentError>;
 
-    /// Reads the VM generation counter.
+    /// Reads the VM generation counter, which is never zero: a zero says that nothing wrote it.
     fn generation_counter(&self) -> Result<Generation, AgentError>;
 
     /// Whether the guest holds a desktop's ownership record.
@@ -165,6 +163,20 @@ pub trait Platform: Send + Sync + 'static {
 
     /// A line for the service's log.
     fn note(&self, _line: &str) {}
+
+    /// Starts a thread that serves an execution. A system short of memory refuses one.
+    fn start_thread(
+        &self,
+        name: &str,
+        stack: usize,
+        work: Box<dyn FnOnce() + Send>,
+    ) -> io::Result<()> {
+        std::thread::Builder::new()
+            .name(name.to_string())
+            .stack_size(stack)
+            .spawn(work)
+            .map(drop)
+    }
 }
 
 /// The boot marks of a service that started at `started_us` and bound its listeners at

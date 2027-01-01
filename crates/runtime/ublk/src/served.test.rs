@@ -46,6 +46,14 @@ impl DeviceNodes for FakeNodes {
         self.path(format!("size{dev_id}")).display().to_string()
     }
 
+    fn sequence_file(&self, dev_id: u32) -> String {
+        self.path(format!("diskseq{dev_id}")).display().to_string()
+    }
+
+    fn timeout_file(&self, dev_id: u32) -> String {
+        self.path(format!("timeout{dev_id}")).display().to_string()
+    }
+
     fn is_block_node(&self, path: &str) -> bool {
         std::path::Path::new(path).exists()
     }
@@ -68,7 +76,7 @@ struct Host {
     driver: Arc<FakeDriver>,
     /// One fake ring a ring thread; a device's queue `q` goes to thread `q`, the least loaded.
     queues: Vec<Fake>,
-    rings: Vec<QueueThread>,
+    rings: RingThreads,
     nodes: Arc<FakeNodes>,
     stop: Arc<AtomicBool>,
     watcher: Option<std::thread::JoinHandle<()>>,
@@ -123,7 +131,10 @@ impl Host {
         };
         Host {
             control: ControlClient::over(Arc::clone(&driver)),
-            rings: queues.iter().map(ring_thread).collect(),
+            rings: {
+                let queues = queues.clone();
+                RingThreads::start(queues.len(), move |n| Ok(ring_thread(&queues[n]))).unwrap()
+            },
             driver,
             queues,
             nodes: Arc::new(FakeNodes {
@@ -146,12 +157,12 @@ impl Host {
         info
     }
 
-    fn bring_up(&self, info: UblkDeviceInfo) -> Result<(ServedDevice, StartReport)> {
+    fn bring_up(&self, info: UblkDeviceInfo) -> Result<(ServedDevice, StartReport), Box<Unmade>> {
         ServedDevice::bring_up_on(
             Arc::clone(&self.nodes) as Arc<dyn DeviceNodes>,
             &self.control,
             &clock(),
-            &DeviceTurns::new(),
+            Some(&DeviceTurns::new()),
             &self.rings,
             &caps(),
             info,
@@ -194,13 +205,7 @@ fn a_device_is_brought_up_served_resized_and_taken_down() {
         host.held(),
         usize::from(shape.queues) * usize::from(shape.queue_depth)
     );
-    assert_eq!(
-        host.rings
-            .iter()
-            .map(QueueThread::queues)
-            .collect::<Vec<_>>(),
-        [1, 1]
-    );
+    assert_eq!(host.rings.queues(), [1, 1]);
     assert_eq!(device.block_path(), host.nodes.block_device(info.dev_id));
 
     // A read through queue 1 lands at its tag's user-copy offset of the character device.
@@ -226,22 +231,24 @@ fn a_device_is_brought_up_served_resized_and_taken_down() {
     assert!(device.resize(&host.control, grown * 2).is_err());
     assert_eq!(device.disk().size, grown);
 
-    let removed = Arc::new(AtomicBool::new(false));
-    let record = Arc::clone(&removed);
+    let mut seen = Vec::new();
     device
-        .take_down(&host.control, &clock(), &DeviceTurns::new(), move || {
-            record.store(true, Ordering::SeqCst);
-            Ok(())
+        .take_down(&host.control, &clock(), &DeviceTurns::new(), || {
+            seen = host.driver.ops()
         })
         .unwrap();
-    assert!(removed.load(Ordering::SeqCst));
+    assert_eq!(
+        seen.last(),
+        Some(&UBLK_U_CMD_STOP_DEV),
+        "what else has the device open is closed between the stop and the delete"
+    );
     assert_eq!(host.driver.state(info.dev_id), None);
     let ops = host.driver.ops();
     assert_eq!(
         ops[ops.len() - 2..],
         [UBLK_U_CMD_STOP_DEV, UBLK_U_CMD_DEL_DEV]
     );
-    assert_eq!(host.rings.iter().map(QueueThread::queues).sum::<usize>(), 0);
+    assert_eq!(host.rings.queues().iter().sum::<usize>(), 0);
 }
 
 /// A clock that moves on at each look: by nothing at the first, then 1 ms, 2 ms, 3 ms and so
@@ -271,7 +278,7 @@ fn a_served_device_s_start_reports_each_step() {
         Arc::clone(&host.nodes) as Arc<dyn DeviceNodes>,
         &host.control,
         &stepping,
-        &DeviceTurns::new(),
+        Some(&DeviceTurns::new()),
         &host.rings,
         &caps(),
         info,
@@ -292,51 +299,63 @@ fn a_served_device_s_start_reports_each_step() {
         }
     );
     device
-        .take_down(&host.control, &clock(), &DeviceTurns::new(), || Ok(()))
+        .take_down(&host.control, &clock(), &DeviceTurns::new(), || ())
         .unwrap();
     assert_eq!(host.driver.state(info.dev_id), None);
 }
 
 #[test]
-fn a_node_missing_after_the_start_takes_the_device_down_again() {
+fn a_start_that_finds_no_node_answers_its_device_and_takes_nothing_down() {
     let host = Host::new();
     let info = host.add();
     std::fs::remove_file(host.nodes.block_device(info.dev_id)).unwrap();
-    let error = host.bring_up(info).unwrap_err();
+    let unmade = host.bring_up(info).unwrap_err();
+    let error = unmade.error;
     assert!(error.to_string().contains("missing"), "{error}");
-    // Started, then stopped and deleted, every queue ended.
+    assert_eq!(host.driver.ops().last(), Some(&UBLK_U_CMD_START_DEV));
+    // Its owner stops and deletes it, every queue ended.
+    let device = unmade.device.expect("the started device");
+    device
+        .take_down(&host.control, &clock(), &DeviceTurns::new(), || ())
+        .unwrap();
     let ops = host.driver.ops();
-    assert!(ops.contains(&UBLK_U_CMD_START_DEV));
     assert_eq!(
         ops[ops.len() - 2..],
         [UBLK_U_CMD_STOP_DEV, UBLK_U_CMD_DEL_DEV]
     );
     assert_eq!(host.driver.state(info.dev_id), None);
     let deadline = std::time::Instant::now() + WAIT;
-    while host.rings.iter().map(QueueThread::queues).sum::<usize>() > 0 {
+    while host.rings.queues().iter().sum::<usize>() > 0 {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(2));
     }
 }
 
 #[test]
-fn a_refused_start_or_a_missing_character_device_is_cleaned_up() {
+fn a_refused_start_answers_its_armed_device_and_a_missing_character_device_none() {
     let host = Host::new();
     let info = host.add();
     host.driver.0.lock().refuse.push((UBLK_U_CMD_START_DEV, 22));
-    assert!(host.bring_up(info).is_err());
+    let armed = host
+        .bring_up(info)
+        .unwrap_err()
+        .device
+        .expect("the armed device");
+    armed
+        .take_down(&host.control, &clock(), &DeviceTurns::new(), || ())
+        .unwrap();
     assert_eq!(host.driver.state(info.dev_id), None);
 
     // No character device: nothing is armed or started.
     let info = host.add();
     std::fs::remove_file(host.nodes.char_device(info.dev_id)).unwrap();
     let before = host.driver.ops().len();
-    assert!(host.bring_up(info).is_err());
+    assert!(host.bring_up(info).unwrap_err().device.is_none());
     let after = host.driver.ops();
     assert_eq!(
         after.len(),
-        before + 1,
-        "only the parameters were set: {after:?}"
+        before + 2,
+        "only the parameters were set and read back: {after:?}"
     );
 }
 
@@ -363,6 +382,7 @@ fn a_new_process_takes_a_quiesced_device_back() {
         info,
         disk(),
         Arc::new(BackendSlot::bound(Box::new(Memory::new()))),
+        || Ok(()),
     )
     .unwrap();
     assert_eq!(report.busy_retries, 0);
@@ -376,7 +396,7 @@ fn a_new_process_takes_a_quiesced_device_back() {
         usize::from(shape.queues) * usize::from(shape.queue_depth)
     );
     device
-        .take_down(control, &clock(), &DeviceTurns::new(), || Ok(()))
+        .take_down(control, &clock(), &DeviceTurns::new(), || ())
         .unwrap();
 }
 
@@ -454,6 +474,7 @@ fn a_recovery_opens_the_character_device_only_once_the_driver_started_it() {
         info,
         disk(),
         Arc::new(BackendSlot::bound(Box::new(Memory::new()))),
+        || Ok(()),
     )
     .unwrap();
     assert_eq!(report.busy_retries, 0);
@@ -462,7 +483,7 @@ fn a_recovery_opens_the_character_device_only_once_the_driver_started_it() {
         Some((UBLK_S_DEV_LIVE, pid()))
     );
     device
-        .take_down(control, &clock(), &DeviceTurns::new(), || Ok(()))
+        .take_down(control, &clock(), &DeviceTurns::new(), || ())
         .unwrap();
 }
 
@@ -471,5 +492,10 @@ fn the_kernels_nodes_are_named_by_the_device() {
     assert_eq!(KernelNodes.char_device(3), "/dev/ublkc3");
     assert_eq!(KernelNodes.block_device(3), "/dev/ublkb3");
     assert_eq!(KernelNodes.size_file(3), "/sys/block/ublkb3/size");
+    assert_eq!(KernelNodes.sequence_file(3), "/sys/block/ublkb3/diskseq");
+    assert_eq!(
+        KernelNodes.timeout_file(3),
+        "/sys/block/ublkb3/queue/io_timeout"
+    );
     assert!(!KernelNodes.is_block_node("/"));
 }

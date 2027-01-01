@@ -14,7 +14,7 @@ const KIB: u64 = 1_024;
 const MIB: u64 = 1_024 * KIB;
 
 /// The most the remote process reads ahead on a memory device, in KiB.
-pub const MEMORY_READ_AHEAD_MAX_KIB: u64 = 16_384;
+pub const READ_AHEAD_MAX_KIB: u64 = 16_384;
 
 /// The most workers either runtime of the remote process runs.
 pub const REMOTE_THREADS_MAX: u32 = 1_024;
@@ -28,8 +28,11 @@ pub const ENDPOINT_ID_LEN: usize = 64;
 pub struct RemoteSettings {
     /// The startup class floor; 0 is 8.
     pub startup_floor: u32,
-    /// The fill class floor; 0 is 1.
-    pub fill_floor: u32,
+    /// The floor of the fills of memory chains; 0 is 64, or what the budget has beside the other
+    /// floors where that is less.
+    pub memory_fill_floor: u32,
+    /// The floor of the fills of disks and images; 0 is 1.
+    pub disk_fill_floor: u32,
     /// The publish class floor; 0 is 1.
     pub publish_floor: u32,
     /// Whether the startup floor adapts.
@@ -52,8 +55,6 @@ pub struct RemoteSettings {
     pub window_budget_mib: u64,
     /// The decoded block cache, in MiB.
     pub decoded_cache_mib: u64,
-    /// The response piece size, in MiB.
-    pub response_piece_mib: u64,
     /// Ring threads of the device plane.
     pub device_ring_threads: u32,
     /// Threads of the device I/O pool: every device read that waits and that no backing
@@ -64,6 +65,9 @@ pub struct RemoteSettings {
     pub device_read_threads: u32,
     /// Read-ahead of a memory device, in KiB.
     pub memory_read_ahead_kib: u64,
+    /// The read-ahead of the devices that serve images, in KiB: how much of an image one fault
+    /// of a guest reads, whatever the host's tuning gives a block device.
+    pub image_read_ahead_kib: u64,
     /// Kernel workers of the device control ring; 0 leaves the kernel's bound.
     pub device_control_workers: u32,
     /// Workers of the serving runtime.
@@ -84,7 +88,8 @@ impl Default for RemoteSettings {
     fn default() -> Self {
         RemoteSettings {
             startup_floor: 0,
-            fill_floor: 0,
+            memory_fill_floor: 0,
+            disk_fill_floor: 0,
             publish_floor: 0,
             startup_floor_follows: true,
             floor_window_ms: 5_000,
@@ -96,11 +101,11 @@ impl Default for RemoteSettings {
             background_budget: 128,
             window_budget_mib: 512,
             decoded_cache_mib: 128,
-            response_piece_mib: 2,
             device_ring_threads: 64,
             device_io_threads: 64,
             device_read_threads: 64,
             memory_read_ahead_kib: 128,
+            image_read_ahead_kib: 4096,
             device_control_workers: 0,
             serving_threads: 16,
             background_threads: 2,
@@ -112,6 +117,22 @@ impl Default for RemoteSettings {
 }
 
 impl RemoteSettings {
+    /// The floors of the startup, disk fill and publish classes together.
+    fn other_floors(&self) -> u32 {
+        let or = |floor: u32, default: u32| if floor == 0 { default } else { floor };
+        or(self.startup_floor, 8)
+            .saturating_add(or(self.disk_fill_floor, 1))
+            .saturating_add(or(self.publish_floor, 1))
+    }
+
+    /// The floor of the fills of memory chains that the process uses.
+    pub fn memory_fill_floor_used(&self) -> u32 {
+        match self.memory_fill_floor {
+            0 => (self.background_budget.saturating_sub(self.other_floors())).clamp(1, 64),
+            floor => floor,
+        }
+    }
+
     pub(crate) fn check(&self, check: &mut Check) {
         crate::metrics::check_listener(
             check,
@@ -123,8 +144,22 @@ impl RemoteSettings {
         check.at_most(
             "remote.memory_read_ahead_kib",
             self.memory_read_ahead_kib,
-            MEMORY_READ_AHEAD_MAX_KIB,
+            READ_AHEAD_MAX_KIB,
         );
+        check.at_most(
+            "remote.image_read_ahead_kib",
+            self.image_read_ahead_kib,
+            READ_AHEAD_MAX_KIB,
+        );
+        let floors = self
+            .other_floors()
+            .saturating_add(self.memory_fill_floor_used());
+        if floors > self.background_budget {
+            check.fail(
+                "remote.background_budget",
+                "the floors of the background classes together, or more",
+            );
+        }
         check.at_least("remote.floor_window_ms", self.floor_window_ms, 1);
         check.at_most("remote.floor_cut_percent", self.floor_cut_percent, 100);
         check.at_least("remote.floor_raise_percent", self.floor_raise_percent, 100);
@@ -136,7 +171,6 @@ impl RemoteSettings {
                 u64::from(self.background_budget),
             ),
             ("remote.window_budget_mib", self.window_budget_mib),
-            ("remote.response_piece_mib", self.response_piece_mib),
             (
                 "remote.device_ring_threads",
                 u64::from(self.device_ring_threads),
@@ -198,9 +232,12 @@ pub enum Realization {
 pub struct RemoteBlockSettings {
     /// The sparse chunk cache; `<system_dir>/sparse-chunks` where unset.
     pub sparse_cache_dir: Option<PathBuf>,
-    /// Disk playback budget per restore, in MiB; 0 is the built-in.
+    /// The bytes that cache may hold beside the hot entries; 0 is a tenth of its filesystem, at
+    /// most 32 GiB.
+    pub sparse_cache_max_bytes: u64,
+    /// The most played back of one disk or image, in MiB; 0 is 1 GiB.
     pub playback_budget_mib: u64,
-    /// Play back the prefetch hint of a chain.
+    /// Play back the first reads recorded of a disk and of its images.
     pub playback: Switch,
     /// The standalone realization set; never empty.
     pub realizations: Vec<Realization>,
@@ -232,6 +269,7 @@ impl Default for RemoteBlockSettings {
     fn default() -> Self {
         RemoteBlockSettings {
             sparse_cache_dir: None,
+            sparse_cache_max_bytes: 0,
             playback_budget_mib: 0,
             playback: Switch::On,
             realizations: vec![Realization::Served, Realization::Assembled],
@@ -263,6 +301,11 @@ impl Default for LowerDeviceSettings {
     }
 }
 
+/// The most queues the ublk driver gives a device.
+const DEVICE_QUEUES_MAX: u32 = 4_096;
+/// The most requests it takes on one.
+const DEVICE_DEPTH_MAX: u32 = 4_096;
+
 /// `[remote_block.device]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -275,6 +318,8 @@ pub struct BlockDeviceSettings {
     pub max_io_bytes: u64,
     /// How long a queue may hold a request before the device is judged stuck, in seconds.
     pub worker_stall_secs: u64,
+    /// A device outlives the process that serves it, and the next process takes it back.
+    pub worker_recovery: Choice,
 }
 
 impl Default for BlockDeviceSettings {
@@ -284,6 +329,7 @@ impl Default for BlockDeviceSettings {
             queue_depth: 64,
             max_io_bytes: 256 * KIB,
             worker_stall_secs: 120,
+            worker_recovery: Choice::Auto,
         }
     }
 }
@@ -365,17 +411,35 @@ impl RemoteBlockSettings {
             60,
             3_600,
         );
-        check.at_least("remote_block.device.queues", self.device.queues, 1);
-        check.at_least(
+        check.range(
+            "remote_block.device.queues",
+            self.device.queues,
+            1,
+            DEVICE_QUEUES_MAX,
+        );
+        check.range(
             "remote_block.device.queue_depth",
             self.device.queue_depth,
             1,
+            DEVICE_DEPTH_MAX,
         );
-        check.at_least(
+        check.rule(
+            self.device.max_io_bytes.is_power_of_two()
+                && (4 * KIB..=1 << 30).contains(&self.device.max_io_bytes),
             "remote_block.device.max_io_bytes",
-            self.device.max_io_bytes,
-            4 * KIB,
+            "a power of two from 4 KiB to 1 GiB",
         );
+        // No boot stands on a served disk yet: a node that asks for one would boot from a file
+        // it holds, and say nothing.
+        for (key, asked) in [
+            ("remote_block.serve_held_images", self.serve_held_images),
+            (
+                "remote_block.serve_overlay_startup_builds",
+                self.serve_overlay_startup_builds,
+            ),
+        ] {
+            check.rule(!asked, key, "false: a boot over a served disk is not built");
+        }
         check.at_least("remote_block.max_pending_cuts", self.max_pending_cuts, 1);
         check.at_least(
             "remote_block.maintenance_interval_secs",
@@ -495,7 +559,12 @@ impl Default for RemoteMemorySettings {
 
 impl RemoteMemorySettings {
     pub(crate) fn check(&self, check: &mut Check) {
-        check.at_least("remote_memory.device_queues", self.device_queues, 1);
+        check.range(
+            "remote_memory.device_queues",
+            self.device_queues,
+            1,
+            DEVICE_QUEUES_MAX,
+        );
         if let Some(dir) = &self.sparse_cache_dir {
             check.absolute("remote_memory.sparse_cache_dir", dir);
         }
@@ -600,8 +669,9 @@ impl RemoteReadSettings {
             1,
             100,
         );
-        if !(self.hedge.quantile > 0.0 && self.hedge.quantile < 1.0) {
-            check.fail("remote_read.hedge.quantile", "in (0, 1)");
+        // Below the median more than every second request would be sent twice.
+        if !(self.hedge.quantile >= 0.5 && self.hedge.quantile < 1.0) {
+            check.fail("remote_read.hedge.quantile", "in [0.5, 1)");
         }
     }
 }

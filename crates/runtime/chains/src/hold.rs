@@ -3,7 +3,6 @@
 //! and the filesystem frees it with its last link.
 
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use agentrun_cow::delta::{MAX_LAYERS, ParentKind};
@@ -14,15 +13,24 @@ use crate::chain::DiskChain;
 use crate::copy::{LinkOutcome, link_or_copy};
 use crate::cut::{BaseSource, Drive};
 use crate::error::{FormatSnafu, IoSnafu, RefusedSnafu, Result};
+use crate::index::ensure_index;
 use crate::names::{
     VERSIONED_BASE, VERSIONED_ROOT_BASE, base_name, check_name, index_name, temporary_name,
     writer_name,
 };
-use crate::root::{DataDirectory, DeltaRoot, VmDir, link_once, remove_tree, rename};
+use crate::root::{
+    DataDirectory, DeltaRoot, RETAINED, VmDir, create_dir, link_once, remove_tree, rename,
+};
 use crate::writer::{Writer, WriterOptions};
 
-/// The deepest hold a restore lays out (`local_cow.hold_most`).
+/// The sealed deltas that a capture's folds leave in a hold, unless the node file names another
+/// count (`local_cow.hold_most`).
 pub const HOLD_MOST: usize = 16;
+
+/// The deepest hold a restore lays out: over it and its writer there is room for one more cut, or
+/// for the move of a drive off a seal. A hold passes [`HOLD_MOST`] where a fold of its capture
+/// failed.
+pub const LAY_OUT_MOST: usize = MAX_LAYERS - 2;
 
 /// The name of a hold's owner symlink.
 pub const OWNER: &str = ".owner";
@@ -83,24 +91,28 @@ impl Hold {
     }
 
     /// Links each sealed delta of the chain `head` heads in `from` into the hold, under the
-    /// names its children name them by; returns the chain as the hold holds it.
+    /// names its children name them by; returns the chain as the hold holds it. The oldest goes
+    /// first and the head last, so a head in the hold says that its whole chain is there: a
+    /// stop between two links leaves no head, and the next attempt passes over each link that
+    /// stands.
     pub fn link_chain(&self, from: &Path, head: &str) -> Result<DiskChain> {
         let chain = DiskChain::from_head(from, head)?;
-        for sealed in chain.sealed() {
+        for sealed in chain.sealed().iter().rev() {
             link_once(&from.join(&sealed.name), &self.dir.join(&sealed.name))?;
         }
         self.chain(head)
     }
 
     /// Links a paused drive's sealed writer `writer` in `from` into the hold as `sealed`, and
-    /// each sealed delta below it under its own name.
+    /// each sealed delta below it under its own name: oldest first and `sealed` last, as
+    /// [`Hold::link_chain`] does.
     pub fn link_paused(&self, from: &Path, writer: &str, sealed: &str) -> Result<DiskChain> {
         check_name(sealed)?;
         let chain = DiskChain::from_head(from, writer)?;
-        link_once(&from.join(writer), &self.dir.join(sealed))?;
-        for delta in chain.sealed().iter().skip(1) {
+        for delta in chain.sealed().iter().skip(1).rev() {
             link_once(&from.join(&delta.name), &self.dir.join(&delta.name))?;
         }
+        link_once(&from.join(writer), &self.dir.join(sealed))?;
         self.chain(sealed)
     }
 
@@ -134,9 +146,9 @@ impl Hold {
 }
 
 /// A pin: the chain of one cut, which a publication reads while the cut's VM may end. A file
-/// base is kept by a hard link in `retained-bases/` of the VM's data directory, or across disks
-/// a copy, which the pin reaches by a symlink; a served device's by a link of its descriptor.
-/// A pin never changes.
+/// base is kept by a hard link in the pin's own directory of `retained-bases/` of a data
+/// directory, or across disks a copy, which the pin reaches by a symlink and which goes with
+/// it; a served device's by a link of its descriptor. A pin never changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pin {
     dir: PathBuf,
@@ -159,19 +171,18 @@ impl Pin {
         &self.dir
     }
 
-    /// Links each sealed delta of the chain `head` heads in `from` into the pin.
+    /// Links each sealed delta of the chain `head` heads in `from` into the pin, oldest first.
     pub fn link_chain(&self, from: &Path, head: &str) -> Result<DiskChain> {
         let chain = DiskChain::from_head(from, head)?;
-        for sealed in chain.sealed() {
+        for sealed in chain.sealed().iter().rev() {
             link_once(&from.join(&sealed.name), &self.dir.join(&sealed.name))?;
         }
         DiskChain::from_head(&self.dir, head)
     }
 
-    /// Retains the file base `base` for the pin: a hard link in `retained-bases/` of `data`
-    /// named by the base's device, inode, length and modification time (or across disks a copy,
-    /// counted), which the pin reaches by the symlink `name`. The length and the time keep a
-    /// copy of a base that went from being taken for a later file that reuses its inode.
+    /// Retains the file base `base` for the pin: a hard link `retained-bases/<pin>/<name>` of
+    /// `data` (or across disks a copy, counted), which the pin reaches by the symlink `name`.
+    /// The symlink comes first, so a stop between the two leaves nothing that no pin names.
     pub fn retain_base(
         &self,
         data: &DataDirectory,
@@ -179,25 +190,17 @@ impl Pin {
         name: &str,
     ) -> Result<LinkOutcome> {
         check_name(name)?;
-        let meta = fs::metadata(base).context(IoSnafu {
-            op: "stat the base",
-            path: base,
-        })?;
-        let retained = data.retained_bases()?.join(format!(
-            "base-{}-{}-{}-{}.{:09}",
-            meta.dev(),
-            meta.ino(),
-            meta.len(),
-            meta.mtime(),
-            meta.mtime_nsec()
-        ));
-        let outcome = link_or_copy(base, &retained)?;
+        let own = data
+            .retained_bases()?
+            .join(self.dir.file_name().unwrap_or_default());
+        let retained = own.join(name);
         let link = self.dir.join(name);
         std::os::unix::fs::symlink(&retained, &link).context(IoSnafu {
             op: "name a retained base",
             path: &link,
         })?;
-        Ok(outcome)
+        create_dir(&own, 0o700)?;
+        link_or_copy(base, &retained)
     }
 
     /// Keeps the served device a chain in `from` stands on for the pin: a link of its
@@ -242,15 +245,47 @@ impl Pin {
         Ok(kept)
     }
 
-    /// Removes the pin.
+    /// Removes the pin and the bases it retains.
     pub fn release(self) -> Result<()> {
-        remove_tree(&self.dir)
+        remove_pin(&self.dir)
     }
 }
 
-/// Lays out a restore of drive `drive` from the chain `head` heads in `hold`: links each sealed
-/// delta and the chain's index into the VM's directory, names the base, and creates a writer
-/// over the head. Merges nothing; refuses a hold deeper than [`HOLD_MOST`].
+/// Removes the pin at `dir`: first the directory of `retained-bases/` that is the pin's own,
+/// which one of its symlinks names, then the pin. What another symlink of it leads to, a served
+/// device's node, is not the pin's and stays.
+pub(crate) fn remove_pin(dir: &Path) -> Result<()> {
+    let list = |path: &Path| IoSnafu {
+        op: "read a pin",
+        path: path.to_path_buf(),
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).context(list(dir)),
+    };
+    for entry in entries {
+        let entry = entry.context(list(dir))?;
+        if !entry.file_type().context(list(dir))?.is_symlink() {
+            continue;
+        }
+        let target = fs::read_link(entry.path()).context(list(&entry.path()))?;
+        let own = target.parent().filter(|own| {
+            let store = own.parent().and_then(Path::file_name);
+            own.file_name() == dir.file_name() && store.is_some_and(|store| store == RETAINED)
+        });
+        if let Some(own) = own {
+            remove_tree(own)?;
+        }
+    }
+    remove_tree(dir)
+}
+
+/// Lays out a start of drive `drive` from the chain `head` heads in `hold`, the hold of a
+/// checkpoint or of a disk version: links each sealed delta and the chain's index into the VM's
+/// directory, names the base, and creates a writer over the head. Merges nothing, and writes
+/// nothing in the hold but an index that is missing or names other files; refuses a hold
+/// deeper than [`LAY_OUT_MOST`].
 pub fn lay_out(
     hold: &Hold,
     head: &str,
@@ -258,33 +293,9 @@ pub fn lay_out(
     base: BaseSource<'_>,
     options: WriterOptions,
 ) -> Result<Writer> {
-    lay_out_most(hold, head, drive, base, options, HOLD_MOST)
-}
-
-/// Lays out a start of drive `drive` from the chain of a disk version, which `hold` keeps while
-/// the start runs: as [`lay_out`], for a chain as deep as a store of versions keeps one. The
-/// writer that it creates is the limit: a chain that leaves no room for it is refused.
-pub fn lay_out_version(
-    hold: &Hold,
-    head: &str,
-    drive: &Drive,
-    base: BaseSource<'_>,
-    options: WriterOptions,
-) -> Result<Writer> {
-    lay_out_most(hold, head, drive, base, options, MAX_LAYERS - 2)
-}
-
-fn lay_out_most(
-    hold: &Hold,
-    head: &str,
-    drive: &Drive,
-    base: BaseSource<'_>,
-    options: WriterOptions,
-    most: usize,
-) -> Result<Writer> {
     let chain = hold.chain(head)?;
     ensure!(
-        chain.sealed().len() <= most,
+        chain.sealed().len() <= LAY_OUT_MOST,
         RefusedSnafu {
             reason: "the hold is deeper than a restore lays out",
         }
@@ -293,8 +304,11 @@ fn lay_out_most(
     for sealed in chain.sealed() {
         link_once(&hold.dir().join(&sealed.name), &vm.file(&sealed.name))?;
     }
-    let index = index_name(head);
-    if hold.dir().join(&index).exists() {
+    // An engine opens the index of its writer's parent or fails: one that a stop kept from
+    // being written, or that names other files, is built again in the hold first.
+    if !chain.sealed().is_empty() {
+        ensure_index(&chain)?;
+        let index = index_name(head);
         link_once(&hold.dir().join(&index), &vm.file(&index))?;
     }
     let (kind, base_parent) = chain.base();

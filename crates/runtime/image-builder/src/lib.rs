@@ -11,6 +11,8 @@
 //!   tree and `mkfs.ext4` recipe.
 //! - [`RemoteImage`] encodes an image as a layer object (LSMT, stored as a ZFile, wrapped in
 //!   tar), its disk chain document and its manifest, into a directory of complete objects.
+//! - [`WholeDisk`] checks the partition table of a Windows or macOS guest's disk before it is
+//!   encoded.
 //! - [`Ext4Reader`] reads an ext4 disk in user space, with no mount; [`SandboxLayer`] encodes
 //!   what a sandbox wrote over its overlay root as the next version's layer stream.
 //! - [`NextVersion`] builds the read-only images of a template's next version from a sandbox's
@@ -28,6 +30,7 @@ pub mod erofs;
 mod error;
 mod ext4;
 mod ext4read;
+mod gpt;
 mod hosts;
 mod mounted;
 mod overlay;
@@ -52,6 +55,7 @@ pub use content::{Content, ContentStore};
 pub use error::{BuildError, Result};
 pub use ext4::{EXT4_ACCEPTED_INCOMPAT, Ext4Superblock};
 pub use ext4read::{Ext4DirEntry, Ext4Inode, Ext4Reader, Extent as Ext4Extent, ROOT_INO};
+pub use gpt::WholeDisk;
 pub use hosts::{HostsSource, LOOPBACK_NAMES, ensure_loopback_names, names_localhost};
 pub use mounted::MountedVersion;
 pub use overlay::{

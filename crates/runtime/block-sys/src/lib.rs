@@ -3,7 +3,8 @@
 //! - [`BlockIdentity`] and [`DeviceSize`]: what a read-only block device is (its device number,
 //!   its read-only flag, its size and its disk sequence), so that a writer stands only on the
 //!   exact device incarnation a descriptor names.
-//! - [`DataExtents`]: the data runs of a file, found with `SEEK_DATA` and `SEEK_HOLE`.
+//! - [`DataExtents`]: the data runs of a file, found with `SEEK_DATA` and `SEEK_HOLE`;
+//!   [`data_from`]: the next data alone, with one seek.
 //! - [`FileMapping`]: the extents of a file (`FS_IOC_FIEMAP`), which tell a written extent from
 //!   an allocated one that was never written.
 //! - [`begin_write_back`]: the start of a file's write-back, which waits for nothing.
@@ -29,6 +30,6 @@ mod write_back;
 pub use copy::{CopyReport, ExtentCopy};
 pub use device::{BlockIdentity, DeviceSize, ExpectedDevice};
 pub use error::{BlockError, Result};
-pub use extents::DataExtents;
+pub use extents::{DataExtents, data_from};
 pub use mapping::{Extent, FileMapping};
 pub use write_back::begin_write_back;

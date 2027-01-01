@@ -63,9 +63,16 @@ impl RemovalJournal {
     }
 }
 
-/// The whole records of a journal's bytes.
-pub fn journal_records(bytes: &[u8]) -> Vec<Range<u64>> {
-    bytes
+/// The records of a journal's bytes. A torn one is refused: the pages it names were discarded, and
+/// a pager that does not know them would bring them back.
+pub fn journal_records(bytes: &[u8]) -> Result<Vec<Range<u64>>> {
+    if !bytes.len().is_multiple_of(JOURNAL_RECORD) {
+        return Err(PagerError::refused(
+            "a removal journal",
+            format!("{} bytes, whose last record is torn", bytes.len()),
+        ));
+    }
+    Ok(bytes
         .chunks_exact(JOURNAL_RECORD)
         .map(|r| {
             let word = |at: usize| {
@@ -75,7 +82,7 @@ pub fn journal_records(bytes: &[u8]) -> Vec<Range<u64>> {
             };
             word(0)..word(8)
         })
-        .collect()
+        .collect())
 }
 
 /// Loads a predecessor's removals into `removed`: its published bitmap (of the image's page
@@ -88,7 +95,7 @@ pub fn load_removals(
     if let Some(bitmap) = published {
         removed.insert_bitmap(bitmap)?;
     }
-    for range in journal_records(journal) {
+    for range in journal_records(journal)? {
         if range.start > range.end || range.end > removed.pages() {
             return Err(PagerError::refused(
                 "a removal journal",

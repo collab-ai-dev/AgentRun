@@ -69,8 +69,8 @@ agentrun_phase_duration_seconds_sum{phase="restore"} 1.0
 agentrun_phase_duration_seconds_count{phase="restore"} 10
 agentrun_phase_duration_seconds_sum{phase="readiness"} 0.5
 agentrun_phase_duration_seconds_count{phase="readiness"} 10
-agentrun_operation_duration_seconds_sum{operation="sandbox_restore"} 2.0
-agentrun_operation_duration_seconds_count{operation="sandbox_restore"} 10
+agentrun_operation_duration_seconds_sum{operation="startup_create"} 2.0
+agentrun_operation_duration_seconds_count{operation="startup_create"} 10
 agentrun_process_pool_claims_total{jail="jailed",outcome="hit"} 7
 agentrun_process_pool_claims_total{jail="jailed",outcome="miss"} 2
 "#;
@@ -82,8 +82,8 @@ agentrun_phase_duration_seconds_sum{phase="readiness"} 0.5
 agentrun_phase_duration_seconds_count{phase="readiness"} 10
 agentrun_phase_duration_seconds_sum{phase="agent_connect"} 0.003
 agentrun_phase_duration_seconds_count{phase="agent_connect"} 1
-agentrun_operation_duration_seconds_sum{operation="sandbox_restore"} 2.02
-agentrun_operation_duration_seconds_count{operation="sandbox_restore"} 11
+agentrun_operation_duration_seconds_sum{operation="startup_create"} 2.02
+agentrun_operation_duration_seconds_count{operation="startup_create"} 11
 agentrun_process_pool_claims_total{jail="jailed",outcome="hit"} 8
 agentrun_process_pool_claims_total{jail="jailed",outcome="miss"} 2
 "#;

@@ -3,6 +3,7 @@
 
 use std::time::{Duration, Instant};
 
+pub use agentrun_bench::density::guest::code_of;
 use agentrun_sdk::data_plane::{ExecRequest, UploadOptions};
 use agentrun_sdk::models::{CreateSandboxRequest, Sandbox};
 use agentrun_sdk::{Client, ForkOutcome, SandboxId};
@@ -49,17 +50,6 @@ pub fn state(sandbox: &Sandbox) -> String {
 /// A sandbox's ID.
 pub fn id_of(sandbox: &Sandbox) -> Result<SandboxId, String> {
     SandboxId::parse(&sandbox.sandbox_id).ctx("the record's sandbox ID")
-}
-
-/// The code of an SDK error: its public code, else its text.
-pub fn code_of(error: &agentrun_sdk::Error) -> String {
-    match error.body() {
-        Some(body) => serde_json::to_value(body.code)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .unwrap_or_else(|| error.to_string()),
-        None => error.to_string(),
-    }
 }
 
 /// A boot of the test template.

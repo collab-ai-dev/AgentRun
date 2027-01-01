@@ -45,12 +45,18 @@ template mount slot holds a placeholder, never a live mount: stock is built with
 ## Probe
 
 A probe thread asks each idle running guest once per `warm.probe_period_secs` (30), claiming the sandbox first. **The probe
-paces itself**, as the agent probe does: one thread with a 1 s tick and a random start offset asks
-ceil(population × tick ÷ period) guests a tick, one at a time, each within 5 s, and stops when the tick's wall-clock budget is
-spent, so silent guests slow the rounds and never stack them. A
+paces itself**, as the agent probe does: a tick of 1 s owes population × tick ÷ period questions, the fraction carried to
+the next, and asks the longest unasked first, one at a time, each within 5 s. A round stops once its tick is over and owes
+the rest, so silent guests slow the rounds and never stack them. A
 VMM exit or a failed probe destroys the stock. **A take never waits for a probe**, and the taken sandbox keeps its
-stock's exit watch. At high host pressure the probe ends idle stock instead of probing it. Frozen stock is not
-probed.
+stock's exit watch. At high host pressure the probe ends idle stock instead of probing it, for the whole of each tick:
+stock costs no tenant anything. What a live offer holds is promised: neither is done to it before the offer ends. Frozen
+stock is not probed. The node's own profiles are refilled by a thread of their own, for a build takes as long as a create. A build that
+its guest fails (an application that does not start, a hook that aborts, a guest that does not become ready, a budget it used up) is not
+tried again at once: that tenant's key waits 10 s, doubling to 600 s, and a build that succeeds ends the waits. A node without room says
+nothing of the guest and lengthens no wait.
+**A guest that a probe asks still counts as stock**, for the node's refill and in its reports: it is idle again within
+milliseconds, or ends and is missed then. A refill that missed it meanwhile would build one more, which nothing ends.
 
 ## The take
 
@@ -75,12 +81,15 @@ bind the request's policy and open an admission with the forwards; hold the tool
 have the guest mount the live mounts, then the toolkits; bind labels, lifecycle, the live mounts and a TTL counted
 from the take.
 
-6. Run the owed `after_restore` hook on every take of stock restored from a checkpoint, with or without a restart
+6. Tell the guest the create's `memory_guard` and `idle_reclaim`, where it names them (the restore of frozen stock said the
+second in its hello). Record the configuration intent in the live row (no sync) before the first thing that only this caller's
+guest may see: a hook that runs once, the caller's variables, a restart. Run the owed `after_restore` hook on every take of
+stock restored from a checkpoint, with or without a restart, once the guest holds the caller's variables
 ([lifecycle/create.md](../lifecycle/create.md#take)); an abort destroys the taken sandbox. With an
-environment and no `restart_application`, record the configuration intent in the live row (no sync), then overlay the caller's
+environment and no `restart_application`, overlay the caller's
 variables on the map that the guest holds and hand the ready SDK daemon the whole map: what starts from then on sees them, and what runs
 already does not, as after a restore. The API server asks this only where a create without stock shows the same: a restore, or a boot of
-a template whose start has no command. With `restart_application`, record the configuration intent in the live row (no sync), apply the caller's environment to the
+a template whose start has no command. With `restart_application`, apply the caller's environment to the
 guest and the SDK daemon over the start's own that booted stock was launched under (what a boot of the template gives
 the same create), and restart the fixed application with readiness. Recovery discards stock with an unfinished
 intent, and stock for which a take had acquired live mounts: its guest may hold what is that caller's.
@@ -115,8 +124,8 @@ keeping readiness waits off the mutation lane; past the gate it is refused as ca
 
 A profile keeps `count - frozen_count` running sandboxes and `frozen_count` local checkpoints, both best effort.
 
-- A frozen build runs the application, takes a local memory checkpoint, and completes its preparation before it enters
-the idle index. It becomes takeable in the paused state only after the checkpoint is prepared. Its roster projection
+- A frozen build runs the application and the guest's `before_checkpoint` hook, takes a local memory checkpoint, and completes its
+preparation before it enters the idle index. An aborting hook fails the build. It becomes takeable in the paused state only after the checkpoint is prepared. Its roster projection
 stays `warm` through every internal transition, so no user lists it. Its route is its row's paused state, which no
 session reaches without a ticket that only a take issues.
 

@@ -20,22 +20,23 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use agentrun_artifact_format::{ChainObject, ObjectName, SizedObject, root_name};
 use agentrun_block_sys::ExtentCopy;
 use agentrun_identity::{ArtifactId, ObjectDigest, OperationId, Uuid};
-use agentrun_layer_codec::ByteSource;
+use agentrun_layer_codec::{ByteSource, FramePool, ZFileEncoder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 use snafu::ResultExt;
 
 use crate::error::{
-    CopySnafu, EncodeSnafu, GoneSnafu, IoSnafu, ReadSnafu, RecordSnafu, Result, SourceError,
-    TornSnafu, changed,
+    CopySnafu, EncodeSnafu, GoneSnafu, IoSnafu, ReadSnafu, Result, SourceError, TornSnafu, changed,
 };
 use crate::metrics::METRICS;
-use crate::record::LayoutEntry;
+use crate::record::{AnyCompressor, LayoutEntry};
 use crate::stop::Stop;
 
 /// The directory of a store's objects.
@@ -44,6 +45,9 @@ pub const OBJECTS_DIR: &str = "objects";
 pub const ROOTS_DIR: &str = "roots";
 /// The directory of objects in the making and of torn names moved aside.
 const STAGING_DIR: &str = ".staging";
+/// The directory, beside the objects, of the notes of new layers: an empty file for each layer
+/// that an encode named and that no index entry names yet.
+const NEW_LAYERS_DIR: &str = ".new-layers";
 
 /// How an object reached the store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,26 +107,71 @@ pub struct LaidOut {
 #[derive(Clone, Debug)]
 pub struct PublicationStore {
     root: PathBuf,
+    /// The threads that compress the frames of what is encoded into the store; none leaves each
+    /// frame to who encodes.
+    frames: Option<Arc<FramePool>>,
+}
+
+/// The file name of the record of what `encode` made of `artifact`'s closure.
+pub(crate) fn encoded_name(artifact: &ArtifactId) -> String {
+    format!("{artifact}.encoded.json")
 }
 
 impl PublicationStore {
     /// Opens the store at `root` (`<artifact root>/published`), making its directories.
     pub fn open(root: &Path) -> Result<Self> {
-        let store = PublicationStore {
+        let store = PublicationStore::at(root);
+        store.make_dirs()?;
+        Ok(store)
+    }
+
+    /// The store at `root`, whose directories its user makes ([`Self::make_dirs`]).
+    pub fn at(root: &Path) -> Self {
+        PublicationStore {
             root: root.to_path_buf(),
-        };
+            frames: None,
+        }
+    }
+
+    /// Makes the store's directories where they are not there.
+    pub fn make_dirs(&self) -> Result<()> {
         for dir in [
-            store.root.clone(),
-            store.objects(),
-            store.staging(),
-            store.roots(),
+            self.root.clone(),
+            self.objects(),
+            self.staging(),
+            self.roots(),
         ] {
             fs::create_dir_all(&dir).context(IoSnafu {
                 op: "make the directory",
                 path: &dir,
             })?;
         }
-        Ok(store)
+        Ok(())
+    }
+
+    /// The same store for encodes that a stopped guest waits for: the threads of `frames` compress
+    /// what they write. The objects are the same bytes.
+    #[must_use]
+    pub fn compressing_on(&self, frames: &Arc<FramePool>) -> Self {
+        PublicationStore {
+            root: self.root.clone(),
+            frames: Some(Arc::clone(frames)),
+        }
+    }
+
+    /// A ZFile of `block_size` blocks into `sink`, compressed by `compressor` or, where the store
+    /// has threads for it, by them.
+    pub(crate) fn zfile<W: Write>(
+        &self,
+        sink: W,
+        block_size: u32,
+        compressor: AnyCompressor,
+    ) -> agentrun_layer_codec::Result<ZFileEncoder<W, AnyCompressor>> {
+        let zfile = ZFileEncoder::with_compressor(sink, block_size, compressor, u64::MAX)?;
+        match &self.frames {
+            Some(frames) => zfile.on_pool(frames),
+            None => Ok(zfile),
+        }
     }
 
     /// The store's root.
@@ -173,6 +222,57 @@ impl PublicationStore {
     pub fn kept_root(&self, artifact: &ArtifactId) -> Option<ObjectDigest> {
         let text = fs::read_to_string(self.root_record(artifact)).ok()?;
         ObjectDigest::parse(text.trim()).ok()
+    }
+
+    fn new_layers_dir(&self) -> PathBuf {
+        self.objects().join(NEW_LAYERS_DIR)
+    }
+
+    /// Notes that an encode is about to name the layer `name`: until the layer's index entry
+    /// names it too, an encode that ends here leaves an object that only this note tells of.
+    pub(crate) fn note_new_layer(&self, name: &ObjectName) -> Result<()> {
+        let dir = self.new_layers_dir();
+        fs::create_dir_all(&dir).context(IoSnafu {
+            op: "make the directory",
+            path: &dir,
+        })?;
+        let path = dir.join(name.to_string());
+        File::create(&path).map(drop).context(IoSnafu {
+            op: "note the new layer",
+            path,
+        })
+    }
+
+    /// Takes the note of the layer `name` away: something names the layer now.
+    pub fn forget_new_layer(&self, name: &ObjectName) -> Result<()> {
+        remove_if_present(&self.new_layers_dir().join(name.to_string()))
+    }
+
+    /// The layers that an encode named and whose notes stand: with no encoder at work
+    /// ([`PublicationStore::reclaiming`]), those that encodes left on their way.
+    pub fn new_layers(&self) -> Result<Vec<ObjectName>> {
+        let dir = self.new_layers_dir();
+        let listed = |error| {
+            Err(error).context(IoSnafu {
+                op: "list",
+                path: &dir,
+            })
+        };
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return listed(error),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return listed(error),
+            };
+            let name = entry.file_name();
+            names.extend(name.to_str().and_then(|name| ObjectName::parse(name).ok()));
+        }
+        Ok(names)
     }
 
     /// Where the store holds `name`.
@@ -246,7 +346,7 @@ impl PublicationStore {
 
     /// The record of what `encode` made of `artifact`'s closure.
     pub fn encoded_path(&self, artifact: &ArtifactId) -> PathBuf {
-        self.root.join(format!("{artifact}.encoded.json"))
+        self.root.join(encoded_name(artifact))
     }
 
     fn staging_closure(&self, artifact: &ArtifactId, operation: &OperationId) -> PathBuf {
@@ -254,17 +354,27 @@ impl PublicationStore {
     }
 
     /// Lays out `artifact`'s closure from `source`, checking it against the seal's `layout`
-    /// before anything is copied, and the copy after.
+    /// before anything is copied, and the copy after. `chained` names the files that a chain
+    /// stands for: the encode reads the chain where it lies and nobody reads the file, which may
+    /// be a whole disk, so it is not copied.
     pub fn lay_out(
         &self,
         artifact: &ArtifactId,
         operation: &OperationId,
         source: &Path,
         layout: &[LayoutEntry],
+        chained: &[&str],
     ) -> Result<LaidOut> {
         let dir = self.closure_dir(artifact);
-        if dir.is_dir() {
-            compare_layout(&dir, layout)?;
+        // An attempt with another plan may have left out a file that this one reads.
+        let lacks = dir.is_dir()
+            && layout.iter().any(|entry| {
+                !chained.contains(&entry.name.as_str())
+                    && fs::symlink_metadata(dir.join(&entry.name))
+                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+            });
+        if dir.is_dir() && !lacks {
+            compare_laid_out(&dir, layout, chained)?;
             return Ok(LaidOut {
                 dir,
                 reused: true,
@@ -291,7 +401,8 @@ impl PublicationStore {
         })?;
         let mut copied_bytes = 0u64;
         let copy = ExtentCopy::new();
-        for entry in layout {
+        let copied = |entry: &&LayoutEntry| !chained.contains(&entry.name.as_str());
+        for entry in layout.iter().filter(copied) {
             let from = source.join(&entry.name);
             let to = staging.join(&entry.name);
             if let Some(parent) = to.parent() {
@@ -323,14 +434,20 @@ impl PublicationStore {
             }
             copied_bytes += report.data_bytes;
         }
-        compare_layout(&staging, layout)?;
+        compare_laid_out(&staging, layout, chained)?;
+        if lacks {
+            fs::remove_dir_all(&dir).context(IoSnafu {
+                op: "remove the closure laid out for another plan",
+                path: &dir,
+            })?;
+        }
         match fs::rename(&staging, &dir) {
             Ok(()) => {}
             // Another attempt laid it out meanwhile: its copy stands.
             Err(error) if dir.is_dir() => {
                 tracing::warn!(%artifact, %error, "a laid-out closure appeared during the layout");
                 let _ = fs::remove_dir_all(&staging);
-                compare_layout(&dir, layout)?;
+                compare_laid_out(&dir, layout, chained)?;
             }
             Err(error) => {
                 return Err(error).context(IoSnafu {
@@ -483,7 +600,7 @@ impl PublicationStore {
     }
 
     /// Whether the store already holds `target` at `size`; a name at another size is moved
-    /// aside to `.staging/<name>.<uuidv7>.torn`, with a warning.
+    /// aside, with a warning.
     fn clear_torn(&self, target: &Path, size: u64) -> Result<bool> {
         let meta = match fs::symlink_metadata(target) {
             Ok(meta) => meta,
@@ -498,6 +615,33 @@ impl PublicationStore {
         if meta.is_file() && meta.len() == size {
             return Ok(true);
         }
+        tracing::warn!(
+            path = %target.display(),
+            found = meta.len(),
+            expected = size,
+            "an object of another size stands under its name"
+        );
+        self.move_aside(target)?;
+        Ok(false)
+    }
+
+    /// Whether the object that the store holds as `name` has the bytes that a name by content
+    /// says; a name its writer gave says nothing of them. One with others is moved aside.
+    pub(crate) fn has_its_content(&self, name: &ObjectName) -> Result<bool> {
+        let Some(digest) = name.content() else {
+            return Ok(true);
+        };
+        let path = self.object_path(name);
+        if crate::disk::hash_file(&path)? == digest {
+            return Ok(true);
+        }
+        self.move_aside(&path)?;
+        Ok(false)
+    }
+
+    /// Moves the object at `target`, which is not the one its name says, to
+    /// `.staging/<name>.<uuidv7>.torn`: the next encode makes the object again.
+    pub(crate) fn move_aside(&self, target: &Path) -> Result<()> {
         let file_name = target
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -505,18 +649,50 @@ impl PublicationStore {
         let aside = self
             .staging()
             .join(format!("{file_name}.{}.torn", Uuid::now_v7()));
-        tracing::warn!(
-            path = %target.display(),
-            found = meta.len(),
-            expected = size,
-            "an object of another size stands under its name; moved aside"
-        );
+        tracing::warn!(path = %target.display(), aside = %aside.display(), "a torn object was moved aside");
         fs::rename(target, &aside).context(IoSnafu {
             op: "move aside the torn object",
             path: target,
         })?;
         METRICS.torn_objects_total.inc();
-        Ok(false)
+        Ok(())
+    }
+
+    /// What a writer of the store left half made and nobody wrote to for `kept`: objects on their
+    /// way, torn ones moved aside, staged records and roots, and the closures that were being laid
+    /// out. Whoever removes them holds the store ([`Self::reclaiming`]).
+    pub fn left_half_made(&self, kept: Duration) -> Result<Vec<PathBuf>> {
+        let now = SystemTime::now();
+        let mut left = Vec::new();
+        let mut look = |dir: &Path, takes: fn(&str) -> bool| -> Result<()> {
+            let listed = IoSnafu {
+                op: "list",
+                path: dir,
+            };
+            let entries = match fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error).context(listed),
+            };
+            for entry in entries {
+                let entry = entry.context(listed)?;
+                // One that went meanwhile is not left.
+                let Ok(written) = entry.metadata().and_then(|meta| meta.modified()) else {
+                    continue;
+                };
+                let is_old = now.duration_since(written).is_ok_and(|age| age >= kept);
+                if is_old && entry.file_name().to_str().is_some_and(takes) {
+                    left.push(entry.path());
+                }
+            }
+            Ok(())
+        };
+        look(&self.staging(), |_| true)?;
+        look(&self.roots(), |name| name.ends_with(".partial"))?;
+        look(&self.root, |name| {
+            name.ends_with(".partial") || name.starts_with('.') && name.ends_with(".staging")
+        })?;
+        Ok(left)
     }
 
     fn staged_path(&self, what: &str) -> PathBuf {
@@ -524,7 +700,11 @@ impl PublicationStore {
             .join(format!("{what}.{}.partial", Uuid::now_v7()))
     }
 
-    /// Reads the JSON record at `path`; `None` where there is none.
+    /// Reads the JSON record at `path`; `None` where there is none, or one that does not read.
+    ///
+    /// A record is renamed into place and not synced, so a power loss may leave it empty or cut
+    /// short under its name. Every record says what can be found out or done again, so such a one
+    /// is no record: the step runs again and writes it anew.
     pub(crate) fn read_record<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
@@ -533,9 +713,13 @@ impl PublicationStore {
                 return Err(error).context(IoSnafu { op: "read", path });
             }
         };
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .context(RecordSnafu { path })
+        match serde_json::from_slice(&bytes) {
+            Ok(record) => Ok(Some(record)),
+            Err(error) => {
+                tracing::warn!(path = %path.display(), bytes = bytes.len(), %error, "a publication's record does not read: what it said is made again");
+                Ok(None)
+            }
+        }
     }
 
     /// Writes the JSON record at `path` whole: a staged file renamed over it.
@@ -616,6 +800,11 @@ pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
 /// of its sealed length. A file gone, added or of another length, a symlink or a special file
 /// ends the step.
 pub fn compare_layout(dir: &Path, layout: &[LayoutEntry]) -> Result<()> {
+    compare_laid_out(dir, layout, &[])
+}
+
+/// [`compare_layout`], of a copy that may lack the files `chained` names.
+fn compare_laid_out(dir: &Path, layout: &[LayoutEntry], chained: &[&str]) -> Result<()> {
     let mut found = BTreeSet::new();
     walk(dir, dir, &mut found)?;
     let expected: BTreeSet<&str> = layout.iter().map(|e| e.name.as_str()).collect();
@@ -624,6 +813,9 @@ pub fn compare_layout(dir: &Path, layout: &[LayoutEntry]) -> Result<()> {
     }
     for entry in layout {
         if !found.contains(&entry.name) {
+            if chained.contains(&entry.name.as_str()) {
+                continue;
+            }
             return changed(format!("{} is gone", entry.name));
         }
         let path = dir.join(&entry.name);
@@ -673,9 +865,11 @@ fn walk(root: &Path, dir: &Path, found: &mut BTreeSet<String>) -> Result<()> {
     Ok(())
 }
 
-/// The descriptor-derived key of an immutable file: `<dev>-<ino>-<len>-<mtime>.<mtime_nsec>`.
-pub(crate) fn file_key(path: &Path) -> Result<String> {
-    let meta = fs::metadata(path).context(IoSnafu { op: "stat", path })?;
+/// The key of the immutable file that `file`, opened at `path`, is:
+/// `<dev>-<ino>-<len>-<mtime>.<mtime_nsec>`. The descriptor gives it: the path may name another
+/// file by now.
+pub(crate) fn file_key(file: &File, path: &Path) -> Result<String> {
+    let meta = file.metadata().context(IoSnafu { op: "stat", path })?;
     Ok(format!(
         "{}-{}-{}-{}.{}",
         meta.dev(),
@@ -715,6 +909,42 @@ impl ByteSource for FileSource {
             length: buf.len() as u64,
             size: self.len,
         })
+    }
+}
+
+/// Hashes what is written through it, so that a file is named without being read again.
+pub(crate) struct Hashed<W> {
+    inner: W,
+    hasher: Sha256,
+    len: u64,
+}
+
+impl<W: Write> Hashed<W> {
+    pub(crate) fn new(inner: W) -> Self {
+        Hashed {
+            inner,
+            hasher: Sha256::new(),
+            len: 0,
+        }
+    }
+
+    /// The SHA-256 of the bytes written, and their number.
+    pub(crate) fn finish(self) -> (ObjectDigest, u64) {
+        let digest = ObjectDigest::from_bytes(self.hasher.finalize().into());
+        (digest, self.len)
+    }
+}
+
+impl<W: Write> Write for Hashed<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 

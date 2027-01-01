@@ -40,6 +40,16 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display(
+        "the desktop did not open: {reason}. Taking its access away failed too: {cleanup}"
+    ))]
+    Cleanup {
+        reason: String,
+        cleanup: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the ownership record is unreadable"))]
     Record {
         #[snafu(source)]
@@ -56,13 +66,25 @@ pub enum Error {
     },
 }
 
+impl Error {
+    /// The refusal as the helper's standard error says it: with the system's own reason where a
+    /// system call failed. What a decoder says is left out, since it can quote the request, which
+    /// holds the password.
+    pub fn message(&self) -> String {
+        match self {
+            Error::System { error, .. } => format!("{self}: {error}"),
+            other => other.to_string(),
+        }
+    }
+}
+
 impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
             Error::Request { source, .. } => source.status_code(),
             Error::RequestDeadline { .. } => StatusCode::Internal(InternalCode::InvalidRequest),
             Error::Refused { .. } => StatusCode::Internal(InternalCode::Conflict),
-            Error::System { .. } | Error::Record { .. } => {
+            Error::System { .. } | Error::Cleanup { .. } | Error::Record { .. } => {
                 StatusCode::Internal(InternalCode::StartFailed)
             }
             Error::Unsupported { .. } => StatusCode::Internal(InternalCode::Unsupported),

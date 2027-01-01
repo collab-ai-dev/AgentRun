@@ -9,9 +9,6 @@ use crate::kernel::Kernel;
 use crate::lock::Lock;
 use crate::platform::{Errno, SysResult};
 
-/// How long the watcher thread waits before it looks whether the kernel still lives.
-const POLL_NS: u64 = 1_000_000_000;
-
 /// One event of the watcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AsyncEvent {
@@ -114,10 +111,12 @@ impl Watcher {
     }
 }
 
-/// The watcher thread's loop: it ends when the kernel is gone.
+/// The watcher thread's loop. It waits with no end: the kernel lives as long as the process does,
+/// and an idle sandbox wakes no thread. (A host of the tests, whose kernels end before the
+/// process, returns from the wait now and then, and the loop ends with its kernel.)
 fn watch(host: &Arc<dyn crate::platform::Host>, kernel: &Weak<Kernel>) {
     loop {
-        let waiting = host.async_poll(Some(POLL_NS));
+        let waiting = host.async_poll(None);
         let Some(k) = kernel.upgrade() else {
             return;
         };

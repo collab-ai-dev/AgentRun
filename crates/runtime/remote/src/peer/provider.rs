@@ -1,6 +1,7 @@
 //! What a provider serves: an object it holds complete under its own name, a canonical
 //! document, a publication root. Each is read from verified, locally pinned bytes: a document
-//! and a root are hashed against the digest they are asked by before they are served.
+//! and a root are hashed against the digest they are asked by before they are served. An object
+//! named by assignment has no digest: its reader checks each frame, as over any other source.
 
 use std::io;
 use std::path::PathBuf;
@@ -10,16 +11,18 @@ use agentrun_identity::ObjectDigest;
 use agentrun_remote_reads::{CompleteDirectory, CompleteObjects, Naming, ObjectRef};
 use sha2::{Digest, Sha256};
 
+use crate::held_dirs::HeldDirs;
+
 /// The most bytes of a document a provider serves.
 pub const MAX_DOCUMENT_BYTES: u64 = 16 << 20;
 
 /// The bytes a provider holds.
 pub trait HeldBytes: Send + Sync + std::fmt::Debug {
-    /// Fills `buf` from `offset` of the object `digest` of `size` bytes; `false` where the
+    /// Fills `buf` from `offset` of the object `name` of `size` bytes; `false` where the
     /// node does not hold it complete.
     fn read_object(
         &self,
-        digest: &ObjectDigest,
+        name: &ObjectName,
         size: u64,
         offset: u64,
         buf: &mut [u8],
@@ -42,17 +45,32 @@ pub struct LocalHeld {
     roots: Vec<PathBuf>,
 }
 
+/// How long the provider keeps the files it served open: what the store's eviction takes is freed
+/// once nobody has it open.
+pub const OPEN_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The files of one directory the provider knows at most, open or absent, between two closes.
+const MOST_KNOWN: usize = 1024;
+
 impl LocalHeld {
-    /// Objects in `objects` (named `sha256:<hex>`), documents in `documents` and roots in
-    /// `roots` (each named by its digest's text).
-    pub fn new(objects: Vec<PathBuf>, documents: Vec<PathBuf>, roots: Vec<PathBuf>) -> Self {
+    /// Closes every file it has open; a read after that opens its own again. May wait on the disk,
+    /// where a file was removed meanwhile.
+    pub fn close_files(&self) {
+        for dir in &self.objects {
+            dir.close_all();
+        }
+    }
+
+    /// What `held` names, each file named by its digest's text.
+    pub fn new(held: HeldDirs) -> Self {
         LocalHeld {
-            objects: objects
+            objects: held
+                .objects
                 .iter()
                 .map(|dir| CompleteDirectory::new(dir, Naming::Name))
                 .collect(),
-            documents,
-            roots,
+            documents: held.documents,
+            roots: held.roots,
         }
     }
 
@@ -80,13 +98,16 @@ impl LocalHeld {
 impl HeldBytes for LocalHeld {
     fn read_object(
         &self,
-        digest: &ObjectDigest,
+        name: &ObjectName,
         size: u64,
         offset: u64,
         buf: &mut [u8],
     ) -> io::Result<bool> {
-        let object = ObjectRef::new(ObjectName::Content(*digest), size);
+        let object = ObjectRef::new(*name, size);
         for dir in &self.objects {
+            if dir.known_files() >= MOST_KNOWN {
+                dir.close_all();
+            }
             if dir.read(&object, offset, buf)? {
                 return Ok(true);
             }

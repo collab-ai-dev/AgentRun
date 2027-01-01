@@ -81,19 +81,19 @@ fn every_capability_is_decided_and_logged_before_the_first_refusal_answers() {
     let family = CapabilityFamily::new();
     let prober = Table::default()
         .with(C::Kvm, false)
-        .with(C::VhostVsock, true)
+        .with(C::VmmAccounts, true)
         .with(C::Landlock, false);
-    let wanted = [(C::Kvm, None), (C::VhostVsock, None), (C::Landlock, None)];
+    let wanted = [(C::Kvm, None), (C::VmmAccounts, None), (C::Landlock, None)];
     let refusal =
         HostCapabilities::decide(Process::Control, &wanted, &prober, &family).unwrap_err();
     assert_eq!(refusal.refused_capability(), Some(C::Kvm));
     assert_eq!(
         *prober.asked.borrow(),
-        vec![C::Kvm, C::VhostVsock, C::Landlock]
+        vec![C::Kvm, C::VmmAccounts, C::Landlock]
     );
     // The capability that was decided is exported; the refused ones are not.
     assert_eq!(family.len(), 1);
-    assert_eq!(family.enabled(Process::Control, C::VhostVsock), Some(true));
+    assert_eq!(family.enabled(Process::Control, C::VmmAccounts), Some(true));
 }
 
 #[test]
@@ -111,4 +111,17 @@ fn a_bad_request_is_refused_before_anything_is_probed() {
     assert!(matches!(foreign, Err(Error::NotUsedBy { .. })));
     assert!(prober.asked.borrow().is_empty());
     assert!(family.is_empty());
+}
+
+#[test]
+fn the_meltdown_line_is_stated_as_the_kernel_writes_it() {
+    for (file, line) in [
+        ("Not affected\n", Some("Not affected")),
+        ("Mitigation: PTI\n", Some("Mitigation: PTI")),
+        ("Vulnerable\n", Some("Vulnerable")),
+        ("", None),
+        (" \n", None),
+    ] {
+        assert_eq!(stated(file).as_deref(), line, "{file:?}");
+    }
 }

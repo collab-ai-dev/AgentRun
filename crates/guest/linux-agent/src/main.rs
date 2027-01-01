@@ -9,6 +9,7 @@
 //! | `--env-exec [--set NAME=VALUE]... -- COMMAND [ARG...]` | Runs a command in the sandbox's default environment |
 //! | `--android-init` | Starts Android's init in its own namespaces |
 //! | `--android-ready [--for-ms N]` | Android's readiness: 0 ready, 1 not yet, 2 never, 3 failed |
+//! | `--android-serving` | Whether a booted Android has its services: 0 yes, 1 one is missing, 2 no Android, 3 failed |
 //! | `--android-exec -- PROGRAM [ARG...]` | Runs a program in Android's namespaces and environment |
 //!
 //! The agent is exempt from the workspace's allocator rule: it links the system allocator.
@@ -34,6 +35,7 @@ fn main() -> ExitCode {
         Some("--env-exec") => ExitCode::from(env_exec::run(rest)),
         Some("--android-init") => ExitCode::from(android::init()),
         Some("--android-ready") => ExitCode::from(android::ready(rest)),
+        Some("--android-serving") => ExitCode::from(android::serving(rest)),
         Some("--android-exec") => ExitCode::from(android::exec(rest)),
         None => report(agent(), "the agent cannot start"),
         Some(_) => {

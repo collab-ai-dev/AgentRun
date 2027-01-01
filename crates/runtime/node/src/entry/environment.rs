@@ -14,7 +14,9 @@
 //! revision needs equal values, and it keeps a replacement's outcome under its key. So a delivery
 //! is committed with its operation once the agent answered, and a retry of one whose commit was
 //! lost lands on the agent's answer again: nothing is journaled ahead of the guest's call, and
-//! recovery has nothing to finish.
+//! recovery has nothing to finish. A restart alone is written into the row before the guest is
+//! asked: while its outcome is unknown the guest may be between two applications, which no
+//! capture is to keep.
 //!
 //! A ready SDK daemon is a second consumer: an update initializes it again with the complete map
 //! once the agent took it. Each consumer sees a whole revision, but the two are not delivered
@@ -25,7 +27,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use agentrun_identity::{OperationId, SandboxId};
+use agentrun_identity::{ExecutionId, OperationId, SandboxId, SemanticDigest};
 use agentrun_node_store::{NodeState, SandboxEntry, WriterUse};
 use agentrun_vmm_driver::Driver;
 use serde::{Deserialize, Serialize};
@@ -35,14 +37,17 @@ use crate::entry::{Mutation, check_run, live_row};
 use crate::error::{EngineError, Result};
 use crate::restore::guest_failure;
 use crate::subsystems::{
-    ApplicationRestart, EnvironmentDelivery, EnvironmentMode, GuestApplication, GuestEnvironment,
-    GuestTarget,
+    ApplicationRestart, EnvironmentDelivery, EnvironmentMode, GuestAgent, GuestApplication,
+    GuestEnvironment, GuestError, GuestTarget,
 };
 
 /// The bound of a delivery or a read of the guest.
 const GUEST_BOUND: Duration = Duration::from_secs(15);
 /// The longest application restart.
 pub const MAX_RESTART: Duration = Duration::from_millis(1_860_000);
+/// How long after its limit a restart in a guest is surely over: the ask on its way, and the end of
+/// the application's processes.
+const RESTART_SLACK: Duration = Duration::from_secs(10);
 /// The restart bound where the request names none.
 const DEFAULT_RESTART: Duration = Duration::from_secs(60);
 
@@ -142,6 +147,34 @@ pub(crate) fn delivery_incomplete(entry: &SandboxEntry) -> bool {
         .ok()
         .flatten()
         .is_some_and(|view| view.incomplete())
+}
+
+/// A restart of the application that its guest was asked for and whose outcome nobody read yet, in
+/// the place of the outcome in a run's row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AwaitedRestart {
+    /// The operation that asked for it.
+    awaits: OperationId,
+    digest: SemanticDigest,
+    /// The run whose guest was asked.
+    execution_id: ExecutionId,
+    /// When the guest has ended it, whether anybody heard of that or not: a restart has a limit
+    /// that holds in the guest.
+    until_ms: i64,
+}
+
+/// The restart whose outcome the run of `entry` waits for.
+fn awaited(entry: &SandboxEntry) -> Option<AwaitedRestart> {
+    let section = entry.record.application.as_ref()?;
+    let awaited = decode::<AwaitedRestart>(section, "a restart's record").ok()?;
+    (entry.record.execution_id == Some(awaited.execution_id)).then_some(awaited)
+}
+
+/// Whether the guest of `entry` may be between its old application and its new one: a restart was
+/// asked of it, and its answer was lost less than the restart's limit ago.
+pub(crate) fn restarts_unknown(entry: &SandboxEntry, now_ms: i64) -> bool {
+    awaited(entry).is_some_and(|restart| restart.until_ms > now_ms)
 }
 
 /// Which map a row names: the guest run's epoch and the revision, or none where no delivery
@@ -364,8 +397,8 @@ pub(crate) fn deliver_start<D: Driver + 'static>(
 
 /// Replaces a restored guest's application once it is ready, under the environment the start
 /// delivered (or the one the guest holds): `Err` with why where the replacement is not ready.
-pub(crate) fn replace_at_start<D: Driver + 'static>(
-    core: &Core<D>,
+pub(crate) fn replace_at_start(
+    guest: &dyn GuestAgent,
     target: &GuestTarget,
     operation: OperationId,
     delivered: Option<&EnvironmentView>,
@@ -374,8 +407,7 @@ pub(crate) fn replace_at_start<D: Driver + 'static>(
     let (epoch, revision) = match delivered {
         Some(view) => (view.epoch.clone(), view.revision),
         None => {
-            let held = core
-                .guest
+            let held = guest
                 .set_environment(
                     target,
                     &format!("{operation}:environment:read"),
@@ -386,8 +418,7 @@ pub(crate) fn replace_at_start<D: Driver + 'static>(
             (held.epoch, held.revision)
         }
     };
-    let application = core
-        .guest
+    let application = guest
         .replace_application(
             target,
             &format!("{operation}:application"),
@@ -619,8 +650,10 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Restarts a running sandbox's application under the environment version and generation
-    /// the caller read, and waits for its readiness check: answers it `ready` or `failed`. A
-    /// restart with no answer is not recorded: an identical retry fetches the guest's outcome.
+    /// the caller read, and waits for its readiness check: answers it `ready` or `failed`. The row
+    /// says before the guest is asked that a restart runs. One whose answer is lost stays recorded
+    /// so, and refuses captures, a resize and another restart until its limit is over: an
+    /// identical retry fetches the guest's outcome before that.
     pub fn restart_application(
         &self,
         sandbox: SandboxId,
@@ -651,10 +684,29 @@ impl<D: Driver + 'static> Engine<D> {
                 ))
             });
         }
-        let entry = live_row(core, sandbox)?;
+        let mut entry = live_row(core, sandbox)?;
         let target = running_target(core, &entry, "an application restart")?;
         check_run(&entry, mutation.run)?;
-        if let Some(view) = environment_of(&entry)?
+        let again = awaited(&entry).filter(|restart| restart.awaits == mutation.operation_id);
+        if again
+            .as_ref()
+            .is_some_and(|restart| restart.digest != mutation.digest)
+        {
+            return Err(EngineError::IdempotencyConflict {
+                operation: mutation.operation_id,
+                location: snafu::location!(),
+            });
+        }
+        if again.is_none() && restarts_unknown(&entry, core.now_ms()) {
+            return Err(EngineError::conflict(
+                sandbox,
+                entry.state,
+                "an application restart while another has no outcome",
+            ));
+        }
+        // A retry asks for the outcome of what the guest was asked under the version it named.
+        if again.is_none()
+            && let Some(view) = environment_of(&entry)?
             && (view.epoch != request.expected_epoch || view.revision != request.expected_revision)
         {
             return Err(EngineError::conflict(
@@ -669,19 +721,57 @@ impl<D: Driver + 'static> Engine<D> {
                 "an application restart is given at least 100 ms",
             ));
         }
-        let application = core
-            .guest
-            .replace_application(
-                &target,
-                &format!("{}:application", mutation.operation_id),
-                &ApplicationRestart {
-                    expected_epoch: request.expected_epoch,
-                    expected_revision: request.expected_revision,
-                    expected_generation: Some(request.expected_generation),
-                },
-                Instant::now() + bound,
+        let step = |entry: &SandboxEntry, section| {
+            let mut draft = entry.to_draft();
+            draft.updated_at_ms = core.now_ms();
+            draft.record.application = section;
+            core.commit(
+                &mutation.operation_id,
+                WriterUse::Step,
+                sandbox,
+                Some(draft),
+                &[],
+                None,
             )
-            .map_err(|error| guest_failure(sandbox, error))?;
+        };
+        let before = entry.record.application.clone();
+        if again.is_none()
+            && let Some(execution_id) = entry.record.execution_id
+        {
+            let limit = i64::try_from((bound + RESTART_SLACK).as_millis()).unwrap_or(i64::MAX);
+            let restart = AwaitedRestart {
+                awaits: mutation.operation_id,
+                digest: mutation.digest,
+                execution_id,
+                until_ms: core.now_ms().saturating_add(limit),
+            };
+            entry = step(&entry, section(&restart)?)?
+                .ok_or_else(|| EngineError::invalid("a restart's record wrote no row"))?;
+        }
+        let asked = core.guest.replace_application(
+            &target,
+            &format!("{}:application", mutation.operation_id),
+            &ApplicationRestart {
+                expected_epoch: request.expected_epoch,
+                expected_revision: request.expected_revision,
+                expected_generation: Some(request.expected_generation),
+            },
+            Instant::now() + bound,
+        );
+        let application = match asked {
+            Ok(application) => application,
+            Err(error) => {
+                // A guest that refused changed nothing, so nobody waits for an outcome.
+                if matches!(
+                    error,
+                    GuestError::Refused { .. } | GuestError::Unsupported { .. }
+                ) {
+                    let before = before.filter(|_| again.is_none());
+                    step(&entry, before)?;
+                }
+                return Err(guest_failure(sandbox, error));
+            }
+        };
         let view = ApplicationView::of(application, Some(mutation.operation_id));
         let now = core.now_ms();
         let mut draft = entry.to_draft();

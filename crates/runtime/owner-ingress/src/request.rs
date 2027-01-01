@@ -4,8 +4,9 @@
 //! `Upgrade` it stands for: its `:protocol` names the upgrade.
 
 use agentrun_error::DataPlaneCode;
+use agentrun_http_server::{check_framing, check_segments};
 use agentrun_identity::SandboxId;
-use agentrun_ticket::Access;
+use agentrun_ticket::{Access, CAP_QUERY};
 use http::header::{AUTHORIZATION, CONNECTION, HeaderMap, UPGRADE};
 use http::{Method, Request};
 
@@ -36,6 +37,8 @@ pub enum Target {
     Screen,
     /// A desktop guest's pointer.
     Pointer,
+    /// The elements and keys of a desktop guest's applications.
+    Accessibility,
 }
 
 impl Target {
@@ -47,6 +50,7 @@ impl Target {
             Target::Internal { port, .. } => Access::Ingress(*port),
             Target::Screen => Access::Screen,
             Target::Pointer => Access::Pointer,
+            Target::Accessibility => Access::Accessibility,
         }
     }
 
@@ -55,8 +59,9 @@ impl Target {
         matches!(self, Target::Internal { .. })
     }
 
-    /// Whether the request is a desktop route.
-    pub fn is_desktop(&self) -> bool {
+    /// Whether the request only looks at a desktop or points at it: it opens no session, and
+    /// wakes nobody.
+    pub fn only_looks_or_points(&self) -> bool {
         matches!(self, Target::Screen | Target::Pointer)
     }
 }
@@ -116,6 +121,8 @@ pub fn upgrade_of<B>(request: &Request<B>) -> Option<String> {
 
 /// Reads a request's route, refusing a malformed one with `400 invalid_ingress_request`.
 pub fn parse<B>(request: &Request<B>) -> Result<Parsed, Refusal> {
+    // The public ingress checks these too. This is the last server before the guest, whoever sends.
+    check_framing(request.version(), request.headers()).map_err(Refusal::invalid)?;
     let upgrade = upgrade_of(request);
     let method = if request.method() == Method::CONNECT {
         if upgrade.is_none() {
@@ -135,6 +142,7 @@ pub fn parse<B>(request: &Request<B>) -> Result<Parsed, Refusal> {
             (Some("ports"), Some(port), None) => Target::Port(port_of(port)?),
             (Some("screen"), None, None) => Target::Screen,
             (Some("pointer"), None, None) => Target::Pointer,
+            (Some("accessibility"), None, None) => Target::Accessibility,
             _ => return Err(malformed()),
         };
         (id, target)
@@ -145,7 +153,13 @@ pub fn parse<B>(request: &Request<B>) -> Result<Parsed, Refusal> {
         let mut path_and_query = String::with_capacity(rest.len());
         path_and_query.push('/');
         path_and_query.push_str(parts.next().unwrap_or_default());
+        check_segments(&path_and_query).map_err(Refusal::invalid)?;
         if let Some(query) = request.uri().query() {
+            if query.split('&').any(names_ticket) {
+                return Err(Refusal::invalid(
+                    "a forwarded query still has the ticket of its client",
+                ));
+            }
             path_and_query.push('?');
             path_and_query.push_str(query);
         }
@@ -175,9 +189,11 @@ pub fn parse<B>(request: &Request<B>) -> Result<Parsed, Refusal> {
                 return Err(Refusal::invalid("the screen route takes a plain GET"));
             }
         }
-        Target::Pointer => {
+        Target::Pointer | Target::Accessibility => {
             if method != Method::POST || upgrade.is_some() {
-                return Err(Refusal::invalid("the pointer route takes a plain POST"));
+                return Err(Refusal::invalid(
+                    "the pointer and accessibility routes take a plain POST",
+                ));
             }
         }
         Target::Internal { .. } => {
@@ -198,6 +214,12 @@ pub fn parse<B>(request: &Request<B>) -> Result<Parsed, Refusal> {
         upgrade,
         method,
     })
+}
+
+/// Whether a piece of a query is the ticket that a client may give there, which the guest never
+/// sees.
+fn names_ticket(piece: &str) -> bool {
+    piece.split('=').next() == Some(CAP_QUERY)
 }
 
 fn port_of(text: &str) -> Result<u16, Refusal> {

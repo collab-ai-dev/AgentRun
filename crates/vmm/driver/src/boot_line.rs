@@ -13,8 +13,7 @@ use std::net::IpAddr;
 
 use agentrun_vmm_ir::{GuestArch, GuestOs, GuestRuntime, VmDescription};
 
-/// The order of the free blocks the balloon reports: blocks of `4096 << 6` bytes (256 KiB).
-pub const DEFAULT_PAGE_REPORTING_ORDER: u32 = 6;
+use crate::mappings::PageReporting;
 
 /// The reclaim age of a class that sets none, in milliseconds.
 pub const DEFAULT_RECLAIM_MIN_AGE_MS: u64 = 30_000;
@@ -241,6 +240,8 @@ pub struct BootLine {
     pub reclaim_min_age_ms: u64,
     /// The node's kernel features.
     pub kernel_features: KernelFeatures,
+    /// How the order of the free blocks the guest reports is picked.
+    pub page_reporting: PageReporting,
     /// The guest link of the node's native network; none on a node with no native network.
     pub network: Option<GuestNetwork>,
 }
@@ -250,6 +251,7 @@ impl Default for BootLine {
         BootLine {
             reclaim_min_age_ms: DEFAULT_RECLAIM_MIN_AGE_MS,
             kernel_features: KernelFeatures::default(),
+            page_reporting: PageReporting::default(),
             network: None,
         }
     }
@@ -334,9 +336,10 @@ pub fn node_words(description: &VmDescription, base: &str, line: &BootLine) -> V
         }
     }
     if !names(base, "page_reporting.page_reporting_order") {
-        words.push(format!(
-            "page_reporting.page_reporting_order={DEFAULT_PAGE_REPORTING_ORDER}"
-        ));
+        let boots_with = spec.boot.boot_mem_mib();
+        let most = (spec.boot.mem_max_mib()).map_or(boots_with, |max| max.max(boots_with));
+        let order = line.page_reporting.order(most.saturating_mul(1 << 20));
+        words.push(format!("page_reporting.page_reporting_order={order}"));
     }
     for feature in KernelFeature::ALL {
         if feature == KernelFeature::CpuMitigations && spec.sentry {

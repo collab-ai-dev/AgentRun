@@ -2,8 +2,8 @@
 //! kernel's vsock on Linux.
 //!
 //! Through a hybrid socket the node writes `CONNECT <port>\n` and reads `OK <host port>\n`;
-//! every byte after that line is the guest port's. The line is read a byte at a time, so no byte
-//! of the guest's stream is taken with it.
+//! every byte after that line is the guest port's. The line is looked at before it is taken, so no
+//! byte of the guest's stream is taken with it.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -12,8 +12,9 @@ use agentrun_guest_wire::ForwardPrelude;
 use agentrun_guest_wire::transport::{
     FORWARD_PORT, MAX_CONNECT_REPLY_BYTES, VSOCK_SOCKET, connect_line, parse_connect_reply,
 };
+use rustix::net::RecvFlags;
 use snafu::ResultExt;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 use tokio::time::Instant;
 
@@ -114,20 +115,26 @@ impl VsockTarget {
     }
 }
 
-/// Reads one line, its newline included, at most `max` bytes, a byte at a time; `None` when the
-/// peer closes before a newline, and an error past `max` bytes.
+/// Reads one line, its newline included, at most `max` bytes, and no byte after it: those are the
+/// stream's. `None` when the peer closes before a newline, and an error past `max` bytes.
 pub(crate) async fn read_line(
     stream: &mut UnixStream,
     max: usize,
 ) -> std::io::Result<Option<Vec<u8>>> {
     let mut line = Vec::with_capacity(max);
     loop {
-        let mut byte = [0u8; 1];
-        if stream.read(&mut byte).await? == 0 {
+        let mut piece = [0u8; PIECE];
+        let bound = PIECE.min(max - line.len());
+        let seen = peek(stream, &mut piece[..bound]).await?;
+        if seen == 0 {
             return Ok(None);
         }
-        line.push(byte[0]);
-        if byte[0] == b'\n' {
+        let end = piece[..seen].iter().position(|byte| *byte == b'\n');
+        // What was seen stands in the socket: this waits for nothing.
+        let taken = &mut piece[..end.map_or(seen, |at| at + 1)];
+        stream.read_exact(taken).await?;
+        line.extend_from_slice(taken);
+        if end.is_some() {
             return Ok(Some(line));
         }
         if line.len() >= max {
@@ -135,6 +142,24 @@ pub(crate) async fn read_line(
                 std::io::ErrorKind::InvalidData,
                 "a line past its bound",
             ));
+        }
+    }
+}
+
+/// The bytes of a line looked at in one call: every line of a dial is shorter.
+const PIECE: usize = 64;
+
+/// Copies what stands next in the socket into `into` and leaves it there.
+async fn peek(stream: &UnixStream, into: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        stream.readable().await?;
+        let seen = stream.try_io(Interest::READABLE, || {
+            let (_, seen) = rustix::net::recv(stream, &mut *into, RecvFlags::PEEK)?;
+            Ok(seen)
+        });
+        match seen {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            seen => return seen,
         }
     }
 }

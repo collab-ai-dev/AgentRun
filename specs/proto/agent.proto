@@ -14,6 +14,7 @@ message HostEnvelope {
     SessionInput session_input = 3;
     FileInput file_input = 4;
     FileCredit file_credit = 5;
+    OutputCredit output_credit = 6;
   }
 }
 
@@ -26,6 +27,8 @@ message GuestEnvelope {
     ResponseData response_data = 4;
     FileOutput file_output = 5;
     FileCredit file_credit = 6;
+    ExecutionCredit execution_credit = 7;
+    SessionCredit session_credit = 8;
   }
 }
 
@@ -50,6 +53,28 @@ message SessionInput {
   bytes data = 4;
   bool eof = 5;
   uint64 offset = 6;
+}
+
+// The agent takes the execution's input below `up_to`; it rises as the process reads. Wire 1.8.
+message ExecutionCredit {
+  uint64 execution_id = 1;
+  uint64 up_to = 2;
+}
+
+// The same of a session's input. Wire 1.8.
+message SessionCredit {
+  uint64 session_id = 1;
+  uint64 up_to = 2;
+}
+
+// The client takes the stream's output below `up_to`, of a process that it attached with an `output_window`. Wire 1.8.
+message OutputCredit {
+  oneof process {
+    uint64 execution_id = 1;
+    uint64 session_id = 2;
+  }
+  OutputStream stream = 3;
+  uint64 up_to = 4;
 }
 
 message ExecutionOutput {
