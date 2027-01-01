@@ -221,6 +221,24 @@ pub enum DeathReason {
     BackingLost,
 }
 
+/// The judgement of the remote process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "state")]
+pub enum RemoteHealthLabel {
+    /// No beat read yet.
+    Unknown,
+    /// It serves and presents devices.
+    Serving,
+    /// It recovers, or presents no device.
+    NotServing,
+    /// It stopped beating, or its shared state stalls.
+    Hung,
+    /// It ended.
+    Down,
+    /// It speaks another major version of the channel.
+    OtherVersion,
+}
+
 /// How the sentry of a sandbox ended, as its guest's agent says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "kind")]
@@ -1282,6 +1300,8 @@ pub struct EngineMetrics {
     pub launch_plans: Gauge,
     /// 1 while the remote process serves, judged by its beats; 0 otherwise.
     pub remote_up: Gauge,
+    /// 1 for the judgement of the remote process that holds now.
+    pub remote_health: Gauge<RemoteHealthLabel, { RemoteHealthLabel::CARDINALITY }>,
     /// 1 while the network process serves, judged by its beats; 0 otherwise.
     pub net_up: Gauge,
     /// 1 while the node reports its traffic degraded: its mark epoch is retiring, or its

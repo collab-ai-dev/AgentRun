@@ -127,8 +127,8 @@ pub use kp::{Crash, Point};
 pub use metrics::{
     BackingEnd, CreateRefusal, EngineMetrics, EnvdClosed, EnvdPart, EnvdStart, EnvdTimed,
     FactPlane, METRICS, NodePhases, OperationLabel, PHASES, PhaseLabel, PolicyReadSource,
-    ReplicaOutcome, ReportKind, RosterWrite, RowState, SentryEndLabel, SlowStartLine,
-    StartupFillState, TemplateTargetState, Timeline, VersionDropLabel,
+    RemoteHealthLabel, ReplicaOutcome, ReportKind, RosterWrite, RowState, SentryEndLabel,
+    SlowStartLine, StartupFillState, TemplateTargetState, Timeline, VersionDropLabel,
 };
 pub use placement::TicketRequest;
 pub use recovery::finish::FinishReport;

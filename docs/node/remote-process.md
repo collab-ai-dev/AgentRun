@@ -719,7 +719,12 @@ write-behind rooms, the startup floor).
 | The control process restarts | Nothing changes for the remote process; the new control process re-learns the backings with `List` |
 
 The control process watches the remote process over a health connection (`Watch`, a beat every
-500 ms). The end of a watch is the end of the process as far as the node knows: it is **down** until the next beat. A
+500 ms). The first beat names the process, and the control process holds it (a `pidfd`) beside the connection: a child or a
+stopped thread may keep the connection of an ended process open. The end of either is the end of the process as far as the
+node knows: it is **down** until the next beat. Where the control process sees no process of that ID and start time, as
+from another PID namespace, the connection alone tells. A process that answers the watch with another major of the channel is
+of **another version**, which the log and `agentrun_remote_health` tell apart from down; its backings are withdrawn like those of a
+process that is down. A
 dial alone proves nothing, because the service manager keeps the socket of a process that is gone and connects to
 it stay queued; one that finds the queue full gives up after 1 s. The process is **hung** after 10 missed beats (5 s), or when its shared state
 leaves a probe unanswered for 5 s; a silent process is not taken for down before that, which would withdraw the node's

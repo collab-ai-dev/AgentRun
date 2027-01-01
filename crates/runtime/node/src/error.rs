@@ -399,6 +399,13 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display("the remote process is of another version: {source}"))]
+    RemoteVersion {
+        source: agentrun_node_channel::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the disk chains failed to {what}"))]
     Chain {
         what: String,
@@ -673,6 +680,7 @@ impl ErrorExt for EngineError {
             | EngineError::Record { .. }
             | EngineError::HolderUnreadable { .. } => I::StoreFailed,
             EngineError::Subsystem { error, .. } => return error.status_code(),
+            EngineError::RemoteVersion { source, .. } => return source.status_code(),
             EngineError::Chain { source, .. } => return source.status_code(),
             EngineError::NoWarm { stock_held, .. } => {
                 if *stock_held {
