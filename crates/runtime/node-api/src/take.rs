@@ -41,6 +41,21 @@ pub(crate) enum Took {
     },
 }
 
+/// Whether the node reaches now all that a network `needs` of it. The cell chose the node by what
+/// it stated last. A node that looks at nothing states nothing, and is not held to it.
+fn reaches<D: Driver + 'static>(
+    shared: &Shared<D>,
+    needs: &[internal::NodeNetworkRequirement],
+) -> bool {
+    if needs.is_empty() {
+        return true;
+    }
+    shared.settings.network_reach.as_ref().is_none_or(|reach| {
+        let reached = reach.reached();
+        needs.iter().all(|need| reached.contains(need))
+    })
+}
+
 /// Takes idle stock as `take` asks: the `offered` sandbox alone where one is named, and within
 /// `left` of its caller where that is known.
 pub(crate) async fn run<D: Driver + 'static>(
@@ -93,6 +108,7 @@ pub(crate) async fn run<D: Driver + 'static>(
     let mut options = StartOptions {
         mounts: crate::start::live_mounts(take.mounts.as_ref(), take.live_fs.as_ref())?,
         network: crate::start::network_binding(&take.network, &tenant, &shared.settings.native())?,
+        network_unreached: !reaches(shared, &take.network.required_capabilities),
         environment: take.env.clone().unwrap_or_default().into_iter().collect(),
         toolkits: crate::start::toolkit_start(
             take.toolkit_mounts.as_ref(),

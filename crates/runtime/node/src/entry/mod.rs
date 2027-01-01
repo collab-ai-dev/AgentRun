@@ -398,6 +398,8 @@ pub struct StartOptions {
     pub durable_version: Option<version_imports::DurableVersion>,
     /// The network the run's egress is admitted under; none admits no native egress.
     pub network: Option<NetworkBinding>,
+    /// The node does not reach now what the run's network needs of it: no stock serves a take.
+    pub network_unreached: bool,
     /// The environment a take's application restart delivers to the guest.
     pub environment: BTreeMap<String, String>,
     /// An archived resume's restore: the tenancy the anchor's resume gave this node and the

@@ -449,7 +449,8 @@ either was written with. The one written as the create is comes first.
 4. Derive the warm key from that start, under the covering profile's network, class and limits: a take matches stock of the create's own class
 and limits only, and never stock of another version.
 
-5. Try running stock, then frozen stock, on nodes not draining that report idle stock of the key and have room for each live mount's provider.
+5. Try running stock, then frozen stock, on nodes not draining that report idle stock of the key, reach what the create's network needs (its DNS
+servers over IPv4 or IPv6: the key names the network's shape and no server) and have room for each live mount's provider.
 
 6. Bound the take by what it does. A plain take has a quarter of the caller's remaining time, at most 3 s. A take that runs a synchronous
 after-restore hook (of stock restored from a checkpoint, and of all frozen stock, which its take restores) has the hook's timeout and 10 s

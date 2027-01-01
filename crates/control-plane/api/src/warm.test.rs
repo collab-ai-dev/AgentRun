@@ -3141,6 +3141,34 @@ mod restore {
         }
     }
 
+    /// The key of stock names the shape of its network and no DNS server, so stock that fits stands
+    /// on nodes that do not reach the server a create names.
+    #[tokio::test]
+    async fn a_take_passes_the_nodes_that_do_not_reach_the_create_s_dns_servers() {
+        for (server, asked) in [("2001:4860:4860::8888", [0, 3, 0]), ("8.8.8.8", [3, 0, 0])] {
+            let fixture = stocked_cell(3, 9);
+            let reaches: [&[&str]; 3] = [&["egress_connect_v4"], &["egress_connect_v6"], &[]];
+            let facts = reaches.into_iter().enumerate().map(|(n, names)| {
+                let mut node = Arc::unwrap_or_clone(serving(n, &[], 0));
+                Arc::make_mut(&mut node.traits).capabilities =
+                    names.iter().map(|name| (*name).to_owned()).collect();
+                Arc::new(node)
+            });
+            *fixture.placer.facts.lock() = facts.collect();
+            for n in 0..3 {
+                fixture.hands_over(n);
+            }
+            let mut request = startup_restore();
+            request["network"] = serde_json::to_value(default_network()).unwrap();
+            request["network"]["dns"] = json!({"servers": [{"address": server}]});
+            for _ in 0..3 {
+                let served = fixture.create_of(request.clone()).await.unwrap();
+                assert_eq!(served.served_from, Some(public::ServedFrom::Warm));
+            }
+            assert_eq!(fixture.asked(3), asked, "{server}");
+        }
+    }
+
     /// The checkpoint a create restores, the one its take asks for and the one stock is built of
     /// are one decision: when the cell's nodes change, all three move.
     #[tokio::test]

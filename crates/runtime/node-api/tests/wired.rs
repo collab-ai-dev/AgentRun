@@ -1258,6 +1258,80 @@ async fn disposition_answers_the_sandbox_a_take_of_running_stock_took() {
     assert_eq!(disposition.body["sandbox"]["sandbox_id"], stock.to_string());
 }
 
+/// What the node reaches, as a test says.
+#[derive(Debug, Default)]
+struct Reach(parking_lot::Mutex<Vec<internal::NodeNetworkRequirement>>);
+
+impl agentrun_node_api::NetworkReach for Reach {
+    fn reached(&self) -> Vec<internal::NodeNetworkRequirement> {
+        self.0.lock().clone()
+    }
+}
+
+/// The cell chose the node by what it stated last: what it reaches now decides, and a take that
+/// was answered with a sandbox answers it again whatever the node reaches since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_whose_network_the_node_does_not_reach_now_finds_no_stock() {
+    use internal::NodeNetworkRequirement::{EgressConnectV4, EgressConnectV6};
+    let reach = std::sync::Arc::new(Reach::default());
+    let of_node = std::sync::Arc::clone(&reach);
+    let node = TestNode::build(
+        |_, settings| {
+            settings.native_network = true;
+            settings.network_reach = Some(of_node);
+        },
+        true,
+    );
+    let router = node.router();
+    let key = "local:base:1x512:latency_sensitive:unlimited";
+    let stock = agentrun_identity::SandboxId::standalone_create(tenant(), node.tag());
+    node.engine()
+        .build_warm(agentrun_node::WarmBuildRequest {
+            create: node.boot_request(stock),
+            key: key.to_owned(),
+            network_open: false,
+        })
+        .unwrap();
+    let mut asked = network();
+    asked["required_capabilities"] = json!(["egress_connect_v6"]);
+    let operation = Uuid::now_v7();
+    for (reached, outcome) in [
+        (vec![], "no_warm"),
+        (vec![EgressConnectV4], "no_warm"),
+        (vec![EgressConnectV4, EgressConnectV6], "taken"),
+        (vec![], "taken"),
+    ] {
+        *reach.0.lock() = reached;
+        let body = json!({
+            "request_id": Uuid::now_v7(),
+            "expected_instance": {"node_id": "node1", "instance_uid": node.instance().uuid()},
+            "operation_id": operation,
+            "tenant_id": tenant().as_str(),
+            "key": key,
+            "resources": {"vcpus": 1, "mem_mib": 512, "disk_mib": 1024},
+            "effective_lifecycle": {"ttl_secs": 600, "on_expiry": "kill", "auto_resume": true},
+            "network": asked,
+            "labels": {},
+        });
+        valid::<internal::NodeTakeRequest>(&body);
+        let answer = call(
+            &router,
+            "POST",
+            "/internal/v1/warm:take",
+            Some(CONTROL),
+            &[],
+            Some(body),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+        assert_eq!(answer.body["outcome"], outcome, "{:#}", answer.body);
+        if outcome == "taken" {
+            let taken = &answer.body["sandbox"]["sandbox_id"];
+            assert_eq!(*taken, stock.to_string());
+        }
+    }
+}
+
 /// A node whose restore gate has `places` and whose starts lane has one.
 fn narrow(places: u64) -> TestNode {
     let tune = |settings: &mut agentrun_node::EngineSettings, _: &mut _| {
