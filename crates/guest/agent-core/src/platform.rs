@@ -10,7 +10,8 @@ use std::time::Duration;
 use agentrun_agent_state::SeedPlan;
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, BootMarks, Confinement, FileStatRequest, FileStatResponse,
-    HookPoints, IdleReclaim, OutputStream, RootfsState, RunAs, SentryEnd, TransferCommit,
+    FileWatchRequest, HookPoints, IdleReclaim, OutputStream, RootfsState, RunAs, SentryEnd,
+    TransferCommit, WatchEventKind,
 };
 use agentrun_guest_wire::{AgentError, IdempotencyKey};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -263,6 +264,22 @@ pub trait DownloadSource: Send + 'static {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
 }
 
+/// A change under a file watch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    /// What happened.
+    pub kind: WatchEventKind,
+    /// What it happened to, below the path that the watch names.
+    pub path: String,
+}
+
+/// A watch of a file or a directory, which ends as it is dropped. Dropping it blocks.
+pub trait FileWatcher: Send + 'static {
+    /// Waits for changes and answers them in their order; an error ends the watch. A wait that is
+    /// given up loses none: the next one answers them.
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = io::Result<Vec<FileChange>>> + Send + '_>>;
+}
+
 /// A guest system under the core.
 pub trait GuestPlatform: Send + Sync + 'static {
     /// The agent's build, for `HelloAck`.
@@ -309,6 +326,11 @@ pub trait GuestPlatform: Send + Sync + 'static {
 
     /// A path's metadata. Blocks.
     fn stat(&self, request: &FileStatRequest) -> Result<FileStatResponse, AgentError>;
+
+    /// Watches a file or a directory. Blocks; called on the runtime.
+    fn watch_files(&self, _request: &FileWatchRequest) -> Result<Box<dyn FileWatcher>, AgentError> {
+        Err(unsupported("this guest watches no files"))
+    }
 
     /// Runs an ordinary operation the core does not run itself.
     fn operate(

@@ -36,6 +36,7 @@ pub mod sentries;
 mod supervise;
 mod tally;
 mod transfer;
+mod watch;
 mod writer;
 
 pub use agent::{Agent, ConnectionSlot, KEEPALIVE_AFTER};
@@ -50,9 +51,9 @@ pub use forward::{
 pub use holds::{CheckHolds, HoldCount, unheld};
 pub use operations::APPLICATION_NAME;
 pub use platform::{
-    BoxFuture, DownloadSource, ExitInfo, GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation,
-    ProcessControl, ProcessInput, ProcessOutput, ReadyEvidence, Signal, SpawnError, SpawnedProcess,
-    UploadOpen, UploadSink,
+    BoxFuture, DownloadSource, ExitInfo, FileChange, FileWatcher, GuestPlatform, LaunchKind,
+    LaunchSpec, PlatformOperation, ProcessControl, ProcessInput, ProcessOutput, ReadyEvidence,
+    Signal, SpawnError, SpawnedProcess, UploadOpen, UploadSink,
 };
 pub use rest::{DaemonGroup, REST_AFTER, Rest, Talk};
 pub use room::WriteTries;

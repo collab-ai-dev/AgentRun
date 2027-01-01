@@ -463,7 +463,7 @@ its own, on every connection.
 |---|---|
 | `OpenTransfer` | An upload into a file or a download of it, as raw frames under credit; regular files and devices only |
 | `StatFile` | Metadata of one path |
-| `WatchFiles` | inotify; on queue overflow the tree is compared with its last record; at most 65,536 entries a watch; a watch ends with its connection |
+| `WatchFiles` | What changes in a file, a directory, or with `recursive` a whole tree, over inotify; at most 65,536 entries a watch; a watch ends with its connection |
 | Port forward | The line protocol on port 1025 ([contracts/guest-wire.md](../contracts/guest-wire.md#port-forwarding)) |
 
 | Transfer item | Upload | Download |
@@ -480,6 +480,20 @@ queue and grants credit as it writes, so a frozen or slow filesystem stalls that
 replaced file's owner, and its mode unless the open names one. The target is what a link names, not the link. An upload that ends in any other way leaves no
 file. A client that gives an upload up says so (`EndTransfer`), and its place and its file go at once. At the cap of open transfers, an open reclaims the upload without a connection longest. **No transfer
 calls `fsync`.**
+
+**A watch** is of the path that the request names, a link at its end followed, and it stands in the directory that holds it: a file that an
+editor replaces, or a directory that is removed and made again, stays watched. It ends with that directory. No link in the tree is followed.
+
+| Watch item | Rule |
+|---|---|
+| Order | Events of one watch come in the kernel's order; writes that follow each other and are read together are told once |
+| A new directory | Watched first and read then; what is in it is told as `created`, once |
+| A move | `renamed` names the old path. Where the new one is in the watch, it follows as `created`, with everything in it |
+| A directory that leaves | Its own event covers what it holds; `rm -r` removes, and so tells, each entry |
+| Lost events (the kernel's queue overflowed, or a filesystem in the tree was unmounted) | The tree is read again and compared with the record: what is new, gone or differs in inode, size or time is told. Something told before may be told again |
+| The bound | A larger tree is refused. In one that grows past it, a new entry is still told and not recorded, and a new directory is not looked into; the agent's log says so once |
+| A slow peer | Each event waits for its place in the data lane, so the kernel's queue fills, and the comparison finds what it lost |
+| Not seen | A write through a shared mapping; a filesystem that is mounted in the tree after the watch began |
 
 **A connection's writer.** One writer task owns a connection's write side and serves four bounded lanes in this order:
 

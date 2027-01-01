@@ -122,6 +122,9 @@ pub(crate) struct Shared<P> {
     /// The places of open transfers, each held by the transfer's open file.
     pub(crate) transfers: Arc<Semaphore>,
     pub(crate) next_transfer: AtomicU64,
+    /// The places of file watches.
+    pub(crate) watches: Arc<Semaphore>,
+    pub(crate) next_watch: AtomicU64,
     pub(crate) next_connection: AtomicU64,
     pub(crate) seeds: Mutex<SeedLedger>,
     pub(crate) hooks: Arc<Hooks>,
@@ -192,6 +195,8 @@ impl<P: GuestPlatform> Agent<P> {
                 uploads: Mutex::new(UploadLedger::new(bounds.completed_uploads)),
                 transfers: Arc::new(Semaphore::new(bounds.open_transfers)),
                 next_transfer: AtomicU64::new(1),
+                watches: Arc::new(Semaphore::new(bounds.watches)),
+                next_watch: AtomicU64::new(1),
                 next_connection: AtomicU64::new(1),
                 seeds: Mutex::new(SeedLedger::new()),
                 hooks: Arc::new(Hooks::default()),

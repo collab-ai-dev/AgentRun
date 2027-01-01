@@ -4,14 +4,16 @@
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use agentrun_agent_core::{
-    Agent, BoxFuture, ConnectionSlot, DownloadSource, ExitInfo, GuestPlatform, LaunchKind,
-    LaunchSpec, PlatformOperation, ProcessControl, ReadyEvidence, Signal, SpawnError,
-    SpawnedProcess, UploadOpen, UploadSink,
+    Agent, BoxFuture, ConnectionSlot, DownloadSource, ExitInfo, FileChange, FileWatcher,
+    GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation, ProcessControl, ReadyEvidence,
+    Signal, SpawnError, SpawnedProcess, UploadOpen, UploadSink,
 };
 use agentrun_agent_state::{AgentBounds, SeedPlan};
 use agentrun_guest_wire::agent::v1::output_credit::Process as Credited;
@@ -21,8 +23,9 @@ use agentrun_guest_wire::agent::v1::{
 };
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, ApplicationPhase, ApplicationStatus, BootMarks, FileStatRequest,
-    FileStatResponse, GuestFrame, HostFrame, IdleReclaim, MemoryMetricScope, MetricsResponse,
-    OutputStream, QuiesceGuestResponse, Ready, RootfsState, RootfsTransport, ThawGuestResponse,
+    FileStatResponse, FileWatchRequest, GuestFrame, HostFrame, IdleReclaim, MemoryMetricScope,
+    MetricsResponse, OutputStream, QuiesceGuestResponse, Ready, RootfsState, RootfsTransport,
+    ThawGuestResponse,
 };
 use agentrun_guest_wire::{
     AgentError, AgentErrorCode, GuestWireVersion, Hello, HelloAck, RestoreSeed, encode_control,
@@ -159,7 +162,23 @@ pub struct FakePlatform {
     pub rests: AtomicBool,
     /// The restore that a binding on another port gave the guest.
     pub bound_restore: Mutex<Option<String>>,
+    /// What each file watch to come tells; without one the guest watches no files.
+    pub watches: Mutex<Vec<mpsc::UnboundedReceiver<Vec<FileChange>>>>,
     next_pid: AtomicU32,
+}
+
+/// A file watch that tells what a test says, and fails where the test is over with it.
+struct FakeWatcher(mpsc::UnboundedReceiver<Vec<FileChange>>);
+
+impl FileWatcher for FakeWatcher {
+    fn next(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<Vec<FileChange>>> + Send + '_>> {
+        Box::pin(async {
+            let told = self.0.recv().await;
+            told.ok_or_else(|| std::io::Error::other("the watch broke"))
+        })
+    }
 }
 
 impl FakePlatform {
@@ -174,6 +193,7 @@ impl FakePlatform {
             environment: Mutex::default(),
             rests: AtomicBool::new(true),
             bound_restore: Mutex::default(),
+            watches: Mutex::default(),
             next_pid: AtomicU32::new(100),
         }
     }
@@ -465,6 +485,13 @@ impl GuestPlatform for FakePlatform {
     fn stat(&self, request: &FileStatRequest) -> Result<FileStatResponse, AgentError> {
         self.disk.call();
         agentrun_agent_core::files::stat(request)
+    }
+
+    fn watch_files(&self, _request: &FileWatchRequest) -> Result<Box<dyn FileWatcher>, AgentError> {
+        match self.watches.lock().pop() {
+            Some(told) => Ok(Box::new(FakeWatcher(told))),
+            None => Err(agentrun_agent_core::unsupported("no file is watched")),
+        }
     }
 
     fn operate(

@@ -14,6 +14,8 @@ pub mod diagnostics;
 pub mod env_exec;
 pub mod env_file;
 pub mod error;
+#[cfg(target_os = "linux")]
+pub mod file_watch;
 pub mod free_lists;
 pub mod freeze;
 pub mod guard;
