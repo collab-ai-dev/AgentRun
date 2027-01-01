@@ -280,12 +280,13 @@ filesystems a node runs on show holes.
 ### Where a restore finds an inline network policy
 
 [artifacts/README.md](../artifacts/README.md) has a pause of a sandbox with an inline network policy add the compiled document to its
-closure as `network-policy`, "which a restore reads instead of asking the control plane". That closure member is not built. **Reading
-taken**: the commit of an archive, a replica or a fork source carries the inline document its run was bound to, so the control store
-holds the content by its digest. A node that is sent a restore under an inline policy it does not hold reads it from its cell, checks it
-against its digest and binds it before it starts the guest. A restore whose policy nobody holds is refused as `network_unavailable`, and
-its guest never runs with no network or with another policy. A restore therefore still asks the control plane once per inline policy new
-to the node; the closure member would remove that request.
+closure as `network-policy`, which a restore reads before it asks the control plane. **Reading taken**: both sources stand. The commit
+of an archive, a replica or a fork source also carries the inline document its run was bound to, so the control store holds the content
+by its digest. A node that is sent a restore under an inline policy it does not hold reads it from the checkpoint's closure, else from
+its cell, checks it against its digest and binds it before it starts the guest. A restore whose policy nobody holds is refused as
+`network_unavailable`, and its guest never runs with no network or with another policy. The member is written by every capture, not by a
+pause alone: a fork's children and a snapshot's restores need it as much. A capture that cannot find the document goes on without it,
+since the cell is a second source.
 
 ### What a usage answer says of a run whose traffic nobody counts
 

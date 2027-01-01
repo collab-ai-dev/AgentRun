@@ -8,6 +8,7 @@ pub(crate) mod authority;
 mod cancel;
 pub(crate) mod capture;
 pub(crate) mod capture_mounts;
+pub(crate) mod carried_policy;
 mod carried_scratch;
 mod carried_start;
 pub mod claims;

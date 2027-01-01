@@ -476,7 +476,10 @@ pub(crate) fn seal_snapshot<D: Driver + 'static>(
     let operation = run.operation.operation_id;
     let sealed = (core.assembly.seal(sandbox, &captured.capture))
         .map_err(|error| Core::<D>::subsystem("start assembly", "retain a capture's disks", error))
-        .and_then(|chain| checkpoint_record(snapshotting, operation, captured, chain));
+        .and_then(|chain| {
+            let policies = core.policies.as_ref();
+            checkpoint_record(snapshotting, policies, operation, captured, chain)
+        });
     let mut record = match sealed {
         Ok(record) => record,
         Err(error) => {

@@ -77,8 +77,9 @@ A file that a chain stands for (a guest's memory, a disk) is a **chained file**:
 the chain, not the file; the manifest does not name it; the encode checks its length against the
 layout; the publication root names it with that length for a reader to lay out as a hole.
 
-A pause of a sandbox with an inline network policy adds one blob before its seal, `network-policy`:
-the compiled policy document, which a restore reads instead of asking the control plane.
+A capture of a sandbox with an inline network policy adds one blob before its seal, `network-policy`:
+the canonical bytes of the policy document, which a restore reads before it asks the control plane
+([node/network/enforcement.md](../node/network/enforcement.md)).
 
 **The canonical bytes of the VMM's checkpoint manifest.** That one blob (`snapshot.json` in the closure) embeds absolute host
 paths, which differ by node and change when the closure is copied under `published/`; every other blob is canonical exactly as

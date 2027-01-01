@@ -68,7 +68,7 @@ use crate::server::Shared;
 use crate::settings::PlacementBounds;
 use crate::start::{Attempt, Bind, WorkloadStart, workload_start};
 
-mod fetch;
+pub(crate) mod fetch;
 mod offers;
 
 pub(crate) use self::fetch::with_version;
@@ -1199,8 +1199,7 @@ async fn started<D: Driver + 'static>(
     let mut start = run.start;
     if let Some(network) = start.unbound.take() {
         let left = budget.saturating_sub(run.received.elapsed());
-        let tenant = start.create.sandbox_id.tenant();
-        let bound = fetch::network(shared, &tenant, &network, left);
+        let bound = fetch::network(shared, &start, &network, left);
         start.options.network = unless_cancelled(&run.cancelled, bound).await??;
     }
     let mut asked_for = fetch::Asked::default();

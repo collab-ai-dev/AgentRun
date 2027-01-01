@@ -1256,6 +1256,13 @@ impl PolicyCatalog {
         Ok(self.insert(policy))
     }
 
+    /// Takes the canonical `bytes` a checkpoint carries for `digest`, once they match the digest.
+    pub fn insert_canonical(&self, digest: &str, bytes: &[u8]) -> Result<Arc<CanonicalPolicy>> {
+        let policy = CanonicalPolicy::from_canonical_bytes_checked(bytes, &digest_of(digest)?)
+            .map_err(|error| PolicyError::invalid(error.to_string()))?;
+        Ok(self.insert(policy))
+    }
+
     /// Holds a content object: resident while anything names it.
     pub fn insert(&self, policy: CanonicalPolicy) -> Arc<CanonicalPolicy> {
         let digest = *policy.digest();

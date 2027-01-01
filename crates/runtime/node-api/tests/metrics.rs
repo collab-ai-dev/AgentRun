@@ -43,6 +43,7 @@ async fn a_scrape_states_the_rows_the_condemnations_and_the_refused_creates() {
         "agentrun_condemnations_held",
         "agentrun_condemned_reads_refused_total",
         "agentrun_condemned_object_touches_total",
+        "agentrun_network_policy_content_reads_total{source=\"closure\"}",
         "agentrun_network_policy_content_reads_total{source=\"control_plane\"}",
         // The test node runs no network process: it is not up, and degrades nothing.
         "agentrun_net_up",

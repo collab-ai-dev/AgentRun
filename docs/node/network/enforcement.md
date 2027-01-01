@@ -662,9 +662,19 @@ and the start names it in the log.
 kept binding names and that nothing used for an hour, on file and in memory; one that is named and unused for an hour leaves the
 memory alone.
 
-A pause writes no policy into the checkpoint's closure. A resume or restore that holds no document of the digest its request
-names reads an inline document from the control plane, checked against that digest. **Not built:** the document as a member of the
-closure, which such a restore would read first, so that it starts while the control plane is away.
+**A checkpoint carries its run's inline document.** Every capture of a run under an inline policy (a pause, a snapshot, a fork's
+source, a move's stop) writes the document's canonical bytes into the checkpoint as `network-policy` before its seal, and they are
+published with its files, mostly inside the publication root. A startup build's checkpoint carries none: what starts from it is bound
+by its own network. A restore, or a fork's child, that holds no document of the digest its request names looks in this order, within
+its budget:
+
+1. The files of the checkpoint, where the node holds it; else the checkpoint's publication root, which the restore reads anyway and
+   reads once for both. It has at most half the budget.
+2. The cell, as the content of that digest.
+
+Bytes of another digest are not taken from either. So such a restore starts while the control plane's store is away. Only the digest
+that the control plane authorized makes a document count: a checkpoint's file grants nothing by itself. A restore whose document neither
+has is refused, and its guest never runs under another policy.
 
 ### The synchronization worker
 

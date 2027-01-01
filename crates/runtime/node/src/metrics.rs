@@ -566,7 +566,9 @@ impl From<RefusalCode> for CreateRefusal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "source")]
 pub enum PolicyReadSource {
-    /// The cell, for a start: the inline policy of a checkpoint another node captured.
+    /// The closure of the checkpoint a start restores: the inline policy its run was under.
+    Closure,
+    /// The cell, for a start: an inline policy the checkpoint's closure did not give.
     ControlPlane,
     /// The cell, for the tenant's catalog: a version its synchronization named.
     Catalog,
