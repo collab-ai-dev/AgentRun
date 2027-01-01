@@ -32,8 +32,8 @@ Keep it: a restart during a publication is rare, and the caller learns of it. Th
 
 ## Acceptance criteria
 
-- [ ] A node killed at each step completes the publication after its start, with one stop of the guest and one copy of each object.
-- [ ] A sandbox whose root is served from devices is published.
+- [x] A node killed at each step completes the publication after its start, with one stop of the guest and one copy of each object.
+- [x] A sandbox whose root is served from devices is published.
 
 ## References
 

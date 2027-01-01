@@ -15,7 +15,7 @@
 //!   A root served from a device is read through the realization the decoded store holds of the
 //!   device's chain, retained as a file base; else through the device itself, which the pin
 //!   keeps by a link of its descriptor while the remote process serves it. The publication
-//!   drops the pin when it ends; the driver's start sweeps every pin.
+//!   drops the pin once it has read the cut; the pin stands over a restart until then.
 //! - **The encode**: the confined child reads the pinned chain and the version's layers and
 //!   writes the layer's tar stream and the direct subtrees' stream.
 //! - **The images**: the next layer (or the top layer folded with the change over a version of
@@ -25,10 +25,12 @@
 //!   writable disk, which names the others, is uploaded once all of them are stored. A layer the
 //!   version keeps keeps its manifest and copy.
 //!
-//! A publication runs in memory: only its outcome is journaled, as a `template_publish`
-//! operation of the source sandbox. A node that restarts forgets it, and a publication asked
-//! again starts from a fresh cut. At most [`PUBLICATIONS_AT_ONCE`] run at once: the interface
-//! that starts them keeps the count.
+//! A publication runs on a thread of the control process, which nothing but its caller starts;
+//! its outcome is journaled as a `template_publish` operation of the source sandbox. What it has
+//! done stands on the disk beside its files ([`super::publish_work`]): asked again after a
+//! restart, it goes on behind its last whole step, with no second cut and no second copy of an
+//! object. At most [`PUBLICATIONS_AT_ONCE`] run at once: the interface that starts them keeps the
+//! count.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -39,7 +41,7 @@ use agentrun_artifact_format::{DiskChainDocument, Manifest, RootRole};
 use agentrun_chains::{DataDirectory, DiskChain, Pin};
 use agentrun_cow::delta::ParentKind;
 use agentrun_error::{BoxError, Disposition};
-use agentrun_identity::{ArtifactId, CopyId, ExecutionGeneration, OperationId, SandboxId};
+use agentrun_identity::{ArtifactId, ExecutionGeneration, OperationId, SandboxId, Uuid};
 use agentrun_image_builder::{
     ContentStore, EncodeOptions, EncodedImage, ImageRole, NextLayer, NextVersion,
     ObjectCompression, Recipe, RemoteImage, StoredObject,
@@ -54,6 +56,7 @@ use crate::engine::{
     Access, Core, Engine, ErrorRecord, ObjectRead, OperationRequest, OriginRead, SandboxGuard,
     applied, begin, failed,
 };
+use crate::entry::publish_work::{Copies, MadeCut, Work, pin_name};
 use crate::entry::registered::{RegisteredRoot, decoded_path, held_path};
 use crate::entry::rootfs_cut::read_descriptor;
 use crate::entry::{Command, Mutation, check_accepts, check_run, decoded, live_row, pull};
@@ -80,6 +83,12 @@ const FREEZE_BOUND: Duration = Duration::from_secs(30);
 
 /// The bound of a thaw.
 const THAW_BOUND: Duration = Duration::from_secs(5);
+
+/// The stream of the version's next layer, in the publication's directory.
+const LAYER: &str = "layer.tar";
+
+/// The stream of the direct subtrees.
+const DIRECT: &str = "direct.tar";
 
 /// The bytes of a ZFile block of the uploaded images.
 const ZFILE_BLOCK_KIB: u32 = 16;
@@ -208,27 +217,16 @@ pub struct TemplateOrder {
     pub deadline: Instant,
 }
 
-/// A cut held for a publication: its pinned chain and what the encode reads.
+/// A cut held for a publication: what the encode reads of its pinned chain. The pin is the
+/// publication's work's to let go.
 #[derive(Debug)]
 struct PinnedCut {
-    pin: Option<Pin>,
-    plan: LayerPlan,
-    size: u64,
+    made: MadeCut,
     /// The chain of the served device the encode reads, which may outlive the sandbox it was cut
     /// from.
     reading: Option<OriginRead>,
     /// That device, kept so long too.
-    device: Option<crate::subsystems::KeptDevice>,
-}
-
-impl Drop for PinnedCut {
-    fn drop(&mut self) {
-        if let Some(pin) = self.pin.take()
-            && let Err(error) = pin.release()
-        {
-            tracing::warn!(%error, "a publication's pin was not released; the driver's start sweeps it");
-        }
-    }
+    _device: Option<crate::subsystems::KeptDevice>,
 }
 
 /// The source version's root, as its documents name it.
@@ -371,8 +369,8 @@ impl<D: Driver + 'static> Engine<D> {
     /// Publishes the running sandbox `order` names as a template version's images: the frozen
     /// cut, the encode of its change, the images built and uploaded; for a version with its
     /// source's memory, the images that the sandbox runs over, and no cut. Answers the version as
-    /// the cell registers it, with no startup checkpoint. The outcome is journaled by
-    /// [`Engine::record_publication`].
+    /// the cell registers it, with no startup checkpoint. Asked again after a restart of the node,
+    /// it goes on where it stopped. The outcome is journaled by [`Engine::record_publication`].
     pub fn publish_template(
         &self,
         order: &TemplateOrder,
@@ -381,8 +379,28 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         core.check_alive()?;
         core.admit_operation(agentrun_artifact_format::GuestOperation::DiskSnapshot)?;
+        if order.source_memory {
+            self.check_publishable(order)?;
+            return crate::entry::publish_memory::version_of_source(core, order);
+        }
+        // What an earlier process left of the publication was checked before its cut, and the
+        // sandbox may have ended since.
+        let mut work = Work::take(core, order, || Ok(self.check_publishable(order)?.size))?;
+        let published = self.publish_images(order, tools, &mut work);
+        if published.is_err() {
+            work.end(core);
+        }
+        published
+    }
+
+    /// Refuses a publication of what its sandbox is not, or may not publish; answers the
+    /// sandbox's record.
+    fn check_publishable(
+        &self,
+        order: &TemplateOrder,
+    ) -> Result<agentrun_node_store::SandboxRecord> {
+        let core = &self.core;
         let sandbox = order.sandbox;
-        let operation = order.mutation.operation_id;
         let entry = live_row(core, sandbox)?;
         check_accepts(core, &entry, Command::Snapshot)?;
         check_run(&entry, order.mutation.run)?;
@@ -417,8 +435,20 @@ impl<D: Driver + 'static> Engine<D> {
                 "a publication with its source's memory of a sandbox with a scratch disk",
             ));
         }
-        if order.source_memory {
-            return crate::entry::publish_memory::version_of_source(core, order);
+        Ok(entry.record.clone())
+    }
+
+    /// The steps of a publication from the last one that `work` has whole.
+    fn publish_images(
+        &self,
+        order: &TemplateOrder,
+        tools: &dyn PublishTools,
+        work: &mut Work,
+    ) -> Result<internal::NodeTemplatePublished> {
+        let core = &self.core;
+        let operation = order.mutation.operation_id;
+        if let Some(published) = &work.done.published {
+            return Ok(published.clone());
         }
         // A sandbox restored over served images may run on a node that holds none of them. They
         // are read while its guest runs, before anything is cut.
@@ -428,41 +458,24 @@ impl<D: Driver + 'static> Engine<D> {
         let source = source_root(&shards, &order.source)?;
         let compression = ObjectCompression::parse(&order.compression.to_string(), ZFILE_BLOCK_KIB)
             .map_err(builder("read the object compression"))?;
-        let work = core
-            .settings
-            .data_dir
-            .join("publications")
-            .join(operation.to_string());
-        let _ = std::fs::remove_dir_all(&work);
-        std::fs::create_dir_all(&work).map_err(io("create a publication's directory", &work))?;
-        let _work = WorkDir(work.clone());
-        tools.check_disk_builder(&work).map_err(|error| {
+        tools.check_disk_builder(work.dir()).map_err(|error| {
             unsupported(format!(
                 "a template publication on this node, which cannot build the version's writable disk: {error}"
             ))
         })?;
-        // Every sandbox of the version stands on this layer for as long as the version lives.
-        crate::entry::trim::trim_whole_before_capture(core, sandbox, operation);
-        let cut = self.frozen_cut(sandbox, operation, &source)?;
-        kp::kp_tp4(&operation);
-        let layer = work.join("layer.tar");
-        let direct = work.join("direct.tar");
-        let report = tools
-            .encode_layer(&cut.plan, &layer, &direct, order.deadline)
-            .map_err(tooling("encode the sandbox's change"))?;
-        tracing::info!(
-            %sandbox,
-            %operation,
-            disk = cut.plan.disk.head.as_deref(),
-            over = if cut.reading.is_some() { "device" } else { "file" },
-            ?report,
-            "a sandbox's change encoded"
-        );
+        let (layer, direct) = (work.dir().join(LAYER), work.dir().join(DIRECT));
+        let size = match work.done.streams_of {
+            Some(size) => size,
+            None => self.encode_change(order, tools, work, &source)?,
+        };
+        // The streams hold all that the version takes of the cut.
+        if let Err(error) = work.release_pin(core) {
+            tracing::warn!(%operation, %error, "a publication's pin stays until the publication ends");
+        }
         let version = order.version.to_string();
-        let images = work.join("images");
-        std::fs::create_dir(&images).map_err(io("create the images' directory", &images))?;
-        let mut store =
-            ContentStore::create(&work.join("spill")).map_err(builder("open the content store"))?;
+        let images = work.fresh_dir("images")?;
+        let mut store = ContentStore::create(&work.fresh_file("spill")?)
+            .map_err(builder("open the content store"))?;
         let mut stream =
             std::fs::File::open(&layer).map_err(io("open the layer's stream", &layer))?;
         let next = NextVersion {
@@ -477,16 +490,14 @@ impl<D: Driver + 'static> Engine<D> {
         let recipe = Recipe::new(version.clone(), ImageRole::Upper, &source.direct);
         let root_time = upper_time(&direct)?;
         tools
-            .build_disk(&direct, &upper, cut.size, &recipe.uuid(), root_time)
+            .build_disk(&direct, &upper, size, &recipe.uuid(), root_time)
             .map_err(tooling("build the writable disk"))?;
-        drop(cut);
-        let objects = work.join("objects");
-        std::fs::create_dir(&objects).map_err(io("create the objects' directory", &objects))?;
+        let objects = work.fresh_dir("objects")?;
         let options = EncodeOptions {
             compression,
             ..EncodeOptions::default()
         };
-        let mut uploads = Uploads::new(order, tools);
+        let mut uploads = Uploads::new(order, tools, work.copies());
         for (layer, digest) in next.layers.iter().zip(&source.layers) {
             if let NextLayer::Kept(_) = layer {
                 uploads.keep(&manifest_by_digest(&order.source, digest)?)?;
@@ -599,7 +610,7 @@ impl<D: Driver + 'static> Engine<D> {
         let serde_json::Value::Object(manifest) = manifest else {
             return Err(EngineError::invalid("a manifest that is no object"));
         };
-        Ok(internal::NodeTemplatePublished {
+        let published = internal::NodeTemplatePublished {
             manifest_digest: root.manifest.digest().to_string(),
             manifest: manifest.into_iter().collect(),
             lower_manifests: lower_manifests
@@ -624,6 +635,78 @@ impl<D: Driver + 'static> Engine<D> {
             virtual_size: source.virtual_size,
             startup: None,
             source_disk_swept: None,
+        };
+        work.published(&published)?;
+        Ok(published)
+    }
+
+    /// The cut of the sandbox, where none stands, and its change as the two streams of `work`;
+    /// answers the size of the disk.
+    fn encode_change(
+        &self,
+        order: &TemplateOrder,
+        tools: &dyn PublishTools,
+        work: &mut Work,
+        source: &SourceRoot,
+    ) -> Result<u64> {
+        let core = &self.core;
+        let sandbox = order.sandbox;
+        let operation = order.mutation.operation_id;
+        let cut = match work.done.cut.clone() {
+            Some(made) => self.standing_cut(sandbox, made, source)?,
+            None => {
+                // A process that ended inside its cut left a pin that no record names.
+                work.release_pin(core)?;
+                // Every sandbox of the version stands on this layer for as long as the version
+                // lives.
+                crate::entry::trim::trim_whole_before_capture(core, sandbox, operation);
+                let cut = self.frozen_cut(sandbox, operation, work.dir(), source)?;
+                work.cut(cut.made.clone())?;
+                cut
+            }
+        };
+        kp::kp_tp4(&operation);
+        let (layer, direct) = (work.fresh_file(LAYER)?, work.fresh_file(DIRECT)?);
+        let report = tools
+            .encode_layer(&cut.made.plan, &layer, &direct, order.deadline)
+            .map_err(tooling("encode the sandbox's change"))?;
+        tracing::info!(
+            %sandbox,
+            %operation,
+            disk = cut.made.plan.disk.head.as_deref(),
+            over = if cut.reading.is_some() { "device" } else { "file" },
+            ?report,
+            "a sandbox's change encoded"
+        );
+        work.encoded(cut.made.size)?;
+        Ok(cut.made.size)
+    }
+
+    /// The cut `made` of an earlier process, whose pin stands, over the version's images as this
+    /// node holds them now.
+    fn standing_cut(
+        &self,
+        sandbox: SandboxId,
+        mut made: MadeCut,
+        source: &SourceRoot,
+    ) -> Result<PinnedCut> {
+        let core = &self.core;
+        (made.plan.lower, made.plan.devices) = source.mounted()?;
+        let (reading, device) = match &made.device {
+            None => (None, None),
+            Some(descriptor) => {
+                let reading = device_read(core, &made.plan.disk.dir.join(descriptor))?;
+                let filed = core.live.filed(&sandbox).map(|(_, generation)| generation);
+                let device = filed
+                    .filter(|generation| generation.0 == made.generation)
+                    .and_then(|generation| core.assembly.keep_device(sandbox, generation));
+                (Some(reading), device)
+            }
+        };
+        Ok(PinnedCut {
+            made,
+            reading,
+            _device: device,
         })
     }
 
@@ -633,6 +716,7 @@ impl<D: Driver + 'static> Engine<D> {
         &self,
         sandbox: SandboxId,
         operation: OperationId,
+        owner: &Path,
         source: &SourceRoot,
     ) -> Result<PinnedCut> {
         let core = &self.core;
@@ -647,13 +731,16 @@ impl<D: Driver + 'static> Engine<D> {
         let target = core
             .target(&entry, backend, generation)
             .ok_or_else(|| EngineError::invalid("a running row names no execution"))?;
+        // The row, the sealed files and the guest's freeze go by an identity of this cut alone: a
+        // publication whose process ended inside its cut makes another one.
+        let cut_id = OperationId::from_uuid(Uuid::now_v7());
         let record = CutRecord {
             kind: CUT_KIND.to_owned(),
             backend_id: backend.to_string(),
             generation: generation.0,
         };
         let row = RootfsCutRow {
-            operation_id: operation,
+            operation_id: cut_id,
             sandbox_id: sandbox,
             phase: GUEST_PENDING.to_owned(),
             body: BodyCodec::json(CUTS, &record).context(StoreSnafu)?,
@@ -663,25 +750,26 @@ impl<D: Driver + 'static> Engine<D> {
             .write(WriterUse::DiskRecords, |txn| txn.put_rootfs_cut(&row))
             .context(StoreSnafu)?;
         kp::kp_tp1(&operation);
-        let switched = frozen_switch(core, sandbox, operation, &target);
+        let switched = frozen_switch(core, sandbox, operation, cut_id, &target);
         if switched.runs {
-            discharge(core, operation);
+            discharge(core, cut_id);
         } else {
-            tracing::warn!(%sandbox, %operation, "a frozen cut left its guest owed a resume and a thaw; the next start mends it");
+            tracing::warn!(%sandbox, %operation, %cut_id, "a frozen cut left its guest owed a resume and a thaw; the next start mends it");
         }
         let cut = switched.cut?;
-        index_cut(core, sandbox, operation);
-        self.pin_cut(&lock, (sandbox, generation), operation, &cut, source)
+        index_cut(core, sandbox, cut_id);
+        let pin = (pin_name(operation), owner);
+        self.pin_cut(&lock, (sandbox, generation), pin, &cut, source)
     }
 
-    /// Links the cut's chain and its base under a pin, and the encode's plan over them. The
-    /// sandbox's lock is held until every name is linked: the next capture's fold, a rollback
-    /// or a kill takes names of the chain away.
+    /// Links the cut's chain and its base under the pin `name`, owned by the directory `owner`,
+    /// and the encode's plan over them. The sandbox's lock is held until every name is linked: the
+    /// next capture's fold, a rollback or a kill takes names of the chain away.
     fn pin_cut(
         &self,
         _held: &SandboxGuard,
         (sandbox, generation): (SandboxId, ExecutionGeneration),
-        operation: OperationId,
+        (name, owner): (String, &Path),
         cut: &RootCut,
         source: &SourceRoot,
     ) -> Result<PinnedCut> {
@@ -695,34 +783,16 @@ impl<D: Driver + 'static> Engine<D> {
         };
         // The pin goes to the shard of the cut's chain: its links are of the chain's files.
         let root = core.root_of_path(dir);
-        let pin = Pin::create(root, &format!("publish-{operation}")).context(ChainSnafu {
+        let pin = Pin::create(root, &name, owner).context(ChainSnafu {
             what: "create a publication's pin",
         })?;
         let (lower, devices) = source.mounted()?;
-        let mut pinned = PinnedCut {
-            plan: LayerPlan {
-                disk: CutDisk {
-                    dir: pin.dir().to_path_buf(),
-                    head: Some(head.clone()),
-                    base: PathBuf::new(),
-                },
-                lower,
-                devices,
-                max_entries: None,
-            },
-            size: 0,
-            pin: Some(pin),
-            reading: None,
-            device: None,
-        };
+        let (mut reading, mut device) = (None, None);
         let chain = DiskChain::from_head(dir, &head).context(ChainSnafu {
             what: "walk the cut's chain",
         })?;
         let (kind, base) = chain.base();
         let base = base.to_owned();
-        let Some(pin) = pinned.pin.as_ref() else {
-            return Err(EngineError::invalid("a pin went"));
-        };
         pin.link_chain(dir, &head).context(ChainSnafu {
             what: "link the cut's chain into its pin",
         })?;
@@ -745,7 +815,8 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(EngineError::invalid("a chain whose base is a delta"));
             }
         };
-        pinned.plan.disk.base = match retained {
+        let is_device = retained.is_none();
+        let read = match retained {
             Some(file) => {
                 // The base is retained in its own shard's store: linked, never copied.
                 let shard = core
@@ -762,24 +833,37 @@ impl<D: Driver + 'static> Engine<D> {
                 pin.dir().join(&base)
             }
             None => {
-                let descriptor = read_descriptor(&dir.join(&base))?;
-                let chain = chain_documents::told(&core.settings.data_dir, &descriptor.content);
-                let layers = chain.iter().flat_map(|chain| &chain.lowers);
-                let objects = layers.map(|layer| ObjectRead::of_key(&layer.name.to_string()));
-                pinned.reading = Some(core.reads.admit(objects.collect())?);
+                reading = Some(device_read(core, &dir.join(&base))?);
                 // The sandbox may end while the encode reads.
-                pinned.device = core.assembly.keep_device(sandbox, generation);
+                device = core.assembly.keep_device(sandbox, generation);
                 pin.keep_device(dir, &base).context(ChainSnafu {
                     what: "keep the cut's served device",
                 })?
             }
         };
-        pinned.size = chain.size();
-        Ok(pinned)
+        Ok(PinnedCut {
+            made: MadeCut {
+                plan: LayerPlan {
+                    disk: CutDisk {
+                        dir: pin.dir().to_path_buf(),
+                        head: Some(head),
+                        base: read,
+                    },
+                    lower,
+                    devices,
+                    max_entries: None,
+                },
+                size: chain.size(),
+                generation: generation.0,
+                device: is_device.then_some(base),
+            },
+            reading,
+            _device: device,
+        })
     }
 
     /// Journals a publication's outcome as a `template_publish` operation of its source
-    /// sandbox: its result, or its failure.
+    /// sandbox: its result, or its failure. Its work on the disk goes then.
     pub fn record_publication(
         &self,
         sandbox: SandboxId,
@@ -816,6 +900,7 @@ impl<D: Driver + 'static> Engine<D> {
             &[ended],
             None,
         )?;
+        self.forget_publication(mutation.operation_id);
         Ok(())
     }
 
@@ -897,6 +982,15 @@ impl<D: Driver + 'static> Engine<D> {
     }
 }
 
+/// The read of the chain that the served device of the descriptor at `path` stands on.
+fn device_read<D: Driver + 'static>(core: &Core<D>, path: &Path) -> Result<OriginRead> {
+    let descriptor = read_descriptor(path)?;
+    let chain = chain_documents::told(&core.settings.data_dir, &descriptor.content);
+    let layers = chain.iter().flat_map(|chain| &chain.lowers);
+    let objects = layers.map(|layer| ObjectRead::of_key(&layer.name.to_string()));
+    core.reads.admit(objects.collect())
+}
+
 /// The time the writable disk's root takes: the guest's `/` in the direct stream.
 fn upper_time(direct: &Path) -> Result<i64> {
     let file = std::fs::File::open(direct).map_err(io("open the direct stream", direct))?;
@@ -930,16 +1024,19 @@ pub(crate) struct FrozenSwitch {
 
 /// The guest steps of a frozen cut, under the sandbox lock its caller holds: the freeze, the
 /// vCPUs paused for the seal and switch of the root's writer, the resume and the thaw. A freeze
-/// that fails thaws what froze and touches nothing else. No journal write runs inside.
+/// that fails thaws what froze and touches nothing else. No journal write runs inside. The cut is
+/// a step of `operation`; the driver and the guest know it as `cut_id`, which no other cut of the
+/// sandbox has.
 pub(crate) fn frozen_switch<D: Driver + 'static>(
     core: &Core<D>,
     sandbox: SandboxId,
     operation: OperationId,
+    cut_id: OperationId,
     target: &GuestTarget,
 ) -> FrozenSwitch {
-    let key = operation.to_string();
+    let key = cut_id.to_string();
     if let Err(error) = core.guest.freeze_filesystems(target, &key, FREEZE_BOUND) {
-        thaw(core, target, operation);
+        thaw(core, target, cut_id);
         return FrozenSwitch {
             cut: Err(EngineError::Unsupported {
                 what: format!("a frozen cut: the guest did not freeze its filesystems: {error}"),
@@ -950,46 +1047,47 @@ pub(crate) fn frozen_switch<D: Driver + 'static>(
     }
     // What the cut left: its outcome, and whether the vCPUs run (none paused them, or they
     // resumed).
-    let (cut, runs) =
-        core.live
-            .with(&sandbox, |live| {
-                if let Err(source) = core.driver.suspend(operation, &live.vm) {
-                    let runs = source.disposition() == Disposition::NotApplied;
-                    let error = EngineError::Driver {
-                        operation: "pause the vCPUs",
-                        source,
-                        location: snafu::location!(),
-                    };
-                    return (Err(error), runs);
-                }
-                kp::kp_tp2(&operation);
-                let cut = core.driver.cut_root(operation, &live.vm).map_err(|source| {
-                    EngineError::Driver {
+    let (cut, runs) = core
+        .live
+        .with(&sandbox, |live| {
+            if let Err(source) = core.driver.suspend(cut_id, &live.vm) {
+                let runs = source.disposition() == Disposition::NotApplied;
+                let error = EngineError::Driver {
+                    operation: "pause the vCPUs",
+                    source,
+                    location: snafu::location!(),
+                };
+                return (Err(error), runs);
+            }
+            kp::kp_tp2(&operation);
+            let cut =
+                core.driver
+                    .cut_root(cut_id, &live.vm)
+                    .map_err(|source| EngineError::Driver {
                         operation: "cut the root",
                         source,
                         location: snafu::location!(),
-                    }
-                });
-                kp::kp_tp3(&operation);
-                match core.driver.unsuspend(operation, &live.vm) {
-                    Ok(()) => (cut, true),
-                    Err(source) => {
-                        let error = EngineError::Driver {
-                            operation: "resume the vCPUs",
-                            source,
-                            location: snafu::location!(),
-                        };
-                        (cut.and(Err(error)), false)
-                    }
+                    });
+            kp::kp_tp3(&operation);
+            match core.driver.unsuspend(cut_id, &live.vm) {
+                Ok(()) => (cut, true),
+                Err(source) => {
+                    let error = EngineError::Driver {
+                        operation: "resume the vCPUs",
+                        source,
+                        location: snafu::location!(),
+                    };
+                    (cut.and(Err(error)), false)
                 }
-            })
-            .unwrap_or_else(|| {
-                let error = EngineError::recovering(format!(
-                    "sandbox {sandbox}: the node does not hold its VM"
-                ));
-                (Err(error), true)
-            });
-    thaw(core, target, operation);
+            }
+        })
+        .unwrap_or_else(|| {
+            let error = EngineError::recovering(format!(
+                "sandbox {sandbox}: the node does not hold its VM"
+            ));
+            (Err(error), true)
+        });
+    thaw(core, target, cut_id);
     FrozenSwitch { cut, runs }
 }
 
@@ -1082,14 +1180,17 @@ fn objects_of(encoded: &EncodedImage) -> Objects {
 struct Uploads<'a> {
     order: &'a TemplateOrder,
     tools: &'a dyn PublishTools,
+    /// The copies on record, of an earlier process's uploads too.
+    minted: Copies,
     copies: BTreeMap<String, (String, bool)>,
 }
 
 impl<'a> Uploads<'a> {
-    fn new(order: &'a TemplateOrder, tools: &'a dyn PublishTools) -> Self {
+    fn new(order: &'a TemplateOrder, tools: &'a dyn PublishTools, minted: Copies) -> Self {
         Uploads {
             order,
             tools,
+            minted,
             copies: BTreeMap::new(),
         }
     }
@@ -1163,21 +1264,24 @@ impl<'a> Uploads<'a> {
         if let Some((copy, _)) = self.copies.get(&name) {
             return Ok(copy.clone());
         }
-        let copy = CopyId::new_v7().to_string();
-        let key = format!("objects/{name}.{copy}");
-        let bound = self
-            .order
-            .deadline
-            .saturating_duration_since(Instant::now());
-        if bound.is_zero() {
-            return Err(EngineError::BudgetExhausted {
-                what: "the publication ran past its deadline".to_owned(),
-                location: snafu::location!(),
-            });
+        let (copy, is_stored) = self.minted.of(&name)?;
+        if !is_stored {
+            let key = format!("objects/{name}.{copy}");
+            let bound = self
+                .order
+                .deadline
+                .saturating_duration_since(Instant::now());
+            if bound.is_zero() {
+                return Err(EngineError::BudgetExhausted {
+                    what: "the publication ran past its deadline".to_owned(),
+                    location: snafu::location!(),
+                });
+            }
+            self.tools
+                .store(&key, path, object.size, bound)
+                .map_err(tooling("store an image object"))?;
+            self.minted.stored(&name)?;
         }
-        self.tools
-            .store(&key, path, object.size, bound)
-            .map_err(tooling("store an image object"))?;
         let _ = std::fs::remove_file(path);
         self.copies.insert(name, (copy.clone(), true));
         Ok(copy)
@@ -1215,15 +1319,6 @@ impl<'a> Uploads<'a> {
                 new: Some(*new),
             })
             .collect()
-    }
-}
-
-/// Removes a publication's work directory when dropped.
-struct WorkDir(PathBuf);
-
-impl Drop for WorkDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

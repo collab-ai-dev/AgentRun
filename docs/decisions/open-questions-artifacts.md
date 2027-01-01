@@ -210,6 +210,19 @@ run); a start mends every such row after its inventory and before it asks its gu
 ask): the vCPUs resume, the guest thaws, the row goes. The node's kill points are `TP1` (row written), `TP2` (frozen and paused), `TP3`
 (cut), `TP4` (row discharged, chain pinned) and `TP5` (uploaded). **Meanwhile**: maintenance does not mend a row between starts.
 
+### A publication that its node's restart cut short
+
+[node/disks/chains.md](../node/disks/chains.md#recovery) says what a start sweeps, and no page says what becomes of a publication whose control
+process ends. **Reading taken**: the cell asks again under the same operation, since the node knows no disposition of it, and the node goes
+on behind the last whole step. `publications/<operation>/` of the data directory holds the streams, the images and a record: the cut (until
+its streams are whole), the streams, the copy of each object (on record before its upload) and the version's images. The pin of the cut
+names the directory as its owner, and the start's sweep leaves a pin whose owner stands. The images are built again from the streams, since
+the same streams give the same objects. A startup checkpoint that was sealed is taken as it is; a build sandbox that the restart ended is
+booted again. The record is of one incarnation of the node, because a start of the host ends every sandbox and trusts no cut. The directory
+goes once the outcome is journaled; the lifecycle sweep removes one that nobody asked for in 2 hours. A stop inside the cut itself has no
+whole cut to go on from: the next start thaws the guest, and the publication cuts it once more. So the row of a publication's cut, the
+files that it seals and the guest's freeze go by an identity of that cut alone, and not by the publication's operation.
+
 ## Found while building the encode of a layered checkpoint's memory
 
 ### A checkpoint records no chain of the base its layers lie over

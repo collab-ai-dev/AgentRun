@@ -699,7 +699,7 @@ impl<D: Driver + 'static> Engine<D> {
             },
         };
         put_row(core, &row)?;
-        let switched = frozen_switch(core, sandbox, operation, &target);
+        let switched = frozen_switch(core, sandbox, operation, operation, &target);
         if !switched.runs {
             tracing::warn!(%sandbox, %operation, "a root-disk checkpoint left its guest owed a resume and a thaw; maintenance or the next start mends it");
             return Err(switched.cut.err().unwrap_or_else(|| {

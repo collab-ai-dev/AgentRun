@@ -32,7 +32,7 @@ pub const HOLD_MOST: usize = 16;
 /// failed.
 pub const LAY_OUT_MOST: usize = MAX_LAYERS - 2;
 
-/// The name of a hold's owner symlink.
+/// The name of the symlink to the owner of a hold or of a pin.
 pub const OWNER: &str = ".owner";
 
 /// A hold: a link of each sealed delta of one checkpoint's chains, the chain index of the
@@ -148,22 +148,36 @@ impl Hold {
 /// A pin: the chain of one cut, which a publication reads while the cut's VM may end. A file
 /// base is kept by a hard link in the pin's own directory of `retained-bases/` of a data
 /// directory, or across disks a copy, which the pin reaches by a symlink and which goes with
-/// it; a served device's by a link of its descriptor. A pin never changes.
+/// it; a served device's by a link of its descriptor. `.owner`, a symlink to the publication's
+/// directory, lets a pin outlive the process that made it for as long as that directory stands. A
+/// pin never changes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pin {
     dir: PathBuf,
 }
 
 impl Pin {
-    /// Creates the pin `name` under `root`.
-    pub fn create(root: &DeltaRoot, name: &str) -> Result<Self> {
+    /// Creates the pin `name` under `root`, owned by the directory `owner` of a publication.
+    pub fn create(root: &DeltaRoot, name: &str, owner: &Path) -> Result<Self> {
         check_name(name)?;
         let dir = root.pins().join(name);
         fs::create_dir(&dir).context(IoSnafu {
             op: "create a pin",
             path: &dir,
         })?;
+        let link = dir.join(OWNER);
+        std::os::unix::fs::symlink(owner, &link).context(IoSnafu {
+            op: "name a pin's owner",
+            path: &link,
+        })?;
         Ok(Pin { dir })
+    }
+
+    /// The existing pin `name` under `root`; none where there is none.
+    pub fn open(root: &DeltaRoot, name: &str) -> Result<Option<Self>> {
+        check_name(name)?;
+        let dir = root.pins().join(name);
+        Ok(dir.is_dir().then_some(Pin { dir }))
     }
 
     /// The pin's directory.

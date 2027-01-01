@@ -25,6 +25,7 @@ use parking_lot::Mutex;
 use tar::{EntryType, Header};
 
 use super::{GUEST_PENDING, LayerPlan, LayerReport, Objects, PublishTools, TemplateOrder, Uploads};
+use crate::entry::publish_work::{Copies, Work};
 use crate::entry::registered::{
     RegisteredRoot, RegisteredTemplate, decoded_path, localize_overlay,
 };
@@ -265,6 +266,18 @@ fn cut_rows(node: &FakeNode) -> usize {
         .len()
 }
 
+/// How many publications have their work on the disk.
+fn works(node: &FakeNode) -> usize {
+    fs::read_dir(node.settings.data_dir.join("publications"))
+        .map(|dir| dir.count())
+        .unwrap_or(0)
+}
+
+/// How often the host was asked for `call`.
+fn asked(node: &FakeNode, call: &str) -> usize {
+    (node.host.calls().iter()).filter(|c| **c == call).count()
+}
+
 fn pins(node: &FakeNode) -> usize {
     fs::read_dir(node.settings.data_dir.join("deltas").join("pins"))
         .map(|dir| dir.count())
@@ -374,8 +387,13 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
         fs::remove_file(&again).unwrap();
     }
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+    // Nothing but the record stands until the outcome is journaled.
     let work = node.settings.data_dir.join("publications");
-    assert_eq!(fs::read_dir(work).unwrap().count(), 0);
+    let work = work.join(order.mutation.operation_id.to_string());
+    let left = fs::read_dir(work).unwrap().flatten();
+    let mut left: Vec<_> = left.map(|entry| entry.file_name()).collect();
+    left.sort();
+    assert_eq!(left, [".lock", "done.json"]);
 
     // What it answers is one version as a registration states one: its images name each other, and
     // its copies are of the objects they read and of no other.
@@ -408,6 +426,7 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
         .unwrap()
         .unwrap();
     assert_eq!(node.engine().publication_outcome(&entry), Some(published));
+    assert_eq!(works(&node), 0);
 }
 
 #[test]
@@ -793,13 +812,132 @@ fn a_crash_at_each_point_of_the_frozen_cut_leaves_the_guest_running_and_thawed()
             agentrun_node_store::NodeState::Running,
             "{label}"
         );
-        // A publication asked again starts from a fresh cut.
-        let again = TemplateOrder {
-            mutation: mutation(),
-            ..self::order(&node, id)
-        };
-        node.engine().publish_template(&again, &tools).unwrap();
+        // Asked again it goes on: with a cut of its own only where none was whole.
+        node.engine().publish_template(&order, &tools).unwrap();
+        let cuts = if label == "TP3" { 2 } else { 1 };
+        assert_eq!(asked(&node, "cut_root"), cuts, "{label}");
+        assert_eq!(pins(&node), 0, "{label}");
     }
+}
+
+/// Publishes `order` and ends the process at `label`.
+fn crash_at(node: &FakeNode, order: &TemplateOrder, tools: &Tools, label: &'static str) {
+    let operation = order.mutation.operation_id;
+    hook::arm(move |point, at| point == Point::Named(label) && *at == operation);
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        node.engine().publish_template(order, tools)
+    }));
+    hook::disarm();
+    assert!(outcome.expect_err(label).is::<Crash>(), "{label}");
+}
+
+/// The process ends once the cut is pinned, or once every image is uploaded. The next one goes on
+/// though the sandbox ended meanwhile: one cut, one encode, and one copy of each object.
+#[test]
+fn a_publication_goes_on_after_a_restart_with_one_cut_and_one_copy_of_each_object() {
+    for label in ["TP4", "TP5"] {
+        let mut node = FakeNode::new();
+        let id = node.create();
+        let order = order(&node, id);
+        let operation = order.mutation.operation_id;
+        let size = node.engine().get(id).unwrap().entry().record.size;
+        let tools = Tools::new(&node.dir.path().join("origin"), change());
+        crash_at(&node, &order, &tools, label);
+        node.restart();
+        // A start and a sweep leave the work and its pin to whoever asks again.
+        node.engine().sweep_publications();
+        assert_eq!(works(&node), 1, "{label}");
+        assert_eq!(pins(&node), usize::from(label == "TP4"), "{label}");
+        node.engine().kill(id, mutation()).unwrap();
+        let engine = node.engine();
+        assert_eq!(engine.publication_size(id, operation).unwrap(), size);
+
+        let published = engine.publish_template(&order, &tools).unwrap();
+        assert_eq!(asked(&node, "cut_root"), 1, "{label}");
+        assert_eq!(tools.plans.lock().len(), 1, "{label}");
+        let new = published.copies.iter().filter(|c| c.new == Some(true));
+        let mut new: Vec<_> = new
+            .map(|c| format!("objects/{}.{}", c.name, c.copy))
+            .collect();
+        new.sort();
+        let mut stored = tools.stored.lock().clone();
+        stored.sort();
+        assert_eq!(stored, new, "{label}");
+        // Asked once more before its outcome is journaled, it answers the same.
+        assert_eq!(engine.publish_template(&order, &tools).unwrap(), published);
+        assert_eq!(pins(&node), 0, "{label}");
+        engine
+            .record_publication(id, order.mutation, Ok(&published))
+            .unwrap();
+        assert_eq!(works(&node), 0, "{label}");
+    }
+}
+
+/// The cut of a root that stands on a device is read from the device by the next process too.
+#[test]
+fn a_cut_over_a_served_device_is_read_after_a_restart() {
+    let mut node = FakeNode::served();
+    let (id, drive, _) = node.restore_served_root();
+    let order = order(&node, id);
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    crash_at(&node, &order, &tools, "TP4");
+    node.restart();
+    node.engine().publish_template(&order, &tools).unwrap();
+    assert_eq!(asked(&node, "cut_root"), 1);
+    let plans = tools.plans.lock();
+    assert_eq!(
+        plans[0].disk.base.file_name().unwrap().to_string_lossy(),
+        agentrun_chains::device_alias(drive)
+    );
+    assert_eq!(pins(&node), 0);
+}
+
+/// The work of a publication is one process's at a time, goes when nobody asked for it for hours,
+/// and is of no use to another request under its operation.
+#[test]
+fn the_work_of_a_publication_is_held_swept_and_of_one_request() {
+    let mut node = FakeNode::new();
+    let id = node.create();
+    let order = order(&node, id);
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    crash_at(&node, &order, &tools, "TP4");
+    node.restart();
+    let engine = node.engine();
+    let core = &engine.core;
+    let size = || Ok(engine.get(id)?.entry().record.size);
+    let record = node.settings.data_dir.join("publications");
+    let record = record
+        .join(order.mutation.operation_id.to_string())
+        .join("done.json");
+    let long_ago = std::time::SystemTime::now() - Duration::from_secs(3 * 3_600);
+    let age = || {
+        let file = fs::File::options().append(true).open(&record).unwrap();
+        file.set_modified(long_ago).unwrap();
+    };
+
+    let held = Work::take(core, &order, size).unwrap();
+    assert!(held.done.cut.is_some());
+    let refused = Work::take(core, &order, size).unwrap_err();
+    assert!(refused.to_string().contains("runs already"), "{refused:?}");
+    age();
+    engine.sweep_publications();
+    assert_eq!((works(&node), pins(&node)), (1, 1), "a process works in it");
+    drop(held);
+
+    let other = TemplateOrder {
+        mutation: crate::entry::Mutation {
+            digest: agentrun_identity::SemanticDigest::of_bytes(b"another"),
+            ..order.mutation
+        },
+        ..order.clone()
+    };
+    let fresh = Work::take(core, &other, size).unwrap();
+    assert!(fresh.done.cut.is_none());
+    drop(fresh);
+
+    age();
+    engine.sweep_publications();
+    assert_eq!((works(&node), pins(&node)), (0, 0));
 }
 
 /// The encoder the confined child runs, here in the test's own process, over the pinned chain.
@@ -1163,8 +1301,7 @@ fn an_upload_that_fails_ends_the_publication_before_its_root() {
         // the last two objects, is stored only where all the others are.
         assert_eq!(tools.asked.load(Ordering::SeqCst), taken + 1);
         assert_eq!(tools.inner.stored.lock().len(), taken);
-        let work = node.settings.data_dir.join("publications");
-        assert_eq!(fs::read_dir(work).unwrap().count(), 0, "{taken}");
+        assert_eq!(works(&node), 0, "{taken}");
         assert_eq!(cut_rows(&node), 0);
         assert_eq!(pins(&node), 0);
     }
@@ -1234,7 +1371,8 @@ fn the_next_image_is_encoded_while_one_is_uploaded() {
         go: Mutex::new(wait),
     };
     let begin = || begins.recv_timeout(Duration::from_secs(20)).unwrap();
-    let uploads = Uploads::new(&order, &tools);
+    let copies = Copies::at(node.dir.path().join("copies.json"));
+    let uploads = Uploads::new(&order, &tools, copies);
     let (uploads, ()) = uploads
         .beside(|upload| {
             upload(image(1))?;

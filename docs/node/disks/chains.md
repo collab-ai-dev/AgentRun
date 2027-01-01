@@ -33,7 +33,7 @@ delta root ([roots.md](roots.md#data-directories)):
 |---|---|
 | `vms/<backend id>/` | One VM's chain directory: its writers, its bases' names, a link of each sealed delta of its chains, their indexes and folds |
 | `holds/<name>/` | A hold: a link of each sealed delta of one checkpoint's chains, the device record a chain stands on, and `.owner`, a symlink to the checkpoint's directory |
-| `pins/<name>/` | A pin: the chain of one cut, which a publication reads while the cut's VM may end |
+| `pins/<name>/` | A pin: the chain of one cut, which a publication reads while the cut's VM may end; `.owner`, a symlink to the publication's directory |
 | `merging/` | A fold while it is written, and the directory in which the resume of an archive stages its import |
 | `versions/<sandbox>/` | The store of one sandbox's disk versions: links of the sealed deltas its versions stand on, and their records ([versions.md](versions.md#the-version-store)) |
 | `imports/<import>/` | A disk version that came from the origin or from another data directory: one sealed file, its index and its base by a link ([versions.md](versions.md#a-start-where-the-files-are-not)) |
@@ -490,6 +490,6 @@ writer stands for the VMM's answer. Each settled move counts in `agentrun_node_d
 | The node removes a checkpoint directory | The checkpoint's hold |
 | A cut is dropped | The cut's pin |
 | The lifecycle sweep | Each hold whose `.owner` is gone, once older than `orphan_age_guard_secs` (a capture holds its deltas before it publishes its directory) |
-| The driver starts | The directory of each VM with no run directory, but those of a `pausing` or `quarantined` row; each hold whose owner is gone, every pin, and everything in `merging/`, files and directories alike. The sweep goes on past a name that it cannot remove or a directory that it cannot list, and logs each: one name that stays must not keep the holds, pins and VM directories of every later start |
+| The driver starts | The directory of each VM with no run directory, but those of a `pausing` or `quarantined` row; each hold and each pin whose owner is gone, and everything in `merging/`, files and directories alike. The sweep goes on past a name that it cannot remove or a directory that it cannot list, and logs each: one name that stays must not keep the holds, pins and VM directories of every later start |
 
 Each remover frees only what it linked. A delta's bytes go when its last link goes.

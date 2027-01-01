@@ -61,7 +61,7 @@ fn a_pin_retains_its_chain_and_its_file_base() {
     let drive = node.drive("vm");
     let mut updater = EngineUpdater::open(&drive);
     Cut::run(&drive, "a.d0.cow", false, &mut updater).unwrap();
-    let pin = Pin::create(&node.root, "cut-1").unwrap();
+    let pin = Pin::create(&node.root, "cut-1", node.root.path()).unwrap();
     pin.link_chain(drive.vm().path(), "a.d0.cow").unwrap();
     let outcome = pin
         .retain_base(&node.data, &node.base, "drive-0.base")
@@ -73,7 +73,7 @@ fn a_pin_retains_its_chain_and_its_file_base() {
     );
     assert_eq!(std::fs::read(&retained).unwrap(), node.base_image());
     // A second pin of the same base has a link of its own, which outlives the first.
-    let other = Pin::create(&node.root, "cut-2").unwrap();
+    let other = Pin::create(&node.root, "cut-2", node.root.path()).unwrap();
     assert_eq!(
         other
             .retain_base(&node.data, &node.base, "drive-0.base")
@@ -96,12 +96,12 @@ fn a_pin_retains_its_chain_and_its_file_base() {
 #[test]
 fn a_released_pin_leaves_what_it_does_not_own() {
     let node = node(8);
-    let pin = Pin::create(&node.root, "cut-1").unwrap();
+    let pin = Pin::create(&node.root, "cut-1", node.root.path()).unwrap();
     // A served device's node, and a base that another pin retains.
     let device = node.run.join("device");
     std::fs::write(&device, b"device").unwrap();
     std::os::unix::fs::symlink(&device, pin.dir().join("drive-0.device")).unwrap();
-    let other = Pin::create(&node.root, "cut-2").unwrap();
+    let other = Pin::create(&node.root, "cut-2", node.root.path()).unwrap();
     other
         .retain_base(&node.data, &node.base, "drive-0.base")
         .unwrap();
@@ -244,7 +244,7 @@ fn a_pin_keeps_a_served_device_by_its_descriptor() {
         [9; 32],
     )
     .unwrap();
-    let pin = Pin::create(&node.root, "cut-served").unwrap();
+    let pin = Pin::create(&node.root, "cut-served", node.root.path()).unwrap();
     let kept = pin.keep_device(vm.path(), &descriptor).unwrap();
     assert_eq!(kept, pin.dir().join(crate::device_alias(0)));
     assert_eq!(std::fs::read_link(&kept).unwrap(), device);
@@ -254,7 +254,7 @@ fn a_pin_keeps_a_served_device_by_its_descriptor() {
     let held = std::fs::metadata(vm.file(&descriptor)).unwrap();
     assert_eq!(linked.ino(), held.ino());
     // A descriptor that does not decode keeps nothing.
-    let other = Pin::create(&node.root, "cut-other").unwrap();
+    let other = Pin::create(&node.root, "cut-other", node.root.path()).unwrap();
     std::fs::write(vm.file("drive-1.base"), b"not a descriptor").unwrap();
     assert!(other.keep_device(vm.path(), "drive-1.base").is_err());
     assert!(!other.dir().join("drive-1.base").exists());
@@ -284,7 +284,7 @@ fn a_pin_links_an_alias_that_is_a_node_of_its_device_itself() {
     let staged = vm.file(".drive-0.device.tmp");
     std::fs::write(&staged, b"served bytes").unwrap();
     std::fs::rename(&staged, &alias).unwrap();
-    let pin = Pin::create(&node.root, "cut-node").unwrap();
+    let pin = Pin::create(&node.root, "cut-node", node.root.path()).unwrap();
     let kept = pin.keep_device(vm.path(), &descriptor).unwrap();
     assert_eq!(kept, pin.dir().join(crate::device_alias(0)));
     // The pin links the node itself, never a name in the VM's directory.

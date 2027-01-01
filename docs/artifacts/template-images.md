@@ -205,7 +205,7 @@ would hold other images than the checkpoint asks for. The node needs no image de
 |---|---|
 | An origin that does not hold the source version is refused | The version names the source's objects |
 | A version is readable only by tenants that may read its source | The same |
-| A publication is held in memory; only its outcome is recorded | A restarted node starts again from a fresh cut when asked |
+| What a publication has done is on record in `publications/<operation>/` of the node's data directory, with its files: the cut, the streams, the copy of each object before its upload, and the images once all are stored | A control process that started again goes on behind the last whole step when the cell asks for the same operation: the guest is stopped once, and each object has one copy. A start of the host leaves nothing to go on from |
 | A sandbox with a toolkit mount or an export path is refused; with `memory: source`, so is one with a scratch disk | Every reader of the version could read copies of its publisher's files, and a create would inherit mounts |
 
 ### The layer encoder

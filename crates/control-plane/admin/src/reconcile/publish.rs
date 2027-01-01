@@ -220,7 +220,7 @@ pub async fn pass<P: Ports>(
         .fail();
     };
     let Some(target) = registry.target(&source) else {
-        // A node restart forgets the publication: the caller asks again.
+        // Another incarnation of the node has neither the guest nor its cut: the caller asks again.
         let error = internal_error(
             InternalErrorCode::ArtifactUnavailable,
             "the publication's node is no longer admitted",

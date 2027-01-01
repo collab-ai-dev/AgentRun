@@ -18,8 +18,11 @@
 //!    one pause, and runs on; no build sandbox boots.
 //! 4. The outcome is journaled as the source sandbox's `template_publish` operation.
 //!
-//! A node that restarts forgets a publication in flight: its operation has no disposition, and
-//! the cell asks again, which starts from a fresh cut.
+//! A node that restarts ends the thread of a publication in flight: its operation has no
+//! disposition, and the cell asks again under the same operation. What was done stands on the
+//! node's disk, so the publication goes on behind its last whole step: the sandbox is cut once, an
+//! object is uploaded as one copy, and a checkpoint that was sealed is not made again. A build
+//! sandbox that the restart ended is booted again.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -210,7 +213,10 @@ impl Publications {
                     Err(NodeApiError::Engine { source, .. }) => {
                         engine.record_publication(sandbox, mutation, Err(source))
                     }
-                    Err(_) => Ok(()),
+                    Err(_) => {
+                        engine.forget_publication(mutation.operation_id);
+                        Ok(())
+                    }
                 };
                 if let Err(error) = recorded {
                     tracing::warn!(%sandbox, %error, "a publication's outcome was not journaled; it is answered from memory");
@@ -290,7 +296,7 @@ fn publish<D: Driver + 'static>(
         .context(crate::error::ResolveSnafu {
             what: "the source version's documents",
         })?;
-    let size = engine.get(sandbox)?.entry().record.size;
+    let size = engine.publication_size(sandbox, mutation.operation_id)?;
     let order = TemplateOrder {
         sandbox,
         mutation,
@@ -302,6 +308,11 @@ fn publish<D: Driver + 'static>(
         deadline,
     };
     let mut published = engine.publish_template(&order, tools)?;
+    // A process that ended after the seal left the whole checkpoint.
+    if let Ok(descriptor) = crate::cell::sealed_descriptor(engine, owner, &checkpoint) {
+        published.startup = Some(staged_under(descriptor, &mutation));
+        return Ok(published);
+    }
     if source_memory {
         // The version's one startup checkpoint: the source, captured once with its disks. The
         // version is of the images that the source runs over, as the checkpoint is.

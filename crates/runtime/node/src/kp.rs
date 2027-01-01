@@ -117,7 +117,8 @@ kill_points! {
     kp_tp2 => "TP2";
     /// Template publication, the cut taken, before the vCPUs resume and the guest thaws.
     kp_tp3 => "TP3";
-    /// Template publication, the cut row discharged and the chain pinned, before the encode.
+    /// Template publication, the cut row discharged and the chain pinned and on record, before the
+    /// encode.
     kp_tp4 => "TP4";
     /// Template publication, every image uploaded, before the outcome is answered.
     kp_tp5 => "TP5";
