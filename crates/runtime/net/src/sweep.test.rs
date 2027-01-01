@@ -40,6 +40,7 @@ fn entry(source: &str, zone: u16) -> CtEntry {
         tcp_state: None,
         id: None,
         tuple: Vec::new(),
+        onward: None,
     }
 }
 

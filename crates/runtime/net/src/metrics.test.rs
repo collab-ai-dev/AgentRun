@@ -27,7 +27,7 @@ fn the_families_encode_with_their_labels() {
         maximum: 1_000,
     };
     METRICS.connections(&fill, Some(9));
-    METRICS.refused_flows(3, 0);
+    METRICS.refused_flows(RefusedFlow::Tcp, 3);
     METRICS.trimmed(5);
     METRICS.refused_transaction(ConnectionTable::Root);
     METRICS.answer(AdmissionOutcome::Admitted);

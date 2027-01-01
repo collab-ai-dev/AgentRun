@@ -260,7 +260,8 @@ arguments in order, the named descriptors made inheritable (`create` has one thr
 
 `--log-fd 2 --watchdog 180 --aspace-fd <dev> --control-fd <listener> --confine <dir>/root`, then
 **`--indirect-branch-barrier` when `/proc/cmdline` holds `agentrun_sentry_branch_barrier=on`**, as the agent does, so a container's
-sentry runs with the barrier its template asked for, then the binds of the view, then `--console-fd <slave>` with a terminal,
+sentry runs with the barrier its template asked for, then `--close` and `--network-namespaces-max` with the values of
+`agentrun_sentry_closed` and `agentrun_sentry_network_namespaces` where that line has them, then the binds of the view, then `--console-fd <slave>` with a terminal,
 `--hostname`, `--domainname`, and `--userns-fd <fd>` with a user namespace. The barrier's argument counts only as a whole word of the
 command line; a command line that cannot be read counts as one without it.
 
@@ -712,7 +713,7 @@ which takes the runtime's writes.
 | State | Round trips; a missing record; a stopped container reports PID 0; RFC 3339 dates; an old record's defaults |
 | Processes and the lock | Signal names and numbers, and each offset outside 0 to 30 or with the other sign refused (`RTMIN+-100`, `RTMIN-1`, `RTMIN+31`, `RTMAX--1`, `RTMAX+1`); a process is alive only with its own start time; a paused or stopped container's sentry answers nothing; a record with PID 0 is unfinished and stopped; a held lock is found held without a wait and taken once it is free; a record is creating only between the sentry's PID and the first process, never for a keeper |
 | Network | The ping range grows to hold the sentry's group and keeps every other: `1 0` with 165,533 becomes that ID alone; `0 2147483647` stays; `0 0` becomes `0 165533`; `200000 300000` becomes `165533 300000` |
-| Launch | A command line with the barrier's argument gives `--indirect-branch-barrier`; one without gives nothing |
+| Launch | A command line with the barrier's argument gives `--indirect-branch-barrier`, and one with the lists of what the start closed gives those; one without gives nothing |
 | Drills | [The drills](#the-drills) below |
 
 ### The drills

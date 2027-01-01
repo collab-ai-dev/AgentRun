@@ -16,12 +16,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_artifact_format::{
-    ChainedFile, Closure, CopyEntry, DiskChainDocument, MemoryChainDocument, ObjectName,
-    PublicationRoot, root_name,
+    ChainedFile, Closure, CopyEntry, DecodedRoot, DiskChainDocument, MemoryChainDocument,
+    ObjectName, PublicationRoot, root_name,
 };
 use agentrun_domain::{BootShape, Size};
 use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, SandboxId, TenantId};
+use agentrun_network_policy::MAX_DOCUMENT_BYTES;
 use agentrun_node_channel::records::backing::Grant;
 use agentrun_node_channel::records::peer::{PeerSeed, SeedPeer};
 use agentrun_publication::ChainBase;
@@ -29,6 +30,7 @@ use agentrun_publication::store::{OBJECTS_DIR, ROOTS_DIR};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
+use crate::entry::carried_policy::NETWORK_POLICY;
 use crate::entry::{CarriedFile, RemoteCheckpoint, RemoteDisk};
 use crate::error::EngineError;
 use crate::subsystems::assembly::{ServedChain, ServedClosure};
@@ -154,6 +156,31 @@ pub fn seed_of(asked: &PublishedCheckpoint<'_>, now_unix_secs: u64) -> Option<Pe
 fn root_at(location: &str) -> Option<ObjectDigest> {
     let (digest, _) = location.rsplit(['/', '@']).next()?.split_once('.')?;
     ObjectDigest::parse(digest).ok()
+}
+
+/// The `stored` root of `asked`, decoded, where it binds the artifact and the manifest asked for.
+fn bound_root<'a>(
+    asked: &PublishedCheckpoint<'_>,
+    stored: &'a [u8],
+) -> Result<DecodedRoot<'a>, EngineError> {
+    let decoded = PublicationRoot::decode(stored).map_err(|error| {
+        EngineError::undecoded(format!("the root of {}", asked.artifact), &error)
+    })?;
+    let root = decoded.root();
+    if root.artifact_id != asked.artifact {
+        return Err(unavailable(format!(
+            "the root names {}, not {}",
+            root.artifact_id, asked.artifact
+        )));
+    }
+    if root.manifest_digest() != asked.manifest {
+        return Err(unavailable(format!(
+            "the root binds manifest {}, not {}",
+            root.manifest_digest(),
+            asked.manifest
+        )));
+    }
+    Ok(decoded)
 }
 
 /// The roots read, kept by location, oldest first out.
@@ -355,13 +382,37 @@ impl PublishedReader {
         Ok(bytes)
     }
 
-    /// The start of the published checkpoint `asked` names: the closure's files and the disks
-    /// the publication stores as chains.
-    pub fn checkpoint(
+    /// The canonical bytes of the inline network policy that the closure `asked` names carries;
+    /// none where it carries none. The root it reads is the one the restore lays the closure out
+    /// by, and is read once for both.
+    pub fn network_policy(
         &self,
         asked: &PublishedCheckpoint<'_>,
-    ) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>), EngineError> {
-        // A seed is a hint: one the remote process refuses costs the restore nothing.
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        self.seed(asked);
+        let stored = self.root(asked)?;
+        let decoded = bound_root(asked, &stored)?;
+        let root = decoded.root();
+        let mut blobs = root.manifest.document().blobs.iter();
+        let Some(blob) = blobs.find(|blob| blob.name == NETWORK_POLICY) else {
+            return Ok(None);
+        };
+        if blob.size > MAX_DOCUMENT_BYTES as u64 {
+            return Err(unavailable(format!(
+                "the network policy of {} has {} bytes",
+                asked.artifact, blob.size
+            )));
+        }
+        let name = ObjectName::Content(blob.digest);
+        let mut carried = decoded.carried();
+        let carried = carried.find_map(|(object, bytes)| (object.name == name).then_some(bytes));
+        self.document(asked, root, carried, blob.digest, "fetch a network policy")
+            .map(Some)
+    }
+
+    /// Tells the remote process the holders `asked` names, before anything of it is read. A seed
+    /// is a hint: one the remote process refuses costs the restore nothing.
+    fn seed(&self, asked: &PublishedCheckpoint<'_>) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -370,24 +421,55 @@ impl PublishedReader {
         {
             tracing::warn!(artifact = %asked.artifact, %error, "the holders were not seeded");
         }
+    }
+
+    /// A document of the closure `asked` names, checked against its `digest`: what the root
+    /// `carried` of it, else what a hold imported, else its copy at the origin.
+    fn document(
+        &self,
+        asked: &PublishedCheckpoint<'_>,
+        root: &PublicationRoot,
+        carried: Option<&[u8]>,
+        digest: ObjectDigest,
+        what: &'static str,
+    ) -> Result<Vec<u8>, EngineError> {
+        let name = ObjectName::Content(digest);
+        // A document a hold imported is in the publication store.
+        let imported = asked
+            .held_root
+            .and_then(|_| self.stored(&Path::new(OBJECTS_DIR).join(name.to_string())));
+        let document = match (carried, imported) {
+            (Some(bytes), _) => bytes.to_vec(),
+            (None, Some(bytes)) => bytes,
+            (None, None) => self
+                .reads
+                .fetch_document(&object_key(root, name), asked.deadline_unix_ms)
+                .map_err(|error| EngineError::Subsystem {
+                    subsystem: "remote process",
+                    what,
+                    error,
+                    location: snafu::location!(),
+                })?,
+        };
+        if ObjectDigest::of_bytes(&document) != digest {
+            return Err(unavailable(format!(
+                "a document of {} is not {digest}",
+                asked.artifact
+            )));
+        }
+        Ok(document)
+    }
+
+    /// The start of the published checkpoint `asked` names: the closure's files and the disks
+    /// the publication stores as chains.
+    pub fn checkpoint(
+        &self,
+        asked: &PublishedCheckpoint<'_>,
+    ) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>), EngineError> {
+        self.seed(asked);
         let stored = self.root(asked)?;
-        let decoded = PublicationRoot::decode(&stored).map_err(|error| {
-            EngineError::undecoded(format!("the root of {}", asked.artifact), &error)
-        })?;
+        let decoded = bound_root(asked, &stored)?;
         let root = decoded.root();
-        if root.artifact_id != asked.artifact {
-            return Err(unavailable(format!(
-                "the root names {}, not {}",
-                root.artifact_id, asked.artifact
-            )));
-        }
-        if root.manifest_digest() != asked.manifest {
-            return Err(unavailable(format!(
-                "the root binds manifest {}, not {}",
-                root.manifest_digest(),
-                asked.manifest
-            )));
-        }
         let chain_of = |chain: &Option<agentrun_artifact_format::ChainRef>| {
             chain
                 .as_ref()
@@ -424,35 +506,10 @@ impl PublishedReader {
             .carried()
             .map(|(object, bytes)| (object.name, bytes))
             .collect();
-        // A chain document: carried by the root, else fetched; checked against its digest.
-        let document_of =
-            |digest: ObjectDigest, what: &'static str| -> Result<Vec<u8>, EngineError> {
-                let name = ObjectName::Content(digest);
-                // A document a hold imported is in the publication store.
-                let imported = asked
-                    .held_root
-                    .and_then(|_| self.stored(&Path::new(OBJECTS_DIR).join(name.to_string())));
-                let document = match (carried.get(&name), imported) {
-                    (Some(bytes), _) => bytes.to_vec(),
-                    (None, Some(bytes)) => bytes,
-                    (None, None) => self
-                        .reads
-                        .fetch_document(&object_key(root, name), asked.deadline_unix_ms)
-                        .map_err(|error| EngineError::Subsystem {
-                            subsystem: "remote process",
-                            what,
-                            error,
-                            location: snafu::location!(),
-                        })?,
-                };
-                if ObjectDigest::of_bytes(&document) != digest {
-                    return Err(unavailable(format!(
-                        "a chain document of {} is not {digest}",
-                        asked.artifact
-                    )));
-                }
-                Ok(document)
-            };
+        let document_of = |digest: ObjectDigest, what: &'static str| {
+            let carried = carried.get(&ObjectName::Content(digest)).copied();
+            self.document(asked, root, carried, digest, what)
+        };
 
         // The memory a publication stores as a chain is served by the remote process: the
         // closure's memory file is a hole of its size.

@@ -25,7 +25,7 @@ use agentrun_artifact_format::{
     RootRole,
 };
 use agentrun_domain::{BootShape, SandboxClass, SandboxLimits, Size};
-use agentrun_guest_wire::boot::SentryArguments;
+use agentrun_guest_wire::boot::{ClosedSockets, SENTRY_NETWORK_NAMESPACES, SentryArguments};
 use agentrun_identity::{ContentDigest, ObjectDigest};
 use agentrun_node_store::{BodyCodec, TemplateRow, WriterUse};
 use agentrun_vmm_driver::validate::check_description;
@@ -39,7 +39,7 @@ use snafu::ResultExt;
 
 use crate::engine::{Core, Engine};
 use crate::error::{EngineError, Result, StoreSnafu};
-use crate::subsystems::{ResolvedTemplate, TemplateHooks};
+use crate::subsystems::{ResolvedTemplate, TemplateHooks, chain_documents};
 
 /// The longest template name.
 const NAME_MAX_BYTES: usize = 128;
@@ -82,6 +82,16 @@ pub struct GuestKit {
 }
 
 impl GuestKit {
+    /// Holds the kit's drives in the tools pool under `data_dir`, where its guests open them: a
+    /// file put at a configured path later changes no guest.
+    pub fn hold_in_pool(&mut self, data_dir: &Path) -> Result<()> {
+        let sdk = self.sdk.as_mut().map(|sdk| &mut sdk.tools);
+        for drive in std::iter::once(&mut self.tools).chain(sdk) {
+            crate::entry::pushed_tools::hold_configured(data_dir, drive)?;
+        }
+        Ok(())
+    }
+
     /// The kit with the revisions its tools drive's sentry and its kernel's switcher carry.
     pub fn with_sentry(
         mut self,
@@ -464,6 +474,10 @@ pub fn sentry_of(start: Option<&serde_json::Value>) -> Result<Option<SentryArgum
 pub fn sentry_arguments(
     options: &agentrun_internal_api::models::TemplateSentryOptions,
 ) -> Result<SentryArguments> {
+    let network_namespaces = options.network_namespaces_max;
+    if network_namespaces.is_some_and(|n| n > SENTRY_NETWORK_NAMESPACES) {
+        return Err(invalid("network_namespaces_max is 0 to 64"));
+    }
     let arguments = SentryArguments {
         cpu_mitigations: options.cpu_mitigations.unwrap_or(false),
         indirect_branch_barrier: options.indirect_branch_barrier.unwrap_or(false),
@@ -472,6 +486,13 @@ pub fn sentry_arguments(
         tenant_root: options.tenant_root.unwrap_or(true),
         randomize_kstack_offset: options.randomize_kstack_offset.unwrap_or(false),
         init_on_alloc: options.init_on_alloc.unwrap_or(false),
+        closed: ClosedSockets {
+            multicast: options.multicast == Some(false),
+            urgent_data: options.urgent_data == Some(false),
+            congestion_control: options.congestion_control == Some(false),
+            socket_timestamps: options.socket_timestamps == Some(false),
+        },
+        network_namespaces,
     };
     if arguments.indirect_branch_barrier && !arguments.cpu_mitigations {
         return Err(invalid(
@@ -486,7 +507,8 @@ pub fn sentry_arguments(
 pub fn sentry_boot_line(base: &str, sentry: &SentryArguments) -> Result<String> {
     let mut words: Vec<&str> = agentrun_guest_wire::boot::base_command_line(base, true)
         .map_err(|error| invalid(format!("the node's base command line: {error}")))?;
-    words.extend(sentry.words());
+    let own = sentry.words();
+    words.extend(own.iter().map(String::as_str));
     Ok(words.join(" "))
 }
 
@@ -854,6 +876,9 @@ pub struct TemplateRegistration {
     pub manifest: PathBuf,
     /// Its mount slots.
     pub mounts: Vec<serde_json::Value>,
+    /// The scratch disks its sandboxes are expected to mount, each `{size_bytes, fs}`: the node
+    /// builds their bases with the registration.
+    pub scratch_disks: Vec<serde_json::Value>,
     /// Its start, in the public start's shape.
     pub start: Option<serde_json::Value>,
 }
@@ -1170,7 +1195,7 @@ fn read_root(path: &Path) -> Result<(ContentDigest, ConfiguredRoot, Vec<u8>)> {
 
 /// The decoded store's name of the image of `document`.
 fn decoded_name(document: &DiskChainDocument) -> String {
-    format!("{}.img", document.assembly_digest()).replace(':', "-")
+    chain_documents::decoded_name(document.assembly_digest().as_bytes())
 }
 
 /// The data directory among `shards` whose decoded store holds the image of `document`.
@@ -1325,6 +1350,12 @@ pub fn configured_registrations(
                 .map(serde_json::to_value)
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|error| format!("template {name}'s mounts: {error}"))?;
+            let scratch_disks = template
+                .scratch_disks
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|error| format!("template {name}'s scratch disks: {error}"))?;
             let start = template
                 .start
                 .as_ref()
@@ -1336,6 +1367,7 @@ pub fn configured_registrations(
                 backend: configured_backend(template.backend).to_owned(),
                 manifest: root.manifest_path.clone(),
                 mounts,
+                scratch_disks,
                 start,
             })
         })
@@ -1424,11 +1456,21 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Registers a node-configured template: checked, its images decoded, its row saved, then
-    /// held. The same content under its name answers what it holds; other content a conflict.
+    /// held. The same content under its name answers what it holds; other content a conflict. The
+    /// bases of the scratch disks that the registration declares stand once it answers.
     pub fn register_template(
         &self,
         registration: &TemplateRegistration,
     ) -> Result<RegisterOutcome> {
+        let scratch = super::slots::check_scratch_disks(&registration.scratch_disks)?;
+        let outcome = self.hold_registration(registration)?;
+        if !matches!(outcome, RegisterOutcome::Conflict { .. }) {
+            self.prepare_scratch_bases(&scratch);
+        }
+        Ok(outcome)
+    }
+
+    fn hold_registration(&self, registration: &TemplateRegistration) -> Result<RegisterOutcome> {
         let core = &self.core;
         core.check_alive()?;
         check_template_name(&registration.name)?;
@@ -1504,19 +1546,7 @@ impl<D: Driver + 'static> Engine<D> {
         // The template's upper and lowers are decoded in its home; an image a shard holds
         // already is read in place.
         let shards = core.settings.shard_dirs();
-        let room = crate::flat::DiskRoom::new(
-            std::sync::Arc::clone(&core.disk_readings) as _,
-            core.settings.disk_pressure_ppm.1,
-        );
-        let key = decoded_name(&root.upper.1);
-        let home = held_image(&shards, &root.upper.1).map_or_else(
-            || {
-                core.homes.home(&key, &shards, &|dir| {
-                    (room.has_room(dir), room.used_ppm(dir))
-                })
-            },
-            Path::to_path_buf,
-        );
+        let home = core.image_home(&root.upper.1);
         let decoded = decode_homed(&shards, &home, dir, &root.upper.1).and_then(|upper| {
             if upper.size == 0 {
                 return Err(invalid("a template's writable disk is above 0 bytes"));
@@ -1528,7 +1558,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .collect::<Result<Vec<_>>>()?;
             Ok((upper, lowers))
         });
-        core.homes.decoded(&key);
+        core.homes.decoded(&decoded_name(&root.upper.1));
         let (upper, lowers) = decoded?;
         let device_only = Size::new(1, 1).map_err(|e| invalid(e.to_string()))?;
         let probe = template_spec(

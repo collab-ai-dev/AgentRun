@@ -18,8 +18,8 @@ The refusal goes once a start, a restore and an adoption on that backend are sho
 
 ## Acceptance criteria
 
-- [ ] The two disk ceiling steps of `scripts/cloudhv-acceptance.sh` run and pass.
-- [ ] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
+- [x] The two disk ceiling steps of `scripts/cloudhv-acceptance.sh` run and pass.
+- [x] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
 
 ## References
 

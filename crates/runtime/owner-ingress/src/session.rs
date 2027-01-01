@@ -5,6 +5,10 @@
 //! old run end at once: each holds the run's [`CancellationToken`], which the route table
 //! cancels. A pause ends the run's VM and with it every stream: its sessions have [`LAST_BYTES`]
 //! to hand over what they still hold.
+//!
+//! An idle sandbox that is to pause is asked for once more here, where its sessions open: the
+//! answer and the hold of new ones are one step, so a session either is seen by the pause or
+//! waits for its end.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
@@ -14,16 +18,37 @@ use agentrun_guest_wire::transport::CLIENT_STREAMS;
 use agentrun_identity::Run;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::desktop::screen::ScreenTurns;
 use crate::metrics::METRICS;
+use crate::route::{Lifecycle, Meets, Route};
 use crate::sdk::SdkGate;
 
 /// How long the sessions of a paused sandbox go on, for the bytes that they hold. No more come:
 /// one whose client keeps its side open would else have its places, and keep the resumed sandbox
 /// busy, until its silence ends it.
 pub(crate) const LAST_BYTES: Duration = Duration::from_secs(1);
+
+/// How long new sessions wait for the pause of an idle sandbox whose route says nothing of it.
+pub(crate) const PAUSE_COMES: Duration = Duration::from_secs(5);
+
+/// The hold of a sandbox's new sessions, which wait for the end of its pause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Hold {
+    /// Until when at most; none once the route says that the sandbox pauses.
+    pub(crate) until: Option<Instant>,
+}
+
+/// Why a session did not bind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotBound {
+    /// The sandbox is to pause: a new session waits for the end of that.
+    Held,
+    /// The route names another run by now, or went.
+    Moved,
+}
 
 /// The run a sandbox's sessions are bound to, and the token that ends them.
 #[derive(Debug)]
@@ -32,6 +57,7 @@ struct Binding {
     ended: CancellationToken,
     /// Whether the route went: nothing binds here any more, since nothing would end it.
     gone: bool,
+    hold: Option<Hold>,
 }
 
 /// The sessions of one sandbox: their count, the run they are bound to, their activity and the
@@ -46,6 +72,8 @@ pub(crate) struct SandboxSessions {
     /// Ends the sessions of every sandbox; each binding's token is a child of it.
     stop: CancellationToken,
     binding: Mutex<Binding>,
+    /// Whether the binding has a hold: a request that finds none takes no lock for it.
+    is_held: AtomicBool,
     /// Whether a session opened since the process started.
     had_session: AtomicBool,
     /// When the last session closed, or a desktop request that opens none was last served, Unix
@@ -73,7 +101,9 @@ impl SandboxSessions {
                 run,
                 ended: stop.child_token(),
                 gone: false,
+                hold: None,
             }),
+            is_held: AtomicBool::new(false),
             had_session: AtomicBool::new(false),
             last_closed: AtomicI64::new(0),
             screen: ScreenTurns::default(),
@@ -95,8 +125,57 @@ impl SandboxSessions {
             run,
             ended: self.stop.child_token(),
             gone: false,
+            hold: None,
         };
         true
+    }
+
+    /// The sandbox's activity, and where it is idle new sessions wait from here on: for the pause
+    /// that the control process asks this for, [`PAUSE_COMES`] at most until the route names it.
+    pub(crate) fn hold_if_idle(&self) -> Option<Result<(), i64>> {
+        let mut binding = self.binding.lock();
+        // A session counts before it binds, and it binds under this lock: either it is read here,
+        // or it finds the hold.
+        let activity = self.activity();
+        if activity != Some(Ok(())) {
+            binding.hold = Some(Hold {
+                until: Some(Instant::now() + PAUSE_COMES),
+            });
+            self.is_held.store(true, Ordering::Release);
+        }
+        activity
+    }
+
+    /// The hold of new sessions, if there is one.
+    pub(crate) fn hold(&self) -> Option<Hold> {
+        if !self.is_held.load(Ordering::Acquire) {
+            return None;
+        }
+        self.held(&mut self.binding.lock())
+    }
+
+    /// The hold of `binding`, which ends here where its time is over.
+    fn held(&self, binding: &mut Binding) -> Option<Hold> {
+        let is_over = |hold: &Hold| hold.until.is_some_and(|until| until <= Instant::now());
+        if binding.hold.as_ref().is_some_and(is_over) {
+            binding.hold = None;
+            self.is_held.store(false, Ordering::Release);
+        }
+        binding.hold
+    }
+
+    /// Takes what `route` says of the pause that new sessions wait for: that it runs, or that
+    /// there is none, or none any more.
+    pub(crate) fn hold_as(&self, route: &Route) {
+        if !self.is_held.load(Ordering::Acquire) {
+            return;
+        }
+        let mut binding = self.binding.lock();
+        // A guest that runs on from a pause that failed is the control process's for a moment.
+        let runs = route.state == Lifecycle::Pausing || route.meets() == Meets::Held;
+        binding.hold = (binding.hold.is_some() && runs).then_some(Hold { until: None });
+        self.is_held
+            .store(binding.hold.is_some(), Ordering::Release);
     }
 
     /// Ends the sessions of a sandbox whose VM is gone with its pause, once they had
@@ -127,9 +206,16 @@ impl SandboxSessions {
 
     /// The token of `run`'s sessions; none where the route names another run by now, or went:
     /// only the route moves a sandbox to a run, and a request that read an older one does not.
-    pub(crate) fn bind(&self, run: Option<Run>) -> Option<CancellationToken> {
-        let binding = self.binding.lock();
-        (!binding.gone && binding.run == run).then(|| binding.ended.clone())
+    /// None either while new sessions wait for a pause.
+    pub(crate) fn bind(&self, run: Option<Run>) -> Result<CancellationToken, NotBound> {
+        let mut binding = self.binding.lock();
+        if binding.gone || binding.run != run {
+            return Err(NotBound::Moved);
+        }
+        match self.held(&mut binding) {
+            Some(_) => Err(NotBound::Held),
+            None => Ok(binding.ended.clone()),
+        }
     }
 
     /// Marks the sandbox in use at `now_secs`, by a request that opens no session.
@@ -317,11 +403,11 @@ impl SessionPermit {
         self.agent
     }
 
-    /// Binds the session to `run`; whether the route still names it.
-    #[must_use]
-    pub(crate) fn bind(&mut self, run: Option<Run>) -> bool {
-        self.ended = self.sandbox.bind(run);
-        self.ended.is_some()
+    /// Binds the session to `run`, where the route still names it and nothing holds the sandbox's
+    /// new sessions.
+    pub(crate) fn bind(&mut self, run: Option<Run>) -> Result<(), NotBound> {
+        self.ended = Some(self.sandbox.bind(run)?);
+        Ok(())
     }
 
     /// The token that ends the session with its run; a session not yet bound has its own,

@@ -8,6 +8,7 @@ pub(crate) mod authority;
 mod cancel;
 pub(crate) mod capture;
 pub(crate) mod capture_mounts;
+pub(crate) mod carried_policy;
 mod carried_scratch;
 mod carried_start;
 pub mod claims;
@@ -40,6 +41,7 @@ pub(crate) mod holding;
 pub(crate) mod home;
 pub(crate) mod host_bytes;
 pub(crate) mod hydration;
+mod idle_hold;
 mod image_evict;
 pub(crate) mod image_uses;
 mod kill;
@@ -47,6 +49,7 @@ pub(crate) mod maintenance;
 pub(crate) mod memory_bases;
 pub(crate) mod memory_start;
 pub(crate) mod network_mend;
+pub(crate) mod owed_encodes;
 pub(crate) mod own_pauses;
 pub(crate) mod owners;
 mod patch;
@@ -398,6 +401,8 @@ pub struct StartOptions {
     pub durable_version: Option<version_imports::DurableVersion>,
     /// The network the run's egress is admitted under; none admits no native egress.
     pub network: Option<NetworkBinding>,
+    /// The node does not reach now what the run's network needs of it: no stock serves a take.
+    pub network_unreached: bool,
     /// The environment a take's application restart delivers to the guest.
     pub environment: BTreeMap<String, String>,
     /// An archived resume's restore: the tenancy the anchor's resume gave this node and the

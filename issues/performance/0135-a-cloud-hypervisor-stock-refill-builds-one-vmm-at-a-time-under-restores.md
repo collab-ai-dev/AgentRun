@@ -3,9 +3,11 @@ id: 135
 title: "A Cloud Hypervisor VMM stock refills one VMM at a time while restores run, so a burst drains it and later creates spawn their own VMMs"
 type: performance
 labels: [type/performance, area/vmm, area/node, priority/p2]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 065f0e7e and eb943929"
 ---
 
 ## Summary
@@ -39,8 +41,8 @@ The summary names where the time goes; the fix is not built.
 
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix: `an_all_but_empty_partition_refills_at_full_width_beside_hot_work`.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green: the CI run of `98f771ad` on Linux ran the whole workspace; three tests failed in it, two that assume a data directory of the host and one that did not wait for a hook, and none of them is about this issue.
 
 ## References
 

@@ -25,7 +25,7 @@ mod zfile;
 mod fuzz;
 
 pub use buffers::{BufferPool, DECODE_POOL_BYTES, Decoded, Encoded};
-pub use chain::{ChainReader, OpenLayer};
+pub use chain::{ChainReader, OpenLayer, open_bytes};
 pub use crc::{BLOCK_SALT, crc32c_raw};
 pub use decoded::{BlockKey, CHECKSUMMED, DecodedBlocks, KeptBlocks, PassBlocks};
 pub use error::{LayerError, Refusal, Result};

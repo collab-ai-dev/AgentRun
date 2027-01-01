@@ -191,7 +191,8 @@ fn make_log(log_fd: Option<i32>) -> Log {
     Log::new(json, Box::new(StderrOut), wall_clock)
 }
 
-/// The panic hook: a `panic` record with the thread's return addresses, then `_exit(134)`.
+/// The panic hook: a `panic` record with its place and the thread's return addresses, then
+/// `_exit(134)`.
 ///
 /// The process ends here, before the stack unwinds: no destructor sees state that the panic left
 /// half changed, and no other thread takes a lock over it. So nothing in the sentry catches a
@@ -200,6 +201,9 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let message = info.to_string();
         let frames = super::frames::panic_frames();
+        let (file, line) = info
+            .location()
+            .map_or(("", 0), |place| (place.file(), place.line()));
         if let Some(log) = LOG.get() {
             log.write(
                 Level::Error,
@@ -207,6 +211,8 @@ fn install_panic_hook() {
                 "panic",
                 &[
                     ("message", Value::Str(&message)),
+                    ("file", Value::Str(file)),
+                    ("line", Value::Uint(u64::from(line))),
                     ("tid", Value::Int(i64::from(sys::gettid()))),
                     ("frames", Value::Str(&frames)),
                 ],
@@ -276,7 +282,10 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
     // 7. The maker: the launcher's, or the sentry's own broker.
     let maker = match o.netns_factory_fd {
         Some(fd) => Some(fd),
-        None => Some(super::broker::start_broker(o.userns_fd).map_err(fail("the broker"))?),
+        None => Some(
+            super::broker::start_broker(o.userns_fd, o.features.network_namespaces)
+                .map_err(fail("the broker"))?,
+        ),
     };
     // 8. The cgroup and the sysfs trees, while the guest's root is reachable.
     let cgroup = super::platform::open_cgroup();
@@ -485,6 +494,7 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
         KernelConfig {
             log: log.clone() as Arc<dyn LogSink>,
             guest_record_locks: !o.no_guest_record_locks,
+            features: o.features,
         },
     )
     .map_err(fail("the kernel"))?;
@@ -510,6 +520,7 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
     let program = filter::sentry::program(
         text.ok_or_else(|| start("the sentry's text range is not in its maps"))?,
         vdso,
+        &o.features,
         filter::sentry::REFUSE,
     )
     .map_err(|e| start(format!("the filter does not fit: {e:?}")))?;

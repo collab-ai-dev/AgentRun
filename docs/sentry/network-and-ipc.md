@@ -484,6 +484,24 @@ Four paths reach more of the guest kernel's socket code than a plain copy of byt
 | A TCP send whose buffer is a mapping of a file on a network filesystem | Open | The guest copies the bytes while it holds the socket, and the copy may wait for the file's server. The sentry would have to look every send's ranges up in the process's mappings to read such a range first; every send would pay for that |
 | The guest's own error answer to a netlink request | Open for the reads on the list | Every other request is refused by an answer that the sentry writes. A listed read goes to the guest rebuilt from its shape, so the message that the guest's error quotes is one the sentry wrote |
 
+### What a start closes
+
+Five features of the sockets reach code of the guest kernel that few programs need. Each is open unless the template's start closes it
+([integration.md](integration.md#registration-and-tools-releases)), and a closed one answers as a kernel that was built without it:
+
+| Closed | Answers | No longer in the filter |
+|---|---|---|
+| `multicast` | A join of a group `ENODEV`; a leave `EADDRNOTAVAIL`; a change of a group's sources `EINVAL`; a read of any of these options `ENOPROTOOPT`; a send or a `connect` to a group, in an IPv4-mapped address too, `ENETUNREACH` | The 20 options of groups, for `setsockopt` and `getsockopt` |
+| `urgent_data` | `MSG_OOB` of a send and of a receive `EOPNOTSUPP`; `SIOCATMARK` `ENOTTY` | `MSG_OOB` of a send |
+| `congestion_control` | `TCP_CONGESTION` with another name than the one that the socket has `ENOENT`; with that one 0. The name may be read | `TCP_CONGESTION` for `setsockopt` |
+| `socket_timestamps` | `SO_TIMESTAMP` and `SO_TIMESTAMPNS`, in both numbers of each, `ENOPROTOOPT`; `SIOCGSTAMP` `ENOTTY` | The four options and `SIOCGSTAMP` |
+| `network_namespaces_max = 0` | A `clone` or an `unshare` with `CLONE_NEWNET` `EINVAL`, after the check of the caller's capability; with another number, `ENOSPC` while as many are held | `unshare` in the broker's filter |
+
+**What only sets a field of a socket stays open** (`IP_MULTICAST_TTL`, `IP_MULTICAST_LOOP`, `IP_MULTICAST_IF`, `IP_MULTICAST_ALL` and their
+IPv6 kin, `SO_OOBINLINE`): a language runtime sets such an option on every socket that it makes and fails on an error. `SIOCATMARK` stays in the
+filter with urgent data closed, because a peer outside may send some all the same, and the sentry's own receive asks whether it stands at it.
+Each use of what is closed counts as `closed-feature` in `refused_requests_total`, and the first is logged.
+
 ### Arguments from the switcher's copy
 
 A socket call reads its small arguments from the copy the switcher makes at the call's exit
@@ -614,7 +632,7 @@ children that each make one never meets the bound), a socket of it, an open name
 file**. A bind whose source is a namespace's file (`/proc/<pid>/ns/net`, or the descriptor link of an open namespace file) mounts the
 namespace itself, as the kernel's bind holds the file's object: the path then names that namespace after its processes ended, and an
 open of it gives a file `setns` takes ([files-and-paths.md](files-and-paths.md#namespace-files)). At most 64 helpers of one sentry live
-at once; the next `CLONE_NEWNET` answers `ENOSPC` until a namespace ends and the broker reaps its helper, which the sentry waits for
+at once, or as many as its start says ([What a start closes](#what-a-start-closes)); the next `CLONE_NEWNET` answers `ENOSPC` until a namespace ends and the broker reaps its helper, which the sentry waits for
 up to 100 ms. A user without `CAP_SYS_ADMIN` over the sandbox holds at most 16 of them (`ENOSPC` past it), so no tenant user takes
 the last place of the others.
 
@@ -642,7 +660,7 @@ not dumpable, the parent-death signal (`SIGKILL`), and its filter (`TSYNC`). The
 
 | Filter | Allowed |
 |---|---|
-| Broker | `clone` of `SIGCHLD` or a fork with child-TID flags; `unshare(CLONE_NEWNET)`; `socketpair` of `SOCK_SEQPACKET`; the sentry's 9 socket kinds; `ioctl` `SIOCGIFFLAGS` and `SIOCSIFFLAGS`; `prctl` parent-death and no-new-privs; `seccomp` filter mode; `setns(CLONE_NEWNS)`, and `setns(CLONE_NEWUSER)` only with a user namespace; `fsmount` with `nosuid`, `nodev`, one of six time modes and any of read-only and noexec (24 values); `move_mount` with an empty source path, or empty source and target paths; `open_tree` with exactly clone, close-on-exec and empty path; `mount_setattr` with exactly empty path; `statx` with exactly empty path or exactly no-follow; `umount2` with `MNT_DETACH` and `UMOUNT_NOFOLLOW`; `fcntl(F_GETFD)`; and `recvmsg`, `sendmsg`, `close`, `fork`, `set_tid_address`, `wait4`, `capset`, `write`, `gettid`, `getpid`, `set_robust_list`, `rt_sigprocmask`, `rt_sigreturn`, `mmap`, `munmap`, `brk`, `madvise`, `futex`, `exit`, `exit_group`, `fsopen`, `fsconfig`, `fspick`, `fstatfs` |
+| Broker | `clone` of `SIGCHLD` or a fork with child-TID flags; `unshare(CLONE_NEWNET)`, unless the start allows no network namespace; `socketpair` of `SOCK_SEQPACKET`; the sentry's 9 socket kinds; `ioctl` `SIOCGIFFLAGS` and `SIOCSIFFLAGS`; `prctl` parent-death and no-new-privs; `seccomp` filter mode; `setns(CLONE_NEWNS)`, and `setns(CLONE_NEWUSER)` only with a user namespace; `fsmount` with `nosuid`, `nodev`, one of six time modes and any of read-only and noexec (24 values); `move_mount` with an empty source path, or empty source and target paths; `open_tree` with exactly clone, close-on-exec and empty path; `mount_setattr` with exactly empty path; `statx` with exactly empty path or exactly no-follow; `umount2` with `MNT_DETACH` and `UMOUNT_NOFOLLOW`; `fcntl(F_GETFD)`; and `recvmsg`, `sendmsg`, `close`, `fork`, `set_tid_address`, `wait4`, `capset`, `write`, `gettid`, `getpid`, `set_robust_list`, `rt_sigprocmask`, `rt_sigreturn`, `mmap`, `munmap`, `brk`, `madvise`, `futex`, `exit`, `exit_group`, `fsopen`, `fsconfig`, `fspick`, `fstatfs` |
 | Helper | `recvmsg`, `sendmsg`, `close`, `exit`, `exit_group`, the socket kinds, `fcntl(F_GETFD)` |
 
 Both programs stay under 255 instructions, with and without a user namespace. The broker makes one `statx` that succeeds before it
@@ -666,7 +684,7 @@ found no number in the broker's table is answered `EMFILE`).
 2. Reap ended helpers without waiting; each frees a place. It comes after the receive, so a helper that ended while the broker waited
 frees its place for the request that came.
 
-3. `MAKE`: with 64 helpers alive answer `ENOSPC`, else start a helper and answer its channel.
+3. `MAKE`: with 64 helpers alive, or as many as the start says, answer `ENOSPC`, else start a helper and answer its channel.
 
 4. A tmpfs request: exactly one descriptor, the sentry's mount namespace (`EINVAL`), which the broker joins at every request; the
 path is `/scratch/<name>`.

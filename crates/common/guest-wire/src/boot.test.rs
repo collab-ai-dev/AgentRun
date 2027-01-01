@@ -20,6 +20,12 @@ fn renders_in_the_node_s_order_and_reads_back() {
         landlock_file_rules: true,
         tenant_root: false,
         init_on_alloc: true,
+        closed: ClosedSockets {
+            multicast: true,
+            socket_timestamps: true,
+            ..ClosedSockets::default()
+        },
+        network_namespaces: Some(0),
         ..SentryArguments::default()
     });
     args.android = true;
@@ -42,6 +48,8 @@ fn renders_in_the_node_s_order_and_reads_back() {
             "agentrun_sentry_userns=on",
             "agentrun_sentry_tenant_root=off",
             "init_on_alloc=1",
+            "agentrun_sentry_closed=multicast,socket_timestamps",
+            "agentrun_sentry_network_namespaces=0",
             "agentrun_lower=/dev/vdc",
             "agentrun_lower_devices=/dev/vdd,/dev/vde",
             "agentrun_direct=/srv/data:/opt/x-1",
@@ -51,6 +59,33 @@ fn renders_in_the_node_s_order_and_reads_back() {
     );
     let line = format!("console=off panic=1 {}", rendered.join(" "));
     assert_eq!(BootArguments::parse(&line).unwrap(), args);
+}
+
+#[test]
+fn what_a_sentry_closes_is_told_by_names_it_knows() {
+    let every = ClosedSockets {
+        multicast: true,
+        urgent_data: true,
+        congestion_control: true,
+        socket_timestamps: true,
+    };
+    let list = every.list().unwrap();
+    assert_eq!(
+        list,
+        "multicast,urgent_data,congestion_control,socket_timestamps"
+    );
+    assert_eq!(ClosedSockets::of(&list), Some(every));
+    assert_eq!(ClosedSockets::default().list(), None);
+    for wrong in [
+        "agentrun_sentry_closed=",
+        "agentrun_sentry_closed=multicast,raw",
+        "agentrun_sentry_network_namespaces=65",
+        "agentrun_sentry_network_namespaces=all",
+    ] {
+        let line = format!("agentrun_root=overlay agentrun_lower=/dev/vda aspace=on {wrong}");
+        let refused = BootArguments::parse(&line).unwrap_err().to_string();
+        assert!(refused.contains(wrong), "{refused}");
+    }
 }
 
 #[test]

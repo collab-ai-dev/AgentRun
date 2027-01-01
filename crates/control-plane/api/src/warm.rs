@@ -1326,13 +1326,21 @@ impl CreateBoundary {
             ..Default::default()
         };
         let virt = crate::policy::virt_of(&caller.policy);
-        let passed = match volumes.mounts.is_empty() && virt == VirtRequirement::Any {
+        // The stock was built for the shape of the network alone. What the create's own network
+        // asks of a node, as a DNS server over IPv6 does, its key does not say.
+        let reached = crate::targets::named(&workload.network.required_capabilities);
+        let any_node =
+            volumes.mounts.is_empty() && virt == VirtRequirement::Any && reached.is_empty();
+        let passed = match any_node {
             true => Vec::new(),
             false => (self.placer.node_facts().iter())
                 .filter(|node| {
                     let of_kind = virt == VirtRequirement::Any
                         || node.traits.kind.is_some_and(|kind| virt.admits(kind));
-                    !of_kind || node.mount_copies(&volumes, &[]) == 0
+                    let reaches = |need| node.traits.capabilities.contains(need);
+                    !of_kind
+                        || !reached.iter().all(reaches)
+                        || node.mount_copies(&volumes, &[]) == 0
                 })
                 .map(|node| node.key.clone())
                 .collect(),

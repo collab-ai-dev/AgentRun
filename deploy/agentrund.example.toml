@@ -410,6 +410,7 @@ floor_cut_percent = 50
 demand_ceiling = 1024
 background_budget = 128
 window_budget_mib = 512
+chain_index_mib = 1024
 decoded_cache_mib = 128
 device_ring_threads = 64
 device_io_threads = 64
@@ -701,7 +702,10 @@ remote_rootfs = { manifest_path = "/var/lib/agentrun/kit/acceptance-root.manifes
 # runs every tenant process of the guest in the sentry; `sentry_options` harden it:
 # `cpu_mitigations` keeps the guest kernel's mitigations (default false: mitigations=off), and
 # `indirect_branch_barrier` puts a barrier of the indirect branch predictor at each switch of the
-# sentry's address space. A startup snapshot keeps what its build booted with.
+# sentry's address space. `multicast`, `urgent_data`, `congestion_control` and
+# `socket_timestamps` (default true) close that feature of the tenants' sockets where false, and
+# `network_namespaces_max` (default 64) is the most network namespaces at once. A startup snapshot
+# keeps what its build booted with.
 # [template.artifacts.python-3-13-agent]
 # backend = "firecracker"
 # remote_rootfs = { manifest_path = "/var/lib/agentrun/templates/python-3.13-agent/manifest.json" }

@@ -150,6 +150,7 @@ claims and every reclaim of the node's own stores ([Node-side collection](#node-
 | `image` | The layers of the chain a decoded image is the realization of, which a capture over it references by name |
 | `toolkit` | The toolkit images of the node's sandboxes and checkpoints, and those a start, an export or a move used in the last hour ([node/toolkits-and-exports.md](../node/toolkits-and-exports.md#captures-restores-and-moves)) |
 | `memory_base` | What the chain of each memory base names that a checkpoint was published over in the last hour: the next publication over the base names those objects again |
+| `memory_encode` | What the chain names that an owed encode of a memory lies over, and the chain it selected; then, for a checkpoint whose memory is such a chain, that chain |
 | `publication` | The copies a publication's root binds, the images of its toolkits, its root, and, while it owes work, the chains its encode reads and every object that encode wrote |
 | `custody`, `import` | What an import from a peer installed |
 | `read` | Everything a read of an origin asks for, while it runs: a fetch, a fill, a decode; a start's whole closure, from before its first read until its checkpoint is on record |

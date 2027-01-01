@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use agentrun_network_policy::{Cidr, Family, Nat64Prefix};
+use agentrun_network_policy::{Cidr, DirectSelector, Family, Nat64Prefix, PolicyError};
 use agentrun_vmm_ir::VSOCK_SESSIONS;
 use serde::Deserialize;
 
@@ -120,13 +120,23 @@ pub struct NativeSettings {
     pub mtu: u32,
     /// The directory of compiled policy objects; `<system_dir>/network-policies` where unset.
     pub policy_directory: Option<PathBuf>,
-    /// Destinations reached directly, outside the egress workers: none, for no route of the kind is
-    /// built, and a node that names one does not start.
+    /// TCP that the kernel forwards past the egress workers, each a network with its ports
+    /// (`10.20.0.0/16:443,9000-9003`, `[fd12::/48]:443`), for a sandbox whose policy allows all of
+    /// it: none where empty.
     pub trusted_direct: Vec<String>,
     /// The hub's limits of each guest.
     pub hub: HubSettings,
     /// Egress workers.
     pub workers: WorkerSettings,
+}
+
+impl NativeSettings {
+    /// The selectors that `trusted_direct` names. Whether a node may have them is judged with its
+    /// deny set.
+    pub fn direct_selectors(&self) -> Result<Vec<DirectSelector>, PolicyError> {
+        let named = self.trusted_direct.iter();
+        named.map(|selector| selector.parse()).collect()
+    }
 }
 
 impl Default for NativeSettings {
@@ -399,11 +409,8 @@ impl NativeSettings {
                 check.absolute(key, path);
             }
         }
-        if !self.trusted_direct.is_empty() {
-            check.fail(
-                "network.native.trusted_direct",
-                "direct routes are not available in this version",
-            );
+        if let Err(reason) = self.direct_selectors() {
+            check.fail("network.native.trusted_direct", reason.to_string());
         }
         if self.enabled {
             if self.net_uid.is_none() {

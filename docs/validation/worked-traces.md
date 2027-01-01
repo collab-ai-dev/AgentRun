@@ -187,7 +187,7 @@ path ([local-resume](../lifecycle/pause-resume.md#local-resume) step 2).
 
 ## Failure variant 3: an old collector delete after a republication
 
-Object K is a content-named blob, `sha256:<np>`: the compiled `network-policy` document that a pause of a sandbox with an inline
+Object K is a content-named blob, `sha256:<np>`: the `network-policy` document that a pause of a sandbox with an inline
 network policy adds ([a-sealed-checkpoint-and-its-digest](../artifacts/README.md#a-sealed-checkpoint-and-its-digest)). Assume (*example*) that
 the origin's operator has set its collector to `enforce` (every shipped configuration runs `dry_run`), that S was created with an inline policy, paused with `retention: archived` (archive X1), and resumed by an archived resume whose confirm
 released X1 ([archived-resume](../lifecycle/archive.md#archived-resume)). X1's copy of K is `K.c1` =

@@ -1,15 +1,16 @@
 //! The node's policy table, `ar_policy_<node id>`, in the host's own namespace. It is static: the
 //! start writes it whole in one transaction and nothing writes it again. It holds what is so for
-//! every sandbox: nothing of the hub's is forwarded or reaches the node, and no egress worker
-//! sends to a denied address. A tenant's rules are its worker's to judge, so no create, update or
+//! every sandbox: nothing of the hub's reaches the node, nothing of it is forwarded but to the
+//! node's trusted selectors, and no egress worker sends to a denied address. A tenant's rules are its worker's to judge, so no create, update or
 //! release touches this table, and its cost does not grow with the policies in use.
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use agentrun_network_policy::{FORWARD_SOURCE, Family};
+use agentrun_network_policy::{DirectSelectors, FORWARD_SOURCE, Family};
 
-use crate::deny::{AddressRange, DenySet, bits};
+use crate::deny::{AddressRange, DenySet};
+use crate::direct;
 use crate::marks::MarkRange;
 use crate::names::{HostNames, LOOPBACK};
 use crate::nft::build::{AddressSource, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, RuleBuilder};
@@ -38,6 +39,8 @@ pub struct PolicyTableSettings {
     pub marks: MarkRange,
     /// The node's own resolver, which the workers ask wherever it is.
     pub resolver: SocketAddr,
+    /// The destinations a guest may reach past its worker: which guest does is the hub's to judge.
+    pub direct: DirectSelectors,
 }
 
 /// The policy table of one node.
@@ -91,6 +94,16 @@ impl PolicyTable {
             name: "from_hub".into(),
             base: None,
         });
+        if !self.settings.direct.is_empty() {
+            let leaves = BaseChain::new(ChainType::Nat, Hook::Postrouting, 100, false);
+            for (name, base) in [(direct::DIRECT, None), (direct::LEAVES, Some(leaves))] {
+                tx.push(Command::AddChain {
+                    table: self.table.clone(),
+                    name: name.into(),
+                    base,
+                });
+            }
+        }
         tx.push(Command::AddCounter {
             table: self.table.clone(),
             name: DENIED_DIALS.into(),
@@ -148,14 +161,23 @@ impl PolicyTable {
             .collect()
     }
 
-    /// Nothing is forwarded from the hub or to it: the workers carry all that a guest sends.
-    fn forward(&self) -> [Command; 2] {
+    /// Nothing is forwarded from the hub or to it, since the workers carry what a guest sends: but
+    /// for the direct routes, where the node has any.
+    fn forward(&self) -> Vec<Command> {
         let uplink = format!("{}*", self.settings.names.uplink_prefix());
-        [
-            RuleBuilder::new().iifname(&uplink, true),
-            RuleBuilder::new().oifname(&uplink, true),
-        ]
-        .map(|rule| self.rule("forward", rule.verdict(Verdict::Drop).build()))
+        let selectors = &self.settings.direct;
+        if selectors.is_empty() {
+            let closed = [
+                RuleBuilder::new().iifname(&uplink, true),
+                RuleBuilder::new().oifname(&uplink, true),
+            ];
+            let closed = closed.into_iter();
+            return closed
+                .map(|rule| self.rule("forward", rule.verdict(Verdict::Drop).build()))
+                .collect();
+        }
+        let rules = direct::host_rules(selectors, &uplink, &self.settings.pools).into_iter();
+        rules.map(|(chain, rule)| self.rule(chain, rule)).collect()
     }
 
     /// What an egress worker may not reach whatever it judged: a second line behind its own
@@ -171,15 +193,10 @@ impl PolicyTable {
         ];
         let resolver = settings.resolver;
         if settings.deny.denies(resolver.ip()) {
-            let (family, address) = bits(resolver.ip());
-            let only = AddressRange {
-                family,
-                first: address,
-                last: address,
-            };
+            let only = AddressRange::one(resolver.ip());
             rules.push(
                 RuleBuilder::new()
-                    .address_in(AddressSource::PacketDestination, family, &[only], true)
+                    .address_in(AddressSource::PacketDestination, only.family, &[only], true)
                     .l4proto_in(&[PROTO_TCP, PROTO_UDP], true)
                     .destination_port(resolver.port())
                     .verdict(Verdict::Accept),

@@ -25,10 +25,11 @@ use agentrun_guest_wire::boot::ENVD_NAME;
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, AttachRequest, AttachResponse, CloseSessionResponse,
     CreateSessionRequest, CreateSessionResponse, DownloadOpened, EndTransferFrame, ErrorFrame,
-    ExchangeMarks, ExecAccepted, ExecRequest, GuestFrame, Hello, HelloAck, HostFrame,
-    InputRefusedFrame, KillExecutionFrame, OpenTransferRequest, ProcessKind as WireProcessKind,
-    Ready, RequestFrame, Response, RestartApplicationRequest, RunHookRequest, SessionKind,
-    TransferDigest, TransferDirection, TransferFailedFrame, TransferResult, UploadOpened,
+    ExchangeMarks, ExecAccepted, ExecRequest, FileWatchResponse, GuestFrame, Hello, HelloAck,
+    HostFrame, InputRefusedFrame, KillExecutionFrame, OpenTransferRequest,
+    ProcessKind as WireProcessKind, Ready, RequestFrame, Response, RestartApplicationRequest,
+    RunHookRequest, SessionKind, TransferDigest, TransferDirection, TransferFailedFrame,
+    TransferResult, UploadOpened,
 };
 use agentrun_guest_wire::requests::{OperationRules, RequestClass};
 use agentrun_guest_wire::{
@@ -46,7 +47,9 @@ use crate::error::{conflict, exhausted, indeterminate, internal, invalid, not_fo
 use crate::frames::{HostMessage, decode_host, encode_guest, stream_of};
 use crate::hooks::check_set;
 use crate::operations::check;
-use crate::platform::{GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation, UploadOpen};
+use crate::platform::{
+    GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation, UploadOpen, WholeTree,
+};
 use crate::process::{
     Attach, Attached, Drain, Found, InputResult, Process, feed, forward, pump, tell_exit, wait_exit,
 };
@@ -54,6 +57,7 @@ use crate::transfer::{
     self, Download, InputStep, OpenSink, OpenSource, TransferEnd, end_frame, send_download,
     write_job,
 };
+use crate::watch::OpenWatch;
 use crate::writer::{self, ControlLane, Credit, Ending, LaneSizes, Outbox};
 
 /// A PTY's size when the request names none.
@@ -240,6 +244,8 @@ enum Then {
         source: OpenSource,
         digest: bool,
     },
+    /// What changes under a file watch.
+    Watch(OpenWatch),
 }
 
 /// A request's answer, what follows it, and the process it started.
@@ -1023,6 +1029,16 @@ async fn respond<P: GuestPlatform>(job: &Job<P>, outcome: Result<Handled, AgentE
                 drop(guard);
             });
         }
+        Some(Then::Watch(watch)) => {
+            // It keeps no connection open whose peer ended its side: it has no end of its own.
+            drop(guard);
+            let platform = Arc::clone(&context.shared.platform);
+            tokio::spawn(async move {
+                if let Err(error) = crate::watch::tell(watch, outbox).await {
+                    platform.note(&format!("a file watch ended: {error}"));
+                }
+            });
+        }
     }
 }
 
@@ -1229,6 +1245,25 @@ async fn handle<P: GuestPlatform>(job: &Job<P>) -> Result<Handled, Failure> {
                 .map_err(|_| internal("the stat stopped"))??;
             Ok(Handled::answer(AgentResponse::FileStat(stat)))
         }
+        AgentRequest::WatchFiles(request) => {
+            let place = (Arc::clone(&shared.watches).try_acquire_owned())
+                .map_err(|_| exhausted("file watches are full"))?;
+            let platform = Arc::clone(&shared.platform);
+            let request = request.clone();
+            let watcher = tokio::task::spawn_blocking(move || platform.watch_files(&request))
+                .await
+                .map_err(|_| internal("the start of the watch stopped"))??;
+            let watch_id = shared.next_watch.fetch_add(1, Ordering::AcqRel);
+            let answer = AgentResponse::FileWatchStarted(FileWatchResponse { watch_id });
+            Ok(Handled {
+                then: Some(Then::Watch(OpenWatch {
+                    watch_id,
+                    watcher,
+                    place,
+                })),
+                ..Handled::answer(answer)
+            })
+        }
         AgentRequest::ResizePty(_) => Err(internal("the request is of the reader's class").into()),
         AgentRequest::SetHooks(request) => {
             check_set(request)?;
@@ -1327,6 +1362,7 @@ async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result
         run_as: request.run_as.clone(),
         confinement: request.confinement.clone(),
         oom_score_adj: request.oom_score_adj,
+        whole_tree: tree_of(&request),
     };
     shared.rest.starting(request.name.as_deref());
     // The restart of a supervised execution waits for no program that its leader left running.
@@ -1347,6 +1383,16 @@ async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result
         input_credit: Some(found.input_credit),
     });
     Ok(Handled::attached(answer, found.attached, Some(reference)))
+}
+
+/// How an execution is held together with what it starts. The next run of a supervised one needs
+/// the ports and the locks of the run before, and starts without that all the same.
+pub(crate) fn tree_of(request: &ExecRequest) -> WholeTree {
+    match (request.whole_tree, &request.supervision) {
+        (Some(true), _) => WholeTree::Required,
+        (_, Some(_)) => WholeTree::Preferred,
+        _ => WholeTree::Unasked,
+    }
 }
 
 async fn create_session<P: GuestPlatform>(
@@ -1380,6 +1426,7 @@ async fn create_session<P: GuestPlatform>(
         run_as: request.run_as,
         confinement: request.confinement,
         oom_score_adj: None,
+        whole_tree: WholeTree::Unasked,
     };
     let process = launch(shared, reference, None, spec, Drain::Bounded).await?;
     let found = job.context.attach(&process, &[], window_of(&job.request));

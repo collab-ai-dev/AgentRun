@@ -3,9 +3,11 @@ id: 55
 title: "A failed agentrund start prints only the step that broke; its cause is logged at debug level"
 type: bug
 labels: [type/bug, area/node, priority/p2]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 6d913617"
 ---
 
 ## Summary

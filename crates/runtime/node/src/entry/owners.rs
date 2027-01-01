@@ -18,6 +18,8 @@
 //!   it references by name;
 //! - every memory base that a checkpoint was published over lately: what its chain names, which the
 //!   next publication over the base names again;
+//! - every owed memory encode: the chain it is a generation of, and the one it selected; and the
+//!   chain that a checkpoint's memory is since, for its own file holds the last pages alone;
 //! - every import in custody: the names its install linked; and every import's kept entry.
 //!
 //! The names hold in both stores the node serves objects from: the publication store
@@ -289,10 +291,16 @@ impl<D: Driver + 'static> Core<D> {
         };
         hold(Holder::Run, self.run_paths()?);
         hold(Holder::Cut, self.cut_paths()?);
-        let (heads, artifacts) = self
+        let (heads, artifacts, encodes) = self
             .store
             .node()
-            .read(|view| Ok((view.rootfs_heads()?, view.artifacts()?)))
+            .read(|view| {
+                Ok((
+                    view.rootfs_heads()?,
+                    view.artifacts()?,
+                    view.memory_encodes()?,
+                ))
+            })
             .context(StoreSnafu)?;
         hold(
             Holder::Head,
@@ -303,10 +311,31 @@ impl<D: Driver + 'static> Core<D> {
         );
         let mut toolkits = self.toolkits_in_use()?;
         let mut served = BTreeSet::new();
+        let mut encoded = BTreeSet::new();
+        let published = self.publication_dir();
+        let mut chain = |artifact: ArtifactId, chain: agentrun_identity::ChainIdentity| {
+            let document = ObjectDigest::from_bytes(*chain.as_bytes());
+            let named = crate::entry::publish::encoded_chain(&published, artifact, &document)?;
+            encoded.extend(named);
+            Ok::<_, EngineError>(())
+        };
+        for row in &encodes {
+            let record = crate::entry::encode::record_of_row(row).map_err(|error| {
+                unreadable(format!("the memory encode of {}", row.artifact_id), &error)
+            })?;
+            for named in record.chains() {
+                chain(row.artifact_id, named)?;
+            }
+        }
         for row in &artifacts {
             let record = crate::entry::create::checkpoint_of_row(row).map_err(|error| {
                 unreadable(format!("the checkpoint {}", row.artifact_id), &error)
             })?;
+            let installed =
+                (record.memory_chain.as_ref()).and_then(crate::entry::encode::identity_of);
+            if let Some(named) = installed {
+                chain(row.artifact_id, named)?;
+            }
             let images = record.toolkits.iter().flat_map(|start| start.images());
             toolkits.extend(images.map(|image| toolkit_path(&image.digest)));
             let read = ServedClosure::read(Path::new(&record.directory));
@@ -319,6 +348,7 @@ impl<D: Driver + 'static> Core<D> {
             }
         }
         hold(Holder::Checkpoint, served);
+        hold(Holder::MemoryEncode, encoded);
         hold(Holder::Toolkit, toolkits);
         hold(Holder::Image, self.image_paths()?);
         let skip = match except {

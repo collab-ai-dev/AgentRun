@@ -4,9 +4,11 @@ use std::io::Write as _;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
+use agentrun_agent_core::WholeTree;
 use agentrun_agent_core::sentries::{self, Cursors};
 use agentrun_guest_wire::operations::{
-    GetDiagnosticsRequest, GetSentryDumpsRequest, RunAs, RunAsRoot, RunAsUser, SentryLauncher,
+    GetDiagnosticsRequest, GetSentryDumpsRequest, RunAs, RunAsRoot, RunAsUser, SentryEndKind,
+    SentryLauncher,
 };
 use agentrun_sentry_control::{Event, ExitStatus, HealthReport};
 use tokio::io::AsyncReadExt as _;
@@ -31,6 +33,8 @@ struct FakeHost {
     events: Arc<Mutex<Vec<String>>>,
     failures: Mutex<u32>,
     starts: AtomicU64,
+    /// The status that the parent of a sentry ends with by itself.
+    status: Arc<Mutex<Option<i32>>>,
     serve: Serve,
     table: Arc<Mutex<String>>,
     refused: Arc<Mutex<Vec<String>>>,
@@ -60,6 +64,10 @@ impl SentryHost for FakeHost {
             pid: 100 + i32::try_from(n).unwrap(),
             dir: self.dir.join(n.to_string()),
         })
+    }
+
+    fn ended(&self, _pid: i32, _most: Duration) -> Option<i32> {
+        *self.status.lock()
     }
 
     fn stop(&self, pid: i32) {
@@ -140,7 +148,10 @@ fn standard(requests: Arc<Mutex<Vec<String>>>) -> Serve {
                                 core: false,
                             });
                         } else if program.ends_with("/crash") {
-                            let _ = writeln!(log, "{{\"event\":\"crash\"}}");
+                            let _ = writeln!(
+                                log,
+                                "{{\"event\":\"panic\",\"file\":\"a.rs\",\"line\":7,\"message\":\"m\"}}"
+                            );
                             return;
                         }
                     }
@@ -205,6 +216,7 @@ fn standard(requests: Arc<Mutex<Vec<String>>>) -> Serve {
 
 struct Fixture {
     sentry: AgentSentry,
+    status: Arc<Mutex<Option<i32>>>,
     plans: Arc<Mutex<Vec<StartPlan>>>,
     events: Arc<Mutex<Vec<String>>>,
     requests: Arc<Mutex<Vec<String>>>,
@@ -257,6 +269,7 @@ fn fixture(tenant_root: bool, failures: u32) -> Fixture {
     )
     .unwrap();
     std::fs::write(tree.path().join("usr/bin/tool"), "").unwrap();
+    let status = Arc::new(Mutex::new(None));
     let plans = Arc::new(Mutex::new(Vec::new()));
     let events = Arc::new(Mutex::new(Vec::new()));
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -269,6 +282,7 @@ fn fixture(tenant_root: bool, failures: u32) -> Fixture {
         events: Arc::clone(&events),
         failures: Mutex::new(failures),
         starts: AtomicU64::new(0),
+        status: Arc::clone(&status),
         serve: standard(Arc::clone(&requests)),
         table: Arc::clone(&table),
         refused: Arc::clone(&refused),
@@ -280,6 +294,8 @@ fn fixture(tenant_root: bool, failures: u32) -> Fixture {
         Box::new(host),
         SentrySettings {
             barrier: false,
+            closed: Default::default(),
+            network_namespaces: None,
             userns: false,
             file_rules: true,
             tenant_root,
@@ -289,6 +305,7 @@ fn fixture(tenant_root: bool, failures: u32) -> Fixture {
     );
     Fixture {
         sentry,
+        status,
         plans,
         events,
         requests,
@@ -316,6 +333,7 @@ fn spec(kind: LaunchKind, argv: &[&str], run_as: Option<RunAs>) -> LaunchSpec {
         run_as,
         confinement: None,
         oom_score_adj: None,
+        whole_tree: WholeTree::Unasked,
     }
 }
 
@@ -471,6 +489,7 @@ fn the_start_says_hello_then_posts_the_guard_before_any_process() {
 #[test]
 fn an_ended_sentry_ends_its_processes_with_137_and_the_next_execution_starts_another() {
     let fixture = fixture(true, 0);
+    *fixture.status.lock() = Some(134);
     fixture.sentry.boot_start();
     let runtime = runtime();
     let hung = run(
@@ -485,6 +504,12 @@ fn an_ended_sentry_ends_its_processes_with_137_and_the_next_execution_starts_ano
     );
     assert_eq!(runtime.block_on(crashed.control.exited()).code, ENDED_CODE);
     assert_eq!(runtime.block_on(hung.control.exited()).code, ENDED_CODE);
+    // Each of them says how the sentry ended.
+    for ended in [&crashed, &hung] {
+        let end = ended.control.sentry_end().unwrap();
+        assert_eq!(end.kind, SentryEndKind::Panic);
+        assert_eq!(end.panicked_at.as_deref(), Some("a.rs:7"));
+    }
     wait_for(&fixture.events, has("clear 1"));
     // The group goes before the processes are reported ended and the directory is cleared.
     assert_eq!(*fixture.events.lock(), ["start 1", "stop 101", "clear 1"]);
@@ -570,6 +595,8 @@ fn a_tenant_with_no_root_starts_its_sentry_with_the_first_execution_as_its_one_u
         &spec(LaunchKind::Pipes, &["/bin/crash"], user("alice")),
     );
     runtime.block_on(crashed.control.exited());
+    let end = crashed.control.sentry_end().unwrap();
+    assert_eq!(end.kind, SentryEndKind::Stopped);
     wait_for(&fixture.events, has("clear 1"));
     let spawned = run(
         &fixture,
@@ -687,12 +714,15 @@ fn the_settings_follow_the_command_line() {
         user_namespace: false,
         landlock_file_rules: true,
         tenant_root: false,
+        network_namespaces: Some(0),
         ..SentryArguments::default()
     };
     assert_eq!(
         SentrySettings::of(&arguments),
         SentrySettings {
             barrier: true,
+            closed: Default::default(),
+            network_namespaces: Some(0),
             userns: false,
             file_rules: true,
             tenant_root: false,
@@ -882,13 +912,14 @@ fn a_sentry_the_agent_ends_is_dead_when_the_end_returns_and_not_when_a_reader_no
     let running = Arc::new(Running {
         serial: 1,
         link: Link::new(sender, Box::new(|_: &MemoryEnd| {})),
+        log: Arc::new(LogRing::new(1)),
         pid: 101,
         dir: fixture.tree.path().join("run").join("1"),
         ended: AtomicBool::new(false),
         view: Mutex::new(Entered::default()),
     });
     fixture.sentry.inner.record.lock().running = Some(Arc::clone(&running));
-    fixture.sentry.finish(&running);
+    fixture.sentry.finish(&running, Duration::ZERO);
     assert!(!running.link.alive());
     assert_eq!(fixture.events(), ["stop 101", "clear 1"]);
     // No sentry lives: the synchronization and the release change nothing and bind nothing.

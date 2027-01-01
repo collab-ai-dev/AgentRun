@@ -17,6 +17,7 @@ use crate::fs::FileKind;
 use crate::io::file::{O_ASYNC, O_NONBLOCK, lookup, sentry_of};
 use crate::io::user::{land, read_i32};
 use crate::platform::{Errno, SysResult};
+use crate::refusal::RefusalKind;
 use crate::sys::{CallTable, nr};
 
 pub const FIONREAD: u32 = 0x541B;
@@ -153,11 +154,18 @@ fn socket_ioctl(
             _ => Ok((raw, None)),
         }
     };
+    let features = ctx.kernel.net.features;
     match request {
         FIONREAD => {
             let n = host.io_fionread(raw)?;
             land(ctx, arg, &n.to_ne_bytes())?;
             Ok(0)
+        }
+        SIOCATMARK if !features.urgent_data => {
+            Err(ctx.refuse(RefusalKind::ClosedFeature, Errno::ENOTTY))
+        }
+        SIOCGSTAMP if !features.socket_timestamps => {
+            Err(ctx.refuse(RefusalKind::ClosedFeature, Errno::ENOTTY))
         }
         SIOCATMARK | SIOCOUTQNSD if !record.is_some_and(|s| s.kind.is_tcp()) => Err(Errno::ENOTTY),
         TIOCOUTQ | SIOCATMARK | SIOCOUTQNSD => {

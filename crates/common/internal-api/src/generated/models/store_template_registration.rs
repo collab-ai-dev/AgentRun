@@ -43,6 +43,9 @@ pub struct StoreTemplateRegistration {
     pub startup: Option<models::TemplateStartup>,
     #[serde(rename = "mount_slots", skip_serializing_if = "Option::is_none")]
     pub mount_slots: Option<Vec<models::TemplateMountSlot>>,
+    /// The scratch disks that the version declares.
+    #[serde(rename = "scratch_disks", skip_serializing_if = "Option::is_none")]
+    pub scratch_disks: Option<Vec<models::TemplateScratchDisk>>,
     /// The objects whose copy, new with this registration, a node read whole and found to hold the bytes the name states. The API server alone sends it.
     #[serde(rename = "verified", skip_serializing_if = "Option::is_none")]
     pub verified: Option<Vec<String>>,
@@ -85,6 +88,7 @@ impl StoreTemplateRegistration {
             start: None,
             startup: None,
             mount_slots: None,
+            scratch_disks: None,
             verified: None,
             source_artifact_id: None,
             tools_release: None,

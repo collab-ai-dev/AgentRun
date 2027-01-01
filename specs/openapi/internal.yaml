@@ -8524,6 +8524,11 @@ components:
           maxItems: 16
           description: The version's mount slots. A boot of the version holds a read-only placeholder at each fixed guest path; the create's own mounts arrive bound. Absent is none.
           items: {$ref: "#/components/schemas/TemplateMountSlot"}
+        scratch_disks:
+          type: array
+          maxItems: 4
+          description: The scratch disks that the version declares. A node that holds the version builds the base of each ahead of the creates that mount it. Absent is none.
+          items: {$ref: "#/components/schemas/TemplateScratchDisk"}
         start_vm: {$ref: "#/components/schemas/TemplateStartVm"}
     RemoteMemoryBackend: {type: string, enum: [device]}
     RemoteMemoryBackends:
@@ -9211,6 +9216,11 @@ components:
           type: array
           maxItems: 16
           items: {$ref: "#/components/schemas/TemplateMountSlot"}
+        scratch_disks:
+          type: array
+          maxItems: 4
+          description: The scratch disks that the version declares.
+          items: {$ref: "#/components/schemas/TemplateScratchDisk"}
         tools: {$ref: "#/components/schemas/TemplateTools"}
     StoreTemplateRegistration:
       type: object
@@ -9254,6 +9264,11 @@ components:
           type: array
           maxItems: 16
           items: {$ref: "#/components/schemas/TemplateMountSlot"}
+        scratch_disks:
+          type: array
+          maxItems: 4
+          description: The scratch disks that the version declares.
+          items: {$ref: "#/components/schemas/TemplateScratchDisk"}
         verified:
           type: array
           maxItems: 64
@@ -9567,6 +9582,13 @@ components:
             mapping:
               linux_kernel: "#/components/schemas/TemplateKernelBoot"
               uefi: "#/components/schemas/TemplateFirmwareBoot"
+    TemplateScratchDisk:
+      type: object
+      additionalProperties: false
+      required: [size_bytes, fs]
+      properties:
+        size_bytes: {type: integer, format: int64, minimum: 1}
+        fs: {$ref: "#/components/schemas/NodeMountEphemeralFs"}
     TemplateSentryOptions:
       type: object
       additionalProperties: false
@@ -9578,6 +9600,11 @@ components:
         tenant_root: {type: boolean, default: true}
         randomize_kstack_offset: {type: boolean, default: false}
         init_on_alloc: {type: boolean, default: false}
+        multicast: {type: boolean, default: true}
+        urgent_data: {type: boolean, default: true}
+        congestion_control: {type: boolean, default: true}
+        socket_timestamps: {type: boolean, default: true}
+        network_namespaces_max: {type: integer, format: int32, minimum: 0, maximum: 64, default: 64}
     TemplateStart:
       type: object
       additionalProperties: false

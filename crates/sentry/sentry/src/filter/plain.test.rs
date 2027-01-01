@@ -28,8 +28,8 @@ fn the_waiter_makes_its_six_calls_from_any_address_and_a_seventh_kills_it() {
 
 #[test]
 fn the_broker_builds_under_255_and_is_longer_with_a_namespace() {
-    let plain = broker(false).unwrap();
-    let with = broker(true).unwrap();
+    let plain = broker(false, true).unwrap();
+    let with = broker(true, true).unwrap();
     assert!(
         plain.len() < 255 && with.len() < 255,
         "{} {}",
@@ -66,6 +66,15 @@ fn the_broker_builds_under_255_and_is_longer_with_a_namespace() {
         KILL_PROCESS,
         "no mount by path"
     );
+}
+
+#[test]
+fn a_broker_that_makes_no_network_namespace_may_unshare_none() {
+    let unshare = [0x4000_0000u64, 0, 0, 0, 0, 0];
+    assert_eq!(verdict(&broker(false, true).unwrap(), 272, unshare), ALLOW);
+    let none = broker(true, false).unwrap();
+    assert_eq!(verdict(&none, 272, unshare), KILL_PROCESS);
+    assert!(jumps_land_inside(&none));
 }
 
 #[test]

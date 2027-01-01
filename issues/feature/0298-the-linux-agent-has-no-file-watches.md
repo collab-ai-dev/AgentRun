@@ -3,9 +3,11 @@ id: 298
 title: "The Linux agent has no file watches, which the guest wire defines"
 type: feature
 labels: [type/feature, area/guest, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 907e703b"
 ---
 
 ## Summary
@@ -31,9 +33,9 @@ Take the operation out of the wire: the facade's watches go through the SDK daem
 
 ## Acceptance criteria
 
-- [ ] A file made, changed, renamed and removed under a watched tree is told once each, in order.
-- [ ] A watch whose queue overflowed misses no file that is there at the end.
-- [ ] A tree past the bound is refused.
+- [x] A file made, changed, renamed and removed under a watched tree is told once each, in order.
+- [x] A watch whose queue overflowed misses no file that is there at the end.
+- [x] A tree past the bound is refused.
 
 ## References
 

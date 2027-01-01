@@ -166,7 +166,9 @@ Only the reap tenure holder reconciles approximate quota. Each round:
 sandboxes all ended between two rounds appears in no roster, and its counter is what refuses its next create. The tenants come from
 the policy snapshot: without one, nothing is written. A round trip carries 256 counters, and one that fails is sent once more.
 
-A node admitted and not live holds nothing, so its tenants' quota is released at the next round. An anchor whose tenant differs from the tenant its sandbox ID encodes
+A node admitted and not live holds nothing, so its tenants' quota is released at the next round. Once it speaks again its sandboxes are back before a round
+counts them, and a tenant at its quota is over its bound until enough of them ended. One of them may be an attempt whose create went on to another node: no
+charge covers it, and its kill follows the node's first word ([lifecycle/create.md](../lifecycle/create.md#strays)). An anchor whose tenant differs from the tenant its sandbox ID encodes
 fails the whole round.
 
 ## Invariants

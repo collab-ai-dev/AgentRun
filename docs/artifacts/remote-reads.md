@@ -680,7 +680,7 @@ Playback has two halves. **Fetching** starts when the backing opens, before the 
 in windows of 256 pages in plan order, up to the broker's background streams (128) windows at once. In each window it skips
 served pages, resolves spans bounded by region and slot, **leaves zero spans to the guest's faults**, fetches data spans at
 background priority under the fault deadline, and installs each piece with `UFFDIO_COPY` under the removal check (`EEXIST`
-marks the page served and goes on; `EAGAIN` or `ESRCH` stops the span). A deadline ends only its window; any other error
+marks the page served and goes on; `ESRCH`, or `EAGAIN` with nothing copied, stops the span). A deadline ends only its window; any other error
 stops playback with a warning and never ends the pager. Playback ends with its loop. A reader with its own budget keeps at
 most min(streams, 16) times its largest read in flight; its reads are the plan's spans joined per object up to the broker's
 largest fetch.
@@ -758,6 +758,7 @@ member, whatever source a request names.
 | `remote.demand_ceiling` | 1024 | Guest-blocking requests in flight |
 | `remote.background_budget` | 128 | Background requests in flight |
 | `remote.window_budget_mib` | 512 | Window bytes on the wire |
+| `remote.chain_index_mib` | 1024 | The indexes of all open disk chains ([the memory bound](../node/remote-process.md#memory-bound)) |
 | `remote.decoded_cache_mib` | 128 | Decoded block cache |
 
 ## Open work

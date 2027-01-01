@@ -18,7 +18,7 @@ fn the_rulesets_apply_in_a_fresh_namespace() {
         GuestLink, HostNames, HubLimits, HubSettings, HubTables, IfName, Ipam, IpamSettings,
         MarkRange, NewDummy, PolicyTable, PolicyTableSettings, SlotElements,
     };
-    use agentrun_network_policy::{Cidr, DenySet};
+    use agentrun_network_policy::{Cidr, DenySet, DirectSelectors};
     use agentrun_rtnl::NetlinkSocket;
 
     if !rustix::process::geteuid().is_root() {
@@ -47,6 +47,8 @@ fn the_rulesets_apply_in_a_fresh_namespace() {
         ipv6: Some(GuestLink::of(Cidr::parse("fd42:7362:6e62:ffff::/126").unwrap()).unwrap()),
         marks: MarkRange::DEFAULT,
         limits: HubLimits::default(),
+        direct: DirectSelectors::default(),
+        node_addresses: Vec::new(),
     });
     let policy_settings = PolicyTableSettings {
         names: names.clone(),
@@ -54,6 +56,7 @@ fn the_rulesets_apply_in_a_fresh_namespace() {
         deny: Arc::new(DenySet::new(&[], &[], &[]).unwrap()),
         marks: MarkRange::DEFAULT,
         resolver: "1.1.1.1:53".parse().unwrap(),
+        direct: DirectSelectors::default(),
     };
     let result = namespace.run(move || {
         let mut rtnl = NetlinkSocket::open().unwrap();
@@ -135,7 +138,7 @@ fn the_seal_of_a_full_stock_is_one_batch() {
         GuestLink, HostNames, HubLimits, HubSettings, HubTables, IfName, Ipam, IpamSettings,
         MarkRange, NewDummy, SlotElements,
     };
-    use agentrun_network_policy::Cidr;
+    use agentrun_network_policy::{Cidr, DirectSelectors};
     use agentrun_rtnl::NetlinkSocket;
 
     // Above the stock's high watermark (2,048) with as many live slots beside it.
@@ -154,6 +157,8 @@ fn the_seal_of_a_full_stock_is_one_batch() {
         ipv6: Some(GuestLink::of(Cidr::parse("fd42:7362:6e62:ffff::/126").unwrap()).unwrap()),
         marks: MarkRange::DEFAULT,
         limits: HubLimits::default(),
+        direct: DirectSelectors::default(),
+        node_addresses: Vec::new(),
     });
     let mut ipam = Ipam::new(&IpamSettings {
         ipv4_pool: Some(Cidr::parse("10.240.0.0/16").unwrap()),
@@ -213,11 +218,11 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         HubThreads, NetNamespace, NfSocket, TapQueue, apply_alone, ensure_hub,
     };
     use agentrun_net::{
-        DeleteMulticastRoute, FragmentLimits, GuestLink, HostNames, HubLimits, HubPlan,
+        Binding, DeleteMulticastRoute, FragmentLimits, GuestLink, HostNames, HubLimits, HubPlan,
         HubSettings, HubTables, IfName, Ipam, IpamSettings, MarkRange, SlotElements, TapSettings,
         host_gate, no_route,
     };
-    use agentrun_network_policy::Cidr;
+    use agentrun_network_policy::{Cidr, DirectSelectors};
     use agentrun_rtnl::NetlinkSocket;
 
     if !rustix::process::geteuid().is_root() {
@@ -259,6 +264,8 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         ipv6,
         marks: MarkRange::DEFAULT,
         limits: HubLimits::default(),
+        direct: DirectSelectors::default(),
+        node_addresses: Vec::new(),
     });
     let generation = ipam.allocate(Instant::now()).unwrap();
     let hub_names = names.clone();
@@ -360,7 +367,7 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         // The generation's binding.
         apply_alone(
             &mut hub_tables,
-            &tables.bind(generation.mark(), false),
+            &tables.bind(generation.mark(), Binding::default()),
             "the interception",
         )
         .unwrap();
@@ -402,7 +409,14 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
         drop(lent);
         apply_alone(
             &mut hub_tables,
-            &tables.rebind(generation.mark(), false, true),
+            &tables.rebind(
+                generation.mark(),
+                Binding::default(),
+                Binding {
+                    inspected: true,
+                    ..Binding::default()
+                },
+            ),
             "another profile",
         )
         .unwrap();
@@ -575,7 +589,7 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
     use std::time::{Duration, Instant};
 
     use agentrun_net::sys::{NetNamespace, NetlinkQuery, destroys_sockets, purge_hub, sweep_hub};
-    use agentrun_net::{CtEntry, Ipam, IpamSettings, Purge, SweepPass};
+    use agentrun_net::{CtEntry, Ipam, IpamSettings, Purge, SweepPass, SweptHub};
     use agentrun_network_policy::{Cidr, Family};
 
     if !rustix::process::geteuid().is_root() {
@@ -662,8 +676,8 @@ fn the_sweep_and_the_purge_delete_the_entries_of_a_zone_and_no_other() {
         let pass = SweepPass::new(vec![generations[0]]);
         let mut diag = NetlinkQuery::sock_diag().unwrap();
         let mut conntrack = NetlinkQuery::conntrack().unwrap();
-        let refused = sweep_hub(&mut diag, &mut conntrack, &pass).unwrap();
-        assert!(refused.is_empty(), "{refused:?}");
+        let swept = sweep_hub(&mut diag, &mut conntrack, &pass).unwrap();
+        assert_eq!(swept, SweptHub::default());
         assert_eq!((in_zone(0), in_zone(1), in_none()), (0, 3, 2));
         assert_eq!(of_v6(), 0);
 
@@ -792,11 +806,11 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
         HubThreads, NetNamespace, NetlinkQuery, NfSocket, TapQueue, apply_alone, ensure_hub,
     };
     use agentrun_net::{
-        FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, HostNames, HubLimits, HubPlan,
+        Binding, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, HostNames, HubLimits, HubPlan,
         HubSettings, HubTables, IfName, Ipam, IpamSettings, LISTENER4, MarkRange, SlotElements,
         SlotGeneration, look_at_hub,
     };
-    use agentrun_network_policy::{Cidr, Family};
+    use agentrun_network_policy::{Cidr, DirectSelectors, Family};
 
     /// A frame of a guest with its virtio-net header: `segment` of `protocol` from the guest's
     /// address to `to`, with checksums.
@@ -892,6 +906,8 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
             flow_burst: 20,
             ..HubLimits::default()
         },
+        direct: DirectSelectors::default(),
+        node_addresses: Vec::new(),
     });
     let hub_names = names.clone();
     let result = scratch.run(move || {
@@ -922,7 +938,12 @@ fn a_guest_opens_flows_at_its_rate_and_its_neighbour_does_not_notice() {
                 .mark(generation.zone.get().into())
                 .unwrap();
             apply_alone(&mut hub_tables, &tables.build(&elements), "a build").unwrap();
-            apply_alone(&mut hub_tables, &tables.bind(mark, false), "a bind").unwrap();
+            apply_alone(
+                &mut hub_tables,
+                &tables.bind(mark, Binding::default()),
+                "a bind",
+            )
+            .unwrap();
             apply_alone(
                 &mut hub_tables,
                 &tables.open(admission, mark, own),
@@ -1090,11 +1111,11 @@ fn a_guest_s_made_up_neighbours_reach_no_table_of_the_host() {
         HubThreads, NetNamespace, NfSocket, TapQueue, apply_alone, ensure_hub,
     };
     use agentrun_net::{
-        FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, HostNames, HubLimits, HubPlan,
+        Binding, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, HostNames, HubLimits, HubPlan,
         HubSettings, HubTables, IfName, Ipam, IpamSettings, LISTENER4, LISTENER6, MarkRange,
         SlotElements,
     };
-    use agentrun_network_policy::Cidr;
+    use agentrun_network_policy::{Cidr, DirectSelectors};
 
     /// More than the kernel holds for a host whose limits nobody raised.
     const MADE_UP: u16 = 2_000;
@@ -1222,6 +1243,8 @@ fn a_guest_s_made_up_neighbours_reach_no_table_of_the_host() {
         ipv6,
         marks: MarkRange::DEFAULT,
         limits: HubLimits::default(),
+        direct: DirectSelectors::default(),
+        node_addresses: Vec::new(),
     });
     let hub_names = names.clone();
     let result = scratch.run(move || {
@@ -1244,7 +1267,7 @@ fn a_guest_s_made_up_neighbours_reach_no_table_of_the_host() {
         let admission = MarkRange::DEFAULT.mark(1).unwrap();
         for (batch, what) in [
             (tables.build(&elements), "a build"),
-            (tables.bind(mark, false), "a bind"),
+            (tables.bind(mark, Binding::default()), "a bind"),
             (tables.open(admission, mark, None), "the gates"),
         ] {
             apply_alone(&mut hub_tables, &batch, what).unwrap();
@@ -1309,7 +1332,7 @@ fn a_marked_socket_reaches_no_denied_address_but_the_two_that_workers_need() {
     use agentrun_net::nft::model::TableRef;
     use agentrun_net::sys::{NetNamespace, NetlinkQuery, NfSocket, apply_alone};
     use agentrun_net::{DENIED_DIALS, HostNames, MarkRange, PolicyTable, PolicyTableSettings};
-    use agentrun_network_policy::{Cidr, DenySet, FORWARD_SOURCE};
+    use agentrun_network_policy::{Cidr, DenySet, DirectSelectors, FORWARD_SOURCE};
     use agentrun_rtnl::{LinkRequest, NetlinkSocket};
 
     if !rustix::process::geteuid().is_root() {
@@ -1336,6 +1359,7 @@ fn a_marked_socket_reaches_no_denied_address_but_the_two_that_workers_need() {
             deny: Arc::new(DenySet::new(&[open], &[], &[]).unwrap()),
             marks: MarkRange::DEFAULT,
             resolver: "127.0.0.2:5353".parse().unwrap(),
+            direct: DirectSelectors::default(),
         };
         let table = PolicyTable::new(settings);
         let mut nf = NfSocket::root();

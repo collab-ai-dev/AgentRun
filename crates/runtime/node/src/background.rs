@@ -1,7 +1,8 @@
 //! Background work: the lifecycle sweep, the measurement of the disks, the agent probe, the VMM
 //! exit watch's chore threads, the settling of guests still unanswered since a restart, the host
 //! memory sampler, the maintenance loop of root-disk checkpoints and chain heads, the hydration of
-//! pushed startup checkpoints, the build of flat memory images, and the node store's checkpointer.
+//! pushed startup checkpoints, the owed memory encodes, the build of flat memory images, and the
+//! node store's checkpointer.
 //! Each loop has a fallback period; each stops at [`Background::stop`] or at the engine's halt, and
 //! none ends by a turn that panics.
 
@@ -78,7 +79,8 @@ impl<D: Driver + 'static> Sleeping for UploadLanes<D> {
     }
 }
 
-/// The lifecycle sweep, and the loop of the decodes and lay-outs: each sleeps on its own wake-up.
+/// The lifecycle sweep, the loop of the decodes and lay-outs, and that of the owed memory encodes:
+/// each sleeps on its own wake-up.
 struct Sweeps<D: Driver>(Engine<D>);
 
 impl<D: Driver> std::fmt::Debug for Sweeps<D> {
@@ -91,6 +93,7 @@ impl<D: Driver + 'static> Sleeping for Sweeps<D> {
     fn close(&self) {
         self.0.core.sweeps.close();
         self.0.core.flats.close();
+        self.0.core.encodes_owed.close();
     }
 }
 
@@ -213,6 +216,7 @@ impl<D: Driver + 'static> Engine<D> {
         let (replicas, sweeps) = (&self.core.replica_tasks.tasks.wake, &self.core.sweeps);
         sweeps.open();
         self.core.flats.open();
+        self.core.encodes_owed.open();
         jobs.open();
         archives.open();
         replicas.open();
@@ -470,6 +474,24 @@ impl<D: Driver + 'static> Engine<D> {
                             "the networks of running sandboxes are as they should be again"
                         );
                     }
+                }
+            },
+        )?);
+
+        // The encodes of memory that nobody came for. The first pass is the start's.
+        threads.push(self.spawn(
+            BackgroundLoop::Encodes,
+            "engine-encodes",
+            &stopper,
+            |engine, stopper| {
+                let mut wait = Duration::ZERO;
+                while engine.core.encodes_owed.wait(wait).is_some() {
+                    let pass = engine.settle_owed_encodes(&|| stopper.stopped());
+                    if pass.settled > 0 || pass.failed > 0 {
+                        tracing::info!(?pass, "a pass over the owed memory encodes ended");
+                    }
+                    let tick = crate::entry::owed_encodes::OWED_ENCODES_TICK;
+                    wait = pass.next.map_or(tick, |next| next.min(tick));
                 }
             },
         )?);

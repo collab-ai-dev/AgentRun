@@ -38,6 +38,7 @@ use crate::durable::{DurableOrigin, PublishPermits};
 use crate::error::{IoSnafu, LayerSnafu, OriginSnafu, Result};
 use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
 use crate::held_dirs::HeldDirs;
+use crate::indexes::ChainIndexes;
 use crate::missing::MissingCopies;
 use crate::peer::{
     Authorization, ClientSettings, LocalHeld, MemberView, OPEN_FOR, PeerClient, PeerImports,
@@ -257,6 +258,7 @@ pub async fn compose<P: DevicePlane + 'static>(
         complete: (held.objects.iter())
             .map(|dir| Arc::new(CompleteDirectory::new(dir, Naming::Name)))
             .collect(),
+        indexes: ChainIndexes::of(settings.bounds.chain_index_bytes()),
     };
     let fills = Fills::new(
         Arc::clone(&hydration),

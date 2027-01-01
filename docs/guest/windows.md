@@ -54,6 +54,7 @@ service holds; an agent restart loses it and fails adoption explicitly.
 |---|---|
 | Exec | Absolute executable path and explicit argv; UTF-16 quoting (only arguments that need it, so shell switches keep their meaning); service identity |
 | Process ownership | Atomic job assignment at creation; kill-on-close; descendants end when the root exits |
+| `whole_tree` | Accepted: every execution is a job object, and its end ends everything in it. Its exit states no CPU time |
 | Disconnect | The execution stays the service's; attach replays bounded output by offset |
 | Files | Absolute drive paths; credited transfers; atomic replacement from a staging file beside the target, under a name nothing else has; native attributes and a nullable POSIX mode |
 | Forwarding | Bounded prelude and a loopback connection; an open forward reads with no deadline, so an idle forward wakes no thread; a side that breaks breaks the other. Before the node bound the service, a forward is refused `guest_port_unavailable` |

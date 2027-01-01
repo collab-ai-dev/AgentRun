@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_identity::SandboxId;
-use agentrun_net::{HubLook, NET_METRICS, TrimPace};
+use agentrun_net::{HubLook, NET_METRICS, RefusedFlow, TrimPace};
 use parking_lot::Mutex;
 
 use super::kernel::HubKernel;
@@ -23,9 +23,9 @@ const NAMED: usize = 16;
 
 #[derive(Debug, Default)]
 struct Watched {
-    /// The refused packets at the last look, TCP and others: the hub's counters outlive the
+    /// The refused packets at the last look, TCP, others and past the direct flows: the hub's counters outlive the
     /// process, so the first look counts nothing.
-    refused: Option<(u64, u64)>,
+    refused: Option<[u64; 3]>,
     told: Option<Instant>,
     /// The workers' packets to denied destinations at the last look. The start of the process
     /// made the counter anew, so the first look counts from 0.
@@ -117,22 +117,41 @@ impl FlowWatch {
     }
 
     fn tell_refused(&self, watched: &mut Watched, look: &HubLook, slots: &SlotBook, now: Instant) {
-        let counted = (look.refused_tcp, look.refused_datagrams);
+        let counted = [
+            look.refused_tcp,
+            look.refused_datagrams,
+            look.refused_direct,
+        ];
         let Some(last) = watched.refused.replace(counted) else {
             return;
         };
-        let (tcp, datagrams) = (since(counted.0, last.0), since(counted.1, last.1));
-        NET_METRICS.refused_flows(tcp, datagrams);
-        if tcp + datagrams == 0 || !is_due(&mut watched.told, now) {
+        let [tcp, datagrams, direct] = std::array::from_fn(|at| since(counted[at], last[at]));
+        for (flow, packets) in [
+            (RefusedFlow::Tcp, tcp),
+            (RefusedFlow::Datagrams, datagrams),
+            (RefusedFlow::Direct, direct),
+        ] {
+            NET_METRICS.refused_flows(flow, packets);
+        }
+        if tcp + datagrams + direct == 0 || !is_due(&mut watched.told, now) {
             return;
         }
-        let sandboxes = slots.holders_of(&look.refused_taps, &[]);
-        tracing::warn!(
-            tcp,
-            datagrams,
-            sandboxes = %names(&sandboxes),
-            "guests open new flows past network.native.hub.flows_per_second: the packets past it are dropped"
-        );
+        let sandboxes = names(&slots.holders_of(&look.refused_taps, &[]));
+        if tcp + datagrams > 0 {
+            tracing::warn!(
+                tcp,
+                datagrams,
+                %sandboxes,
+                "guests open new flows past network.native.hub.flows_per_second: the packets past it are dropped"
+            );
+        }
+        if direct > 0 {
+            tracing::warn!(
+                direct,
+                %sandboxes,
+                "guests open direct flows past network.native.workers.max_flows_per_sandbox: the packets past it are dropped"
+            );
+        }
     }
 
     /// Trims on a thread of its own: a table of millions takes seconds, and the maintenance

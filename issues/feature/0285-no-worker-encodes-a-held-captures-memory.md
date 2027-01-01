@@ -3,9 +3,11 @@ id: 285
 title: "Only a publication encodes the memory of a held handoff capture; no worker does, and nothing counts what is owed"
 type: feature
 labels: [type/feature, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-31
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in a3516596"
 ---
 
 ## Summary
@@ -30,8 +32,8 @@ Take the worker out of the design: a held capture is published in the same opera
 
 ## Acceptance criteria
 
-- [ ] It is decided whether the worker or the page goes.
-- [ ] With the worker: a pending row left by a stopped node is settled after its start with no publication asked for, and the three gauges state the rows.
+- [x] It is decided whether the worker or the page goes: the worker is built.
+- [x] With the worker: a pending row left by a stopped node is settled after its start with no publication asked for, and the three gauges state the rows.
 
 ## References
 

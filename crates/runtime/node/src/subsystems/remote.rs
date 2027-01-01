@@ -9,6 +9,7 @@
 //! retryably. The client is synchronous: the engine's calls run on blocking threads.
 
 use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,8 +23,10 @@ use agentrun_node_channel::{ContractVersion, FRAME_HEADER_BYTES, encode_frame, f
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use prost::Message;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use snafu::ResultExt as _;
 
-use crate::error::EngineError;
+use crate::error::{EngineError, RemoteVersionSnafu};
 use crate::subsystems::{CancelFlag, Publication};
 
 /// The bound of an answer.
@@ -1287,16 +1290,33 @@ impl RemoteChannel {
         Ok(RemoteWatch {
             stream,
             read: Vec::new(),
+            process: None,
+            is_named: false,
         })
     }
 }
 
-/// A watch of the remote process: its beats, each its status.
+/// A watch of the remote process: its beats, each its status, and its end, which the connection
+/// does not tell while a child of the process or a stopped thread holds it open.
 #[derive(Debug)]
 pub struct RemoteWatch {
     stream: UnixStream,
     /// What was read of frames not yet whole.
     read: Vec<u8>,
+    /// The process (a `pidfd`), once a beat named it and this process sees it.
+    process: Option<OwnedFd>,
+    /// A beat named it.
+    is_named: bool,
+}
+
+/// What a wait on a watch ended with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Woken {
+    /// The connection has bytes, or its end.
+    Readable,
+    /// The process ended, and its connection has nothing left to read.
+    Ended,
+    Late,
 }
 
 impl RemoteWatch {
@@ -1306,25 +1326,31 @@ impl RemoteWatch {
             .ok_or_else(|| refused("a watch", "the remote process missed its beat", true))
     }
 
-    /// The next beat read within `bound`, none where none came. A beat cut across reads loses
-    /// nothing: what was read stays for the next call.
+    /// The next beat read within `bound`, none where none came; an error at once when the process
+    /// or its connection ends. A beat cut across reads loses nothing: what was read stays for the
+    /// next call.
     pub fn beat_within(&mut self, bound: Duration) -> Result<Option<wire::Status>, EngineError> {
         let until = Instant::now() + bound;
         loop {
             if let Some(answer) = self.whole_frame()? {
                 return match answer.answer {
-                    Some(wire::answer::Answer::Beat(status)) => Ok(Some(status)),
+                    Some(wire::answer::Answer::Beat(status)) => {
+                        if !std::mem::replace(&mut self.is_named, true) {
+                            self.process = process_of(&status);
+                        }
+                        Ok(Some(status))
+                    }
                     Some(wire::answer::Answer::Refused(refusal)) => {
                         Err(refused("a watch", refusal.reason, refusal.retryable))
                     }
                     other => Err(refused("a watch", format!("answered {other:?}"), false)),
                 };
             }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(None);
+            match self.wait(until)? {
+                Woken::Readable => {}
+                Woken::Ended => return Err(refused("a watch", "the remote process ended", true)),
+                Woken::Late => return Ok(None),
             }
-            let _ = self.stream.set_read_timeout(Some(left));
             let mut chunk = [0u8; 1024];
             match self.stream.read(&mut chunk) {
                 Ok(0) => {
@@ -1335,14 +1361,6 @@ impl RemoteWatch {
                     ));
                 }
                 Ok(read) => self.read.extend_from_slice(&chunk[..read]),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Ok(None);
-                }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => {
                     return Err(refused(
@@ -1352,6 +1370,30 @@ impl RemoteWatch {
                     ));
                 }
             }
+        }
+    }
+
+    /// Waits until `until` for the connection or the process's end.
+    fn wait(&self, until: Instant) -> Result<Woken, EngineError> {
+        let mut waited = vec![PollFd::new(&self.stream, PollFlags::IN)];
+        if let Some(process) = &self.process {
+            waited.push(PollFd::new(process, PollFlags::IN));
+        }
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let left = Timespec::try_from(left)
+                .map_err(|error| refused("a watch", error.to_string(), false))?;
+            return match poll(&mut waited, Some(&left)) {
+                Ok(0) => Ok(Woken::Late),
+                Ok(_) if waited[0].revents().is_empty() => Ok(Woken::Ended),
+                Ok(_) => Ok(Woken::Readable),
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(error) => Err(refused(
+                    "a watch",
+                    format!("the wait for a beat failed: {error}"),
+                    true,
+                )),
+            };
         }
     }
 
@@ -1380,9 +1422,28 @@ impl RemoteWatch {
         self.read.drain(..end);
         ContractVersion::REMOTE
             .admit(answer.version.map(ContractVersion::from))
-            .map_err(|error| refused("a watch", error.to_string(), false))?;
+            .context(RemoteVersionSnafu)?;
         Ok(Some(answer))
     }
+}
+
+/// The process whose beat is `status`; none where this process sees no such one, as from another
+/// PID namespace: then its connection alone tells its end.
+#[cfg(target_os = "linux")]
+fn process_of(status: &wire::Status) -> Option<OwnedFd> {
+    use agentrun_vmm_driver::discovery::{HostView as _, ProcFs};
+    use rustix::process::{Pid, PidfdFlags, pidfd_open};
+
+    let pid = u32::try_from(status.pid).ok()?;
+    let held = pidfd_open(Pid::from_raw(status.pid)?, PidfdFlags::empty()).ok()?;
+    // Read once the process is held, so that it is the start of that one.
+    (ProcFs.start_ticks(pid)? == status.start_time).then_some(held)
+}
+
+/// A system without `pidfd`: the connection alone tells the process's end.
+#[cfg(not(target_os = "linux"))]
+fn process_of(_status: &wire::Status) -> Option<OwnedFd> {
+    None
 }
 
 fn fetches_into(files: &[RemoteFile], into: &Path) -> Vec<wire::FetchInto> {

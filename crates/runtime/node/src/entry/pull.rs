@@ -633,7 +633,8 @@ impl<D: Driver + 'static> Engine<D> {
             .saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
         let room =
             |dir: &Path, need: &Need| core.room_to_bring(dir, need, purpose.is_waited(), deadline);
-        let base = hold_files(
+        let (key, home) = self.home_of_pulled(pull)?;
+        let held = hold_files(
             core.remote.as_ref(),
             &core.settings.data_dir,
             &PulledFiles {
@@ -642,21 +643,25 @@ impl<D: Driver + 'static> Engine<D> {
                 images: &pull.images,
                 pool: &pull.pool,
                 copies: &pull.copies,
-                shards: &[],
+                home: &home,
+                shards: &core.settings.shard_dirs(),
                 purpose,
                 room: Some(&room),
             },
             deadline_ms,
             deadline,
-        )?;
+        );
+        core.homes.decoded(&key);
+        let held = held?;
         if Instant::now() >= deadline {
             return Err(EngineError::BudgetExhausted {
                 what: "the template's pull did not land by the attempt's deadline".to_owned(),
                 location: snafu::location!(),
             });
         }
+        let template = located(&pull.template, &held)?;
         core.assembly
-            .install_pulled(&pull.template, base.as_deref())
+            .install_pulled(&template, held.disk.as_deref())
             .map_err(|error| {
                 fault(
                     &pull.origin,
@@ -664,6 +669,69 @@ impl<D: Driver + 'static> Engine<D> {
                 )
             })
     }
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// The data directory that the disk and the images of `pull` are decoded in, and the key that it
+    /// was chosen by. A template of a base of holes goes by its first image.
+    fn home_of_pulled(&self, pull: &TemplatePull) -> Result<(String, PathBuf)> {
+        let core = &self.core;
+        let document = match &pull.disk {
+            TemplateDisk::Chain { document } => Some(document),
+            TemplateDisk::Image(image) => {
+                let name = super::remote::decoded_image(Path::new(""), &image.digest)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let home = core.home_of(&name, image.size);
+                return Ok((name, home));
+            }
+            TemplateDisk::Holes => pull.images.first(),
+        };
+        let Some(document) = document else {
+            return Ok((String::new(), core.settings.data_dir.clone()));
+        };
+        let document = template_chain(document)?;
+        let name = chain_documents::decoded_name(document.assembly_digest().as_bytes());
+        let home = core.home_of(&name, document.virtual_size);
+        Ok((name, home))
+    }
+}
+
+/// The files of a template as the node holds them.
+#[derive(Debug, Default)]
+struct HeldFiles {
+    /// The disk's decoded image, where it has one.
+    disk: Option<PathBuf>,
+    /// The decoded overlay images, in the order the template names them.
+    images: Vec<PathBuf>,
+}
+
+/// `template` over the files `held`: its VM was described before they had a place.
+fn located(template: &ResolvedTemplate, held: &HeldFiles) -> Result<ResolvedTemplate> {
+    let host_path = |path: &Path| {
+        agentrun_vmm_ir::HostPath::from_path(path)
+            .map_err(|error| EngineError::invalid(error.to_string()))
+    };
+    let mut template = template.clone();
+    if let (
+        Some(disk),
+        agentrun_vmm_ir::Root::Block {
+            backing: agentrun_vmm_ir::RootBacking::LocalChain { writer, .. },
+            ..
+        },
+    ) = (&held.disk, &mut template.spec.root)
+    {
+        *writer = host_path(disk)?;
+    }
+    let images = template.spec.overlay.iter_mut();
+    for (image, path) in images
+        .flat_map(|overlay| &mut overlay.images)
+        .zip(&held.images)
+    {
+        image.path = host_path(path)?;
+    }
+    Ok(template)
 }
 
 /// Asks for room for what a job is about to bring into a directory, before its first byte.
@@ -713,6 +781,8 @@ struct PulledFiles<'a> {
     images: &'a [Vec<u8>],
     pool: &'a [PoolPin],
     copies: &'a BTreeMap<String, String>,
+    /// The data directory that what is not held yet is decoded in.
+    home: &'a Path,
     /// The data directories whose decoded images are held too, where they are.
     shards: &'a [PathBuf],
     purpose: &'a FetchPurpose,
@@ -727,36 +797,40 @@ impl<'a> PulledFiles<'a> {
     }
 }
 
-/// Holds `files` under `data`, fetched through `remote` before `deadline_ms`: the disk and each
-/// image decoded into the decoded store, each pinned file in the tools pool. A file held already
-/// is not fetched again, and one that another caller makes is waited for until `until`. Answers
-/// the disk's decoded image, where it has one.
+/// Holds `files`, fetched through `remote` before `deadline_ms`: the disk and each image decoded
+/// into the decoded store of their home, each pinned file in the tools pool of `data`. A file held
+/// already is not fetched again, and one that another caller makes is waited for until `until`.
+/// Answers the decoded images.
 fn hold_files(
     remote: &dyn crate::subsystems::RemoteStore,
     data: &Path,
     files: &PulledFiles<'_>,
     deadline_ms: u64,
     until: Instant,
-) -> Result<Option<PathBuf>> {
-    let origin = files.origin;
-    let staging = data.join("decoded").join(temporary_name("pull", "objects"));
+) -> Result<HeldFiles> {
+    let (origin, home) = (files.origin, files.home);
+    let staging = home.join("decoded").join(temporary_name("pull", "objects"));
     prepare_staging(&staging)?;
-    let fetch = |fetched: &[RemoteFile]| {
+    let fetch_to = |staging: &Path, fetched: &[RemoteFile]| {
         remote
-            .fetch(fetched, &staging, deadline_ms, None, files.purpose)
+            .fetch(fetched, staging, deadline_ms, None, files.purpose)
             .map_err(|error| fault(origin, format!("the template's objects: {error}")))
     };
+    let fetch = |fetched: &[RemoteFile]| fetch_to(&staging, fetched);
     let pulled = (|| -> Result<Option<PathBuf>> {
         match files.disk {
             TemplateDisk::Holes => Ok(None),
             TemplateDisk::Image(image) => {
-                let path = super::remote::decoded_image(data, &image.digest);
+                let path = (files.shards.iter())
+                    .map(|dir| super::remote::decoded_image(dir, &image.digest))
+                    .find(|path| decoded::stands(path, image.size))
+                    .unwrap_or_else(|| super::remote::decoded_image(home, &image.digest));
                 decoded::hold(&path, image.size, Some(until), || {
                     let need = Need {
                         output: image.size,
                         ..Need::default()
                     };
-                    let _room = files.room(data, &need)?;
+                    let _room = files.room(home, &need)?;
                     let mut file = image.clone();
                     file.name = "image".to_owned();
                     fetch(std::slice::from_ref(&file))?;
@@ -769,10 +843,20 @@ fn hold_files(
             }
         }
     })();
-    // Each image the VM names, then each pinned file of the tools pool.
-    let pulled = pulled.and_then(|base| {
+    // Each image the VM names, then each pinned file of the tools pool, which a rename brings from
+    // a staging of its own filesystem.
+    let pool_staging = data.join("decoded").join(temporary_name("pool", "objects"));
+    let fetch_pool = |fetched: &[RemoteFile]| {
+        prepare_staging(&pool_staging)?;
+        fetch_to(&pool_staging, fetched)
+    };
+    let pulled = pulled.and_then(|disk| {
+        let mut held = HeldFiles {
+            disk,
+            images: Vec::with_capacity(files.images.len()),
+        };
         for (index, document) in files.images.iter().enumerate() {
-            decode_fetched(
+            held.images.push(decode_fetched(
                 document,
                 files,
                 data,
@@ -780,7 +864,7 @@ fn hold_files(
                 &format!("image-{index}"),
                 &fetch,
                 until,
-            )?;
+            )?);
         }
         for (index, pin) in files.pool.iter().enumerate() {
             let need = Need {
@@ -793,12 +877,13 @@ fn hold_files(
             } else {
                 files.room(data, &need)?
             };
-            pool_file(pin, data, &staging, index, &fetch)
+            pool_file(pin, data, &pool_staging, index, &fetch_pool)
                 .map_err(|error| fault(origin, error.to_string()))?;
         }
-        Ok(base)
+        Ok(held)
     });
     let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir_all(&pool_staging);
     pulled
 }
 
@@ -834,6 +919,7 @@ pub fn hold_registered_files(
             images: &root.images,
             pool: &pool,
             copies: &template.copies,
+            home: data_dir,
             shards: &[],
             purpose: &FetchPurpose::start_waits(),
             room: None,
@@ -864,6 +950,7 @@ pub(super) fn hold_registered_images<D: Driver + 'static>(
         images: &root.images,
         pool: &[],
         copies: &root.template.copies,
+        home: data_dir,
         shards,
         purpose: &FetchPurpose::later_starts(),
         room: Some(&room),
@@ -940,11 +1027,21 @@ fn key_of(name: &str, copies: &BTreeMap<String, String>) -> String {
     }
 }
 
-/// Decodes the chain `document` into the decoded store where it does not hold it, fetching its
-/// layers into `staging` (named after `label`) through `fetch`; an image that another caller makes
-/// is waited for until `until`. Answers the decoded image. The
-/// node records the chain it was told, whose layers the origin holds: a capture over the image
-/// references them.
+/// The chain of a template's disk or image whose canonical text is `document`.
+fn template_chain(document: &[u8]) -> Result<DiskChainDocument> {
+    DiskChainDocument::decode(document)
+        .map(|frozen| frozen.into_parts().0)
+        .map_err(|error| EngineError::ArtifactUnavailable {
+            what: format!("the template's chain does not decode: {error}"),
+            location: snafu::location!(),
+        })
+}
+
+/// Decodes the chain `document` into the decoded store of the home of `files` where no data
+/// directory of theirs holds it, fetching its layers into `staging` (named after `label`) through
+/// `fetch`; an image that another caller makes is waited for until `until`. Answers the decoded
+/// image. The node records the chain it was told under `data`, whose layers the origin holds: a
+/// capture over the image references them.
 fn decode_fetched(
     document: &[u8],
     files: &PulledFiles<'_>,
@@ -955,12 +1052,7 @@ fn decode_fetched(
     until: Instant,
 ) -> Result<PathBuf> {
     let bytes = document;
-    let document = DiskChainDocument::decode(document)
-        .map(|frozen| frozen.into_parts().0)
-        .map_err(|error| EngineError::ArtifactUnavailable {
-            what: format!("the template's chain does not decode: {error}"),
-            location: snafu::location!(),
-        })?;
+    let document = template_chain(document)?;
     let held = chain_documents::HeldAt {
         origin: files.origin,
         copies: files.copies,
@@ -969,9 +1061,9 @@ fn decode_fetched(
     if let Some(path) = super::registered::held_path(files.shards, &document) {
         return Ok(path);
     }
-    let path = decoded_path(data, &document);
+    let path = decoded_path(files.home, &document);
     decoded::hold(&path, document.virtual_size, Some(until), || {
-        let _room = files.room(data, &need_of(&document.lowers, &|_| false))?;
+        let _room = files.room(files.home, &need_of(&document.lowers, &|_| false))?;
         let files: Vec<RemoteFile> = document
             .lowers
             .iter()

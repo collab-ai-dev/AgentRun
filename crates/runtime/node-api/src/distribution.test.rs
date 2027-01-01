@@ -185,6 +185,39 @@ fn a_target_named_again_with_its_content_keeps_its_state_and_another_starts_over
     assert_eq!(owner.phases().len(), 2);
 }
 
+/// The bases of a target's scratch disks are asked for once each time it becomes held: the disk
+/// guard may take one away, and the next push does not build it again.
+#[test]
+fn a_target_that_became_held_has_its_scratch_disks_prepared_once() {
+    let owner = PushedTemplates::new();
+    let node = Scripted::default();
+    let disk = internal::TemplateScratchDisk {
+        size_bytes: 1 << 30,
+        fs: internal::NodeMountEphemeralFs::Ext4,
+    };
+    let declares = internal::RegisteredTemplateRef {
+        scratch_disks: Some(vec![disk.clone()]),
+        ..head(1)
+    };
+    let pushed = [declares, head(2)];
+    let _ = owner.apply(&pushed);
+    let now = Instant::now();
+    assert!(owner.step(&node, now).scratch.is_empty(), "not held yet");
+    for n in [1, 2] {
+        node.held.lock().insert(format!("template-{n}"));
+        let _ = owner.ended(&format!("template-{n}"), &PullEnd::Held, now);
+    }
+    let prepared = owner.step(&node, now).scratch;
+    assert_eq!(prepared, std::slice::from_ref(&disk));
+    let _ = owner.apply(&pushed);
+    assert!(owner.step(&node, now).scratch.is_empty(), "pushed again");
+    node.held.lock().clear();
+    assert!(owner.step(&node, now).scratch.is_empty());
+    node.held.lock().insert("template-1".to_owned());
+    let _ = owner.ended("template-1", &PullEnd::Held, now);
+    assert_eq!(owner.step(&node, now).scratch, [disk], "held anew");
+}
+
 #[test]
 fn a_held_target_given_back_is_wanted_again() {
     let owner = PushedTemplates::new();

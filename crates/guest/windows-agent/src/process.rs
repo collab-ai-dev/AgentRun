@@ -273,6 +273,8 @@ impl Process {
                 exit_code: state.exit_code.unwrap_or(-1),
                 setup_error: None,
                 oom_killed: None,
+                sentry_end: None,
+                cpu_time_us: None,
             },
         }))
     }

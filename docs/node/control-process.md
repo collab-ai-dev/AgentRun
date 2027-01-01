@@ -186,7 +186,7 @@ One listener (`api.listen`) serves three routers. The inventory gate wraps all t
 |---|---|---|
 | Health | `GET /livez`, `GET /readyz` | None |
 | Owner API | The node-control routes of [contracts/node-control.md](../contracts/node-control.md); `/metrics` | The node-control token |
-| Admin API | `/v1/info`, `/v1/drain` (`POST` holds the operator drain, `DELETE` ends it), `/v1/templates/{name}`, `/v1/templates/{name}/startup` | The admin token |
+| Admin API | `/v1/info`, `/v1/network`, `/v1/drain` (`POST` holds the operator drain, `DELETE` ends it), `/v1/templates/{name}`, `/v1/templates/{name}/startup` | The admin token |
 | Tenant API (standalone only) | The tenant routes of [contracts/api/sandboxes.md](../contracts/api/sandboxes.md) | A tenant token |
 
 An unknown sandbox action answers `501`, never `404`, so a caller never reads it as "the node does

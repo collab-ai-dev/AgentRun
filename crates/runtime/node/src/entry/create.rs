@@ -1594,6 +1594,10 @@ impl<D: Driver + 'static> Engine<D> {
             })
             // A served closure's restores map an image decoded here, where one is.
             .or(fetched);
+        let chain = match chain {
+            None if over_rounds => self.chain_over_rounds(artifact_id)?,
+            named => named,
+        };
         // The part an inbound running handoff's rounds filled is sealed before the plan.
         if let Some(chain) = chain {
             core.checkpoint_chains.note(artifact_id, chain);
@@ -1751,7 +1755,10 @@ impl<D: Driver + 'static> Engine<D> {
         )?;
         record.created_at_ms = options.created_at_ms.unwrap_or(now);
         record.memory_base = checkpoint.memory_base;
-        record.cpu_template = checkpoint.cpu_template.clone();
+        // A checkpoint of the disks alone is booted, under this node's template.
+        if disks.is_none() {
+            record.cpu_template = checkpoint.cpu_template.clone();
+        }
         record.archive_target = options.archive_target.clone();
         record.archive_after_secs = options.archive_after_secs;
         record.replica_period_secs = options.replica_period_secs;

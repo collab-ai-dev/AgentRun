@@ -130,9 +130,12 @@ fn examine(configuration: Option<&NodeConfiguration>, proofs: bool) -> DoctorRep
             && rustix::process::geteuid().is_root()
         {
             let names = agentrun_net::HostNames::new(node);
-            report
-                .warnings
-                .extend(crate::native::dropped_forwards(&names));
+            let direct = configuration.network.native.direct_selectors();
+            let blocked = crate::native::blocked_direct(&names, &direct.unwrap_or_default());
+            let warned = blocked
+                .iter()
+                .map(|line| format!("network.native.trusted_direct serves nothing: {line}"));
+            report.warnings.extend(warned);
         }
         report.add_guests(crate::guest_firmware::lines(configuration, &prober));
     }

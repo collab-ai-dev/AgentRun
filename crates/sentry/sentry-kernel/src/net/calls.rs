@@ -11,9 +11,10 @@ use super::addr::{self, UnixAddr};
 use super::cmsg::{self, Builder, SendControl};
 use super::consts::*;
 use super::create::{Kind, check_socket, check_socketpair, split_type};
+use super::features;
 use super::netlink;
 use super::netns::{Covered, PortBind, SharedPorts};
-use super::options::{self, NEEDS_ADMIN};
+use super::options::{self, Call as OptionCall, NEEDS_ADMIN};
 use super::socket::{Identity, Socket, Timeout, UnixHalf};
 use super::tokens::{FileToken, Key, half_of, socket_of};
 use super::unix::{ListenKey, Listener};
@@ -808,6 +809,8 @@ pub fn connect(ctx: &mut ThreadContext) -> SysResult<u64> {
             host.net_connect(raw, &a).map(|()| 0)
         }
         _ => {
+            // With no family it ends what an earlier connect made, and names nobody.
+            check_group(ctx, &a, AF_UNSPEC)?;
             let blocking = !nonblocking(&file);
             let mut ready = ReadyWait::of_socket(POLLOUT);
             let mut waited = false;
@@ -838,6 +841,15 @@ pub fn connect(ctx: &mut ThreadContext) -> SysResult<u64> {
 /// takes, tells nobody.
 const FIRST_LOOK_NS: u64 = 1_000_000;
 const LONGEST_LOOK_NS: u64 = 50_000_000;
+
+/// `ENETUNREACH` for an address that names a multicast group, where the start closed them. An
+/// address of no family is one of `unnamed`.
+fn check_group(ctx: &mut ThreadContext, addr: &[u8], unnamed: i32) -> SysResult<()> {
+    if ctx.kernel.net.features.multicast || !features::names_group(addr, unnamed) {
+        return Ok(());
+    }
+    Err(ctx.refuse(RefusalKind::ClosedFeature, Errno::ENETUNREACH))
+}
 
 /// Makes `connect` until it answers anything but `EAGAIN`, which a full queue of a listener
 /// answers, or the send timeout passes.
@@ -1276,6 +1288,15 @@ pub fn setsockopt(ctx: &mut ThreadContext) -> SysResult<u64> {
     let Some(size) = options::size_of(level, name).filter(|_| level_applies(&s, level)) else {
         return Err(off_table(&s, level));
     };
+    // 8b. Closed by the start; the congestion control that the socket has may be named.
+    if let Some(e) = ctx.kernel.net.features.closed(OptionCall::Set, level, name) {
+        if (level, name) == (IPPROTO_TCP, features::TCP_CONGESTION)
+            && names_its_own_congestion(ctx, raw, val, len)?
+        {
+            return Ok(0);
+        }
+        return Err(ctx.refuse(RefusalKind::ClosedFeature, e));
+    }
     // What an IPv6 socket keeps of each packet it receives has no use on a stream: the value is
     // the sentry's.
     if stream_only_keeps(&s, level, name) {
@@ -1341,6 +1362,31 @@ pub fn setsockopt(ctx: &mut ThreadContext) -> SysResult<u64> {
         );
     }
     Ok(0)
+}
+
+/// Whether the value of a `TCP_CONGESTION` names the congestion control that the socket has.
+fn names_its_own_congestion(
+    ctx: &ThreadContext,
+    raw: i32,
+    val: u64,
+    len: usize,
+) -> SysResult<bool> {
+    // The longest name has 15 bytes, and an end.
+    const NAME: usize = 16;
+    fn name(bytes: &[u8]) -> &[u8] {
+        bytes.split(|b| *b == 0).next().unwrap_or_default()
+    }
+    if len < 1 {
+        return Err(Errno::EINVAL);
+    }
+    let asked = read_mem(ctx, val, len.min(NAME - 1))?;
+    let mut has = [0u8; NAME];
+    let (level, option) = (IPPROTO_TCP, features::TCP_CONGESTION);
+    let n = ctx
+        .host()
+        .net_getsockopt(raw, level, option, &mut has)?
+        .min(NAME);
+    Ok(name(&asked) == name(&has[..n]))
 }
 
 /// `SO_RCVTIMEO` and `SO_SNDTIMEO`: fewer than 16 bytes `EINVAL`; microseconds outside 0 to
@@ -1477,6 +1523,9 @@ pub fn getsockopt(ctx: &mut ThreadContext) -> SysResult<u64> {
     let Some(size) = options::size_of(level, name).filter(|_| level_applies(&s, level)) else {
         return Err(off_table_read(&s, level));
     };
+    if let Some(e) = ctx.kernel.net.features.closed(OptionCall::Get, level, name) {
+        return Err(ctx.refuse(RefusalKind::ClosedFeature, e));
+    }
     // 5. The guest, with a buffer of min(size, length).
     let mut buf = vec![0u8; size.min(len)];
     let answered = ctx.host().net_getsockopt(raw, level, name, &mut buf)?;
@@ -1913,6 +1962,14 @@ fn wait_for_room(
     Ok(true)
 }
 
+/// The answer to flags a call does not take, of which the start closed `closed`.
+fn refused_flags(ctx: &mut ThreadContext, closed: i32) -> Errno {
+    match closed {
+        0 => Errno::EOPNOTSUPP,
+        _ => ctx.refuse(RefusalKind::ClosedFeature, Errno::EOPNOTSUPP),
+    }
+}
+
 /// Sends one message: answers the bytes that went. A byte stream goes in pieces of at most
 /// 1 MiB read from the process's pages, the address and the control with the first; any other
 /// message goes in one copy of at most 8 MiB (`sendto` cuts a longer one there, the other sends
@@ -1925,8 +1982,9 @@ fn send_one(
     flags: i32,
     is_sendto: bool,
 ) -> SysResult<u64> {
-    if flags & !SEND_FLAGS != 0 {
-        return Err(Errno::EOPNOTSUPP);
+    let taken = ctx.kernel.net.features.send_flags();
+    if flags & !taken != 0 {
+        return Err(refused_flags(ctx, flags & !taken & SEND_FLAGS));
     }
     let s = sock(ctx, file, raw);
     if s.kind.family == AF_UNIX && flags & MSG_OOB != 0 {
@@ -1949,7 +2007,19 @@ fn send_one(
             _held = held;
             Some(guest)
         }
-        (Some(n), _) => Some(n.clone()),
+        (Some(n), family) => {
+            // An IPv4 socket takes an address of no family for its own; an IPv6 one drops it.
+            check_group(
+                ctx,
+                n,
+                if family == AF_INET {
+                    AF_INET
+                } else {
+                    AF_UNSPEC
+                },
+            )?;
+            Some(n.clone())
+        }
     };
     let control = cmsg::parse_send(&out.control)?;
     // A device-event socket drops every send.
@@ -2243,6 +2313,7 @@ pub fn sendto(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (file, raw) = lookup(ctx, fd)?;
     // A send with no address whose bytes the sentry need not see is the guest's, at the enter.
     if addr_ptr == 0
+        && flags & !ctx.kernel.net.features.send_flags() == 0
         && let Some(guest_flags) = sendto_is_guests(&file, len, flags)
         && crate::io::carry::sendto(ctx, &file, buf, len, guest_flags)
     {
@@ -2806,8 +2877,9 @@ fn recv_into(
     flags: i32,
     into: Option<&[(u64, u64)]>,
 ) -> SysResult<(Incoming, Vec<u8>)> {
-    if flags & !RECV_FLAGS != 0 {
-        return Err(Errno::EOPNOTSUPP);
+    let taken = ctx.kernel.net.features.receive_flags();
+    if flags & !taken != 0 {
+        return Err(refused_flags(ctx, flags & !taken & RECV_FLAGS));
     }
     let s = sock(ctx, file, raw);
     if s.kind.family == AF_UNIX && flags & MSG_OOB != 0 {

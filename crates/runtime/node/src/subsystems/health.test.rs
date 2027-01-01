@@ -103,14 +103,11 @@ fn an_ended_watch_is_down_until_the_process_beats_again() {
     let start = Instant::now();
     health.dialed(start);
     health.beat(start, &serving());
-    health.ended("it speaks another major");
+    health.ended("it was stopped");
     let (judged, reason) = health.judge(start);
     assert_eq!(judged, Health::Down);
     assert!(judged.withdrawn());
-    assert!(
-        reason.ends_with("watch ended: it speaks another major"),
-        "{reason}"
-    );
+    assert!(reason.ends_with("watch ended: it was stopped"), "{reason}");
     // A dial may have reached only the queue of the socket the service manager keeps.
     health.dialed(start + BEAT);
     assert_eq!(health.judge(start + BEAT).0, Health::Down);
@@ -146,6 +143,17 @@ fn beating_server(
     gap: Duration,
     hold: Duration,
 ) -> std::thread::JoinHandle<()> {
+    beating_server_of(ContractVersion::REMOTE, socket, beats, gap, hold)
+}
+
+/// The same, which speaks `version`.
+fn beating_server_of(
+    version: ContractVersion,
+    socket: PathBuf,
+    beats: Vec<wire::Status>,
+    gap: Duration,
+    hold: Duration,
+) -> std::thread::JoinHandle<()> {
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -160,7 +168,7 @@ fn beating_server(
         ));
         for beat in beats {
             let frame = encode_frame(&wire::Answer {
-                version: Some(ContractVersion::REMOTE.into()),
+                version: Some(version.into()),
                 answer: Some(wire::answer::Answer::Beat(beat)),
             })
             .unwrap();
@@ -199,6 +207,16 @@ fn a_watch_reads_beats_cut_across_reads_and_answers_none_when_none_comes() {
     assert!(watch.beat_within(Duration::from_secs(1)).is_err());
 }
 
+/// Waits for the judgement `wanted`, and answers how long it took.
+fn judged_within(health: &RemoteHealth, wanted: Health, most: Duration) -> Duration {
+    let from = Instant::now();
+    while health.judged().0 != wanted {
+        assert!(from.elapsed() < most, "{:?}", health.judged());
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    from.elapsed()
+}
+
 #[test]
 fn the_watch_thread_judges_a_live_process_and_one_that_is_gone() {
     let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();
@@ -210,19 +228,112 @@ fn the_watch_thread_judges_a_live_process_and_one_that_is_gone() {
         Duration::from_millis(400),
     );
     let health = RemoteHealth::watch(RemoteChannel::new(&socket)).unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    while health.judged().0 != Health::Serving && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(health.judged().0, Health::Serving);
+    judged_within(&health, Health::Serving, Duration::from_secs(5));
     server.join().unwrap();
     // The server is gone and nothing listens: down once the watch ends and no dial reaches it.
-    let until = Instant::now() + Duration::from_secs(5);
-    while health.judged().0 != Health::Down && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(health.judged().0, Health::Down);
+    judged_within(&health, Health::Down, Duration::from_secs(5));
     health.stop();
+}
+
+#[test]
+fn a_process_of_another_version_is_told_apart_from_one_that_is_down() {
+    let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let ours = ContractVersion::REMOTE.major;
+    let server = beating_server_of(
+        ContractVersion {
+            major: ours + 1,
+            minor: 0,
+        },
+        socket.clone(),
+        vec![serving()],
+        Duration::ZERO,
+        Duration::ZERO,
+    );
+    let error = RemoteChannel::new(&socket)
+        .watch()
+        .unwrap()
+        .beat_within(Duration::from_secs(20))
+        .unwrap_err();
+    server.join().unwrap();
+
+    let health = RemoteHealth::new();
+    let start = Instant::now();
+    health.ended_by(&error);
+    let (judged, reason) = health.judge(start);
+    assert_eq!(judged, Health::OtherVersion);
+    assert!(judged.withdrawn() && !judged.serves());
+    for major in [ours, ours + 1] {
+        assert!(reason.contains(&format!("major {major}")), "{reason}");
+    }
+    // It stays so over the next dial, which such a process answers at once; one that nobody
+    // answers reached the socket of a process that is gone.
+    health.dialed(start + BEAT);
+    assert_eq!(health.judge(start + BEAT * 2).0, Health::OtherVersion);
+    assert_eq!(health.judge(start + BEAT + HUNG_AFTER).0, Health::Down);
+    health.beat(start + BEAT * 2, &serving());
+    assert_eq!(health.judge(start + BEAT * 2).0, Health::Serving);
+}
+
+/// Linux: elsewhere the connection alone tells a process's end.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_that_ended_is_down_at_once_though_its_connection_is_held_open() {
+    use agentrun_vmm_driver::discovery::{HostView as _, ProcFs};
+
+    let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let mut process = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let beat = wire::Status {
+        pid: i32::try_from(process.id()).unwrap(),
+        start_time: ProcFs.start_ticks(process.id()).unwrap(),
+        ..serving()
+    };
+    // The server stands for the child that holds the connection of the process.
+    let hold = Duration::from_secs(3);
+    let server = beating_server(socket.clone(), vec![beat], Duration::ZERO, hold);
+    let health = RemoteHealth::watch(RemoteChannel::new(&socket)).unwrap();
+    judged_within(&health, Health::Serving, Duration::from_secs(20));
+    process.kill().unwrap();
+    let took = judged_within(&health, Health::Down, Duration::from_secs(20));
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(health.judged().1.ends_with("the remote process ended"));
+    assert!(!server.is_finished(), "the connection was still open");
+    health.stop();
+    process.wait().unwrap();
+    server.join().unwrap();
+}
+
+/// A process ID that names another process now, or none that this process sees, ends no watch.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_that_is_not_the_one_named_is_not_watched() {
+    let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();
+    for (pid, start_time) in [(1, 0), (i32::MAX, 7), (-1, 0), (0, 0)] {
+        let socket = dir.path().join("r.sock");
+        let beat = wire::Status {
+            pid,
+            start_time,
+            ..serving()
+        };
+        let hold = Duration::from_millis(100);
+        let server = beating_server(socket.clone(), vec![beat], Duration::ZERO, hold);
+        // The server's thread binds the socket before it answers.
+        let mut watch = RemoteChannel::new(&socket).watch().unwrap();
+        assert!(
+            watch
+                .beat_within(Duration::from_secs(20))
+                .unwrap()
+                .is_some()
+        );
+        let next = watch.beat_within(Duration::from_millis(20));
+        assert!(matches!(next, Ok(None)), "{pid}: {next:?}");
+        server.join().unwrap();
+        std::fs::remove_file(&socket).unwrap();
+    }
 }
 
 #[test]

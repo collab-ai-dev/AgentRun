@@ -29,6 +29,7 @@ use tokio::runtime::Handle;
 
 use crate::error::{BackingSnafu, FormatSnafu, LayerSnafu, PagerSnafu, RemoteError, Result};
 use crate::generations::Generations;
+use crate::indexes::{ChainIndexes, IndexRoom};
 use crate::metrics::{METRICS, WaitingKind};
 use crate::rooms::ReadRooms;
 
@@ -165,43 +166,55 @@ fn decode(
     decoded.collect()
 }
 
+/// A disk chain that was opened: its document, its reader, and the room that its index has for as
+/// long as the reader is kept.
+pub type OpenedDisk<S> = (DiskChainDocument, ChainReader<S>, IndexRoom);
+
 /// Opens the disk chain whose canonical document is `text`, reading each layer's object
-/// through the sources `source` makes.
+/// through the sources `source` makes, its index in the room of `indexes`.
 pub fn open_disk<S: ByteSource>(
     text: &str,
+    indexes: &ChainIndexes,
     source: impl Fn(ObjectRef) -> S,
-) -> Result<(DiskChainDocument, ChainReader<S>)> {
-    let frozen = DiskChainDocument::decode(text.as_bytes()).context(FormatSnafu)?;
-    let document = frozen.document().clone();
-    let sources = document
-        .lowers
-        .iter()
-        .map(|layer| source(ObjectRef::new(layer.name, layer.encoded_size)))
-        .collect();
-    let reader = ChainReader::open(&document, sources).context(LayerSnafu)?;
-    Ok((document, reader))
+) -> Result<OpenedDisk<S>> {
+    open_disk_kept(text, None, indexes, source)
 }
 
 /// Opens the disk chain whose canonical document is `text`, each compressed layer keeping the
 /// blocks it decodes in `cache`; without a cache it opens as [`open_disk`] does.
 pub fn open_disk_kept<S: ByteSource>(
     text: &str,
-    cache: Option<&std::sync::Arc<dyn agentrun_layer_codec::DecodedBlocks>>,
+    cache: Option<&Arc<dyn agentrun_layer_codec::DecodedBlocks>>,
+    indexes: &ChainIndexes,
     source: impl Fn(ObjectRef) -> S,
-) -> Result<(DiskChainDocument, ChainReader<S>)> {
-    let Some(cache) = cache else {
-        return open_disk(text, source);
-    };
+) -> Result<OpenedDisk<S>> {
     let frozen = DiskChainDocument::decode(text.as_bytes()).context(FormatSnafu)?;
     let document = frozen.document().clone();
+    let room = indexes.to_open(&document)?;
     let sources = document
         .lowers
         .iter()
         .map(|layer| source(ObjectRef::new(layer.name, layer.encoded_size)))
         .collect();
-    let reader = ChainReader::open_kept(&document, sources, std::sync::Arc::clone(cache))
-        .context(LayerSnafu)?;
-    Ok((document, reader))
+    let (reader, room) = open_reader(&document, sources, cache, room)?;
+    Ok((document, reader, room))
+}
+
+/// Opens the reader of `document`; of `room`, which was taken for the open, it keeps what its
+/// index takes.
+fn open_reader<S: ByteSource>(
+    document: &DiskChainDocument,
+    sources: Vec<S>,
+    cache: Option<&Arc<dyn agentrun_layer_codec::DecodedBlocks>>,
+    room: IndexRoom,
+) -> Result<(ChainReader<S>, IndexRoom)> {
+    let opened = match cache {
+        Some(cache) => ChainReader::open_kept(document, sources, Arc::clone(cache)),
+        None => ChainReader::open(document, sources),
+    };
+    let reader = opened.context(LayerSnafu)?;
+    let room = room.opened(reader.index_bytes() as u64);
+    Ok((reader, room))
 }
 
 /// An extent of an object a chain's open reads: the object, the offset and the length.
@@ -211,15 +224,18 @@ pub type Wanted = (ObjectRef, u64, usize);
 /// the extents the document carries inline, and every other declared extent read in one ask of
 /// `fetch`, which answers each extent's bytes in the order asked. Each compressed layer keeps
 /// the blocks it decodes in `cache` where one is given. The bootstrap is let go once the chain
-/// is open: its reads after go to the sources `source` makes.
+/// is open: its reads after go to the sources `source` makes. A chain whose index finds no room
+/// in `indexes` is refused before anything is asked of `fetch`.
 pub fn open_disk_kept_with<S: ByteSource>(
     text: &str,
     cache: Option<&Arc<dyn agentrun_layer_codec::DecodedBlocks>>,
+    indexes: &ChainIndexes,
     fetch: impl FnOnce(&[Wanted]) -> Result<Vec<Vec<u8>>>,
     source: impl Fn(ObjectRef) -> S,
-) -> Result<(DiskChainDocument, ChainReader<Bootstrapped<S>>)> {
+) -> Result<OpenedDisk<Bootstrapped<S>>> {
     let frozen = DiskChainDocument::decode(text.as_bytes()).context(FormatSnafu)?;
     let document = frozen.document().clone();
+    let room = indexes.to_open(&document)?;
     let sizes: HashMap<ObjectName, u64> = document
         .lowers
         .iter()
@@ -278,13 +294,10 @@ pub fn open_disk_kept_with<S: ByteSource>(
             bootstrap: Arc::clone(&bootstrap),
         })
         .collect();
-    let opened = match cache {
-        Some(cache) => ChainReader::open_kept(&document, sources, Arc::clone(cache)),
-        None => ChainReader::open(&document, sources),
-    };
+    let opened = open_reader(&document, sources, cache, room);
     bootstrap.let_go();
-    let reader = opened.context(LayerSnafu)?;
-    Ok((document, reader))
+    let (reader, room) = opened?;
+    Ok((document, reader, room))
 }
 
 /// The extents held of each object: each its offset and its bytes.
@@ -510,32 +523,14 @@ async fn warm_one(
 pub struct ChainBacking<S> {
     reader: Arc<ChainReader<S>>,
     waiting: Option<Arc<WaitingReads>>,
-    _index: IndexBytes,
-}
-
-/// The bytes of an open chain's index in their gauge, taken away as its backing goes.
-#[derive(Debug)]
-struct IndexBytes(i64);
-
-impl IndexBytes {
-    fn of<S: ByteSource>(reader: &ChainReader<S>) -> Self {
-        let bytes = i64::try_from(reader.index_bytes()).unwrap_or(i64::MAX);
-        METRICS.disk_chain_index_bytes.add(bytes);
-        IndexBytes(bytes)
-    }
-}
-
-impl Drop for IndexBytes {
-    fn drop(&mut self) {
-        METRICS.disk_chain_index_bytes.add(-self.0);
-    }
+    _index: IndexRoom,
 }
 
 impl<S: ByteSource> ChainBacking<S> {
     /// The backing of `reader`: a read that waits on a fetch blocks the thread that reads it.
-    pub fn new(reader: ChainReader<S>) -> Self {
+    pub fn new(reader: ChainReader<S>, room: IndexRoom) -> Self {
         ChainBacking {
-            _index: IndexBytes::of(&reader),
+            _index: room,
             reader: Arc::new(reader),
             waiting: None,
         }
@@ -543,9 +538,9 @@ impl<S: ByteSource> ChainBacking<S> {
 
     /// The backing of `reader`, whose reads that wait on a fetch run as tasks of `waiting`'s
     /// runtime, holding no thread.
-    pub fn waiting(reader: ChainReader<S>, waiting: WaitingReads) -> Self {
+    pub fn waiting(reader: ChainReader<S>, room: IndexRoom, waiting: WaitingReads) -> Self {
         ChainBacking {
-            _index: IndexBytes::of(&reader),
+            _index: room,
             reader: Arc::new(reader),
             waiting: Some(Arc::new(waiting)),
         }

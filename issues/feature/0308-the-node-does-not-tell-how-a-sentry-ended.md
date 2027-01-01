@@ -3,9 +3,11 @@ id: 308
 title: "The node does not tell how a guest's sentry ended: a panic counts as any other end"
 type: feature
 labels: [type/feature, area/sentry, area/node, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 17e159a6"
 ---
 
 ## Summary
@@ -34,8 +36,8 @@ Count from the log that the node drains: it covers only the sandboxes with diagn
 
 ## Acceptance criteria
 
-- [ ] A sentry that panics, one that is killed and one that its filter ends are counted apart, with and without diagnostics.
-- [ ] The node's log names the file and the line of a panic.
+- [x] A sentry that panics, one that is killed and one that its filter ends are counted apart, with and without diagnostics.
+- [x] The node's log names the file and the line of a panic.
 
 ## References
 

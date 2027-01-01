@@ -5,11 +5,13 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::time::Duration;
 
 use agentrun_agent_state::SeedPlan;
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, BootMarks, Confinement, FileStatRequest, FileStatResponse,
-    HookPoints, IdleReclaim, OutputStream, RootfsState, RunAs, TransferCommit,
+    FileWatchRequest, HookPoints, IdleReclaim, OutputStream, RootfsState, RunAs, SentryEnd,
+    TransferCommit, WatchEventKind,
 };
 use agentrun_guest_wire::{AgentError, IdempotencyKey};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -87,6 +89,20 @@ pub struct LaunchSpec {
     pub confinement: Option<Confinement>,
     /// Its OOM score adjustment.
     pub oom_score_adj: Option<i32>,
+    /// Whether it is held together with everything it starts.
+    pub whole_tree: WholeTree,
+}
+
+/// Whether a process is held together with everything it starts: a kill then reaches all of it,
+/// also a program that began a session of its own, and its CPU time is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WholeTree {
+    /// A kill reaches its group, or its session.
+    Unasked,
+    /// Where the platform can.
+    Preferred,
+    /// A start that cannot is refused.
+    Required,
 }
 
 /// A signal the core sends a process's group or session.
@@ -129,8 +145,9 @@ impl ExitInfo {
 
 /// The handle of a started process.
 pub trait ProcessControl: Send + Sync + 'static {
-    /// Signals the process's group, and the whole session of one that leads a session. A leader
-    /// that was reaped names nobody any more: nothing is signalled.
+    /// Signals the process's group, and the whole session of one that leads a session. SIGKILL
+    /// reaches everything that a process of a whole tree started. A leader that was reaped names
+    /// nobody any more: nothing is signalled.
     fn signal(&self, signal: Signal) -> io::Result<()>;
 
     /// Sets a PTY's size.
@@ -144,10 +161,17 @@ pub trait ProcessControl: Send + Sync + 'static {
     fn reap(&self);
 
     /// Ends what the process left running, after its leader was reaped: what is still of its
-    /// group, and of the session of one that led a session. Answers whether it ended anything.
-    /// A platform that cannot tell them from another's processes ends nothing.
+    /// group, of the session of one that led a session, and of a whole tree. Answers whether it
+    /// ended anything. A platform that cannot tell them from another's processes ends nothing.
     fn end_left(&self) -> bool {
         false
+    }
+
+    /// Resolves once nothing of a whole tree runs, or after `most`: what was killed may hold its
+    /// ports for a moment. At once for any other process.
+    fn emptied(&self, most: Duration) -> BoxFuture<()> {
+        let _ = most;
+        Box::pin(std::future::ready(()))
     }
 
     /// Whether the leader ended for memory as `ended`: by the kernel, whose log may tell it after
@@ -156,6 +180,18 @@ pub trait ProcessControl: Send + Sync + 'static {
     fn oom_killed(&self, ended: &ExitInfo) -> bool {
         let _ = ended;
         false
+    }
+
+    /// The CPU time that a whole tree used, in processes that ended as well; none where the
+    /// platform does not count it. Asked before the leader is reaped.
+    fn cpu_time(&self) -> Option<Duration> {
+        None
+    }
+
+    /// How the sentry ended that the process ran in, where that ended the process. Asked once the
+    /// leader ended.
+    fn sentry_end(&self) -> Option<SentryEnd> {
+        None
     }
 }
 
@@ -245,6 +281,22 @@ pub trait DownloadSource: Send + 'static {
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize>;
 }
 
+/// A change under a file watch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChange {
+    /// What happened.
+    pub kind: WatchEventKind,
+    /// What it happened to, below the path that the watch names.
+    pub path: String,
+}
+
+/// A watch of a file or a directory, which ends as it is dropped. Dropping it blocks.
+pub trait FileWatcher: Send + 'static {
+    /// Waits for changes and answers them in their order; an error ends the watch. A wait that is
+    /// given up loses none: the next one answers them.
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = io::Result<Vec<FileChange>>> + Send + '_>>;
+}
+
 /// A guest system under the core.
 pub trait GuestPlatform: Send + Sync + 'static {
     /// The agent's build, for `HelloAck`.
@@ -291,6 +343,11 @@ pub trait GuestPlatform: Send + Sync + 'static {
 
     /// A path's metadata. Blocks.
     fn stat(&self, request: &FileStatRequest) -> Result<FileStatResponse, AgentError>;
+
+    /// Watches a file or a directory. Blocks; called on the runtime.
+    fn watch_files(&self, _request: &FileWatchRequest) -> Result<Box<dyn FileWatcher>, AgentError> {
+        Err(unsupported("this guest watches no files"))
+    }
 
     /// Runs an ordinary operation the core does not run itself.
     fn operate(

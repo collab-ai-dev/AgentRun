@@ -917,3 +917,59 @@ fn a_pull_that_would_fill_the_disk_is_refused_before_a_byte_is_fetched() {
     start(&node).unwrap();
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn a_pulled_template_is_decoded_in_its_home_and_boots_there() {
+    let node = FakeNode::local_with(crate::testing::two_data_dirs);
+    let second = node.home_in_the_second();
+    let (image, _) = node.publish_chain(1 << 30, 0, false);
+    let image = String::from_utf8(image.document).unwrap();
+    let (mut pull, pin, _) = served_pull(&node, &image, b"tools");
+    // Another disk than the image: one VM attaches no file twice.
+    let (disk, _) = node.publish_chain(2 << 30, 1, true);
+    pull.disk = TemplateDisk::Chain {
+        document: disk.document,
+    };
+    let document = agentrun_artifact_format::DiskChainDocument::decode(&pull.images[0]).unwrap();
+    let file = agentrun_vmm_ir::ImageFile {
+        path: agentrun_vmm_ir::HostPath::new("/described/before/it/has/a/place").unwrap(),
+        digest: document.subject,
+        size_bytes: document.virtual_size,
+    };
+    pull.template.spec.overlay.as_mut().unwrap().images = vec![file];
+    let mut other = pull.clone();
+    let id = sandbox();
+    node.engine()
+        .create_pulling(node.template_request(id, PULLED), pull)
+        .unwrap();
+
+    let local = node.local.as_ref().unwrap();
+    let held = local.template(PULLED).unwrap();
+    let decoded = second.join("decoded");
+    let base = held.disk_base.clone().unwrap();
+    assert!(base.starts_with(&decoded), "{}", base.display());
+    let images = &held.spec.overlay.as_ref().unwrap().images;
+    assert!(images[0].path.as_path().starts_with(&decoded));
+    assert!(images[0].path.as_path().is_file());
+    // The tools pool is one, in the first data directory.
+    assert!(pin.path(&node.settings.data_dir).is_file());
+    // The sandbox runs beside its template, and no staging is left in either.
+    let generation = (node.engine().get(id).unwrap().entry().record).execution_generation;
+    assert_eq!(local.run_data_dir(id, generation), Some(second.clone()));
+    for dir in [&node.settings.data_dir, &second] {
+        let left = std::fs::read_dir(dir.join("decoded")).unwrap().flatten();
+        let left: Vec<_> = left
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| entry.path())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    // Another template over the same image reads it in place.
+    let fetches = node.remote.fetches.load(Ordering::SeqCst);
+    other.template.reference = "t0a1b2c3/other:1".to_owned();
+    node.engine()
+        .create_pulling(node.template_request(sandbox(), "t0a1b2c3/other:1"), other)
+        .unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), fetches);
+}

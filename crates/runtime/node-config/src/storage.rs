@@ -412,6 +412,10 @@ pub struct ConfiguredTemplate {
     /// template's consumer.
     #[serde(default)]
     pub mounts: Vec<toml::Table>,
+    /// The scratch disks its sandboxes are expected to mount, each `{size_bytes, fs}`: the node
+    /// builds their bases at its start; checked by the template's consumer.
+    #[serde(default)]
+    pub scratch_disks: Vec<toml::Table>,
     /// The start, in the public start's shape; checked by the template's consumer.
     pub start: Option<toml::Table>,
 }

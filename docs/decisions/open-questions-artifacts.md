@@ -150,7 +150,7 @@ of requests in flight of each device a backing reads through, beside the count o
 while the pager is off except a handoff's held capture. **Reading taken**: the node keeps the `memory_encodes` rows, settles them from
 the row by the selected-result protocol under one singleflight per artifact (kill points E1 to E4), installs the artifact projection in
 the checkpoint's record (`memory_chain`) and the sandbox projection in the paused row's snapshot, and a kill of the paused sandbox ends
-its row. The encoder is the caller's: no capture of this build writes a pending row yet.
+its row. A held capture after rounds writes the row; its encoder is the publisher that encoded the rounds, for every caller and for the node's own worker.
 
 ### A node's peer endpoint and the cell's range members
 

@@ -35,7 +35,13 @@ const CTA_TUPLE_REPLY: u16 = 2;
 const CTA_TUPLE_ZONE: u16 = 3;
 const CTA_TUPLE_IP: u16 = 1;
 const CTA_IP_V4_SRC: u16 = 1;
+const CTA_IP_V4_DST: u16 = 2;
 const CTA_IP_V6_SRC: u16 = 3;
+const CTA_IP_V6_DST: u16 = 4;
+const CTA_TUPLE_PROTO: u16 = 2;
+const CTA_PROTO_NUM: u16 = 1;
+const CTA_PROTO_SRC_PORT: u16 = 2;
+const CTA_PROTO_DST_PORT: u16 = 3;
 
 /// `SOCK_DIAG_BY_FAMILY`.
 pub const SOCK_DIAG_BY_FAMILY: u16 = 20;
@@ -96,6 +102,73 @@ pub struct CtEntry {
     /// The original tuple's attribute as the kernel sent it, its zone included, which a delete
     /// names again.
     pub tuple: Vec<u8>,
+    /// The flow as the next namespace knows it, where it is a TCP connection that left this one
+    /// from another address than its source's.
+    pub onward: Option<OnwardFlow>,
+}
+
+/// A flow as the namespace after this one knows it: what comes back to this one, the other way
+/// round.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnwardFlow {
+    family: Family,
+    /// The original tuple's attribute, as a delete names it.
+    tuple: Vec<u8>,
+}
+
+impl OnwardFlow {
+    /// The flow whose answers carry the tuple `reply`, where that goes to another address than
+    /// `source` and is of TCP.
+    fn of(family: Family, source: IpAddr, reply: &[Attr<'_>]) -> Option<OnwardFlow> {
+        let (from, to) = match family {
+            Family::V4 => (CTA_IP_V4_SRC, CTA_IP_V4_DST),
+            Family::V6 => (CTA_IP_V6_SRC, CTA_IP_V6_DST),
+        };
+        let ip = attrs(find(reply, CTA_TUPLE_IP)?.value)?;
+        let (server, own) = (find(&ip, from)?.value, find(&ip, to)?.value);
+        let source = match &source {
+            IpAddr::V4(v4) => &v4.octets()[..],
+            IpAddr::V6(v6) => &v6.octets()[..],
+        };
+        if own == source {
+            return None;
+        }
+        let proto = attrs(find(reply, CTA_TUPLE_PROTO)?.value)?;
+        if find(&proto, CTA_PROTO_NUM)?.u8()? != IPPROTO_TCP {
+            return None;
+        }
+        let server_port = find(&proto, CTA_PROTO_SRC_PORT)?.be16()?;
+        let own_port = find(&proto, CTA_PROTO_DST_PORT)?.be16()?;
+        let mut tuple = Attrs::new();
+        tuple.begin(CTA_TUPLE_ORIG);
+        tuple.begin(CTA_TUPLE_IP);
+        tuple.bytes(from, own).bytes(to, server);
+        tuple.end();
+        tuple.begin(CTA_TUPLE_PROTO);
+        tuple
+            .u8(CTA_PROTO_NUM, IPPROTO_TCP)
+            .be16(CTA_PROTO_SRC_PORT, own_port)
+            .be16(CTA_PROTO_DST_PORT, server_port);
+        tuple.end();
+        tuple.end();
+        Some(OnwardFlow {
+            family,
+            tuple: tuple.into_bytes(),
+        })
+    }
+}
+
+/// A delete of the entry that the next namespace has of a flow.
+pub fn ct_delete_onward(flow: &OnwardFlow, sequence: u32) -> Vec<u8> {
+    message(
+        NFNL_SUBSYS_CTNETLINK,
+        IPCTNL_MSG_CT_DELETE,
+        NLM_F_REQUEST | NLM_F_ACK,
+        sequence,
+        family_number(flow.family),
+        0,
+        &flow.tuple,
+    )
 }
 
 /// How full a namespace's connection tracking table is.
@@ -216,6 +289,7 @@ pub fn parse_ct_entry(payload: &[u8]) -> Option<CtEntry> {
             .and_then(|state| state.u8()),
         id: find(&top, CTA_ID).and_then(|a| a.be32()),
         tuple: raw,
+        onward: (reply.as_deref()).and_then(|reply| OnwardFlow::of(family, source, reply)),
     })
 }
 

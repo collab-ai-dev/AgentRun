@@ -103,7 +103,7 @@ impl Composition {
     }
 
     /// The documents that intersect: restrictions, inline content, ceiling.
-    fn intersecting(&self) -> impl Iterator<Item = &PolicyDocument> {
+    pub(crate) fn intersecting(&self) -> impl Iterator<Item = &PolicyDocument> {
         self.restrictions
             .iter()
             .chain(self.inline.iter())

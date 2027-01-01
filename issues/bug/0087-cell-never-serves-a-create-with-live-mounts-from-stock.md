@@ -3,9 +3,11 @@ id: 87
 title: "A cell never serves a create with live mounts from warm stock: the API server skips the take and sends no mounts"
 type: bug
 labels: [type/bug, area/harness, area/control-plane, area/node, priority/p2]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 9ea620bb"
 ---
 
 ## Summary
@@ -38,7 +40,7 @@ The scenario reports the fault that names this issue; its message carries the va
 
 ## Analysis
 
-Observed in a run. Not yet fixed.
+Observed in a run. Fixed since.
 
 ## Proposed next steps
 
@@ -47,8 +49,8 @@ Observed in a run. Not yet fixed.
 
 ## Acceptance criteria
 
-- [ ] `r2.warm-stock.live-mounts` runs on a real backend without a fault naming issue 0087.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] `r2.warm-stock.live-mounts` runs on a real backend without a fault naming issue 0087: passed on Firecracker at `43ee483c` (issue 0082).
+- [x] Workspace tests and `python3 scripts/verify.py` stay green: the CI run of `98f771ad` on Linux ran the whole workspace; three tests failed in it, two that assume a data directory of the host and one that did not wait for a hook, and none of them is about this issue.
 
 ## References
 

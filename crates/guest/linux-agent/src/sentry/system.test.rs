@@ -28,6 +28,33 @@ fn an_ended_sentrys_group_is_killed_reaped_and_waited_for() {
     assert!(child.wait().is_err());
 }
 
+/// The status is the one it ended with by itself, and it is still to be reaped; one that runs on
+/// has none.
+#[test]
+fn a_sentry_that_ended_by_itself_has_its_status() {
+    let host = host();
+    for (script, status, most) in [
+        ("exit 134", Some(134), 20_000),
+        ("kill -SEGV $$", Some(139), 20_000),
+        ("exec sleep 30", None, 20),
+    ] {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        for _ in 0..2 {
+            let ended = host.ended(pid, Duration::from_millis(most));
+            assert_eq!(ended, status, "{script}");
+        }
+        host.stop(pid);
+        assert!(child.wait().is_err(), "the stop reaped it: {script}");
+    }
+    assert_eq!(host.ended(1, Duration::from_secs(20)), None, "no child");
+}
+
 #[test]
 fn a_cleared_directory_loses_what_is_empty_and_keeps_what_is_not() {
     let host = host();

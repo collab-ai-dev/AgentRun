@@ -5,14 +5,16 @@
 //! - `pager.reading`: one byte mapped shared, set before every read of the descriptor and
 //!   cleared once every removal the read returned is recorded; a removal that cannot be
 //!   appended leaves it set for good.
-//! - `pager.removals`: an append-only journal of 16-byte records, first and end page as u64
-//!   little-endian, one `write` each.
-//! - `pager.discarded`: the published bitmap of discarded pages.
+//! - `pager.removals`: a journal of 16-byte records, first and end page as u64 little-endian, one
+//!   `write` each.
+//! - `pager.discarded`: the published bitmap of discarded pages. A journal that grew long is folded
+//!   into it: the bitmap of every page discarded so far is published, and then the journal begins
+//!   again. Who reads both reads **the journal first**: what it no longer holds, the bitmap does.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::GenerationBitmap;
@@ -20,34 +22,164 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::error::{IoSnafu, PagerError, Result};
-use crate::geometry::GuestRegion;
+use crate::geometry::{GuestRegion, Regions};
 use crate::peer::PeerIdentity;
 use crate::sets::PageSet;
 
 /// The bytes of one journal record.
 pub const JOURNAL_RECORD: usize = 16;
+/// The bytes of records after which the journal is folded into the bitmap: 65,536 discards.
+pub const JOURNAL_FOLD_BYTES: u64 = 1 << 20;
 /// A capture tries the journal's length this often...
 pub const CAPTURE_RETRY: Duration = Duration::from_micros(50);
 /// ...for at most this long.
 pub const CAPTURE_WAIT: Duration = Duration::from_millis(5);
 
+/// The succession records of one VM's pager, in a directory of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Records {
+    dir: PathBuf,
+}
+
+/// What a replacement takes over of its predecessor.
+#[derive(Debug)]
+pub struct Inherited {
+    /// Where the VMM holds the image.
+    pub regions: Regions,
+    /// Every page its guest discarded so far: [`crate::Pager::inherit`] takes them before it serves.
+    pub removed: GenerationBitmap,
+    /// The journal, which goes on.
+    pub journal: RemovalJournal,
+    /// The mark, clear.
+    pub mark: ReadingMark,
+}
+
+impl Records {
+    /// The records in `dir`.
+    pub fn in_dir(dir: &Path) -> Self {
+        Records {
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    fn vm(&self) -> PathBuf {
+        self.dir.join("pager.vm.json")
+    }
+
+    fn mark(&self) -> PathBuf {
+        self.dir.join("pager.reading")
+    }
+
+    fn journal(&self) -> PathBuf {
+        self.dir.join("pager.removals")
+    }
+
+    fn published(&self) -> PathBuf {
+        self.dir.join("pager.discarded")
+    }
+
+    /// Begins the records of a VM's first pager, `vm` in the lead: a process that ends before the mark
+    /// is there has no successor.
+    pub fn begin(&self, vm: &VmRecord) -> Result<(RemovalJournal, ReadingMark)> {
+        for stale in [self.mark(), self.journal(), self.published()] {
+            match std::fs::remove_file(&stale) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(error).context(IoSnafu {
+                        op: format!("remove {}", stale.display()),
+                    });
+                }
+                _ => {}
+            }
+        }
+        vm.write(&self.vm())?;
+        let journal = RemovalJournal::open(&self.journal(), &self.published())?;
+        Ok((journal, ReadingMark::create(&self.mark())?))
+    }
+
+    /// What the pager of the VMM `expected` left to its successor, for an image of `pages` pages. It
+    /// is refused where the reading mark is not clear: what its predecessor read then is lost.
+    pub fn inherit(&self, expected: &PeerIdentity, pages: u64) -> Result<Inherited> {
+        let record = VmRecord::read(&self.vm(), expected)?;
+        let regions = Regions::checked(
+            "a VM record",
+            record.regions.into_iter().map(GuestRegion::from).collect(),
+            pages.saturating_mul(agentrun_artifact_format::PAGE_SIZE),
+        )?;
+        let mark = read_mark(&self.mark());
+        if mark != MarkRead::Clear {
+            return Err(PagerError::refused(
+                "a takeover",
+                format!("the reading mark is {mark:?}: a discard may be lost"),
+            ));
+        }
+        let records = self.journal_bytes()?;
+        let removed = PageSet::new(pages);
+        let published = read_published(&self.published(), pages)?;
+        load_removals(&removed, published.as_ref(), &records)?;
+        Ok(Inherited {
+            regions,
+            removed: removed.to_bitmap(),
+            journal: RemovalJournal::open(&self.journal(), &self.published())?,
+            mark: ReadingMark::create(&self.mark())?,
+        })
+    }
+
+    /// Whether the reading mark is clear: a process killed now leaves a whole record.
+    pub fn is_whole(&self) -> bool {
+        read_mark(&self.mark()) == MarkRead::Clear
+    }
+
+    fn journal_bytes(&self) -> Result<Vec<u8>> {
+        let path = self.journal();
+        match std::fs::read(&path) {
+            Ok(records) => Ok(records),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error).context(IoSnafu {
+                op: format!("read {}", path.display()),
+            }),
+        }
+    }
+
+    /// Every page that the guest gave back, of an image of `pages` pages, as a capture takes them
+    /// **while the guest is stopped**: once it runs again, later discards join them.
+    pub fn captured(&self, pages: u64) -> Result<GenerationBitmap> {
+        let length = capture_journal_length(&self.mark(), &self.journal())?;
+        let mut records = self.journal_bytes()?;
+        records.truncate(usize::try_from(length).unwrap_or(usize::MAX));
+        let removed = PageSet::new(pages);
+        let published = read_published(&self.published(), pages)?;
+        load_removals(&removed, published.as_ref(), &records)?;
+        Ok(removed.to_bitmap())
+    }
+}
+
 /// The journal of removals.
 #[derive(Debug)]
 pub struct RemovalJournal {
     file: File,
+    /// Where the bitmap is published.
+    published: PathBuf,
+    bytes: u64,
+    /// The length at which it is folded: later after a fold that failed.
+    fold_at: u64,
 }
 
 impl RemovalJournal {
-    /// Opens (creating) the journal at `path` for appends.
-    pub fn open(path: &Path) -> Result<Self> {
+    /// Opens (creating) the journal at `path` for appends; its bitmap is published at `published`.
+    pub fn open(path: &Path, published: &Path) -> Result<Self> {
+        let op = || format!("open {}", path.display());
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(path)
-            .context(IoSnafu {
-                op: format!("open {}", path.display()),
-            })?;
-        Ok(RemovalJournal { file })
+            .context(IoSnafu { op: op() })?;
+        let bytes = file.metadata().context(IoSnafu { op: op() })?.len();
+        Ok(RemovalJournal {
+            file,
+            published: published.to_path_buf(),
+            bytes,
+            fold_at: JOURNAL_FOLD_BYTES,
+        })
     }
 
     /// Appends the removal of pages `range` in one `write`.
@@ -59,8 +191,42 @@ impl RemovalJournal {
         if n != JOURNAL_RECORD {
             return Err(io::Error::new(io::ErrorKind::WriteZero, "a short record"));
         }
+        self.bytes += JOURNAL_RECORD as u64;
         Ok(())
     }
+
+    /// Whether the journal grew long enough to be folded.
+    pub fn is_long(&self) -> bool {
+        self.bytes >= self.fold_at
+    }
+
+    /// Publishes `removed`, every page discarded so far, and begins the journal again. A process
+    /// that ends between the two leaves both, which say the same. After a failure the journal goes
+    /// on as it is, and is folded once it grew by as much again.
+    pub fn fold(&mut self, removed: &PageSet) -> Result<()> {
+        self.fold_at = self.bytes.saturating_add(JOURNAL_FOLD_BYTES);
+        write_replacing(&self.published, &removed.to_bitmap().encode())?;
+        self.file.set_len(0).context(IoSnafu {
+            op: "begin the journal of removals again",
+        })?;
+        self.bytes = 0;
+        self.fold_at = JOURNAL_FOLD_BYTES;
+        Ok(())
+    }
+}
+
+/// The bitmap published at `path` of an image of `pages` pages; none where no journal was folded
+/// yet.
+fn read_published(path: &Path, pages: u64) -> Result<Option<GenerationBitmap>> {
+    let op = || format!("read {}", path.display());
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context(IoSnafu { op: op() }),
+    };
+    GenerationBitmap::decode(&bytes, pages)
+        .map(Some)
+        .map_err(|error| PagerError::refused("a bitmap of discarded pages", error.to_string()))
 }
 
 /// The records of a journal's bytes. A torn one is refused: the pages it names were discarded, and
@@ -230,7 +396,25 @@ impl From<GuestRegion> for RecordedRegion {
     }
 }
 
+impl From<RecordedRegion> for GuestRegion {
+    fn from(r: RecordedRegion) -> Self {
+        GuestRegion {
+            host: r.host,
+            size: r.size,
+            offset: r.offset,
+        }
+    }
+}
+
 impl VmRecord {
+    /// The record of the VMM `peer`, which holds the image in `regions`.
+    pub fn new(peer: PeerIdentity, regions: &Regions) -> Self {
+        VmRecord {
+            peer,
+            regions: regions.regions().iter().map(|r| (*r).into()).collect(),
+        }
+    }
+
     /// Writes the record to `path` by a rename, so a reader finds it whole or not at all.
     pub fn write(&self, path: &Path) -> Result<()> {
         let body = serde_json::to_vec(self)

@@ -1672,7 +1672,7 @@ pub(crate) fn crashed_state(
     let record = agentrun_node::EncodeRecord {
         state: "selected".to_owned(),
         selected: Some(agentrun_node::SelectedRecord::of(result)),
-        parent: None,
+        ..agentrun_node::EncodeRecord::owed(None, 0)
     };
     engine
         .store()

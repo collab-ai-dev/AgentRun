@@ -3,9 +3,11 @@ id: 1
 title: "Cloud Hypervisor v55 guest prints nothing and reads no disk on nested aarch64"
 type: bug
 labels: [type/bug, area/vmm, platform/aarch64, priority/p1, needs/x86-kvm, needs/bare-metal]
-status: open
+status: closed
 opened: 2026-12-04
+closed: 2027-01-01
 milestone: M8
+resolution: "wontfix: a nested aarch64 host does not qualify; the guest boots on x86_64"
 ---
 
 ## Summary

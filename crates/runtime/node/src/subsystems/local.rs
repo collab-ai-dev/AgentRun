@@ -78,6 +78,7 @@ use crate::subsystems::assembly::{
 use crate::subsystems::backings::ServedBackings;
 use crate::subsystems::disk_import::{AskRoom, DiskContent, write_disk};
 use crate::subsystems::lookups::{RunNames, StoreImages};
+use crate::subsystems::run_tables::{DerivedTable, LayerPlace, RunTables};
 use crate::subsystems::runs;
 use crate::subsystems::served::{MemoryOpen, ServedRuns};
 
@@ -337,6 +338,7 @@ pub struct LocalAssembly {
     folds: MemoryFolds,
     served: Option<Arc<ServedRuns>>,
     base_data: BaseDataCache,
+    run_tables: RunTables,
     /// The closures recorders restore over, by recorder.
     recording: Mutex<AHashMap<SandboxId, ServedClosure>>,
     /// The kills that wait for a sandbox's lock, by sandbox.
@@ -359,7 +361,11 @@ pub struct LocalAssembly {
 type BaseStamp = (u64, i64, i64, u64);
 
 /// The memory bases' data cached at most: one per base a node's restores stand on.
-const BASE_DATA_CACHED: usize = 256;
+const BASE_DATA_CACHED: usize = 1_024;
+
+/// The data runs of one base cached at most: a base in more pieces is sought at each use, so that
+/// the cache has a bound.
+const BASE_RUNS_CACHED: usize = 65_536;
 
 /// The data blocks of one base, as they were sought last. Its lock is held over the seeks, so the
 /// pauses of one moment seek a base once and those of other bases wait for none of it.
@@ -406,7 +412,7 @@ impl BaseDataCache {
         self.sought
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let data = Arc::new(agentrun_chains::data_blocks(base, size)?);
-        *found = Some((stamp, Arc::clone(&data)));
+        *found = (data.len() <= BASE_RUNS_CACHED).then(|| (stamp, Arc::clone(&data)));
         Ok(data)
     }
 }
@@ -1144,6 +1150,7 @@ impl LocalAssembly {
             folds: MemoryFolds::default(),
             served: None,
             base_data: BaseDataCache::default(),
+            run_tables: RunTables::default(),
             hurries: Mutex::default(),
             recording: Mutex::new(AHashMap::new()),
             recording_images: Mutex::new(AHashMap::new()),
@@ -1711,7 +1718,7 @@ impl LocalAssembly {
             Some(closure) => super::served::images_to_serve(
                 closure,
                 saved.spec().overlay.as_ref(),
-                self.data.path(),
+                &self.settings.shard_dirs(),
                 self.settings.served_pmem_images,
             )?,
             None => None,
@@ -1763,7 +1770,7 @@ impl LocalAssembly {
             Some(closure) if !records => super::served::images_to_serve(
                 closure,
                 saved.spec().overlay.as_ref(),
-                self.data.path(),
+                &self.settings.shard_dirs(),
                 self.settings.served_pmem_images,
             )?,
             _ => None,
@@ -2518,18 +2525,15 @@ impl LocalAssembly {
         let head = part.link_name();
         let layer = vm.file(&head);
         link_part(&part.path, &layer)?;
-        let (table, _, chain) =
-            runs::of_chain(vm.path(), &head, None).map_err(chain_error("derive a run table"))?;
-        let bytes = table.encode().map_err(|error| invalid(error.to_string()))?;
-        let runs = vm.file(&runs_name(&head));
-        fs::write(&runs, bytes).map_err(io_error("write a run table", &runs))?;
+        let place = place_of(&layer)?;
+        let (runs, size) = self.write_run_table(vm, &head, vec![place])?;
         if fs::symlink_metadata(vm.file(MEMORY_WRITER)).is_err() {
             agentrun_chains::Writer::create(
                 vm.path(),
                 MEMORY_WRITER,
                 ParentKind::SealedDelta,
                 &head,
-                chain.size(),
+                size,
                 self.settings.writer,
             )
             .map_err(chain_error("create a memory writer over a filled part"))?;
@@ -2539,6 +2543,27 @@ impl LocalAssembly {
             layers: vec![layer],
             runs: Some(runs),
         })
+    }
+
+    /// Writes the run table of the chain that `head` heads in `vm`, whose layers keep their pages
+    /// at `places`, newest first: derived where no restore over the same layers did so before.
+    /// Answers its path and the size of the memory.
+    fn write_run_table(
+        &self,
+        vm: &VmDir,
+        head: &str,
+        places: Vec<LayerPlace>,
+    ) -> Result<(PathBuf, u64), BoxError> {
+        let table = self.run_tables.table(places, || {
+            let (table, _, chain) =
+                runs::of_chain(vm.path(), head, None).map_err(chain_error("derive a run table"))?;
+            let encoded = table.encode().map_err(|error| invalid(error.to_string()))?;
+            let size = chain.size();
+            Ok(DerivedTable { encoded, size })
+        })?;
+        let runs = vm.file(&runs_name(head));
+        fs::write(&runs, &table.encoded).map_err(io_error("write a run table", &runs))?;
+        Ok((runs, table.size))
     }
 
     /// Opens the device of `part` of `served`'s memory chain for the run `run`: over `base`
@@ -2675,18 +2700,15 @@ impl LocalAssembly {
             .ok_or_else(|| invalid("a part's device presents no descriptor"))?;
         restamp_descriptor(descriptor, &vm.file(&head), parent_kind, part)?;
         let device = link_part_device(&nodes.node, vm.path())?;
-        let (table, _, chain) =
-            runs::of_chain(vm.path(), &head, None).map_err(chain_error("derive a run table"))?;
-        let bytes = table.encode().map_err(|error| invalid(error.to_string()))?;
-        let runs = vm.file(&runs_name(&head));
-        fs::write(&runs, bytes).map_err(io_error("write a run table", &runs))?;
+        let place = LayerPlace::of_device(part);
+        let (runs, size) = self.write_run_table(vm, &head, vec![place])?;
         if fs::symlink_metadata(vm.file(MEMORY_WRITER)).is_err() {
             agentrun_chains::Writer::create(
                 vm.path(),
                 MEMORY_WRITER,
                 ParentKind::SealedDelta,
                 &head,
-                chain.size(),
+                size,
                 self.settings.writer,
             )
             .map_err(chain_error("create a memory writer over a remote part"))?;
@@ -2791,11 +2813,13 @@ impl LocalAssembly {
             (None, None) => return Err(invalid("a held part stands on nothing")),
         };
         let mut layers = Vec::with_capacity(chain.sealed().len());
+        let mut places = Vec::with_capacity(chain.sealed().len());
         for sealed in chain.sealed() {
             let to = vm.file(&sealed.name);
             let from = hold.dir().join(&sealed.name);
             if sealed.name != held.name {
                 link_file(&from, &to)?;
+                places.push(place_of(&to)?);
                 layers.push(to);
                 continue;
             }
@@ -2803,10 +2827,12 @@ impl LocalAssembly {
                 // A filled copy is a part over a file: the base the run stands it on.
                 (Some(copy), _) => {
                     link_part(copy, &to)?;
+                    places.push(place_of(&to)?);
                     layers.push(to);
                 }
                 (None, Some(nodes)) => {
                     restamp_descriptor(&from, &to, parent_kind, &held.part)?;
+                    places.push(LayerPlace::of_device(&held.part));
                     layers.push(link_part_device(&nodes.node, vm.path())?);
                 }
                 (None, None) => return Err(invalid("a held part maps from nowhere")),
@@ -2814,16 +2840,14 @@ impl LocalAssembly {
         }
         // The hold's run table maps the part from its device; a filled copy's place in the
         // chain is its payload, and the run directory derives its table again.
-        let runs = vm.file(&runs_name(head));
         let held_runs = hold.dir().join(runs_name(head));
-        if filled.is_none() && fs::symlink_metadata(&held_runs).is_ok() {
+        let runs = if filled.is_none() && fs::symlink_metadata(&held_runs).is_ok() {
+            let runs = vm.file(&runs_name(head));
             link_file(&held_runs, &runs)?;
+            runs
         } else {
-            let (table, _, _) =
-                runs::of_chain(vm.path(), head, None).map_err(chain_error("derive a run table"))?;
-            let bytes = table.encode().map_err(|error| invalid(error.to_string()))?;
-            fs::write(&runs, bytes).map_err(io_error("write a run table", &runs))?;
-        }
+            self.write_run_table(vm, head, places)?.0
+        };
         agentrun_chains::Writer::create(
             vm.path(),
             MEMORY_WRITER,
@@ -3665,6 +3689,11 @@ fn replace_link(from: &Path, to: &Path) -> Result<(), BoxError> {
     link_file(from, to)
 }
 
+/// Where the sealed layer at `path` keeps its pages.
+fn place_of(path: &Path) -> Result<LayerPlace, BoxError> {
+    LayerPlace::of_file(path).map_err(io_error("look at a sealed memory layer", path))
+}
+
 /// Hard-links the filled memory part `from` as `to`. A part of another filesystem was copied to
 /// the run's data directory before.
 fn link_part(from: &Path, to: &Path) -> Result<(), BoxError> {
@@ -4106,7 +4135,7 @@ impl StartAssembly for LocalAssembly {
         let images = super::served::images_to_serve(
             &closure,
             saved.spec().overlay.as_ref(),
-            self.data.path(),
+            &self.settings.shard_dirs(),
             self.settings.served_pmem_images,
         );
         if matches!(images, Ok(Some(_))) {

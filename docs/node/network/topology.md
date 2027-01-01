@@ -19,6 +19,7 @@ or a route there, and the host's udev hears no uevent of a TAP in the hub.
 | Hub | `arhub-<tag>`. Made at the control process's first start and ensured at every later start over what is there (settings, links, routes, base tables), keeping every slot's elements. It holds the TAPs, the uplink's hub end, the steer device and the listener addresses, and nothing else |
 | Uplink | Root end `av<tag>0000000000` (MAC `02:53:42:00:00:03`), hub end `hup` (MAC `02:53:42:00:00:04`), one queue each, made with their MTU. In the first transit subnet of each family the root end holds the first address and the hub end the second (`nodad` for IPv6); each end holds the other as a permanent neighbour. Before the root end comes up it gets `addr_gen_mode=1`, `accept_dad=0` and `router_solicitations=0`, or `disable_ipv6=1` where the profile has no IPv6, so it announces no link-local address and takes no router's advertisement |
 | Routes | In the hub: the default route via the root end's address on the uplink; each guest address as a `/32` and a `/128` to `steer0` (every reply to a guest goes through the steer device to its slot's TAP); each transit pool to `steer0`. In the root namespace: each transit pool via the hub end's address |
+| An earlier configuration | A start removes from the uplink's two ends and the steer device every address and every route of the node's own that the configuration does not name any more, so a pool that an operator gives up is the site's again. An address on any other link stays |
 | Steer device | `steer0`, a dummy device with no ARP. The hub routes every packet for a guest to it; its `netdev` egress chain writes the gateway and guest MACs and forwards the frame to the TAP of the packet's generation mark (map `steer`) |
 | Guest link | Fixed per node and snapshot ABI: an IPv4 /30 and an IPv6 /126; the guest has the first usable address, the gateway the second. **Every guest of the node has the same addresses** |
 | Gateway MAC | `02:53:42:00:00:01`; every TAP presents it, so a restored guest's neighbour cache stays valid; the guest holds its gateway under it as a permanent neighbour |
@@ -26,7 +27,7 @@ or a route there, and the host's udev hears no uevent of a TAP in the hub.
 | TAP | `at<tag><10 hex>` in the hub, made with the virtio header, its MTU, the gateway MAC and its up state in one request, no queueing discipline of the kernel's, and **no address** (an address is an `rtnl` change that costs more with each link of the hub). Of a hub with IPv6 it loses the route of every multicast address that the kernel gives it as it comes up: the kernel inserts each beside those of all other TAPs, so each build would cost more with every TAP that keeps its own, and only a router's solicitation and its answer go by one. A node whose guests solicit a router (Android's, without IPv4) keeps it |
 | Listener addresses | The hub's loopback holds `192.0.0.8` and `100::1` (a discard-only prefix). Every generation's listeners are on them, on the port of its zone; no packet with either address leaves the hub, so every node uses the same two; a transit pool or guest link that holds either is refused |
 | Guest protocols | After defragmentation, TCP, UDP and ICMP for IPv4 and TCP, UDP and ICMPv6 for IPv6; every other transport is dropped |
-| Translation | The hub SNATs the guest's address to its generation's transit address (`snat4`, `snat6` by generation mark); for what its own stack takes of the guest, so two guests with the same address and port stay apart. Nothing is translated on the host, where no packet of a guest arrives |
+| Translation | The hub SNATs the guest's address to its generation's transit address (`snat4`, `snat6` by generation mark); for what its own stack takes of the guest, so two guests with the same address and port stay apart. Nothing is translated on the host, where no packet of a guest arrives but those of a [trusted direct route](enforcement.md#trusted-direct-routes) |
 | Neighbours | The hub resolves no guest: the steer device keeps one entry per guest address, shared by every slot, and the uplink's two entries are permanent. A slot counts no entry against the host's neighbour limits |
 | Guest configuration | `agentrun_net_v1_*` kernel arguments on a fresh boot only, applied by the guest agent's network init ([contracts/guest-wire.md](../../contracts/guest-wire.md#boot-arguments)) |
 | Settings | Written before anything in the hub is addressed or up; every link takes them from `default`. IPv4: forwarding, `arp_ignore` 2, `arp_accept` 0, no redirects or source routes, `rp_filter` 0 (the slot chain checks the source instead), the kernel's ICMP limits off and `fwmark_reflect` on (the hub limits each generation itself). IPv4 also `send_redirects=0` and `icmp_ratemask=0`; IPv6 `accept_ra`, `accept_redirects`, `accept_source_route` and `accept_dad` 0, `router_solicitations` 0, `addr_gen_mode=1` (no link-local address on any link of the hub: without it each TAP would take an automatic address and run duplicate address detection, an `rtnl` change per TAP) and `icmp.ratemask=0`. A hub whose profile carries no IPv6 has `disable_ipv6` on `all` and `default` before any link is made |
@@ -96,7 +97,9 @@ TAP, since the descriptor closes. The TAP gets the discipline `noqueue`: a packe
 default keeps a second one before it, with a lock and a timer of its own for each guest. The takeover at a restart lists the hub's
 links once, with their indexes, from a sysfs of the hub, which takes no `rtnl`. **Refills yield to starts**: they build
 one slot at a time while a start runs and for 100 ms after the last, unless the stock is
-below its urgent floor (a sixteenth of the low watermark, 1 to 64): a TAP's build takes `rtnl`. A start counts from its begin
+below its urgent floor (a sixteenth of the low watermark, 1 to 64): a TAP's build takes `rtnl`, which is one lock for the
+whole host (`scripts/trace-rtnl.sh` names who holds it and who waits; the stock itself is the answer of `GET /v1/network`).
+A start counts from its begin
 to its end, however it ends: a create, a resume, a rollback, a take of frozen stock and the restore a restarted node makes; a build of warm
 stock is none. **The stock makes way for 5 s at most** where starts follow each other with no quiet 100 ms between them: a busy
 node has one nearly always, and slots would neither be built nor destroyed as they should. A build
@@ -226,7 +229,10 @@ These go 16 generations a transaction: a pass of thousands in one batch outgrows
 whole, every pass after it larger still. A chunk that fails is tried again in halves, down to the generation that
 fails by itself; after 25 failed transactions the pass leaves the rest to the next one.
 
-The host's own conntrack table holds no entry of a guest, for no packet of one leaves the hub, so no pass reads it.
+The host's own conntrack table holds entries of guests only where the node has
+[trusted direct routes](enforcement.md#trusted-direct-routes). Each leads from an entry of the hub that went out by the uplink, so the pass
+asks the host to delete those of the hub's entries it found. One that stays is logged and holds nothing back: the hub knows no
+flow of it, so it carries nothing and ends by its own timeout.
 
 Then IPAM releases them. A pass runs when 64 generations wait, when the oldest has waited 10 s, or at once
 when an allocation finds the pool spent while generations wait.
@@ -317,7 +323,7 @@ and after 500 ms, and then the start is refused.
 | Requirement | Check |
 |---|---|
 | nf_tables that destroy elements (Linux 6.3; the node as a whole needs a later one: [vmm/host-qualification.md](../../vmm/host-qualification.md#supported-hosts)), `/dev/net/tun`, the forwarding sysctls of the profile's families | The host probe at start |
-| No chain of another program drops what is forwarded, unless its table names the uplink | A warning at start and from `--doctor`: a packet passes every chain of the forward hook, so the drop policy of another table (Docker's) ends a guest's direct traffic, whatever the node's own chain accepts. The line names the rules that let it through |
+| With [trusted direct routes](enforcement.md#trusted-direct-routes): the host forwards the selectors' families, and no chain of another program drops what is forwarded, unless its table names the uplink | A warning at start and from `--doctor`, and the node has no direct route until its next start: a packet passes every chain of the forward hook, so the drop policy of another table (Docker's) ends a guest's direct traffic, whatever the node's own chain accepts. The line names the rules that let it through |
 | `ip_nonlocal_bind` of the profile's families is 0 | The network process refuses to start otherwise: it asks the kernel whether the node holds an address by binding it |
 | The neighbour table's hard limit (`gc_thresh3`) holds 1,024 entries of the host's own per family | Refused below. A slot adds none: the hub's few are permanent, which the limits leave out; a warning below the soft limit (`gc_thresh2`). The shipped sysctl file sets `gc_thresh1/2/3` to 4,096 / 16,384 / 32,768 for IPv4 and 4,096 / 65,536 / 131,072 for IPv6 (not measured); `gc_thresh1` stays low so the kernel collects stale entries |
 | `nf_conntrack_max` holds 512 entries for each network slot (at most 2,097,152), and `tcp_tw_reuse` is 1 | A warning at start and from `--doctor`; `--setup-host` sets both ([operations/units-and-manifests.md](../../operations/units-and-manifests.md#host-setup)) |

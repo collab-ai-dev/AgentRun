@@ -60,13 +60,16 @@ pub fn fsmount_values() -> Vec<u32> {
     out
 }
 
-/// The broker's filter; `userns` adds `setns(CLONE_NEWUSER)`.
-pub fn broker(userns: bool) -> Result<Vec<Insn>, TooFar> {
+/// The broker's filter; `userns` adds `setns(CLONE_NEWUSER)`, and `makes_namespaces` the
+/// `unshare` of a network namespace.
+pub fn broker(userns: bool, makes_namespaces: bool) -> Result<Vec<Insn>, TooFar> {
     let refuse = KILL_PROCESS;
     program(
         |b| {
             one_of(b, 56, 0, u32::MAX, &[17, 0x0120_0011], refuse);
-            one_of(b, 272, 0, u32::MAX, &[0x4000_0000], refuse);
+            if makes_namespaces {
+                one_of(b, 272, 0, u32::MAX, &[0x4000_0000], refuse);
+            }
             one_of(b, 53, 1, !super::blocks::SOCK_FLAGS, &[5], refuse);
             socket(b, 41, &SOCKET_KINDS, refuse);
             one_of(b, 16, 1, u32::MAX, &[0x8913, 0x8914], refuse);

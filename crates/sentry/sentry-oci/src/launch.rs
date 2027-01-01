@@ -3,7 +3,7 @@
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 
-use crate::host::View;
+use crate::host::{View, cmdline_has, cmdline_value};
 
 /// The watchdog's bound, in seconds.
 pub const WATCHDOG: &str = "180";
@@ -15,8 +15,8 @@ pub struct Launch<'a> {
     pub control: RawFd,
     /// The sentry's empty root, `<dir>/root`.
     pub confine: &'a Path,
-    /// The kernel's command line asks the indirect branch barrier.
-    pub barrier: bool,
+    /// The guest kernel's command line, whose words the template's start decided.
+    pub kernel: &'a str,
     pub view: &'a View,
     pub console: Option<RawFd>,
     pub hostname: Option<&'a str>,
@@ -25,7 +25,8 @@ pub struct Launch<'a> {
 }
 
 /// The arguments: `--log-fd 2 --watchdog 180 --aspace-fd <dev> --control-fd <listener> --confine
-/// <dir>/root`, the barrier, the binds of the view (the root first, then each mount with its
+/// <dir>/root`, the barrier, what the start closes of the sockets and the most network namespaces,
+/// as the kernel's command line has them, the binds of the view (the root first, then each mount with its
 /// submounts, then each file), the console, the names and the user namespace. Each word is an
 /// argument of its own, so a place may hold a colon. No switch of the record locks: each
 /// container has a sentry of its own and containers of a pod share a volume, so the guest
@@ -43,8 +44,19 @@ pub fn sentry_args(l: &Launch<'_>) -> Vec<String> {
         "--confine".into(),
         l.confine.to_string_lossy().into_owned(),
     ];
-    if l.barrier {
+    if cmdline_has(l.kernel, "agentrun_sentry_branch_barrier=on") {
         a.push("--indirect-branch-barrier".into());
+    }
+    for (key, option) in [
+        ("agentrun_sentry_closed", "--close"),
+        (
+            "agentrun_sentry_network_namespaces",
+            "--network-namespaces-max",
+        ),
+    ] {
+        if let Some(value) = cmdline_value(l.kernel, key) {
+            a.extend([option.into(), value.into()]);
+        }
     }
     for b in &l.view.binds {
         a.extend([

@@ -126,12 +126,12 @@ data_dir="${mount_dir}/node"
 vms_dir="${data_dir}/vms"
 
 # What the drill compares against: each VMM's account is the base plus its process id; the OOM
-# scores of the two classes; the write timed on a best-effort disk; the kernel command line.
+# scores of the two classes; the kernel command line.
 account_base=1879048192
-ls_oom=500  be_oom=900  rate_mib=40
-# The best-effort class's disk ceiling, the class drill's own: per vCPU, with its burst.
-be_disk_mib_per_sec=8  be_burst_secs=1
-no_disk_ceiling="agentrund --check refuses classes.best_effort.limits.disk_mib_per_sec on the cloud-hv backend"
+ls_oom=500  be_oom=900
+# The best-effort class's disk ceiling, the class drill's own: per vCPU, with its burst. A write
+# that is timed under it lasts this long past the burst.
+be_disk_mib_per_sec=8  be_burst_secs=1  be_write_secs=3
 # Why a root stands on no device under --served-root.
 no_served_root="the node starts a template of its own file only over images it holds decoded, as a delta over a file: no root backing was opened"
 boot_args="console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet"
@@ -296,8 +296,8 @@ acc_toml_set "${node_toml}" snapshot mode '"full"'
 # The sockets that the external vhost-user-fs steps name: a node mounts no other path of its host.
 acc_toml_set "${node_toml}" mounts host_paths \
   "[\"${mount_dir}/fs/backend.sock\", \"${mount_dir}/fs/absent.sock\", \"${mount_dir}/fs/silent.sock\"]"
-acc_unported "set the best-effort disk ceiling of ${be_disk_mib_per_sec} MiB/s per vCPU, ${be_burst_secs} s burst" \
-  "${no_disk_ceiling}"
+printf '\n[classes.best_effort.limits]\ndisk_mib_per_sec = %s\nburst_secs = %s\n' \
+  "${be_disk_mib_per_sec}" "${be_burst_secs}" >> "${node_toml}"
 # No stock: claim 6 means something only when no VMM waits ready.
 acc_toml_set "${node_toml}" pool.process low_watermark 0
 acc_toml_set "${node_toml}" pool.process high_watermark 0
@@ -435,8 +435,6 @@ expect_guest() {
   mounts="$(guest "${id}" cat /proc/mounts)"
   tools_opts="$(awk '$2 == "/run/agentrun-tools" { o = $4 } END { print o }' <<< "${mounts}")"
   acc_expect "${label}: the tools mount is read-only" ro "$(chv_access "${tools_opts}")"
-  acc_unported "${label}: the tools drive shares its immutable store inode" \
-    "a standalone node boots vmm.tools_drive in place and keeps no immutable store copy of it; its tools store holds the drives a managed template version pins, not the configured one"
   root="$(awk '$2 == "/" { r = $1 " " $3 } END { print r }' <<< "${mounts}")"
   acc_expect "${label}: the guest's root is an overlay" "overlay overlay" "${root}"
   echoed="$(guest "${id}" sh -c "echo ${id} > /root/acceptance && cat /root/acceptance")"
@@ -495,6 +493,24 @@ expect_served() {
     "$(guest "${id}" cat /sys/block/vdb/queue/logical_block_size)"
 }
 
+# expect_tools_shared <label> <vmm pid>: the VMM holds the node's one read-only copy of the tools
+# drive open, and not the file the operator configured.
+expect_tools_shared() {
+  local label="$1" pid="$2" digest pooled configured fd inode held=none
+  digest="$(sha256sum "$(readlink -f "${tools}")" | cut -d' ' -f1)"
+  pooled="$(stat -L -c '%d:%i' "${data_dir}/tools/${digest}.img" 2>/dev/null)"
+  configured="$(stat -L -c '%d:%i' "${tools}" 2>/dev/null)"
+  for fd in /proc/"${pid}"/fd/*; do
+    inode="$(stat -L -c '%d:%i' "${fd}" 2>/dev/null)" || continue
+    case "${inode}" in
+      "${pooled}") held=store ;;
+      "${configured}") held=configured; break ;;
+    esac
+  done
+  acc_expect "${label}: the tools drive shares its immutable store inode" "store 444" \
+    "${held} $(stat -L -c '%a' "${data_dir}/tools/${digest}.img" 2>/dev/null)"
+}
+
 # expect_vmm <label> <sandbox> <class>: the VMM as the owner manifest the driver published names it.
 expect_vmm() {
   local label="$1" id="$2" class="$3" owner pid vcpus backend_id uid cgroup leaf memory_max oom
@@ -512,6 +528,7 @@ expect_vmm() {
   uid=$(( account_base + pid ))
   acc_expect "${label}: the VMM runs as the account of its process id" "${uid} ${uid} ${uid} ${uid}" \
     "$(awk '/^Uid:/ { print $2, $3, $4, $5 }' "/proc/${pid}/status")"
+  expect_tools_shared "${label}" "${pid}"
   acc_expect "${label}: the VMM holds no capability" 0000000000000000 \
     "$(awk '/^CapEff:/ { print $2 }' "/proc/${pid}/status")"
   acc_expect "${label}: the VMM gains no privilege" 1 "$(awk '/^NoNewPrivs:/ { print $2 }' "/proc/${pid}/status")"
@@ -544,19 +561,33 @@ expect_vmm() {
   fi
 }
 
-# chv_disk_rate <label> <sandbox>: the node's file takes no class rate on this backend, so the ceiling's
-# floor is unported; the write is timed anyway, the only reading of this path.
+# chv_disk_rate <label> <sandbox>: a write of what the class's ceiling lets through in
+# ${be_write_secs} s, past two buckets of burst (one that is full, and one that an idle time fills
+# meanwhile), takes at least 90% of that time. It ends with sync(2), not an fsync of the file: the
+# guest's root overlay is mounted volatile and skips fsync, which would time the page cache.
 chv_disk_rate() {
-  local label="$1" id="$2" started took
-  started="$(acc_now_ms)"
-  if guest "${id}" sh -c "dd if=/dev/zero of=/root/rate-probe bs=1M count=${rate_mib} conv=fsync 2>/dev/null && rm -f /root/rate-probe" > /dev/null; then
-    took=$(( $(acc_now_ms) - started ))
-    acc_note "${label}: ${rate_mib} MiB written in ${took} ms: unlimited"
-    printf '%s\t%s\t%s\tunlimited\n' "${label}" "${rate_mib}" "${took}" >> "${report_dir}/disk-rate.tsv"
-  else
-    acc_fail "${label}: the ${rate_mib} MiB write did not complete"
+  local label="$1" id="$2" owner vcpus rate probe floor started took
+  owner="$(owner_file "${id}")" && vcpus="$(acc_json "${owner}" spec size vcpus)"
+  if ! [[ "${vcpus:-}" =~ ^[0-9]+$ ]]; then
+    acc_fail "${label}: no owner manifest gives the vCPUs of ${id}"
+    return
   fi
-  acc_unported "${label}: its disk is held to its class's ceiling" "${no_disk_ceiling}"
+  rate=$(( be_disk_mib_per_sec * vcpus ))
+  probe=$(( rate * (2 * be_burst_secs + be_write_secs) ))
+  floor=$(( be_write_secs * 1000 ))
+  started="$(acc_now_ms)"
+  if ! guest "${id}" sh -c "dd if=/dev/zero of=/root/rate-probe bs=1M count=${probe} 2>/dev/null && sync" > /dev/null; then
+    acc_fail "${label}: the ${probe} MiB write did not complete"
+    return
+  fi
+  took=$(( $(acc_now_ms) - started ))
+  guest "${id}" rm -f /root/rate-probe > /dev/null
+  printf '%s\t%s\t%s\t%s\n' "${label}" "${probe}" "${took}" "${rate}" >> "${report_dir}/disk-rate.tsv"
+  if (( took * 10 >= floor * 9 )); then
+    acc_pass "${label}: its disk is held to its class's ceiling: ${probe} MiB took ${took} ms at ${rate} MiB/s"
+  else
+    acc_fail "${label}: its disk is not held to its class's ceiling: ${probe} MiB took ${took} ms, under 90% of the ${floor} ms floor of ${rate} MiB/s"
+  fi
 }
 
 # chv_vmms_on_mount: the Cloud Hypervisor processes that hold the scratch mount.
@@ -645,6 +676,8 @@ done
 acc_expect "a killed sandbox leaves no Cloud Hypervisor holding the scratch" none "${vmms:-none}"
 entries="${entries% }"
 acc_expect "a killed sandbox leaves no run directory under ${vms_dir}" empty "${entries:-empty}"
+
+acc_hub_settled "after the kills" admin GET "/v1/network?slots=true&limit=500"
 
 # The external vhost-user-fs steps, with the drill's own provider.
 if [[ -n "${virtiofsd}" ]]; then

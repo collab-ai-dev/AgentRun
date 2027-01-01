@@ -228,9 +228,19 @@ pool is answered `EIO` and raises the device's failure; under user copy the queu
 completion, and took nothing) is waited out: the thread takes the completions that are there and enters again after 1, 2, 4
 and at most 50 ms. Any other error breaks the ring, and so does one that lasts 5 s. `EBADR`, a lost completion, is among them:
 it may have been a guest's request that nobody would ever answer, and a device with such a request cannot be stopped while the
-ring stands. The thread then takes no queue any more, raises the failure of each of its devices with the reason, closes its
-ring, by which the driver takes the requests back, and ends. A panic of the thread ends it in the same way. The next device's
+ring stands. The thread then takes no queue any more and raises the failure of each of its devices with the reason. A panic of
+the thread ends it in the same way. The next device's
 start puts another thread in its place; no queue moves to it, because the driver binds a queue to the thread that armed it.
+
+**A broken ring's requests are answered until the device was stopped.** The stop of a device waits for each request that the
+driver handed out. Up to Linux 6.14 the driver takes a ring's requests back as the ring closes; from 6.15 on it does so as the
+last descriptor of the character device closes, and the process keeps one until the stop is done, so neither would ever end.
+Each ring thread therefore has a **spare ring**, made with the thread, since what broke the first may be a want of memory. Once
+its ring broke the thread commits `EIO` to every tag of its queues over the spare one, again after 1 ms and at most 16 ms. The
+driver refuses that for a tag that has no request (`EBUSY`), so a request whose completion was lost has its answer too. A queue
+ends as its device's stop is done and somebody waits for the queue, and the thread with its last one. Both rings stay open until
+then: as a ring closes, an older driver takes its requests back on a thread of the kernel, which must not meet an answer to the
+same request. Where the spare ring breaks too, both close at once.
 
 ## Batch queues
 

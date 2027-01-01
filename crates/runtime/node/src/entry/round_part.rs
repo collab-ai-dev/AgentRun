@@ -262,12 +262,14 @@ fn place<D: Driver + 'static>(
 ) -> Result<(), String> {
     let document = placing.document;
     let generations = GenerationNames::of_chain(document);
-    // The handoff's checkpoint is laid out in the first data directory: its restore maps only an
-    // image from there, and links a part from there.
-    let snapshots = core.settings.snapshots_dir();
+    // The restore of the handoff's checkpoint maps only an image from the data directory that the
+    // checkpoint comes in, and links a part from there.
+    let closure = core.closure_directory(&placing.artifact, None, |_| {
+        core.flat.offer(&generations).map(|offer| offer.image)
+    });
     let offer = core
         .flat
-        .root_for(&snapshots)
+        .root_for(&closure)
         .and_then(|root| core.flat.offer_in(&generations, root));
     let held = offer.as_ref().map_or(0, |offer| offer.generations);
     let mut layer = match staged.take() {
@@ -287,7 +289,7 @@ fn place<D: Driver + 'static>(
             else {
                 return Ok(());
             };
-            let path = PartStore::stage_in(core.parts.root_for(&snapshots));
+            let path = PartStore::stage_in(core.parts.root_for(&closure));
             let size = document.total_pages().saturating_mul(PAGE_SIZE);
             if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
@@ -349,10 +351,7 @@ fn run_step<D: Driver + 'static>(
     seal: bool,
 ) -> Result<(), NoEnd> {
     let (artifact, document) = (of.artifact, of.document);
-    let root = core
-        .parts
-        .root_for(&core.settings.snapshots_dir())
-        .to_path_buf();
+    let root = core.parts.root_for(&layer.path).to_path_buf();
     let marks = core.settings.disk_watermarks;
     let output = document
         .generations

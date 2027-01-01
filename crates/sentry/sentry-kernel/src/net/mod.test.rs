@@ -2883,3 +2883,186 @@ fn a_stream_receive_of_many_requests_takes_all_that_waits() {
     // Nothing is left to ask for: the bytes that wait are counted first.
     assert_eq!(world.host.net.receives(raw), 3);
 }
+
+/// What reached the guest's sockets while `f` ran.
+fn guest_calls(world: &World, f: impl FnOnce()) -> usize {
+    let before = world.host.net.calls().len();
+    f();
+    world.host.net.calls().len() - before
+}
+
+#[test]
+fn a_start_that_closes_multicast_lets_no_socket_to_a_group() {
+    const TTL: i32 = 33;
+    let world = World::with_features(Features {
+        multicast: false,
+        ..Features::default()
+    });
+    let mut ctx = world.context();
+    let s = socket(&mut ctx, AF_INET, SOCK_DGRAM, 0).unwrap();
+    let six = socket(&mut ctx, AF_INET6, SOCK_DGRAM, 0).unwrap();
+    let group = v4([239, 1, 2, 3], 53);
+    let all_nodes = [
+        &[10, 0, 0, 53, 0, 0, 0, 0, 0xFF, 2][..],
+        &[0; 13],
+        &[1, 0, 0, 0, 0],
+    ]
+    .concat();
+    let asked = guest_calls(&world, || {
+        for (fd, level, name, len, e) in [
+            (s, IPPROTO_IP, 35, 12, Errno::ENODEV),
+            (s, IPPROTO_IP, 46, 264, Errno::ENODEV),
+            (s, IPPROTO_IP, 36, 12, Errno::EADDRNOTAVAIL),
+            (s, IPPROTO_IP, 38, 12, Errno::EINVAL),
+            (six, IPPROTO_IPV6, 20, 20, Errno::ENODEV),
+            (six, IPPROTO_IPV6, 21, 20, Errno::EADDRNOTAVAIL),
+        ] {
+            let r = setopt(&world, &mut ctx, fd, level, name, &vec![0; len]);
+            assert_eq!(r, Err(e), "{level} {name}");
+        }
+        assert_eq!(
+            getopt(&world, &mut ctx, s, IPPROTO_IP, 42, 136),
+            Err(Errno::ENOPROTOOPT)
+        );
+        for (fd, to) in [(s, &group), (six, &all_nodes)] {
+            let away = Err(Errno::ENETUNREACH);
+            assert_eq!(connect_to(&world, &mut ctx, fd, to), away);
+            poke(&world, &ctx, NAME, to);
+            let to_len = to.len() as u64;
+            assert_eq!(
+                call(
+                    &mut ctx,
+                    calls::sendto,
+                    &[fd as u64, DATA, 4, 0, NAME, to_len]
+                ),
+                away
+            );
+            send_hdr(&world, &ctx, b"news", Some(to), &[]);
+            assert_eq!(call(&mut ctx, calls::sendmsg, &[fd as u64, HDR, 0]), away);
+        }
+    });
+    assert_eq!(asked, 0, "the guest was asked nothing");
+    let refusals = &world.kernel.stats.refusals;
+    assert_eq!(refusals.kind(RefusalKind::ClosedFeature), 13);
+    // A field of the socket is set, and a disconnect names nobody, whatever lies behind it.
+    setopt(&world, &mut ctx, s, IPPROTO_IP, TTL, &2i32.to_le_bytes()).unwrap();
+    let mut nobody = group;
+    nobody[0] = 0;
+    let asked = guest_calls(&world, || {
+        let _ = connect_to(&world, &mut ctx, s, &nobody);
+    });
+    assert_eq!(asked, 1);
+}
+
+#[test]
+fn a_start_that_closes_urgent_data_answers_as_a_kernel_without_it() {
+    let world = World::with_features(Features {
+        urgent_data: false,
+        ..Features::default()
+    });
+    let mut ctx = world.context();
+    let s = socket(&mut ctx, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
+    poke(&world, &ctx, DATA, b"!");
+    let asked = guest_calls(&world, || {
+        for h in [calls::sendto as Handler, calls::recvfrom] {
+            assert_eq!(
+                call(&mut ctx, h, &[s as u64, DATA, 1, MSG_OOB as u64, 0, 0]),
+                Err(Errno::EOPNOTSUPP)
+            );
+        }
+        let mark = [s as u64, u64::from(crate::io::ioctl::SIOCATMARK), VAL];
+        assert_eq!(
+            sys(&mut ctx, crate::sys::nr::IOCTL, &mark),
+            Err(Errno::ENOTTY)
+        );
+    });
+    assert_eq!(asked, 0);
+    let refusals = &world.kernel.stats.refusals;
+    assert_eq!(refusals.kind(RefusalKind::ClosedFeature), 3);
+    // A flag that no start opens is no use of what this one closed.
+    let fast_open = 0x2000_0000u64;
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::sendto,
+            &[s as u64, DATA, 1, fast_open, 0, 0]
+        ),
+        Err(Errno::EOPNOTSUPP)
+    );
+    assert_eq!(refusals.kind(RefusalKind::ClosedFeature), 3);
+}
+
+#[test]
+fn a_start_that_closes_the_congestion_control_keeps_the_one_a_socket_has() {
+    const CONGESTION: i32 = 13;
+    let world = World::with_features(Features {
+        congestion_control: false,
+        ..Features::default()
+    });
+    let mut ctx = world.context();
+    let s = socket(&mut ctx, AF_INET, SOCK_STREAM, 0).unwrap();
+    let raw = raw_of(&mut ctx, s);
+    let host = Arc::clone(ctx.host());
+    host.net_setsockopt(raw, IPPROTO_TCP, CONGESTION, b"cubic\0\0\0\0\0\0\0\0\0\0\0")
+        .unwrap();
+    for (name, answer) in [
+        (&b"cubic"[..], Ok(0)),
+        (b"cubic\0", Ok(0)),
+        (b"bbr", Err(Errno::ENOENT)),
+        (b"cubi", Err(Errno::ENOENT)),
+        (b"", Err(Errno::EINVAL)),
+    ] {
+        assert_eq!(
+            setopt(&world, &mut ctx, s, IPPROTO_TCP, CONGESTION, name),
+            answer,
+            "{name:?}"
+        );
+    }
+    let has = getopt(&world, &mut ctx, s, IPPROTO_TCP, CONGESTION, 16).unwrap();
+    assert!(has.starts_with(b"cubic\0"));
+}
+
+#[test]
+fn a_start_that_closes_the_receive_times_offers_none() {
+    let world = World::with_features(Features {
+        socket_timestamps: false,
+        ..Features::default()
+    });
+    let mut ctx = world.context();
+    let s = socket(&mut ctx, AF_INET, SOCK_DGRAM, 0).unwrap();
+    let asked = guest_calls(&world, || {
+        for name in [SO_TIMESTAMP, SO_TIMESTAMPNS, 63, 64] {
+            let on = 1i32.to_le_bytes();
+            assert_eq!(
+                setopt(&world, &mut ctx, s, SOL_SOCKET, name, &on),
+                Err(Errno::ENOPROTOOPT)
+            );
+            assert_eq!(
+                getopt(&world, &mut ctx, s, SOL_SOCKET, name, 4),
+                Err(Errno::ENOPROTOOPT)
+            );
+        }
+        let last = [s as u64, u64::from(crate::io::ioctl::SIOCGSTAMP), VAL];
+        assert_eq!(
+            sys(&mut ctx, crate::sys::nr::IOCTL, &last),
+            Err(Errno::ENOTTY)
+        );
+    });
+    assert_eq!(asked, 0);
+}
+
+#[test]
+fn a_start_that_allows_no_network_namespace_refuses_as_a_kernel_without_them() {
+    let world = World::with_features(Features {
+        network_namespaces: 0,
+        ..Features::default()
+    });
+    let mut ctx = world.context();
+    let unshare = |ctx: &mut ThreadContext, flags: u64| sys(ctx, crate::sys::nr::UNSHARE, &[flags]);
+    let asked = guest_calls(&world, || {
+        let flags = crate::proc::clone::CLONE_NEWNET;
+        assert_eq!(unshare(&mut ctx, flags), Err(Errno::EINVAL));
+    });
+    assert_eq!(asked, 0, "the maker was asked for none");
+    assert_eq!(unshare(&mut ctx, crate::proc::clone::CLONE_NEWUTS), Ok(0));
+}

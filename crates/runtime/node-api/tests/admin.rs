@@ -4,8 +4,14 @@
 
 mod support;
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agentrun_error::BoxError;
+use agentrun_identity::SandboxId;
+use agentrun_node::subsystems::{
+    AddressState, HeldSlotState, NetworkPlane, NetworkState, StockState, SweepState, TakenSlots,
+};
 use agentrun_node::{DrainProgress, FenceReason, progress};
 use http::StatusCode;
 use serde_json::json;
@@ -243,4 +249,104 @@ async fn a_startup_build_lets_a_tenant_start_from_its_checkpoint() {
     .await;
     assert_eq!(created.status, StatusCode::CREATED, "{:#}", created.body);
     assert_eq!(created.body["state"], "running");
+}
+
+/// A network whose state and slots are these.
+struct StatedNetwork(Vec<HeldSlotState>);
+
+impl NetworkPlane for StatedNetwork {
+    fn hand_over(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn close_egress(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn open_egress(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn release(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn network_state(&self) -> Option<NetworkState> {
+        Some(NetworkState {
+            hub: "arhub-abc".to_owned(),
+            uplink: "avabc0000000000".to_owned(),
+            stock: StockState {
+                ready: 4,
+                held: self.0.len(),
+                ..StockState::default()
+            },
+            taken: TakenSlots::default(),
+            addresses: AddressState::default(),
+            sweep: SweepState::default(),
+        })
+    }
+
+    fn held_slots(&self, after: Option<SandboxId>, most: usize) -> Vec<HeldSlotState> {
+        let later = self.0.iter().filter(|slot| Some(slot.sandbox) > after);
+        later.take(most).cloned().collect()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_network_s_state_is_told_with_a_page_of_slots_where_one_is_asked_for() {
+    let tag = TestNode::new().tag();
+    let mut sandboxes: Vec<_> = (0..3)
+        .map(|_| SandboxId::standalone_create(support::tenant(), tag))
+        .collect();
+    sandboxes.sort();
+    let slot = |(n, sandbox): (usize, &SandboxId)| HeldSlotState {
+        sandbox: *sandbox,
+        run: 1,
+        tap: format!("atabc{n}"),
+        zone: 7,
+        subnet: 8,
+        admissions: 1,
+        vmms: 1,
+    };
+    let held = sandboxes.iter().enumerate().map(slot).collect();
+    let node = TestNode::networked(Arc::new(StatedNetwork(held)));
+    let router = node.router();
+    let get = async |query: &str| {
+        let path = format!("/v1/network{query}");
+        call(&router, "GET", &path, Some(ADMIN), &[], None).await
+    };
+
+    let state = get("").await;
+    assert_eq!(state.status, StatusCode::OK, "{:#}", state.body);
+    assert_eq!(state.body["hub"], "arhub-abc");
+    assert_eq!(state.body["stock"]["ready"], 4);
+    assert_eq!(state.body["stock"]["held"], 3);
+    assert!(state.body.get("slots").is_none());
+
+    let first = get("?slots=true&limit=2").await;
+    assert_eq!(first.body["slots"].as_array().unwrap().len(), 2);
+    assert_eq!(first.body["slots"][0]["tap"], "atabc0");
+    let next = first.body["next"].as_str().unwrap();
+    assert_eq!(next, sandboxes[1].to_string());
+    let rest = get(&format!("?slots=true&limit=2&after={next}")).await;
+    assert_eq!(
+        rest.body["slots"][0]["sandbox"],
+        sandboxes[2].to_string(),
+        "{:#}",
+        rest.body
+    );
+    assert!(rest.body.get("next").is_none());
+
+    for refused in ["?slots=yes", "?limit=0", "?limit=501", "?after=nobody"] {
+        let answer = get(refused).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{refused}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_a_native_network_has_no_state_of_one() {
+    let node = TestNode::new();
+    let router = node.router();
+    let answer = call(&router, "GET", "/v1/network", Some(ADMIN), &[], None).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
 }

@@ -16,8 +16,8 @@ switcher and its OCI runtime from an empty repository, with no access to the sou
 ## When a guest runs it
 
 **Only a template's start puts a guest in the sentry**: its `sentry` field, with `sentry_options` beside it
-([control-plane/templates.md](../control-plane/templates.md#registration)). No node setting does. The options are false by default but
-`landlock_file_rules` and `tenant_root`, which are true:
+([control-plane/templates.md](../control-plane/templates.md#registration)). No node setting does. Each option is a switch, off by default but
+`landlock_file_rules`, `tenant_root` and the four of the sockets, which are on:
 
 | Option | What it does |
 |---|---|
@@ -27,6 +27,8 @@ switcher and its OCI runtime from an empty repository, with no access to the sou
 | `landlock_file_rules` | False: no Landlock rule of a file; the Landlock scopes and the refusal of devices stay |
 | `tenant_root` | False: the tenant is one user, the start's, with no capability, and the sentry runs as that user with no capability of its own |
 | `randomize_kstack_offset`, `init_on_alloc` | The guest kernel's hardenings of its stack offset and of each allocation |
+| `multicast`, `urgent_data`, `congestion_control`, `socket_timestamps` | False: the sentry offers its tenants none of it, and its filter refuses itself the calls ([network-and-ipc.md](network-and-ipc.md#what-a-start-closes)) |
+| `network_namespaces_max` | The most network namespaces at once beside the guest's first, 0 to 64 (64); with 0 none is made |
 
 The control plane refuses options without `sentry: true` and a barrier without `cpu_mitigations`. The options reach the sentry through the
 guest's kernel words ([integration.md](integration.md#registration-and-tools-releases)). The agent starts the sentry at boot when the

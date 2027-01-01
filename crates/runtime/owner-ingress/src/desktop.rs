@@ -22,6 +22,7 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Body as HttpBody;
 use tokio::time::{Instant, timeout, timeout_at};
+use tokio_util::sync::CancellationToken;
 
 use crate::body::{Body, BodyError, empty, full};
 use crate::clock::unix_secs;
@@ -88,6 +89,7 @@ where
         let request = PointerRequest::decode(&body);
         let request = request.map_err(|error| Refusal::invalid(error.to_string()))?;
         let touches = android::touches(&request).map_err(Refusal::invalid)?;
+        uses(slot)?;
         let (ingress, route) = (Arc::clone(ingress), Arc::clone(route));
         return at_turn(slot, async move {
             let stream = ingress
@@ -107,9 +109,7 @@ where
         ingress: Arc::clone(ingress),
         route: Arc::clone(route),
     };
-    let Some(ended) = slot.sessions.bind(route.run) else {
-        return Err(crate::service::moved_on());
-    };
+    let ended = uses(slot)?;
     let work = async move { pointer::send_plan(&plan, &paths, &ended, &wheel).await };
     at_turn(slot, work).await
 }
@@ -205,6 +205,14 @@ async fn show<D>(
     Ok(response)
 }
 
+/// Marks the sandbox in use by a pointer request, and answers what ends it with its run. Said
+/// before it binds: the pause of an idle sandbox either reads it, or refuses it here.
+fn uses(slot: &Slot) -> Result<CancellationToken, Refusal> {
+    slot.sessions.mark_active(unix_secs());
+    let bound = slot.sessions.bind(slot.route.run);
+    bound.map_err(|_| crate::service::moved_on())
+}
+
 /// Does the actions of a pointer request, `work`, at the sandbox's one turn, in a task that the
 /// request does not own: a client that goes away in the middle of a drag leaves no button down.
 async fn at_turn(
@@ -218,7 +226,6 @@ async fn at_turn(
             .inc();
         return Err(busy("another pointer request of the sandbox runs"));
     };
-    slot.sessions.mark_active(unix_secs());
     let done = tokio::spawn(async move {
         let outcome = work.await;
         // At its end again: a plan of many actions takes seconds.

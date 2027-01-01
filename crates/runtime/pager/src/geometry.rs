@@ -19,8 +19,17 @@ struct WireRegion {
     base_host_virt_addr: u64,
     size: u64,
     offset: u64,
-    // Named in KiB, sent in bytes.
+    // Both are in bytes: the first replaces the second, whose name is wrong.
+    page_size: Option<u64>,
     page_size_kib: Option<u64>,
+}
+
+impl WireRegion {
+    /// Whether every page size it names is this pager's.
+    fn of_our_pages(&self) -> bool {
+        let named = [self.page_size, self.page_size_kib];
+        named.into_iter().flatten().all(|size| size == PAGE_SIZE)
+    }
 }
 
 /// One region: `size` bytes at host address `host`, holding the image's bytes from `offset`.
@@ -53,8 +62,8 @@ pub struct Regions {
 
 impl Regions {
     /// Parses and checks a handshake's body for an image of `image_bytes`: 1 to 256 regions; a
-    /// `page_size_kib` present equals the page size (in bytes, despite its name); sizes above
-    /// zero and whole pages; addresses and offsets page-aligned with no overflow; no overlap in
+    /// `page_size` and a `page_size_kib` present equal the page size (both in bytes, whatever the
+    /// name says); sizes above zero and whole pages; addresses and offsets page-aligned with no overflow; no overlap in
     /// host space or in image space; the sizes sum to exactly the image's bytes.
     pub fn parse(body: &[u8], image_bytes: u64) -> Result<Self> {
         let refuse = |reason: &str| PagerError::refused("a handshake", reason);
@@ -63,20 +72,34 @@ impl Regions {
         }
         let wire: Vec<WireRegion> =
             serde_json::from_slice(body).map_err(|e| refuse(&e.to_string()))?;
-        if wire.is_empty() || wire.len() > MAX_REGIONS {
+        if !wire.iter().all(WireRegion::of_our_pages) {
+            return Err(refuse("a page size other than 4,096 bytes"));
+        }
+        let regions = wire.into_iter().map(|r| GuestRegion {
+            host: r.base_host_virt_addr,
+            size: r.size,
+            offset: r.offset,
+        });
+        Self::checked("a handshake", regions.collect(), image_bytes)
+    }
+
+    /// `regions` of an image of `image_bytes` that `what` names, checked as [`Regions::parse`] says.
+    pub(crate) fn checked(
+        what: &'static str,
+        mut regions: Vec<GuestRegion>,
+        image_bytes: u64,
+    ) -> Result<Self> {
+        let refuse = |reason: &str| PagerError::refused(what, reason);
+        if regions.is_empty() || regions.len() > MAX_REGIONS {
             return Err(refuse("not 1 to 256 regions"));
         }
-        let mut regions = Vec::with_capacity(wire.len());
         let mut total = 0u64;
-        for r in wire {
-            if r.page_size_kib.is_some_and(|p| p != PAGE_SIZE) {
-                return Err(refuse("a page size other than 4,096 bytes"));
-            }
+        for r in &regions {
             if r.size == 0
                 || !r.size.is_multiple_of(PAGE_SIZE)
-                || !r.base_host_virt_addr.is_multiple_of(PAGE_SIZE)
+                || !r.host.is_multiple_of(PAGE_SIZE)
                 || !r.offset.is_multiple_of(PAGE_SIZE)
-                || r.base_host_virt_addr.checked_add(r.size).is_none()
+                || r.host.checked_add(r.size).is_none()
                 || r.offset.checked_add(r.size).is_none()
             {
                 return Err(refuse("a region empty, unaligned or overflowing"));
@@ -84,11 +107,6 @@ impl Regions {
             total = total
                 .checked_add(r.size)
                 .ok_or_else(|| refuse("sizes that overflow"))?;
-            regions.push(GuestRegion {
-                host: r.base_host_virt_addr,
-                size: r.size,
-                offset: r.offset,
-            });
         }
         if total != image_bytes {
             return Err(refuse("sizes that do not sum to the image's bytes"));

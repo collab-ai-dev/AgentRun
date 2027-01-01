@@ -3,9 +3,11 @@ id: 121
 title: "Firecracker's shed does not refuse a guest restored from a local image (latent)"
 type: bug
 labels: [type/bug, area/vmm, area/guest, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in b3fb1ff3"
 ---
 
 ## Summary
@@ -34,17 +36,16 @@ None: the evidence is the code path the summary names.
 
 ## Analysis
 
-Inferred from code reading; marked as a hypothesis until a run confirms it. Not yet fixed.
+Confirmed by a unit test. The manifest records a guest restored from a local image and a booted guest that was captured alike: booted, over a base. A shed is for a guest that stands on no image, as a startup build is before its capture, which is its only caller: any other guest is refused now.
 
 ## Proposed next steps
 
-- Build or fix what the summary names, in the crate it points to.
-- Remove the fault string that names this issue from the scenario once it holds.
+None.
 
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit test that fails without the fix: `a_shed_of_a_guest_restored_from_a_local_image_is_refused_before_any_request`.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green: the tests of the changed crates, the lints of the workspace and the gates that build nothing, on 2027-01-01.
 
 ## References
 

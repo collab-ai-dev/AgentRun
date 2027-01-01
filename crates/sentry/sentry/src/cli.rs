@@ -5,6 +5,9 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
 
+use agentrun_sentry_kernel::net::Features;
+use agentrun_sentry_kernel::net::features::NETWORK_NAMESPACES;
+
 use crate::error::{Error, usage};
 
 /// The usage text `--help` prints.
@@ -30,6 +33,9 @@ usage: agentrun-sentry [options] [--exec PROG ARGS...]
   --watchdog S, --watchdog-action log|abort
   --indirect-branch-barrier       force the indirect branch barrier on before the first thread
   --no-guest-record-locks         keep the tenants' record locks in the sentry's table alone
+  --close LIST                    close to the tenants, of their sockets, any of multicast,
+                                  urgent_data, congestion_control, socket_timestamps
+  --network-namespaces-max N      the most network namespaces at once beside the first, 0 to 64
   --dump PID, --dump-control SOCKET, --dump-symbols FILE
   --exec PROG ARGS...             run one program as the init process
   --help                          print this text
@@ -182,6 +188,8 @@ pub struct Options {
     /// The tenants' record locks stay in the sentry's table: the guest kernel keeps none of
     /// them, so no process outside the sentry takes part in them.
     pub no_guest_record_locks: bool,
+    /// What is open to the tenants of their sockets.
+    pub features: Features,
     pub dump: Option<DumpArgs>,
     /// The program and its arguments.
     pub exec: Option<Vec<Vec<u8>>>,
@@ -213,6 +221,7 @@ impl Default for Options {
             watchdog_action: WatchdogAction::Log,
             indirect_branch_barrier: false,
             no_guest_record_locks: false,
+            features: Features::default(),
             dump: None,
             exec: None,
         }
@@ -287,8 +296,13 @@ pub enum Command {
     Help,
     /// Run the dump tool.
     Dump(DumpArgs),
-    /// Run as the broker on this channel, with the user namespace when one is named.
-    Broker { channel: i32, userns: Option<i32> },
+    /// Run as the broker on this channel, with the user namespace when one is named, and make at
+    /// most so many network namespaces at once.
+    Broker {
+        channel: i32,
+        userns: Option<i32>,
+        network_namespaces: u32,
+    },
     /// Run the sentry.
     Run(Box<Options>),
 }
@@ -396,6 +410,22 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
             }
             b"--indirect-branch-barrier" => o.indirect_branch_barrier = true,
             b"--no-guest-record-locks" => o.no_guest_record_locks = true,
+            b"--close" => {
+                let list = value()?;
+                o.features
+                    .close(&String::from_utf8_lossy(&list))
+                    .map_err(|unknown| usage(format!("--close knows no `{unknown}`")))?;
+            }
+            b"--network-namespaces-max" => {
+                o.features.network_namespaces = u32::try_from(number(&name, &value()?)?)
+                    .ok()
+                    .filter(|n| *n <= NETWORK_NAMESPACES)
+                    .ok_or_else(|| {
+                        usage(format!(
+                            "--network-namespaces-max takes 0 to {NETWORK_NAMESPACES}"
+                        ))
+                    })?;
+            }
             b"--dump" => {
                 o.dump.get_or_insert_with(DumpArgs::default).pid = number(&name, &value()?)?
             }
@@ -429,6 +459,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, Error> {
         return Ok(Command::Broker {
             channel,
             userns: o.userns_fd,
+            network_namespaces: o.features.network_namespaces,
         });
     }
     Ok(Command::Run(Box::new(o)))

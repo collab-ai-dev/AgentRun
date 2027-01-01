@@ -56,6 +56,10 @@ pub struct ExecRequest {
     /// its liveness and starts it again when it ends, as the restart policy says. A supervision
     /// needs a name.
     pub supervision: Option<Supervision>,
+    /// Holds the command together with everything it starts: a kill ends all of it, also a
+    /// program that began a session of its own, and the exit states the CPU time it used. A guest
+    /// that cannot refuses the command.
+    pub whole_tree: bool,
 }
 
 impl ExecRequest {
@@ -116,6 +120,7 @@ impl ExecRequest {
             confinement: None,
             name: self.name.clone(),
             supervision: self.supervision.clone(),
+            whole_tree: self.whole_tree.then_some(true),
             oom_score_adj,
             // The connection's own.
             output_window: None,

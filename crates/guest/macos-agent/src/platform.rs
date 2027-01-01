@@ -132,10 +132,13 @@ impl GuestPlatform for MacosGuest {
             let launcher = self.launcher.clone();
             Box::pin(async move {
                 // Every thread of the runtime is raised: a program starts from one that is not.
+                // The pipes of the program are the runtime's to wake all the same.
+                let runtime = tokio::runtime::Handle::current();
                 let (done, result) = tokio::sync::oneshot::channel();
                 std::thread::Builder::new()
                     .name("agentrun-start".to_owned())
                     .spawn(move || {
+                        let _entered = runtime.enter();
                         let _ = done.send(launcher.start(spec));
                     })
                     .map_err(|error| {

@@ -4,13 +4,14 @@
 //! A pass, many generations at once: the hub's TCP sockets on their listener ports (in any
 //! state, one dump per family), the hub's conntrack entries of their zones (one dump of the
 //! hub's table), and whatever a failed release left of their elements. The host's own table has
-//! none of theirs: no packet of a guest leaves the hub. Then the IPAM releases them.
+//! entries of theirs for the direct flows alone: the hub's entry of each names it, and both go.
+//! Then the IPAM releases them.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use crate::conntrack::{CtEntry, SockEntry};
+use crate::conntrack::{CtEntry, OnwardFlow, SockEntry};
 use crate::hub::{LISTENER4, LISTENER6};
 use crate::ipam::SlotGeneration;
 
@@ -48,6 +49,15 @@ pub struct Refusal {
     pub errno: i32,
 }
 
+/// What a pass did in the hub.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweptHub {
+    /// The deletes the kernel refused.
+    pub refused: Vec<Refusal>,
+    /// The direct flows whose entries were found: the host's table has one of each.
+    pub onward: Vec<OnwardFlow>,
+}
+
 /// What the purge at start did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Purged {
@@ -57,6 +67,8 @@ pub struct Purged {
     pub sockets: usize,
     /// The deletes the kernel refused.
     pub refused: Vec<Refusal>,
+    /// The direct flows whose entries were found: the host's table has one of each.
+    pub onward: Vec<OnwardFlow>,
 }
 
 /// What a request over many items at once came to, item by item.

@@ -480,7 +480,7 @@ fn boot_pull<D: Driver + 'static>(
 }
 
 /// The Unix milliseconds at which a start of `budget` from now gives up.
-fn deadline_of(budget: std::time::Duration) -> u64 {
+pub(crate) fn deadline_of(budget: std::time::Duration) -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| {
@@ -1366,10 +1366,10 @@ async fn restore<D: Driver + 'static>(
     let network =
         crate::start::restored_network(&spec.effective_network, &request.network_authority);
     let native = shared.settings.native();
-    crate::start::ensure_policies(
-        &native,
-        shared.settings.policy_sync.as_ref(),
-        &tenant,
+    crate::start::ensure_restored(
+        shared,
+        &request.source,
+        sandbox,
         &network,
         shared.engine.settings().max_create_budget,
     )
@@ -2155,10 +2155,10 @@ async fn materialize_inner<D: Driver + 'static>(
     if let Err(error) = check_kind(&shared.engine, &shared.settings, request.virt) {
         return Ok(json(StatusCode::OK, &rejected(request.slot, &error)));
     }
-    crate::start::ensure_policies(
-        &shared.settings.native(),
-        shared.settings.policy_sync.as_ref(),
-        &sandbox.tenant(),
+    crate::start::ensure_restored(
+        shared,
+        &request.source,
+        sandbox,
         &request.network,
         shared.engine.settings().max_create_budget,
     )

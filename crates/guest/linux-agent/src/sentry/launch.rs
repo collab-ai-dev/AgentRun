@@ -16,9 +16,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use agentrun_agent_core::{BoxFuture, ExitInfo, LaunchKind, LaunchSpec, ProcessControl, Signal};
+use agentrun_agent_core::{
+    BoxFuture, ExitInfo, LaunchKind, LaunchSpec, ProcessControl, Signal, WholeTree,
+};
 use agentrun_guest_wire::AgentError;
-use agentrun_guest_wire::operations::Confinement;
+use agentrun_guest_wire::operations::{Confinement, SentryEnd};
 use agentrun_sentry_control::{Request, Spawn, TerminalSize};
 
 use super::args::TenantUser;
@@ -41,6 +43,18 @@ pub fn check_confinement(confinement: Option<&Confinement>) -> Result<(), AgentE
                 "this guest runs every process inside its sentry; no other confinement applies",
             ))
         }
+    }
+}
+
+/// Refuses a process that had to be held together with what it starts: the agent signals a group
+/// or a session of the sentry, and the sentry counts no CPU time of one process's own.
+pub fn check_tree(whole_tree: WholeTree) -> Result<(), AgentError> {
+    match whole_tree {
+        WholeTree::Unasked | WholeTree::Preferred => Ok(()),
+        WholeTree::Required => Err(agentrun_agent_core::unsupported(
+            "this guest runs every process inside its sentry, which does not hold a command \
+             together with everything it starts",
+        )),
     }
 }
 
@@ -234,6 +248,10 @@ impl ProcessControl for SentryProcess {
 
     fn oom_killed(&self, _ended: &ExitInfo) -> bool {
         self.leader.oom_killed()
+    }
+
+    fn sentry_end(&self) -> Option<SentryEnd> {
+        self.leader.sentry_end().cloned()
     }
 }
 

@@ -3,9 +3,11 @@ id: 53
 title: "Firecracker's rounds and pagemap proofs decide false on x86_64: the probe guest idles in the keyboard probe through both harvests"
 type: bug
 labels: [type/bug, area/vmm, platform/x86_64, priority/p1, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in d5ec2262"
 ---
 
 ## Summary
@@ -89,7 +91,7 @@ including the vCPU proof's. `proofs.test.rs` and `tests/proofs.rs` assert it.
 ## Acceptance criteria
 
 - [x] `firecracker_rounds` and `firecracker_pagemap` decide `enabled=true` on an x86_64 KVM host.
-- [ ] The fix is committed and the rounds scenarios pass on x86_64 Firecracker.
+- [x] The fix is committed and the rounds scenarios pass on x86_64 Firecracker: `d5ec2262`; 5 of 5 scenarios on 2026-12-08.
 
 ## Review against sandbox-lab (2026-12-08)
 

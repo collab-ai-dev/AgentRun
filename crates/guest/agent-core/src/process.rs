@@ -16,8 +16,8 @@
 //!   for the exit alone takes nobody's place.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use agentrun_agent_state::{
@@ -90,6 +90,8 @@ pub(crate) struct Process {
     /// The leader or a stream ended, or a kill came.
     life: Bell,
     oom_killed: AtomicBool,
+    /// What a whole tree used until its leader was reaped.
+    cpu_time: OnceLock<Duration>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -299,6 +301,7 @@ impl Process {
             input: Bell::new(),
             life: Bell::new(),
             oom_killed: AtomicBool::new(false),
+            cpu_time: OnceLock::new(),
             tasks: Mutex::new(Vec::new()),
         }
     }
@@ -775,6 +778,9 @@ impl Process {
                     exit_code: info.code,
                     setup_error: info.setup_error.clone(),
                     oom_killed: oom,
+                    sentry_end: self.control.sentry_end(),
+                    cpu_time_us: (self.cpu_time.get())
+                        .map(|used| u64::try_from(used.as_micros()).unwrap_or(u64::MAX)),
                 },
             }),
             ProcessKind::Session => GuestFrame::SessionExit(SessionExitFrame {
@@ -928,6 +934,9 @@ pub(crate) async fn wait_exit(process: Arc<Process>, drain: Drain) -> ExitInfo {
     }
     // Asked again: what tells of the kill may have come after the first look.
     process.look_for_memory_end(&info);
+    if let Some(used) = process.control.cpu_time() {
+        let _ = process.cpu_time.set(used);
+    }
     {
         let mut state = process.state.lock();
         state.finished = Some(info.clone());

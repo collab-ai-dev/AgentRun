@@ -19,13 +19,13 @@ use agentrun_net::sys::{
     purge_hub, remove_routes, routes_beside, set_elements,
 };
 use agentrun_net::{
-    BatchError, BatchSender as _, Claim, DeviceRoute, FragmentLimits, GuestLink, HostNames,
-    HubLimits, HubPlan, HubSettings, HubTables, IfName, Ipam, IpamSettings, LISTENER4, LinkSetup,
-    LinkView, LiveBinding, MarkRange, NewDummy, Purge, SlotElements, SlotGeneration, UPLINK_HUB,
-    claim_install, host_gate, prove_network, seal_host_gates,
+    BatchError, BatchSender as _, Binding, Claim, DeviceRoute, FragmentLimits, GuestLink,
+    HostNames, HubLimits, HubPlan, HubSettings, HubTables, IfName, Ipam, IpamSettings, LISTENER4,
+    LinkSetup, LinkView, LiveBinding, MarkRange, NewDummy, Purge, SlotElements, SlotGeneration,
+    UPLINK_HUB, claim_install, host_gate, prove_network, seal_host_gates,
 };
-use agentrun_network_policy::Cidr;
-use agentrun_rtnl::NetlinkSocket;
+use agentrun_network_policy::{Cidr, DirectSelectors};
+use agentrun_rtnl::{AddressRequest, NetlinkSocket};
 
 /// A host of a test's own: a namespace in place of the host's, and the names of one node in it.
 struct Host {
@@ -76,6 +76,8 @@ fn host(of: &str) -> Option<Host> {
             ipv6,
             marks: MarkRange::DEFAULT,
             limits: HubLimits::default(),
+            direct: DirectSelectors::default(),
+            node_addresses: Vec::new(),
         }),
         generations: (0..2)
             .map(|_| ipam.allocate(Instant::now()).unwrap())
@@ -230,7 +232,7 @@ fn a_start_leaves_no_gate_and_no_listener_of_a_run_that_ended() {
             let live = LiveBinding {
                 admission: marks[0],
                 generation: lives.mark(),
-                inspected: false,
+                binding: Binding::default(),
                 new_flows_per_sec: None,
             };
             let seal = host.tables.seal(&[slot], &[live]);
@@ -324,6 +326,78 @@ fn the_routes_of_others_are_named_and_the_nodes_own_old_ones_removed() {
             assert!(beside().stale.is_empty());
             // Asked again of a route that is gone, it is done.
             remove_routes(&found.stale).unwrap();
+        })
+        .unwrap();
+}
+
+/// The addresses and the routes of the calling thread's namespace: IPv4 as it is written, IPv6 in
+/// hexadecimal digits.
+fn addresses_and_routes() -> String {
+    ["fib_trie", "if_inet6", "ipv6_route"]
+        .map(|file| std::fs::read_to_string(format!("/proc/thread-self/net/{file}")).unwrap())
+        .concat()
+}
+
+#[test]
+fn a_start_with_other_pools_leaves_no_address_and_no_route_of_the_old_ones() {
+    let Some(host) = host("repooled") else {
+        return;
+    };
+    let pools = vec![
+        Cidr::parse("10.99.0.0/16").unwrap(),
+        Cidr::parse("fd42:7362:6e63::/48").unwrap(),
+    ];
+    let uplink = Ipam::new(&IpamSettings {
+        ipv4_pool: Some(pools[0]),
+        ipv6_pool: Some(pools[1]),
+        max_network_slots: 8,
+        pooled_jails: 0,
+        reuse_delay: Duration::from_secs(30),
+    })
+    .unwrap()
+    .uplink();
+    let next = HubPlan {
+        pools,
+        uplink,
+        ..host.plan.clone()
+    };
+    host.namespace
+        .run(|| {
+            let hub = host.ensure().unwrap();
+            let before = hub.run(addresses_and_routes).unwrap();
+            assert!(before.contains("10.240.0.1") && before.contains("fd4273626e61"));
+            // An address in the old pool, on a link that the node did not make.
+            let mut rtnl = NetlinkSocket::open().unwrap();
+            let office = IfName::new("office0").unwrap();
+            rtnl.execute(&NewDummy {
+                name: &office,
+                mtu: 1_500,
+            })
+            .unwrap();
+            let index = rtnl.index_of("office0").unwrap();
+            rtnl.execute(&AddressRequest {
+                index,
+                address: "10.240.9.1".parse().unwrap(),
+                prefix_len: 24,
+                no_dad: false,
+            })
+            .unwrap();
+
+            let same = ensure_hub(&next, &host.tables).unwrap();
+            assert_eq!(same.identity(), hub.identity());
+            remove_routes(&routes_beside(&next).unwrap().stale).unwrap();
+            let inside = hub.run(addresses_and_routes).unwrap();
+            assert!(!inside.contains("10.240."), "{inside}");
+            let root = addresses_and_routes();
+            assert!(!root.contains("10.240.0."), "{root}");
+            assert!(root.contains("10.240.9.1"), "{root}");
+            for held in [&inside, &root] {
+                assert!(!held.contains("fd4273626e61"), "{held}");
+                assert!(held.contains("10.99.0.") && held.contains("fd4273626e63"));
+            }
+            for end in &next.uplink_addresses().1 {
+                assert!(reaches(&hub, end.address), "{}", end.address);
+            }
         })
         .unwrap();
 }

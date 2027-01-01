@@ -287,8 +287,9 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
                 error,
             ))
         })?;
+    // The CPU template stays the checkpoint's: its guest runs on with the CPU it saw, which a node
+    // that pins another one may have qualified too.
     let mut spec = laid.spec;
-    spec.cpu_template = core.cpu_templates.pinned;
     // The restore runs at the sandbox's class and limits, not the checkpoint's.
     if let Some(class) = input.class {
         spec.priority = class;

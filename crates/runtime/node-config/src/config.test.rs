@@ -305,7 +305,7 @@ fn firecracker_needs_native_networking_and_refuses_full_captures() {
 }
 
 #[test]
-fn cloud_hypervisor_runs_only_full_or_anon_and_applies_no_rate() {
+fn cloud_hypervisor_runs_only_full_or_anon_and_takes_the_rates_of_a_class() {
     let mut c = standalone();
     c.vmm.backend = Some(Backend::CloudHv);
     c.vmm.cloud_hv.binary = Some("/opt/agentrun/cloud-hypervisor".into());
@@ -316,7 +316,8 @@ fn cloud_hypervisor_runs_only_full_or_anon_and_applies_no_rate() {
         assert!(violations(&c).is_empty());
     }
     c.classes.latency_sensitive.limits.egress_mbit_per_sec = Some(100);
-    assert_eq!(violations(&c), ["classes"]);
+    c.classes.best_effort.limits.disk_mib_per_sec = Some(8);
+    assert!(violations(&c).is_empty(), "{:?}", violations(&c));
 }
 
 #[test]

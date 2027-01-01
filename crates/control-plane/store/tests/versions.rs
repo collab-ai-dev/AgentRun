@@ -802,3 +802,31 @@ async fn a_push_names_what_a_start_makes_of_the_vm_and_not_the_start() {
     assert!(set[1].get("start_vm").is_none());
     assert!(!json!(set).to_string().contains("a-secret"));
 }
+
+#[tokio::test]
+async fn a_disk_with_other_scratch_disks_is_another_version() {
+    let owner = Owner::new().await;
+    let disk = json!({"size_bytes": 1 << 30, "fs": "ext4"});
+    let of = |n: u128, disks: Value| {
+        let mut body = owner.content("base", 1);
+        body["artifact_id"] = json!(template_artifact(&owner.id, n));
+        if !disks.is_null() {
+            body["scratch_disks"] = disks;
+        }
+        body
+    };
+    let sent = async |body: Value| {
+        let answer = owner.post(body).await;
+        assert!(answer.status.is_success(), "{:#}", answer.body);
+        (
+            answer.body["version"].as_u64().unwrap(),
+            answer.body["created"].as_bool().unwrap(),
+        )
+    };
+    assert_eq!(sent(of(1, Value::Null)).await, (1, true));
+    assert_eq!(sent(of(2, json!([disk]))).await, (2, true));
+    let kept = owner.read("base", "&version=2").await;
+    assert_eq!(kept.expect(200)["scratch_disks"], json!([disk]));
+    assert_eq!(sent(of(3, json!([disk]))).await, (2, false));
+    assert_eq!(sent(of(4, json!([]))).await, (1, false));
+}

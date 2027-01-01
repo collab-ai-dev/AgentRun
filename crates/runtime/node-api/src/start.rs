@@ -28,14 +28,16 @@ use agentrun_mounts::{Declaration, LiveFsCapture};
 use agentrun_node::policies::{BoundPolicy, PolicyCatalog, PolicyError, Revocation};
 use agentrun_node::subsystems::LiveMounts;
 use agentrun_node::{
-    CreateRequest, LifecyclePolicy, NetworkBinding, StartOptions, StartSource, StatedNetwork,
-    StockBuild,
+    CreateRequest, LifecyclePolicy, NetworkBinding, PolicyReadSource, StartOptions, StartSource,
+    StatedNetwork, StockBuild,
 };
 use agentrun_node_store::ExpiryAction;
+use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
 use crate::error::{DomainSnafu, EncodeSnafu, IdentitySnafu, NodeApiError, Result};
 use crate::record::same_shape;
+use crate::server::Shared;
 
 /// The semantic digest of a request body: its canonical JSON.
 pub(crate) fn digest_of<T: serde::Serialize>(
@@ -689,6 +691,54 @@ pub(crate) async fn ensure_policies(
                 "the policies of tenant {tenant} were not synchronized"
             ))
         })
+}
+
+/// [`ensure_policies`] of a restore of the checkpoint `source` names, for `sandbox`: an inline
+/// policy the node does not hold is read from the checkpoint's own closure first. So the restore
+/// starts while the control plane is away, where it needs nothing else of it. What the closure
+/// does not give is asked of the cell, within what is left of `budget`.
+pub(crate) async fn ensure_restored<D: Driver + 'static>(
+    shared: &Shared<D>,
+    source: &internal::AuthorizedArtifactDescriptor,
+    sandbox: SandboxId,
+    network: &internal::NodeNetworkInput,
+    budget: Duration,
+) -> Result<()> {
+    let native = shared.settings.native();
+    let until = tokio::time::Instant::now() + budget;
+    if let (true, Some(catalog)) = (native.enabled, &native.catalog)
+        && let Some(digest) = missing_inline(catalog, network)
+    {
+        // A cell that answers still has its half of the budget where an origin does not.
+        let half = budget / 2;
+        let read = crate::placement::fetch::carried_policy(shared, source, sandbox, half);
+        let carried = match tokio::time::timeout(half, read).await {
+            Ok(carried) => carried,
+            Err(_) => Err("its root was not read in time".to_owned()),
+        };
+        let taken = carried.and_then(|bytes| {
+            bytes
+                .map(|bytes| catalog.insert_canonical(digest, &bytes))
+                .transpose()
+                .map_err(|error| error.to_string())
+        });
+        match taken {
+            Ok(Some(_)) => agentrun_node::METRICS
+                .network_policy_content_reads_total
+                .with(PolicyReadSource::Closure)
+                .inc(),
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                %sandbox,
+                digest,
+                error,
+                "a checkpoint did not give the inline policy of its run: the cell is asked"
+            ),
+        }
+    }
+    let left = until.saturating_duration_since(tokio::time::Instant::now());
+    let sync = shared.settings.policy_sync.as_ref();
+    ensure_policies(&native, sync, &sandbox.tenant(), network, left).await
 }
 
 /// The node's answer to a network its catalog does not bind.

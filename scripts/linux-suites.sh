@@ -105,6 +105,20 @@ if [ -f "${here}/acceptance-lib.sh" ]; then
     done || true
 fi
 
+# The flows of the host's own table that carry an admission's mark, the top bit set, from the
+# listing of conntrack(8) on stdin: "<protocol> zone=<zone> mark=<mark>" each. A node's hub has its
+# own table, which goes with its namespace; the worker's onward flows are in the host's.
+marked_flows() {
+    awk '{
+        mark = ""; zone = "zone=0"
+        for (i = 1; i <= NF; i++) {
+            if ($i ~ /^mark=/) mark = substr($i, 6)
+            if ($i ~ /^zone=/) zone = $i
+        }
+        if (mark + 0 >= 2147483648) print $1, zone, "mark=" mark
+    }' | sort -u
+}
+
 # The host's state the suites may leave behind, one sorted list per kind.
 snapshot() { # <dir>
     local dir=$1
@@ -118,7 +132,14 @@ snapshot() { # <dir>
     done || true; } | sort -u > "${dir}/loops"
     find /sys/fs/cgroup -mindepth 1 -maxdepth 3 -type d 2> /dev/null | sort -u > "${dir}/cgroups" || true
     findmnt -rn -o TARGET 2> /dev/null | sort -u > "${dir}/mounts" || true
+    { ip rule show && ip -6 rule show; } 2> /dev/null | sort -u > "${dir}/rules" || true
+    { ip route show table all && ip -6 route show table all; } 2> /dev/null \
+        | sed -E 's/ (expires|hoplimit|pref) [^ ]+//g; s/[[:space:]]+$//' | sort -u > "${dir}/routes" || true
+    ip neigh show nud permanent 2> /dev/null | sort -u > "${dir}/neighbours" || true
+    { [ -z "${conntrack}" ] || sudo -n "${conntrack}" -L 2> /dev/null | marked_flows; } > "${dir}/flows" || true
 }
+conntrack=$(PATH="${PATH}:/usr/sbin:/sbin" command -v conntrack || true)
+[ -n "${conntrack}" ] || line "NOTE no conntrack(8) here: the flows that the suites leave are not compared"
 snapshot "${out}/host-before"
 
 if [ "${load_modules}" -eq 1 ]; then
@@ -190,6 +211,7 @@ fi
 named_suites=(
     "native network|-p agentrun-net --test kernel|--test-threads 4"
     "native network start|-p agentrun-net --test hub_start|--test-threads 4"
+    "native direct routes|-p agentrun-net --test direct|--test-threads 4"
     "native admission|-p agentrun-egress --test interception|--test-threads 2"
     "native flow transfer|-p agentrun-daemon --test connections a_live_update|--test-threads 1"
     "guest network init|-p agentrun-linux-agent --lib net::|--test-threads 1"
@@ -271,17 +293,17 @@ for suite in "${named_suites[@]}"; do
 done
 
 # What the suites left behind: anything on the host after them that was not there before. Network
-# namespaces, nft tables, ublk devices and loop devices are root's alone and fail the run; links,
-# cgroups and mounts are noted only, because other tenants' containers and sessions make them
-# all the time.
+# namespaces, nft tables, ublk devices, loop devices, routing rules, permanent neighbours and flows
+# of an admission are root's alone and fail the run; links, routes, cgroups and mounts are noted
+# only, because other tenants' containers and sessions make them all the time.
 snapshot "${out}/host-after"
-for kind in netns nft ublk loops links cgroups mounts; do
-    left=$(comm -13 "${out}/host-before/${kind}" "${out}/host-after/${kind}" | head -20 | paste -sd ' ' -)
+for kind in netns nft ublk loops rules neighbours flows links routes cgroups mounts; do
+    left=$(comm -13 "${out}/host-before/${kind}" "${out}/host-after/${kind}" | head -20 | paste -sd '|' - | sed 's/|/ | /g')
     if [ -z "${left}" ]; then
         row "left:${kind}" ok "nothing left behind"
     else
         case "${kind}" in
-            netns | nft | ublk | loops) row "left:${kind}" FAIL "left behind: ${left}" ;;
+            netns | nft | ublk | loops | rules | neighbours | flows) row "left:${kind}" FAIL "left behind: ${left}" ;;
             *) line "WARN new ${kind} since the suites started (maybe another tenant's): ${left}" ;;
         esac
     fi

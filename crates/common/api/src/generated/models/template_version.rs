@@ -23,6 +23,9 @@ pub struct TemplateVersion {
     pub start: Option<models::TemplateStart>,
     #[serde(rename = "mount_slots")]
     pub mount_slots: Vec<models::TemplateMountSlot>,
+    /// The scratch disks that its registration declared.
+    #[serde(rename = "scratch_disks")]
+    pub scratch_disks: Vec<models::TemplateScratchDisk>,
     #[serde(rename = "tools_release", deserialize_with = "Option::deserialize")]
     pub tools_release: Option<String>,
     #[serde(rename = "published")]
@@ -32,6 +35,11 @@ pub struct TemplateVersion {
     /// The node classes of the cell and whether a startup checkpoint of the version restores on each. Counted at the read from the nodes that take the caller's creates now; absent where this replica hears no node.
     #[serde(rename = "coverage", skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Vec<models::TemplateCoverage>>,
+    /// The read-only layers under the root's own disk, the base first. Two versions that name one layer share what the origin stores of it. Empty where the root is one whole disk.
+    #[serde(rename = "layers")]
+    pub layers: Vec<models::TemplateLayer>,
+    #[serde(rename = "disk_digest", skip_serializing_if = "Option::is_none")]
+    pub disk_digest: Option<String>,
     /// The root disk's size in bytes: what each start of the version is charged at least.
     #[serde(rename = "virtual_size")]
     pub virtual_size: u64,
@@ -52,9 +60,11 @@ impl TemplateVersion {
         origin: String,
         start: Option<models::TemplateStart>,
         mount_slots: Vec<models::TemplateMountSlot>,
+        scratch_disks: Vec<models::TemplateScratchDisk>,
         tools_release: Option<String>,
         published: bool,
         startups: Vec<models::StartupCheckpoint>,
+        layers: Vec<models::TemplateLayer>,
         virtual_size: u64,
         created_at_ms: u64,
     ) -> TemplateVersion {
@@ -67,10 +77,13 @@ impl TemplateVersion {
             origin,
             start,
             mount_slots,
+            scratch_disks,
             tools_release,
             published,
             startups,
             coverage: None,
+            layers,
+            disk_digest: None,
             virtual_size,
             runtime: None,
             created_at_ms,

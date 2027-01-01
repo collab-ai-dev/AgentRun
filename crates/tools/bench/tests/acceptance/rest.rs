@@ -2500,16 +2500,24 @@ fn v10b() -> Outcome {
             matches!(answer, SnapshotOutcome::Sealed(_)),
             "the snapshot is not sealed"
         );
+        // The snapshot's answer waits for no hook of the source that runs on.
+        let deadline = std::time::Instant::now() + SETTLE;
+        loop {
+            let ran = node.workload.controls.hooks_run.lock().clone();
+            if ran.contains(&HookPoint::AfterRestore) {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "the source never ran its after_restore hook: {ran:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let read = client.get_sandbox(&id).await.ctx("get")?;
         ensure!(
             state(&read) == "running",
             "the source answers `{}`",
             state(&read)
-        );
-        let ran = node.workload.controls.hooks_run.lock().clone();
-        ensure!(
-            ran.contains(&HookPoint::AfterRestore),
-            "the source never ran its after_restore hook: {ran:?}"
         );
         Ok(())
     })
@@ -3212,7 +3220,11 @@ fn v11() -> Outcome {
         .settle_memory_encode(artifact, move || Ok(b))
         .map_err(|e| e.to_string())?;
     ensure!(
-        matches!(settled, Settled::Installed { encoded: false, .. }),
+        // The node's own pass may have come first.
+        matches!(
+            settled,
+            Settled::Installed { encoded: false, .. } | Settled::Gone
+        ),
         "the retry encoded: {settled:?}"
     );
     ensure!(
@@ -3245,7 +3257,7 @@ fn v11() -> Outcome {
     let a = crate::r2::seeded_chain(artifact, 0xa)?;
     let c = crate::r2::seeded_chain(artifact, 0xc)?;
     crate::r2::crashed_state(&engine, artifact, &c, true)?;
-    let reset = agentrun_node::EncodeRecord::pending();
+    let reset = agentrun_node::EncodeRecord::owed(None, 0);
     engine
         .store()
         .node()

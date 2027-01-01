@@ -4,8 +4,10 @@ use super::*;
 
 #[test]
 fn a_directory_of_this_boot_is_kept_and_one_of_another_is_discarded_whole() {
-    let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join("decoded");
+    let temporary = tempfile::tempdir().unwrap();
+    // A claim names the directory itself, and the way to a temporary one may lead over a link.
+    let home = fs::canonicalize(temporary.path()).unwrap();
+    let dir = home.join("decoded");
     // No directory yet: a fresh one of this boot.
     assert_eq!(claim_for_boot(&dir, "boot-1").unwrap(), Claimed::Fresh);
     assert_eq!(fs::read_to_string(dir.join(BOOT_FILE)).unwrap(), "boot-1");
@@ -18,7 +20,7 @@ fn a_directory_of_this_boot_is_kept_and_one_of_another_is_discarded_whole() {
     }
     // Another boot: the whole directory is aside, and a fresh one with its mode stands.
     let claimed = claim_for_boot(&dir, "boot-2").unwrap();
-    let aside = home.path().join("decoded-discarded-0");
+    let aside = home.join("decoded-discarded-0");
     assert_eq!(
         claimed,
         Claimed::Discarded {
@@ -34,16 +36,16 @@ fn a_directory_of_this_boot_is_kept_and_one_of_another_is_discarded_whole() {
     assert_eq!(
         claim_for_boot(&dir, "boot-3").unwrap(),
         Claimed::Discarded {
-            discarded: home.path().join("decoded-discarded-1")
+            discarded: home.join("decoded-discarded-1")
         }
     );
     // A start removes all that it finds, and leaves what only looks alike.
-    fs::create_dir(home.path().join("decoded-discarded-x")).unwrap();
-    fs::create_dir(home.path().join("decoded-discarded-")).unwrap();
+    fs::create_dir(home.join("decoded-discarded-x")).unwrap();
+    fs::create_dir(home.join("decoded-discarded-")).unwrap();
     assert_eq!(remove_discarded(&dir).unwrap(), 2);
     assert_eq!(remove_discarded(&dir).unwrap(), 0);
-    assert!(home.path().join("decoded-discarded-x").exists());
-    assert!(home.path().join("decoded-discarded-").exists());
+    assert!(home.join("decoded-discarded-x").exists());
+    assert!(home.join("decoded-discarded-").exists());
     assert_eq!(claim_for_boot(&dir, "boot-3").unwrap(), Claimed::Kept);
 }
 

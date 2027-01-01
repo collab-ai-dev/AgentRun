@@ -323,6 +323,18 @@ pub struct RemoteDisk {
     pub base: Option<ChainBase>,
 }
 
+/// The flat image that the node offers a restore of `remote` for its memory.
+pub(crate) fn memory_image<D: Driver + 'static>(
+    core: &Core<D>,
+    remote: &RemoteCheckpoint,
+) -> Option<PathBuf> {
+    let chain = remote.served.as_ref()?.memory.as_ref()?;
+    let document =
+        agentrun_artifact_format::MemoryChainDocument::decode(chain.manifest.as_bytes()).ok()?;
+    let generations = crate::flat::GenerationNames::of_chain(document.document());
+    core.flat.offer(&generations).map(|offer| offer.image)
+}
+
 /// The origin's key of the object `name`: the copy the root grants it, else its name.
 pub(crate) fn granted_key(grants: &[Grant], name: agentrun_artifact_format::ObjectName) -> String {
     let blob = name.to_string();
@@ -595,10 +607,20 @@ impl<D: Driver + 'static> Engine<D> {
             })
             .collect::<Result<Vec<_>>>()?;
         let received = Instant::now();
-        let root = core.settings.snapshots_dir();
+        // Beside what it stands on: the memory image that its restore maps, or the image under
+        // its disks.
+        let template = (disks.iter())
+            .find_map(|disk| disk.base)
+            .map(|base| chain_documents::decoded_name(base.image.as_bytes()));
+        let directory = core.closure_directory(artifact_id, template.as_deref(), |shards| {
+            memory_image(core, remote).or_else(|| {
+                (documents.iter())
+                    .find_map(|document| chain_documents::template_base(shards, document))
+                    .map(|(image, _)| image)
+            })
+        });
         let name = format!("{FETCHED_CLOSURE}{artifact_id}");
-        let directory = root.join(&name);
-        let staging = root.join(format!(".{name}.tmp"));
+        let staging = directory.with_file_name(format!(".{name}.tmp"));
         prepare_staging(&staging)?;
         let budget_left = budget.saturating_sub(received.elapsed());
         let deadline_ms = core
@@ -821,6 +843,8 @@ impl<D: Driver + 'static> Engine<D> {
             envd: None,
             layout: crate::entry::capture::sealed_layout(&directory),
         };
+        // What it takes is measured from now on, and no more estimated.
+        core.homes.decoded(&name);
         let sealing = record_checkpoint(core, *artifact_id, SNAPSHOT_KIND, &record, &operation)?;
         kp::kp_rr1(&operation);
         let grants = remote.served.as_ref().map(|served| &served.grants[..]);
@@ -1059,7 +1083,8 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<()> {
         let grants = served.map_or(&[][..], |served| served.grants.as_slice());
         let core = &self.core;
-        let data = &core.settings.data_dir;
+        // A link crosses no filesystem: the image is of the closure's own data directory.
+        let data = core.data_dir_of(directory);
         let fetched = directory.with_file_name(format!(
             ".{}.d{}.layers.tmp",
             directory
@@ -1129,7 +1154,7 @@ impl<D: Driver + 'static> Engine<D> {
                 });
                 core.room_to_bring(data, &need, true, until)
             };
-            let base = match (chain_documents::template_base(data, &document), named) {
+            let base = match (chain_documents::template_base(&[data], &document), named) {
                 (Some(held), _) => Some(held),
                 (None, Some(named)) => {
                     let count = usize::try_from(named.layers).unwrap_or(usize::MAX);
@@ -1241,6 +1266,13 @@ impl<D: Driver + 'static> Engine<D> {
     /// restore of it needs nothing fetched.
     pub fn holds_artifact(&self, artifact_id: &ArtifactId) -> bool {
         self.holds_checkpoint(artifact_id)
+    }
+
+    /// The canonical bytes of the inline network policy that the checkpoint `artifact_id`, which
+    /// the node holds, carries; none where it carries none.
+    pub fn carried_policy(&self, artifact_id: &ArtifactId) -> Result<Option<Vec<u8>>> {
+        let record = load_checkpoint(&self.core, artifact_id)?;
+        crate::entry::carried_policy::read(std::path::Path::new(&record.directory))
     }
 
     /// Whether the node holds the checkpoint `artifact_id` as one it captured, not as a closure

@@ -634,6 +634,9 @@ store_call() { # <token-file> <method> <path> [body]
 node_admin() { # <index> <method> <path> [body]: the node's admin routes
   mc_http "${last}" "$2" "$(node_url "$1")$3" "${secrets}/admin-token" "${4-}"
 }
+node_network() { # <index>: what the node's network holds, with the slots of its runs
+  [[ "$(node_admin "$1" GET "/v1/network?slots=true&limit=500")" == 200 ]] && answer
+}
 node_control() { # <index> <method> <path> [body]: the node's control token
   mc_http "${last}" "$2" "$(node_url "$1")$3" "${secrets}/$(node_stem "$1")-control-token" "${4-}"
 }
@@ -4130,6 +4133,9 @@ section_kill() {
   asked="$(proxy_count 'agentrun_ingress_api_calls_total{outcome="final"}')"
   check "it answers 410 again" gone "${url}"
   acc_expect "and asks no API server for it" "${asked}" "$(proxy_count 'agentrun_ingress_api_calls_total{outcome="final"}')"
+  for (( k = 0; k < nodes; k++ )); do
+    acc_hub_settled "after the kill, node $(( k + 1 ))" node_network "${k}"
+  done
   errors="$(cat "${report_dir}"/*.log 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | grep -c ' ERROR ' || true)"
   acc_note "ERROR lines across every log: ${errors}"
 }
@@ -4835,15 +4841,32 @@ section_live_mounts_migration() {
   kill_sandbox "${id}" > /dev/null
 }
 
-policy_reads_unported() { # <step>
-  local reads
-  reads="$(nodes_series 'agentrun_network_policy_content_reads_total{source="control_plane"}')"
-  acc_unported "$1" "a checkpoint's closure carries no network policy document, so a node reads an inline one from the control plane (the nodes counted ${reads} such reads)"
+policy_reads_of() { # <node index> <source>: the inline policies the node read from it; "?" where it does not say
+  local file="${work}/policy-reads.prom" value
+  [[ "$(node_metrics "$1" "${file}")" == 200 ]] || { echo '?'; return; }
+  value="$(awk -v name="agentrun_network_policy_content_reads_total{source=\"$2\"}" '$1 == name { print $2 }' "${file}")"
+  [[ "${value}" =~ ^[0-9]+$ ]] && echo "${value}" || echo '?'
+}
+policy_reads_mark() { # remembers what each node read from the control plane so far
+  local i
+  policy_reads=()
+  for (( i = 0; i < nodes; i++ )); do
+    policy_reads[i]="$(policy_reads_of "${i}" control_plane)"
+  done
+}
+policy_reads_none() { # every node read no inline policy from the control plane since the mark
+  local i now
+  for (( i = 0; i < nodes; i++ )); do
+    now="$(policy_reads_of "${i}" control_plane)"
+    [[ "${now}" == '?' ]] && now="a node that does not say"
+    acc_expect "${node_ids[i]} read no inline policy from the control plane" "${policy_reads[i]}" "${now}"
+  done
 }
 
 section_inline_policy() {
   acc_note "an inline policy restored from the checkpoint's closure"
-  local network id k t
+  local network id k t carried
+  policy_reads_mark
   network="{\"egress_mode\":\"native\",\"adapter_profile_version\":${adapter_version},\"inspection\":\"http_tls_sni\",\"policy\":{\"restrictions\":[],\"inline\":{\"allow\":{\"mode\":\"unrestricted\"},\"deny\":[{\"transport\":\"tcp\",\"cidrs\":[\"192.0.2.0/24\"]}]}},\"dns\":{\"servers\":[{\"address\":\"${witness_v6}\",\"port\":${witness_port}}]}}"
   if ! id="$(new_sandbox "$(boot_body "" "" ",\"network\":${network}")")"; then
     acc_fail "a create with an inline policy was not served: $(head -c 300 "${last}")"
@@ -4852,22 +4875,19 @@ section_inline_policy() {
   resolves_both "with an inline policy" "${id}"
   k="$(owner_index "${id}")"; k="${k:-0}"
   t="$(next_node "${k}")"
+  carried="$(policy_reads_of "${t}" closure)"
   read -r status _ <<< "$(move "${id}" "${t}")"
   acc_expect "it moves to a node that never held the policy" completed "${status}"
   resolves_both "after the move" "${id}"
-  policy_reads_unported "its new node read the policy from the checkpoint's closure"
-  local i
-  for (( i = 0; i < nodes; i++ )); do
-    policy_reads_unported "${node_ids[i]} read no inline policy from the control plane"
-  done
+  [[ "${carried}" == '?' ]] || carried=$(( carried + 1 ))
+  acc_expect "its new node read the policy from the checkpoint's closure" "${carried}" "$(policy_reads_of "${t}" closure)"
+  policy_reads_none
   pause "${id}" '{"retention":"archived"}' > /dev/null
   wait_state "${id}" paused 120 || acc_fail "the inline-policy sandbox did not archive"
   resume "${id}" > /dev/null
   wait_state "${id}" running 120 || acc_fail "the inline-policy sandbox did not resume"
   resolves_both "after an archive and a resume" "${id}"
-  for (( i = 0; i < nodes; i++ )); do
-    policy_reads_unported "${node_ids[i]} read no inline policy from the control plane"
-  done
+  policy_reads_none
   sleep 3
   local status
   status="$(api GET "/v1/sandboxes/${id}/usage")"
@@ -6544,7 +6564,8 @@ envd_sampled() { # <id>: the sandbox's usage carries the SDK daemon's figures
 
 e2b_inline_archived_resume() { # after the e2b drill, which registered its template e2b
   acc_note "an e2b sandbox with an inline policy, archived and resumed"
-  local id status i file="${work}/e2b-inline.json" metrics="${work}/e2b-metrics.json"
+  policy_reads_mark
+  local id status file="${work}/e2b-inline.json" metrics="${work}/e2b-metrics.json"
   status="$(mc_http "${file}" POST "${api_url}${e2b_prefix}/sandboxes" - \
     '{"templateID":"e2b","timeout":300,"network":{"denyOut":["192.0.2.0/24"]}}' \
     -H "X-API-KEY: $(cat "${secrets}/e2b-key")")"
@@ -6571,9 +6592,7 @@ e2b_inline_archived_resume() { # after the e2b drill, which registered its templ
   else
     acc_fail "the archived e2b sandbox did not resume: $(head -c 300 "${last}")"
   fi
-  for (( i = 0; i < nodes; i++ )); do
-    policy_reads_unported "${node_ids[i]} read no inline policy from the control plane"
-  done
+  policy_reads_none
   status="$(kill_sandbox "${id}")"
   status_is "the e2b sandbox with an inline policy is ended" 200 "${status}"
 }

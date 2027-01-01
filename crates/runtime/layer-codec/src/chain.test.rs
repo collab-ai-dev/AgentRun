@@ -35,7 +35,7 @@ fn spans(view: &[SegmentMapping]) -> Vec<(u64, u64, u64, bool, u8)> {
 fn a_later_layer_overwrites_what_it_covers() {
     let base = [m(0, 100, 8, false), m(200, 50, 0, true)];
     let upper = [m(10, 20, 8, false), m(90, 120, 30, true)].map(|m| m.with_tag(1));
-    let view = overlay(&base, &upper);
+    let view = overlay(&base, &upper, usize::MAX);
     assert_eq!(
         spans(&view),
         vec![

@@ -3,11 +3,11 @@ id: 275
 title: "No trusted direct route is built"
 type: feature
 labels: [type/feature, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-27
-closed: null
+closed: 2027-01-01
 milestone: none
-resolution: null
+resolution: "fixed in 87247f40"
 ---
 
 ## Summary
@@ -37,16 +37,14 @@ One of two, and it is the owner's to say which:
 
 ## Acceptance criteria
 
-For the first choice:
+The owner took the first choice on 2027-01-01.
 
-- [ ] A policy that allows a whole selector sends its flows past the worker; one that allows a part of it, or denies one address of it, does not.
-- [ ] After a live update to a policy without the destination, no further packet of the guest passes on an open flow.
-- [ ] Of two selectors that overlap, each address and port is reached only by the sandboxes permitted it.
-- [ ] A restart with another list leaves no permission of the earlier one.
+- [x] A policy that allows a whole selector sends its flows past the worker; one that allows a part of it, or denies one address of it, does not.
+- [x] After a live update to a policy without the destination, no further packet of the guest passes on an open flow.
+- [x] Of two selectors that overlap, each address and port is reached only by the sandboxes permitted it.
+- [x] A restart with another list leaves no permission of the earlier one.
 
-For the second:
-
-- [ ] No link, route or setting of the host exists for the hub, and guests reach what they reached.
+`crates/runtime/net/tests/direct.rs` shows each over a hub of the kernel. Its test of the bound on direct flows runs only where `nft_connlimit` is loaded. What a route saves against a worker is not measured: that is a load run.
 
 ## References
 

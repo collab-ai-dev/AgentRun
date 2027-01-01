@@ -3,9 +3,11 @@ id: 79
 title: "The remote process opens no sparse chunk cache: a hot fill keeps nothing, and every served device's miss fetches from the origin again"
 type: bug
 labels: [type/bug, area/remote, area/node, priority/p1, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-09
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 83d68409"
 ---
 
 ## Summary

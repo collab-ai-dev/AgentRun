@@ -26,7 +26,8 @@
 //!   slots of its running guests are taken over as the store names them with each run's admission
 //!   ([`SlotBook::held_slot`]), and its stock is reclaimed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -41,7 +42,10 @@ use agentrun_net::{
     TapSettings, Told, Work, Zone,
 };
 use agentrun_node::StandingSlot;
-use agentrun_node::subsystems::HeldSlot;
+use agentrun_node::subsystems::{
+    AddressState, HeldSlot, HeldSlotState, NetworkState, StockState, SweepPassState, SweepState,
+    TakenSlots,
+};
 use ahash::AHashMap;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
@@ -150,7 +154,8 @@ struct Claiming {
 struct Book {
     ipam: Ipam,
     stock: SlotStock<Slot>,
-    held: AHashMap<SandboxId, Held>,
+    /// In their order, so that a page of them is read and no more.
+    held: BTreeMap<SandboxId, Held>,
     claiming: AHashMap<SandboxId, Claiming>,
     next_claim: u64,
     /// Claims that wait for a slot or a permit.
@@ -172,6 +177,17 @@ struct Book {
     is_closed: bool,
     /// The addresses given out early that the metrics know of.
     early_told: u64,
+    last_pass: Option<EndedPass>,
+}
+
+/// The last pass of the sweep over retired generations.
+#[derive(Clone, Copy, Debug)]
+struct EndedPass {
+    at: Instant,
+    took: Duration,
+    /// The generations that it took, and those of them that it did not remove.
+    taken: usize,
+    left: usize,
 }
 
 /// What the book is built from.
@@ -446,7 +462,7 @@ impl SlotBook {
             book: Mutex::new(Book {
                 ipam,
                 stock,
-                held: AHashMap::new(),
+                held: BTreeMap::new(),
                 claiming: AHashMap::new(),
                 next_claim: 0,
                 waiting: 0,
@@ -459,6 +475,7 @@ impl SlotBook {
                 timed_worker: None,
                 is_closed: false,
                 early_told: 0,
+                last_pass: None,
             }),
             supplied: Condvar::new(),
             claimed: Condvar::new(),
@@ -480,6 +497,69 @@ impl SlotBook {
     /// Where every slot is.
     pub fn counts(&self) -> SlotCounts {
         self.book.lock().counts()
+    }
+
+    /// What the book holds, for an operator.
+    pub fn state(&self) -> NetworkState {
+        let taken = |how| NET_METRICS.supplied(how);
+        let book = self.book.lock();
+        let (counts, addresses) = (book.counts(), book.ipam.counts());
+        NetworkState {
+            hub: self.names.hub(),
+            uplink: self.names.uplink_root().to_string(),
+            stock: StockState {
+                target: counts.target,
+                ready: counts.ready,
+                building: book.stock.building() + book.stock.recycling(),
+                attaching: counts.attaching,
+                pooled: counts.pooled,
+                held: counts.held,
+                released: counts.released,
+                doomed: counts.doomed,
+                strays: counts.strays,
+                waiting: counts.waiting,
+            },
+            taken: TakenSlots {
+                ready: taken(Supplied::Ready),
+                waited: taken(Supplied::Waited),
+                built: taken(Supplied::Built),
+                refused: taken(Supplied::Refused),
+            },
+            addresses: AddressState {
+                in_use: addresses.live,
+                sweeping: addresses.sweeping,
+                cooling: addresses.cooling,
+                free: addresses.free,
+            },
+            sweep: SweepState {
+                waiting: book.ipam.waiting_for_sweep(),
+                oldest_secs: (book.ipam.oldest_retired()).map(|since| since.elapsed().as_secs()),
+                apart: book.ipam.set_apart(),
+                last: book.last_pass.map(|pass| SweepPassState {
+                    ended_secs_ago: pass.at.elapsed().as_secs(),
+                    took_ms: u64::try_from(pass.took.as_millis()).unwrap_or(u64::MAX),
+                    taken: pass.taken,
+                    left: pass.left,
+                }),
+            },
+        }
+    }
+
+    /// The slots that runs hold, of the `most` sandboxes that come after `after`.
+    pub fn held_page(&self, after: Option<SandboxId>, most: usize) -> Vec<HeldSlotState> {
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let book = self.book.lock();
+        let held = book.held.range((from, Bound::Unbounded)).take(most);
+        held.map(|(sandbox, held)| HeldSlotState {
+            sandbox: *sandbox,
+            run: held.run,
+            tap: held.slot.tap.to_string(),
+            zone: held.slot.generation.zone.get(),
+            subnet: held.slot.generation.subnet,
+            admissions: held.admissions.len(),
+            vmms: held.vmms.len(),
+        })
+        .collect()
     }
 
     /// Generations waiting for the sweep.
@@ -1304,12 +1384,19 @@ impl SlotBook {
         self.wake_claim(book);
     }
 
-    /// A pass over the generations of [`SlotBook::sweep_due`] ended: the IPAM gives out again
-    /// what is done (the addresses after the reuse delay), sets apart what failed alone, and
-    /// keeps the rest for the next pass.
-    pub fn pass_ended(&self, pass: &Halved<Retired>) {
+    /// A pass over the generations of [`SlotBook::sweep_due`] ended, `took` after it began: the
+    /// IPAM gives out again what is done (the addresses after the reuse delay), sets apart what
+    /// failed alone, and keeps the rest for the next pass.
+    pub fn pass_ended(&self, pass: &Halved<Retired>, took: Duration) {
         let mut book = self.book.lock();
-        book.ipam.pass_ended(pass, Instant::now());
+        let (at, left) = (Instant::now(), pass.alone.len() + pass.again.len());
+        book.ipam.pass_ended(pass, at);
+        book.last_pass = Some(EndedPass {
+            at,
+            took,
+            taken: pass.done.len() + left,
+            left,
+        });
         self.gave_back(&mut book);
     }
 
@@ -1378,7 +1465,7 @@ impl SlotBook {
             held_by,
         };
         let mut slots = Vec::new();
-        for (sandbox, held) in book.held.drain() {
+        for (sandbox, held) in std::mem::take(&mut book.held) {
             let held_by = Some((sandbox.to_string(), held.run));
             slots.push(record(&held.slot, SlotState::Held, held_by));
         }

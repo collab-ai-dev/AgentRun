@@ -88,17 +88,17 @@ fn any<T>(items: Option<&Vec<T>>) -> bool {
     items.is_some_and(|items| !items.is_empty())
 }
 
-/// Refuses what the registered `start` and `slots` of a version ask of its guests, which are of
-/// `profile`.
+/// Refuses what the registered `start` of a version asks of its guests, which are of `profile`,
+/// and where it `mounts` anything, by a slot or a scratch disk, that.
 pub(crate) fn check_version(
     profile: &GuestProfile,
     start: Option<&public::TemplateStart>,
-    slots: bool,
+    mounts: bool,
 ) -> Result<()> {
     admit_all(
         profile,
         [
-            (GuestOperation::Mount, slots),
+            (GuestOperation::Mount, mounts),
             (
                 GuestOperation::TemplateStart,
                 start.is_some_and(|start| {

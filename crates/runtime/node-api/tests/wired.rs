@@ -573,6 +573,151 @@ async fn a_restore_binds_the_network_its_checkpoint_s_run_was_bound_to() {
     );
 }
 
+/// A resolver whose one checkpoint carries `policy`, and whose origin holds nothing else of it.
+#[derive(Debug)]
+struct Carrying {
+    policy: Vec<u8>,
+    read: parking_lot::Mutex<Vec<String>>,
+}
+
+impl agentrun_node_api::ArtifactResolver for Carrying {
+    fn checkpoint(
+        &self,
+        _descriptor: &internal::AuthorizedArtifactDescriptor,
+        _sandbox: SandboxId,
+        _mode: internal::ResumeMode,
+        _deadline_unix_ms: u64,
+    ) -> Result<
+        (
+            agentrun_node::RemoteCheckpoint,
+            Vec<agentrun_node::RemoteDisk>,
+        ),
+        agentrun_error::BoxError,
+    > {
+        Err(agentrun_error::BoxError::new(
+            agentrun_node::EngineError::RemoteRefused {
+                what: "a closure's read".to_owned(),
+                reason: "the origin holds no file of it".to_owned(),
+                retryable: false,
+                location: snafu::location!(),
+            },
+        ))
+    }
+
+    fn network_policy(
+        &self,
+        descriptor: &internal::AuthorizedArtifactDescriptor,
+        _sandbox: SandboxId,
+        deadline_unix_ms: u64,
+    ) -> Result<Option<Vec<u8>>, agentrun_error::BoxError> {
+        assert!(deadline_unix_ms > 0);
+        let ready = descriptor.ready.as_ref().unwrap();
+        self.read.lock().push(ready.artifact_id.clone());
+        Ok(Some(self.policy.clone()))
+    }
+
+    fn template(
+        &self,
+        _registered: &internal::RegisteredTemplateRef,
+        _reference: &str,
+        _deadline_unix_ms: u64,
+    ) -> Result<agentrun_node::RegisteredRoot, agentrun_error::BoxError> {
+        unreachable!("no template is pulled here")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_takes_its_inline_policy_of_the_checkpoint_and_asks_no_cell() {
+    let inline = |cidr: &str| {
+        let document: internal::NetworkPolicyDocument = serde_json::from_value(json!({
+            "allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": [cidr]}]},
+            "deny": []
+        }))
+        .unwrap();
+        let policy = agentrun_node::policies::canonical(&document).unwrap();
+        let bytes = policy.canonical_bytes().as_bytes().to_vec();
+        (document, policy.digest().to_string(), bytes)
+    };
+    let (_, held, held_bytes) = inline("10.0.0.0/8");
+    let (_, published, published_bytes) = inline("10.1.0.0/16");
+    let (kept, known, _) = inline("10.2.0.0/16");
+    let catalog = agentrun_node::policies::PolicyCatalog::in_memory();
+    let cell = std::sync::Arc::new(Contents {
+        catalog: catalog.clone(),
+        kept,
+        asked: parking_lot::Mutex::default(),
+    });
+    let resolver = std::sync::Arc::new(Carrying {
+        policy: published_bytes,
+        read: parking_lot::Mutex::default(),
+    });
+    let (policies, sync) = (catalog.clone(), std::sync::Arc::clone(&cell));
+    let resolves = std::sync::Arc::clone(&resolver);
+    let node = TestNode::build(
+        move |engine, api| {
+            engine.max_network_slots = 64;
+            engine.ceiling = Charge::new(64, 1_000_000, 10_000_000, 100_000_000, 64);
+            api.native_network = true;
+            api.policies = Some(policies);
+            api.policy_sync = Some(sync);
+            api.resolver = Some(resolves);
+        },
+        true,
+    );
+    let router = node.router();
+    let artifact = snapshot(&node);
+    let directory = (node.engine().checkpoint_record(&artifact).unwrap()).directory;
+    let carried = std::path::Path::new(&directory).join("network-policy");
+    std::fs::write(&carried, held_bytes).unwrap();
+    let restore = |inline_digest: &str, source: Option<Value>| {
+        let sandbox = SandboxId::standalone_create(tenant(), node.tag());
+        let mut body = restore_body(&node, &artifact, 2, now_ms() + 300_000);
+        body["restore_spec"]["effective_network"]["policy"]["inline_digest"] = json!(inline_digest);
+        if let Some(source) = source {
+            body["source"] = source;
+        }
+        let (router, path) = (&router, verb(&sandbox, "restore"));
+        async move { call(router, "POST", &path, Some(CONTROL), &[], Some(body)).await }
+    };
+
+    // The node holds the checkpoint: its own files give the policy.
+    let restored = restore(&held, None).await;
+    assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
+    let network = &restored.body["sandbox"]["effective_network"];
+    assert_eq!(network["policy"]["inline_digest"], json!(held));
+    assert!(catalog.content_of(&held).is_some());
+
+    // It does not: the publication gives it, before anything else of the closure is read.
+    let elsewhere = "art1-t0a1b2c3-0123456789abcdef0123456789abcdef";
+    let ready = json!({
+        "kind": "ready",
+        "ready": {
+            "artifact_id": elsewhere,
+            "kind": "snapshot",
+            "manifest_digest": format!("sha256:{}", "a".repeat(64)),
+            "tenant_id": tenant().as_str(),
+            "compatibility_fingerprint": "f",
+            "cpu_template": "t2",
+            "agent_wire": "1.0",
+            "restore_format": {"family": "firecracker", "revision": 1},
+            "boot_fingerprint": format!("sha256:{}", "b".repeat(64)),
+            "ready_revision": 1,
+            "object_url": "origin://o/roots/sha256:00.01",
+            "object_access_expires_at": 0,
+        },
+    });
+    let unread = restore(&published, Some(ready)).await;
+    assert_ne!(unread.status, StatusCode::OK, "{:#}", unread.body);
+    assert!(catalog.content_of(&published).is_some());
+    assert_eq!(*resolver.read.lock(), vec![elsewhere.to_owned()]);
+    assert!(cell.asked.lock().is_empty(), "{:?}", cell.asked.lock());
+
+    // A file of another policy is not taken for the one that is named: the cell has that.
+    let restored = restore(&known, None).await;
+    assert_eq!(restored.status, StatusCode::OK, "{:#}", restored.body);
+    assert_eq!(*cell.asked.lock(), vec![known]);
+}
+
 /// The cell's side of a start's policy reads: it has one version of the policy `web`, which it
 /// says is revoked where `revoked` is set, and counts what was asked.
 #[derive(Debug)]
@@ -1256,6 +1401,80 @@ async fn disposition_answers_the_sandbox_a_take_of_running_stock_took() {
     valid::<internal::NodeOperationDisposition>(&disposition.body);
     assert_eq!(disposition.body["disposition"], "applied");
     assert_eq!(disposition.body["sandbox"]["sandbox_id"], stock.to_string());
+}
+
+/// What the node reaches, as a test says.
+#[derive(Debug, Default)]
+struct Reach(parking_lot::Mutex<Vec<internal::NodeNetworkRequirement>>);
+
+impl agentrun_node_api::NetworkReach for Reach {
+    fn reached(&self) -> Vec<internal::NodeNetworkRequirement> {
+        self.0.lock().clone()
+    }
+}
+
+/// The cell chose the node by what it stated last: what it reaches now decides, and a take that
+/// was answered with a sandbox answers it again whatever the node reaches since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_take_whose_network_the_node_does_not_reach_now_finds_no_stock() {
+    use internal::NodeNetworkRequirement::{EgressConnectV4, EgressConnectV6};
+    let reach = std::sync::Arc::new(Reach::default());
+    let of_node = std::sync::Arc::clone(&reach);
+    let node = TestNode::build(
+        |_, settings| {
+            settings.native_network = true;
+            settings.network_reach = Some(of_node);
+        },
+        true,
+    );
+    let router = node.router();
+    let key = "local:base:1x512:latency_sensitive:unlimited";
+    let stock = agentrun_identity::SandboxId::standalone_create(tenant(), node.tag());
+    node.engine()
+        .build_warm(agentrun_node::WarmBuildRequest {
+            create: node.boot_request(stock),
+            key: key.to_owned(),
+            network_open: false,
+        })
+        .unwrap();
+    let mut asked = network();
+    asked["required_capabilities"] = json!(["egress_connect_v6"]);
+    let operation = Uuid::now_v7();
+    for (reached, outcome) in [
+        (vec![], "no_warm"),
+        (vec![EgressConnectV4], "no_warm"),
+        (vec![EgressConnectV4, EgressConnectV6], "taken"),
+        (vec![], "taken"),
+    ] {
+        *reach.0.lock() = reached;
+        let body = json!({
+            "request_id": Uuid::now_v7(),
+            "expected_instance": {"node_id": "node1", "instance_uid": node.instance().uuid()},
+            "operation_id": operation,
+            "tenant_id": tenant().as_str(),
+            "key": key,
+            "resources": {"vcpus": 1, "mem_mib": 512, "disk_mib": 1024},
+            "effective_lifecycle": {"ttl_secs": 600, "on_expiry": "kill", "auto_resume": true},
+            "network": asked,
+            "labels": {},
+        });
+        valid::<internal::NodeTakeRequest>(&body);
+        let answer = call(
+            &router,
+            "POST",
+            "/internal/v1/warm:take",
+            Some(CONTROL),
+            &[],
+            Some(body),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+        assert_eq!(answer.body["outcome"], outcome, "{:#}", answer.body);
+        if outcome == "taken" {
+            let taken = &answer.body["sandbox"]["sandbox_id"];
+            assert_eq!(*taken, stock.to_string());
+        }
+    }
 }
 
 /// A node whose restore gate has `places` and whose starts lane has one.

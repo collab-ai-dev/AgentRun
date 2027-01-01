@@ -25,6 +25,7 @@ fn spec(kind: LaunchKind, argv: &[&str]) -> LaunchSpec {
         run_as: None,
         confinement: None,
         oom_score_adj: None,
+        whole_tree: WholeTree::Unasked,
     }
 }
 
@@ -45,6 +46,9 @@ fn only_no_confinement_or_the_kernel_runs_in_the_sentry() {
         workspace_id: None,
     });
     assert!(check_confinement(Some(&sandbox)).is_err());
+    assert!(check_tree(WholeTree::Unasked).is_ok());
+    assert!(check_tree(WholeTree::Preferred).is_ok());
+    assert!(check_tree(WholeTree::Required).is_err());
 }
 
 #[test]
@@ -215,6 +219,7 @@ async fn a_launch_into_the_sentry_keeps_its_oom_score_adj() {
         run_as: Some(RunAs::Root(RunAsRoot {})),
         confinement: Some(Confinement::Kernel(KernelConfinement {})),
         oom_score_adj: Some(-500),
+        whole_tree: WholeTree::Unasked,
     };
     let sentry = drill.sentry.clone();
     let asked = tokio::task::spawn_blocking(move || sentry.ask_start(&spec))

@@ -2,8 +2,10 @@
 //!
 //! A watch beats every [`BEAT`]. A process that misses [`MISSED_BEATS`] of them is hung, and so is
 //! one whose shared state leaves a probe unanswered for [`UNANSWERED_HUNG`] while its beats flow.
-//! A hung or down process's backings are withdrawn: every exchange but the watch is refused at
-//! once and retryably, so a create fails fast and placement chooses another node.
+//! One whose process or connection ended is down at once, and one that runs and speaks another
+//! major version is told apart from it. The backings of a hung or down process, or of one of
+//! another version, are withdrawn: every exchange but the watch is refused at once and retryably,
+//! so a create fails fast and placement chooses another node.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -12,6 +14,8 @@ use std::time::{Duration, Instant};
 use agentrun_node_channel::remote::v1 as wire;
 use parking_lot::Mutex;
 
+use crate::error::EngineError;
+use crate::metrics::RemoteHealthLabel;
 use crate::subsystems::RemoteChannel;
 
 /// The watch's beat interval.
@@ -39,6 +43,8 @@ pub enum Health {
     Hung,
     /// Its watch ended, and no beat was read since.
     Down,
+    /// It runs and speaks another major version of the channel, which this build refuses.
+    OtherVersion,
 }
 
 impl Health {
@@ -49,7 +55,7 @@ impl Health {
 
     /// Whether its backings are withdrawn: refused at once.
     pub fn withdrawn(self) -> bool {
-        matches!(self, Health::Hung | Health::Down)
+        matches!(self, Health::Hung | Health::Down | Health::OtherVersion)
     }
 
     fn text(self) -> &'static str {
@@ -59,6 +65,18 @@ impl Health {
             Health::NotServing => "not_serving",
             Health::Hung => "hung",
             Health::Down => "down",
+            Health::OtherVersion => "other_version",
+        }
+    }
+
+    fn label(self) -> RemoteHealthLabel {
+        match self {
+            Health::Unknown => RemoteHealthLabel::Unknown,
+            Health::Serving => RemoteHealthLabel::Serving,
+            Health::NotServing => RemoteHealthLabel::NotServing,
+            Health::Hung => RemoteHealthLabel::Hung,
+            Health::Down => RemoteHealthLabel::Down,
+            Health::OtherVersion => RemoteHealthLabel::OtherVersion,
         }
     }
 }
@@ -72,14 +90,22 @@ struct Beat {
     room_low: bool,
 }
 
+/// How a watch ended.
+#[derive(Debug)]
+struct Ended {
+    reason: String,
+    /// By the version of what answered.
+    is_version: bool,
+}
+
 #[derive(Debug, Default)]
 struct Seen {
     dialed: Option<Instant>,
     beat: Option<Beat>,
     /// Since when beats flow with no gap over two beats.
     flowing: Option<Instant>,
-    /// Why the last watch ended, until the next beat.
-    ended: Option<String>,
+    /// How the last watch ended, until the next beat.
+    ended: Option<Ended>,
 }
 
 /// What the node's watch of the remote process saw, and its judgement.
@@ -130,8 +156,19 @@ impl RemoteHealth {
 
     /// The watch ended, or no dial reaches the process, for `reason`.
     pub fn ended(&self, reason: impl Into<String>) {
+        self.end(reason.into(), false);
+    }
+
+    /// The watch ended, or no dial reaches the process, by `error`, which may be the version of a
+    /// process that runs.
+    pub fn ended_by(&self, error: &EngineError) {
+        let is_version = matches!(error, EngineError::RemoteVersion { .. });
+        self.end(error.to_string(), is_version);
+    }
+
+    fn end(&self, reason: String, is_version: bool) {
         *self.seen.lock() = Seen {
-            ended: Some(reason.into()),
+            ended: Some(Ended { reason, is_version }),
             ..Seen::default()
         };
     }
@@ -139,7 +176,12 @@ impl RemoteHealth {
     /// The judgement at `now`, with its reason.
     pub fn judge(&self, now: Instant) -> (Health, String) {
         let seen = self.seen.lock();
-        if let Some(reason) = &seen.ended {
+        if let Some(Ended { reason, is_version }) = &seen.ended {
+            // One that refuses a version does so at once: a dial that hears nothing found none.
+            let heard = |dialed| now.saturating_duration_since(dialed) < HUNG_AFTER;
+            if *is_version && seen.dialed.is_none_or(heard) {
+                return (Health::OtherVersion, reason.clone());
+            }
             return (
                 Health::Down,
                 format!("no beat since its watch ended: {reason}"),
@@ -209,7 +251,7 @@ impl RemoteHealth {
         Ok(health)
     }
 
-    /// Sets the gauge, and logs a change of judgement.
+    /// Sets the gauges, and logs a change of judgement.
     fn report(&self) {
         let (health, reason) = self.judged();
         crate::metrics::METRICS
@@ -219,6 +261,11 @@ impl RemoteHealth {
         if *reported == Some(health) {
             return;
         }
+        let gauge = &crate::metrics::METRICS.remote_health;
+        if let Some(before) = *reported {
+            gauge.with(before.label()).set(0);
+        }
+        gauge.with(health.label()).set(1);
         let from = reported.map_or("unknown", Health::text);
         *reported = Some(health);
         if health.withdrawn() {
@@ -244,7 +291,7 @@ fn watch_loop(weak: &Weak<RemoteHealth>, channel: &RemoteChannel) {
             };
             match &dialed {
                 Ok(_) => health.dialed(Instant::now()),
-                Err(error) => health.ended(error.to_string()),
+                Err(error) => health.ended_by(error),
             }
             health.report();
         }
@@ -262,7 +309,7 @@ fn watch_loop(weak: &Weak<RemoteHealth>, channel: &RemoteChannel) {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        health.ended(error.to_string());
+                        health.ended_by(&error);
                         health.report();
                         break;
                     }

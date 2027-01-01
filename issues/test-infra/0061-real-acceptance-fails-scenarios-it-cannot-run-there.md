@@ -3,9 +3,11 @@ id: 61
 title: "Real-backend acceptance fails eleven scenarios it cannot run there instead of naming them simulated-only"
 type: test-infra
 labels: [type/test-infra, area/harness, priority/p2, needs/real-kernel]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 1a062a2d"
 ---
 
 ## Summary

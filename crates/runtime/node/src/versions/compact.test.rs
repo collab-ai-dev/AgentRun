@@ -115,6 +115,8 @@ fn a_disk_written_over_and_over_stays_inside_its_space() {
     assert_eq!(bench.store(last(1_000, max)).counted(), store.counted());
 }
 
+/// Only Linux: elsewhere a small file takes its whole length on the disk, holes and all.
+#[cfg(target_os = "linux")]
 #[test]
 fn data_that_the_guest_discarded_is_given_back_by_a_fold() {
     let mut bench = Bench::new(128);

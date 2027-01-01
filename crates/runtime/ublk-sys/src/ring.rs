@@ -206,6 +206,8 @@ impl Drop for ControlRing {
 pub struct IoRing {
     ring: IoUring<squeue::Entry, cqueue::Entry>,
     holds: Vec<Arc<OwnedFd>>,
+    /// What was queued is forgotten, and nothing enters the ring again.
+    is_given_up: bool,
 }
 
 impl std::fmt::Debug for IoRing {
@@ -225,6 +227,7 @@ impl IoRing {
         Ok(IoRing {
             ring,
             holds: Vec::new(),
+            is_given_up: false,
         })
     }
 
@@ -288,6 +291,12 @@ impl IoRing {
 
     /// Submits what is queued and waits for at least `want` completions.
     pub fn submit_and_wait(&mut self, want: usize) -> io::Result<usize> {
+        if self.is_given_up {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the ring was given up",
+            ));
+        }
         let submitted = loop {
             match self.ring.submit_and_wait(want) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -300,6 +309,13 @@ impl IoRing {
             self.holds.clear();
         }
         submitted
+    }
+
+    /// Gives the ring up: what it has queued never reaches the kernel, and its files are held
+    /// open no longer. What the kernel holds of the ring stays until the ring closes.
+    pub fn forget_queued(&mut self) {
+        self.is_given_up = true;
+        self.holds.clear();
     }
 
     /// Moves every ready completion into `out`.

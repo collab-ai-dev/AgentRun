@@ -57,6 +57,10 @@ pub(crate) struct PauseRun {
     pub own: bool,
     pub archive: Option<crate::entry::archive::ArchivePlan>,
     pub handoff: Option<Box<crate::engine::HandoffRecord>>,
+    /// For a pause because nobody uses the sandbox: when its last session had closed, zero for
+    /// none. Its journal entry keeps it not: a restart runs a pause again whose row says so, and
+    /// a session that is open by then was ended with the guest.
+    pub unused_since_ms: Option<i64>,
 }
 
 impl PauseRun {
@@ -85,6 +89,7 @@ impl PauseRun {
                     own,
                     archive,
                     handoff,
+                    unused_since_ms: None,
                 })
             }
             _ => Err(EngineError::ambiguous(format!(
@@ -308,6 +313,7 @@ pub(crate) fn prepare_pause<D: Driver + 'static>(
         own,
         archive,
         handoff,
+        unused_since_ms: None,
     })
 }
 
@@ -778,6 +784,10 @@ fn pause_steps<D: Driver + 'static>(
         .map_err(|error| ends(after_rounds, source_failed, error))?;
     }
     let checkpointing = advance(&run.operation, OperationPhase::Checkpointing);
+    // The last that is asked while the guest runs: until the row says `pausing`, whoever comes to
+    // an idle sandbox waits for the end of its pause.
+    let held = crate::entry::idle_hold::hold(core, sandbox, run)
+        .map_err(|error| ends(after_rounds, source_failed, error))?;
     // From here on the VM is this pause's alone.
     let Some(live) = core.live.take(&sandbox) else {
         return Err(ends(after_rounds, source_failed, unheld()));
@@ -799,6 +809,9 @@ fn pause_steps<D: Driver + 'static>(
             return Err(ends(after_rounds, source_failed, error));
         }
     };
+    if let Some(held) = held {
+        held.pauses();
+    }
 
     // Step 10: the guest's unmounts and the write-back of its other live mounts, its workload
     // stopped, while the network still reaches their servers; the admission closed and egress
@@ -1102,7 +1115,13 @@ pub(crate) fn record_pause<D: Driver + 'static>(
     } else {
         "image"
     };
-    let mut record = checkpoint_record(pausing, operation, captured, disk_chain.clone())?;
+    let mut record = checkpoint_record(
+        pausing,
+        core.policies.as_ref(),
+        operation,
+        captured,
+        disk_chain.clone(),
+    )?;
     memory_form.clone_into(&mut record.memory_form);
     if run.filesystem_only() {
         record.memory_base = None;

@@ -458,12 +458,6 @@ stock (off the commit path), as does a slot whose sandbox the network plane no l
 the default range (`0x80000000`/`0x80000000`); the configured text is checked and not read. Two nodes on one host cannot hold distinct
 ranges until the forms agree.
 
-### Trusted direct routes without ports
-
-`network.native.trusted_direct` lists networks; a trusted direct selector is a network and its ports
-([node/network/enforcement.md](../node/network/enforcement.md#trusted-direct-routes)). **Meanwhile**: no direct route is built, and a node
-whose list is not empty does not start. The key takes selectors with ports once the routes are.
-
 ### Which kernel patches a recipe applies
 
 [guest/boot-contract.md](../guest/boot-contract.md#kernel) applies "the recipe's patch files" (the ashmem memfd change to the Android

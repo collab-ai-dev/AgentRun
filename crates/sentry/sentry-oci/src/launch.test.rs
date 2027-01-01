@@ -8,13 +8,14 @@ fn fd() -> OwnedFd {
 }
 
 #[test]
-fn the_barrier_comes_from_the_kernels_command_line() {
+fn what_the_start_decided_comes_from_the_kernels_command_line() {
     let view = View::default();
     let mut l = Launch {
         aspace: 5,
         control: 6,
         confine: Path::new("/run/r/c1/root"),
-        barrier: true,
+        kernel: "console=ttyS0 agentrun_sentry_branch_barrier=on aspace=on \
+                 agentrun_sentry_closed=multicast,urgent_data agentrun_sentry_network_namespaces=0",
         view: &view,
         console: None,
         hostname: None,
@@ -35,22 +36,23 @@ fn the_barrier_comes_from_the_kernels_command_line() {
             "6",
             "--confine",
             "/run/r/c1/root",
-            "--indirect-branch-barrier"
+            "--indirect-branch-barrier",
+            "--close",
+            "multicast,urgent_data",
+            "--network-namespaces-max",
+            "0"
         ]
     );
-    l.barrier = false;
-    assert!(!sentry_args(&l).contains(&"--indirect-branch-barrier".to_owned()));
+    for nothing in [
+        "",
+        "xagentrun_sentry_branch_barrier=on agentrun_sentry_closedx=multicast",
+    ] {
+        l.kernel = nothing;
+        assert_eq!(sentry_args(&l), with[..10], "{nothing}");
+    }
     // The record locks of the guest kernel stay on: containers of a pod share a volume, each
     // with a sentry of its own, and only the guest's locks make the two exclude each other.
     assert!(!sentry_args(&l).contains(&"--no-guest-record-locks".to_owned()));
-    assert!(crate::host::cmdline_has(
-        "console=ttyS0 agentrun_sentry_branch_barrier=on aspace=on",
-        crate::system::BRANCH_BARRIER
-    ));
-    assert!(!crate::host::cmdline_has(
-        "xagentrun_sentry_branch_barrier=on",
-        crate::system::BRANCH_BARRIER
-    ));
 }
 
 #[test]
@@ -80,7 +82,7 @@ fn binds_then_files_then_the_rest() {
         aspace: 5,
         control: 6,
         confine: Path::new("/r/root"),
-        barrier: false,
+        kernel: "",
         view: &view,
         console: Some(9),
         hostname: Some("web-pod"),

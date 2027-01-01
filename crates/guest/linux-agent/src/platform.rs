@@ -300,6 +300,15 @@ impl GuestPlatform for LinuxGuest {
         crate::within::stat(&self.places, request)
     }
 
+    // It needs inotify.
+    #[cfg(target_os = "linux")]
+    fn watch_files(
+        &self,
+        request: &agentrun_guest_wire::operations::FileWatchRequest,
+    ) -> Result<Box<dyn agentrun_agent_core::FileWatcher>, AgentError> {
+        crate::file_watch::watch(&self.places, request)
+    }
+
     fn operate(
         &self,
         operation: PlatformOperation,

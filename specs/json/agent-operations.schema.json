@@ -2433,6 +2433,10 @@
     "supervision": {
      "$ref": "#/$defs/Supervision"
     },
+    "whole_tree": {
+     "type": "boolean",
+     "description": "True holds the execution together with everything it starts: a kill ends all of it, also a program that began a session of its own, and the exit states the CPU time it used. A guest that cannot hold it together refuses the start. Absent or false, a kill reaches the execution's process group."
+    },
     "oom_score_adj": {
      "type": "integer",
      "minimum": -1000,
@@ -2472,6 +2476,15 @@
     "oom_killed": {
      "type": "boolean",
      "description": "True when the guest kernel's OOM killer ended the execution's own process. A descendant it ended, or the command a sandbox's bubblewrap runs, is not counted here: the guest's metrics list every kill."
+    },
+    "sentry_end": {
+     "$ref": "#/$defs/SentryEnd"
+    },
+    "cpu_time_us": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615,
+     "description": "The CPU time in microseconds that the execution and everything it started used until this end, in processes that ended as well. Stated where a Linux guest holds them together (`whole_tree`, and a supervised execution)."
     }
    }
   },
@@ -4665,6 +4678,37 @@
      "description": "Why a part is missing or empty: the sentry did not answer, or ended."
     }
    }
+  },
+  "SentryEnd": {
+   "type": "object",
+   "additionalProperties": false,
+   "description": "How the sentry ended that an execution ran in, where its end took the execution with it: exit_code is 137 then, whatever the program did.",
+   "required": [
+    "kind"
+   ],
+   "properties": {
+    "kind": {
+     "$ref": "#/$defs/SentryEndKind"
+    },
+    "panicked_at": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 256,
+     "description": "For a panic, the file and the line of the sentry's code, as file:line. The panic's text stays in the sentry's log."
+    }
+   }
+  },
+  "SentryEndKind": {
+   "type": "string",
+   "description": "panic: the sentry's code panicked. refused_call: it made a system call that its own filter refuses. fault: it met a memory or an instruction fault. killed: the guest kernel or a program outside the sentry killed it, for memory above all. stopped: the agent ended it, whose control connection had ended. exit: any other end.",
+   "enum": [
+    "panic",
+    "refused_call",
+    "fault",
+    "killed",
+    "stopped",
+    "exit"
+   ]
   },
   "SentryHealth": {
    "type": "object",

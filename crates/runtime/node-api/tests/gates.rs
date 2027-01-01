@@ -102,6 +102,7 @@ async fn a_public_route_lets_in_a_tenant_and_nobody_else() {
 async fn an_operator_s_route_lets_in_the_admin_and_nobody_else() {
     let list: Vec<(String, String)> = [
         ("GET", "/v1/info"),
+        ("GET", "/v1/network"),
         ("POST", "/v1/drain"),
         ("DELETE", "/v1/drain"),
         ("PUT", "/v1/templates/base"),

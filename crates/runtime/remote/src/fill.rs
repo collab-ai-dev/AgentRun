@@ -56,6 +56,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::checked::check_copy;
 use crate::error::{IoSnafu, RemoteError, Result, TaskSnafu};
+use crate::indexes::ChainIndexes;
 use crate::metrics::METRICS;
 use crate::records::RecordVersion;
 use crate::records::jobs::{
@@ -217,6 +218,8 @@ pub struct FillSources {
     pub peers: Option<Arc<dyn PeerSources>>,
     /// Where the node holds complete objects: what is there is read there.
     pub complete: Vec<Arc<CompleteDirectory>>,
+    /// The room of the indexes of the disk chains that the process opens.
+    pub indexes: ChainIndexes,
 }
 
 impl FillSources {
@@ -594,7 +597,8 @@ impl Fills {
         let hot = match (&job.hot, &broker) {
             (None, _) | (_, None) => None,
             (Some(hot), Some(Ok(broker))) => {
-                let outcome = crate::hot::warm(broker, hot, job.kind, stop).await;
+                let outcome =
+                    crate::hot::warm(broker, hot, job.kind, &self.sources.indexes, stop).await;
                 METRICS.fill_bytes_total.add(outcome.fetched_bytes);
                 Some(outcome)
             }

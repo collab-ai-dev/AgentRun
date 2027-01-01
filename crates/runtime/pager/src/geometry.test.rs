@@ -49,11 +49,27 @@ fn a_removal_is_rounded_inward_per_region() {
 }
 
 #[test]
-fn the_page_size_field_is_in_bytes() {
-    let ok = br#"[{"base_host_virt_addr":4096,"size":65536,"offset":0,"page_size_kib":4096}]"#;
-    assert!(Regions::parse(ok, IMAGE).is_ok());
-    let kib = br#"[{"base_host_virt_addr":4096,"size":65536,"offset":0,"page_size_kib":4}]"#;
-    assert!(Regions::parse(kib, IMAGE).is_err());
+fn each_page_size_field_is_in_bytes() {
+    let parsed = |fields: &str| {
+        let region = r#""base_host_virt_addr":4096,"size":65536,"offset":0"#;
+        Regions::parse(format!("[{{{region}{fields}}}]").as_bytes(), IMAGE)
+    };
+    for ours in [
+        "",
+        r#","page_size_kib":4096"#,
+        r#","page_size":4096"#,
+        r#","page_size":4096,"page_size_kib":4096"#,
+    ] {
+        assert!(parsed(ours).is_ok(), "{ours}");
+    }
+    for other in [
+        r#","page_size_kib":4"#,
+        r#","page_size":2097152"#,
+        r#","page_size":4096,"page_size_kib":4"#,
+        r#","page_size":2097152,"page_size_kib":4096"#,
+    ] {
+        assert!(parsed(other).is_err(), "{other}");
+    }
 }
 
 #[test]

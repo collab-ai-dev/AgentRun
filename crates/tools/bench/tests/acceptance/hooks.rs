@@ -332,12 +332,7 @@ pub fn v10b() -> Outcome {
             "the source answers `{}`",
             state(&read)
         );
-        let (code, runs) = sh(&client, &id, "cat /var/tmp/hook.runs").await?;
-        ensure!(code == 0, "the source no longer runs commands: {code}");
-        ensure!(
-            runs.lines().any(|line| line.trim() == "source_resumed"),
-            "the source never ran its after_restore hook: {runs:?}"
-        );
+        // The snapshot's answer waits for no hook of the source that runs on.
         let deadline = Instant::now() + SETTLE;
         loop {
             let usage = client.get_usage(&id).await.ctx("usage")?;
@@ -350,7 +345,7 @@ pub fn v10b() -> Outcome {
                 })
             });
             if failed {
-                return Ok(());
+                break;
             }
             ensure!(
                 Instant::now() < deadline,
@@ -359,6 +354,13 @@ pub fn v10b() -> Outcome {
             );
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
+        let (code, runs) = sh(&client, &id, "cat /var/tmp/hook.runs").await?;
+        ensure!(code == 0, "the source no longer runs commands: {code}");
+        ensure!(
+            runs.lines().any(|line| line.trim() == "source_resumed"),
+            "the source never ran its after_restore hook: {runs:?}"
+        );
+        Ok(())
     })
 }
 

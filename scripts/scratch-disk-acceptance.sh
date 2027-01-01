@@ -33,6 +33,8 @@ usage: scripts/scratch-disk-acceptance.sh --image FILE --mount DIR [options]
   --probe-v6 [ADDR]:PORT    a reachable TCP endpoint for the node's probes ($AGENTRUN_PROBE_V6)
   --dns-resolver ADDR:PORT  a resolver reachable over UDP and TCP ($AGENTRUN_DNS_RESOLVER)
   --size SIZE               scratch filesystem size (16G)
+  --fill-mib MIB            what the guest writes to its scratch disk before a fork (256). Less where
+                            IMAGE lies in memory: the kernel counts that memory to the guest's VMM
   --port-base PORT          first of three loopback ports (2790 + 1000 x the slot)
   --report-dir DIR          summary, logs and configuration (mktemp -d /tmp/scratch-disk-acceptance.XXXXXX)
   --no-build                use the release binaries as they are
@@ -50,6 +52,7 @@ probe_v4="${AGENTRUN_PROBE_V4:-}"
 probe_v6="${AGENTRUN_PROBE_V6:-}"
 dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
 size="16G"
+fill_mib=256
 port_base=""
 report_dir=""
 build=1
@@ -66,6 +69,7 @@ while (( $# > 0 )); do
     --probe-v6) (( $# >= 2 )) || usage; probe_v6="$2"; shift 2 ;;
     --dns-resolver) (( $# >= 2 )) || usage; dns_resolver="$2"; shift 2 ;;
     --size) (( $# >= 2 )) || usage; size="$2"; shift 2 ;;
+    --fill-mib) [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]{0,3}$ ]] || usage; fill_mib="$2"; shift 2 ;;
     --port-base) (( $# >= 2 )) || usage; port_base="$2"; shift 2 ;;
     --report-dir) (( $# >= 2 )) || usage; report_dir="$2"; shift 2 ;;
     --no-build) build=0; shift ;;
@@ -389,16 +393,15 @@ scratch_mode=$(( 8#750 ))
 request="${report_dir}/scratch-create.json"
 printf '{"source": {"kind": "boot", "template": "scratchy", "vcpus": 1, "mem_mib": 512}, "mounts": [{"name": "scratch", "guest_path": "/scratch", "source": {"kind": "ephemeral", "size_bytes": 1073741824, "fs": "ext4", "owner": "nobody", "mode": %d}, "snapshot_policy": "excluded"}]}\n' \
   "${scratch_mode}" > "${request}"
-template_why="a node's template routes take only provider mount slots, so no template declares a scratch disk; the node builds a base at the first create that names one"
 base_image="${data_dir}/scratch-bases/ext4-1g.img"
 
 # ---------------------------------------------------------------------------------------------
 acc_note "a create mounts a clone"
-acc_unported "put a template with a scratch disk" "${template_why}"
-timed template-put succeeds "put the template scratchy, with no mounts" admin PUT /v1/templates/scratchy \
-  "{\"backend\": \"firecracker\", \"rootfs\": {\"path\": \"${ACC_OVERLAY_MANIFEST:-}\"}, \"mounts\": []}"
-acc_unported "the template put built the base ext4-1g.img" "${template_why}"
-acc_unported "the base is read-only" "${template_why}"
+timed template-put succeeds "put a template with a scratch disk" admin PUT /v1/templates/scratchy \
+  "{\"backend\": \"firecracker\", \"rootfs\": {\"path\": \"${ACC_OVERLAY_MANIFEST:-}\"}, \"mounts\": [], \"scratch_disks\": [{\"size_bytes\": 1073741824, \"fs\": \"ext4\"}]}"
+acc_expect "the template put built the base ext4-1g.img" 1073741824 "$(stat -c %s "${base_image}" 2>&1)"
+acc_expect "the base is read-only" 444 "$(stat -c %a "${base_image}" 2>&1)"
+base_inode="$(stat -c %i "${base_image}" 2> /dev/null)"
 acc_wait_overlay_decoded "${report_dir}/node.log" \
   || { acc_note "the scratchy overlay was never decoded: a byte count would be wrong"; exit 1; }
 timed create create "a create with a scratch disk" --request "${request}"
@@ -410,9 +413,7 @@ if [[ "${scratch_kib}" =~ ^[0-9]+$ ]] && (( scratch_kib >= 900 * 1024 && scratch
 else
   acc_fail "/scratch holds '${scratch_kib}' KiB, not between 900 MiB and 1 GiB"
 fi
-if [[ -e "${base_image}" ]]; then
-  acc_note "the base the create built: $(stat -c 'mode %a, %s bytes, %b blocks of %B' "${base_image}")"
-fi
+acc_expect "the create built no other base" "${base_inode:-no base}" "$(stat -c %i "${base_image}" 2>&1)"
 # The tools drive is drive 0 and the root's writable disk the drive after it; the scratch disk
 # comes after the root's images, which are drives only where the node attaches them as such.
 root_drive=1
@@ -431,14 +432,14 @@ expect_kept_disk "after a local pause" "${id}"
 acc_expect "after a local pause the scratch root" nobody:777 "$(in_guest "${id}" "stat -c '%U:%a' /scratch")"
 
 acc_note "a capture that may move leaves the disk out"
-succeeds "the guest writes 256 MiB to its scratch disk" \
-  tenant exec "${id}" -- sh -c 'dd if=/dev/urandom of=/scratch/fill bs=1M count=256 conv=fsync 2>/dev/null'
+succeeds "the guest writes ${fill_mib} MiB to its scratch disk" \
+  tenant exec "${id}" -- sh -c "dd if=/dev/urandom of=/scratch/fill bs=1M count=${fill_mib} conv=fsync 2>/dev/null"
 child=""
-if timed fork-256mib fork_once "${id}"; then
+if timed fork-filled fork_once "${id}"; then
   child="${forked}"
-  acc_pass "a fork after a 256 MiB write: ${child}"
+  acc_pass "a fork after a ${fill_mib} MiB write: ${child}"
 else
-  acc_fail "a fork after a 256 MiB write: $(tail -n 1 <<< "${fork_answer}")"
+  acc_fail "a fork after a ${fill_mib} MiB write: $(tail -n 1 <<< "${fork_answer}")"
 fi
 acc_expect "the fork source's checkpoint keeps the scratch disk" no "$(keeps "$(newest_snapshot)" "${scratch_drive}")"
 # The disk mounted again keeps what the guest made of its root.

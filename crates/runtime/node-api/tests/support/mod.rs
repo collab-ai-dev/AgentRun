@@ -40,7 +40,8 @@ use serde::{Deserialize, Serialize};
 
 use agentrun_node::subsystems::{
     CancelFlag, GuestAgent, GuestError, GuestHello, GuestTarget, HookOutcome, HookPoint,
-    LaidOutRestore, ResolvedTemplate, RestoreMemory, StartAssembly, TemplateHooks,
+    LaidOutRestore, NetworkPlane, NoNetwork, ResolvedTemplate, RestoreMemory, StartAssembly,
+    TemplateHooks,
 };
 use agentrun_node::{
     CreateRequest, Engine, EngineParts, EngineSettings, LifecyclePolicy, NodeIdentity, StartSource,
@@ -1192,6 +1193,20 @@ impl TestNode {
         tune: impl FnOnce(&mut EngineSettings, &mut NodeApiSettings),
         start: bool,
     ) -> TestNode {
+        TestNode::composed(hooks, Arc::new(NoNetwork), tune, start)
+    }
+
+    /// A standalone node with this network, started and serving.
+    pub fn networked(network: Arc<dyn NetworkPlane>) -> TestNode {
+        TestNode::composed(TemplateHooks::default(), network, |_, _| {}, true)
+    }
+
+    fn composed(
+        hooks: TemplateHooks,
+        network: Arc<dyn NetworkPlane>,
+        tune: impl FnOnce(&mut EngineSettings, &mut NodeApiSettings),
+        start: bool,
+    ) -> TestNode {
         let dir = tempfile::Builder::new().prefix("na").tempdir().unwrap();
         let mut settings =
             EngineSettings::new(dir.path(), dir.path().join("run"), dir.path(), ceiling());
@@ -1250,6 +1265,7 @@ impl TestNode {
             Arc::clone(&assembly) as Arc<dyn StartAssembly>,
         );
         parts.policies.clone_from(&api_settings.policies);
+        parts.network = network;
         let engine = Engine::new(parts).unwrap();
         if start {
             engine.start().unwrap();

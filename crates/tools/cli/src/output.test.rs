@@ -48,6 +48,10 @@ fn version() -> TemplateVersion {
             ready: true,
             ..StartupCheckpoint::default()
         }],
+        layers: vec![models::TemplateLayer {
+            digest: format!("sha256:{}", "b".repeat(64)),
+            size_bytes: 4096,
+        }],
         ..TemplateVersion::default()
     }
 }
@@ -187,6 +191,7 @@ fn a_registration_says_whether_it_made_a_version() {
         "{text}"
     );
     assert!(text.contains("artifact-s (2 vCPU, 1024 MiB)"), "{text}");
+    assert!(text.contains("bb (4096 bytes)\n"), "{text}");
     let value = Output::TemplateVersion {
         version: Box::new(version()),
         created: Some(true),
@@ -405,12 +410,14 @@ fn data_plane_results() {
         exit_code: 3,
         setup_error: None,
         oom_killed: false,
+        cpu_time: Some(std::time::Duration::from_micros(1250)),
         stdout: b"out\n".to_vec(),
         stderr: b"err\n".to_vec(),
         ..ExecOutput::default()
     });
     assert_eq!(output.json()["stdout"], "out\n");
     assert_eq!(output.json()["exit_code"], 3);
+    assert_eq!(output.json()["cpu_time_us"], 1250);
     assert_eq!(output.render(Format::Text), "out\nerr\n");
     let binding = NetworkBindingStatus {
         phase: models::NetworkBindingPhase::Applied,

@@ -3,7 +3,7 @@
 //! | Invariant | Broken when |
 //! |---|---|
 //! | No sandbox placed twice | a sandbox ID is admitted while it lives, given to two creates, or a create is answered twice; a create keeps a second running sandbox past the grace a stray's kill needs |
-//! | Quota within its margin | a tenant's sandboxes on live nodes, less those no reconcile could count and what is left of those at the reconcile that counted them, exceed its limit plus its margin |
+//! | Quota within its margin | a tenant's sandboxes on live nodes, less those no reconcile could count, those their creates went on without, and what is left of both at the reconcile that counted them, exceed its limit plus its margin |
 //! | No quota held for nothing | after a reconcile a tenant's counter holds more than the sandboxes that lived when the rosters were read and the charges taken since: its creates would be refused for sandboxes nobody has; or no reconcile was written although every fault healed |
 //! | Fair share within the policy | a replica's filed order decides other than the decision that compares every tenant; a grant takes a tenant past its maximum share |
 //! | Every create resolved | a create is not answered by its timeout; a refused create leaves a running sandbox past the grace; an ambiguous answer omits a sandbox its create left |
@@ -19,7 +19,7 @@ use agentrun_scheduling::{QuotaMode, ResourceVector, UnixMs};
 
 use crate::client::{Charge, ClientOutcome, CreateRecord};
 use crate::node::{Life, SandboxState};
-use crate::sim::{Simulation, millis};
+use crate::sim::{BEAT_SECS, SandboxLife, Simulation, millis};
 
 /// How long a create may hold a second running sandbox, or a refused one a running sandbox,
 /// once its node is reachable: a stray's kill lands well within it.
@@ -32,7 +32,7 @@ pub const CHARGE_GRACE_MS: u64 = 20_000;
 pub const OPERATION_LIFE_MS: u64 = 601_000;
 /// How old the rosters are at most that a reconcile counted: a node counts until three beats after
 /// its last word.
-pub const COUNTED_AGE_MS: u64 = 5_000;
+pub const COUNTED_AGE_MS: u64 = 3 * BEAT_SECS * 1_000;
 /// How long after every fault healed a reconcile may take: the tenure of a holder that died runs
 /// out, another worker takes it and hears the nodes, and one interval passes.
 pub const RECONCILE_LATE_MS: u64 = 60_000;
@@ -108,6 +108,19 @@ pub struct Counted {
     pub returned: BTreeMap<TenantId, u64>,
 }
 
+/// A tenant's sandboxes as its quota sees them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct QuotaCount {
+    /// Those on live nodes.
+    pub live: u64,
+    /// Those of them that no charge covers, and the charges that went back twice.
+    pub live_excused: u64,
+    /// Those on nodes that run, silent ones too: what the tenant holds again once each speaks.
+    pub running: u64,
+    /// As `live_excused`, of `running`.
+    pub running_excused: u64,
+}
+
 /// The state of the incremental checks.
 #[derive(Clone, Debug, Default)]
 pub struct Checks {
@@ -122,7 +135,8 @@ pub struct Checks {
     /// Each node's life changes, oldest first.
     pub history: BTreeMap<usize, Vec<(UnixMs, Life)>>,
     /// The excess that was excused when the last applied reconcile counted it. Nothing is admitted
-    /// on its account, so it only falls.
+    /// on its account, so it only falls, and a node that is silent for a while takes none of it
+    /// away.
     pub quota_carried: BTreeMap<TenantId, u64>,
     /// The largest excess over a tenant's limit plus margin no reconcile excuses, per tenant.
     pub quota_excess: BTreeMap<TenantId, u64>,
@@ -483,9 +497,10 @@ impl Simulation {
     /// No tenant above its quota beyond the margin. A tenant's count is its sandboxes on live
     /// nodes; the sandboxes no reconcile could count are excused: those its last reconcile did not
     /// see although their charge was taken before it (on a node the reconcile did not hear from,
-    /// or not yet on any roster), those a replica admitted from its local bucket, and those that
-    /// took the place of a charge which went back twice: by a reconcile that did not count it any
-    /// more, and by its own return after that.
+    /// or not yet on any roster), those a replica admitted from its local bucket, those that took
+    /// the place of a charge which went back twice: by a reconcile that did not count it any more,
+    /// and by its own return after that, and those that their creates went on without
+    /// ([`Self::went_on_without`]).
     fn check_quota(&mut self) {
         let counts = self.quota_counts();
         let mut found = Vec::new();
@@ -493,11 +508,13 @@ impl Simulation {
             if tenant.quota.mode != QuotaMode::Approx {
                 continue;
             }
-            let (count, excused) = counts.get(&tenant.id).copied().unwrap_or_default();
+            let held = counts.get(&tenant.id).copied().unwrap_or_default();
+            let (count, excused) = (held.live, held.live_excused);
             self.checks.quota_excused = self.checks.quota_excused.max(excused);
-            let excess = count.saturating_sub(tenant.quota.bound());
+            let bound = tenant.quota.bound();
+            let excess = count.saturating_sub(bound);
             let carried = self.checks.quota_carried.entry(tenant.id).or_default();
-            *carried = (*carried).min(excess);
+            *carried = (*carried).min(held.running.saturating_sub(bound));
             let unexcused = excess.saturating_sub(excused + *carried);
             if excess > 0 {
                 let worst = self.checks.quota_excess.entry(tenant.id).or_default();
@@ -515,33 +532,66 @@ impl Simulation {
         }
     }
 
-    /// Each tenant's sandboxes on live nodes, and how many of them are excused.
-    fn quota_counts(&self) -> BTreeMap<TenantId, (u64, u64)> {
-        let mut counts: BTreeMap<TenantId, (u64, u64)> = BTreeMap::new();
+    /// Each tenant's sandboxes, and how many of them are excused.
+    fn quota_counts(&self) -> BTreeMap<TenantId, QuotaCount> {
+        let mut counts: BTreeMap<TenantId, QuotaCount> = BTreeMap::new();
+        let (mut running, mut live) = (BTreeSet::new(), BTreeSet::new());
         let counted = &self.checks.counted;
         for id in &self.alive {
             let Some(life) = self.lives.get(id) else {
                 continue;
             };
-            if life.ended.is_some() || self.nodes[life.node].life != Life::Up {
+            let node = self.nodes[life.node].life;
+            if life.ended.is_some() || node == Life::Down {
                 continue;
             }
-            let entry = counts.entry(life.tenant).or_default();
-            entry.0 += 1;
             let record = self.creates.get(&life.operation);
             let local = record.is_some_and(|r| r.charge == Charge::Local);
             let before = match (record.and_then(|r| r.acquired_at), counted.at) {
                 (Some(acquired), Some(at)) => acquired <= at,
                 _ => false,
             };
-            if local || (before && !counted.sandboxes.contains(id)) {
-                entry.1 += 1;
+            let is_counted = counted.sandboxes.contains(id);
+            let uncovered = before || self.went_on_without(id, life);
+            // One charge covers one sandbox of a create that has no answer yet.
+            let waits = record.is_some_and(|r| r.outcome.is_none());
+            let excused = |seen: &mut BTreeSet<OperationId>| {
+                let second = waits && !seen.insert(life.operation);
+                u64::from(local || ((uncovered || second) && !is_counted))
+            };
+            let entry = counts.entry(life.tenant).or_default();
+            entry.running += 1;
+            entry.running_excused += excused(&mut running);
+            if node == Life::Up {
+                entry.live += 1;
+                entry.live_excused += excused(&mut live);
             }
         }
         for (tenant, returned) in &counted.returned {
-            counts.entry(*tenant).or_default().1 += returned;
+            let entry = counts.entry(*tenant).or_default();
+            entry.live_excused += returned;
+            entry.running_excused += returned;
         }
         counts
+    }
+
+    /// Whether the create of sandbox `id` was given another one, and the kill of this one is on
+    /// its way: its node fell silent over the attempt, and the create went on to another node. The
+    /// create took one charge, which the sandbox it was given holds. Past the grace that a stray's
+    /// kill needs this one counts like any other.
+    fn went_on_without(&self, id: &SandboxId, life: &SandboxLife) -> bool {
+        let outcome = (self.creates.get(&life.operation)).and_then(|r| r.outcome.as_ref());
+        let Some(
+            ClientOutcome::Placed { sandbox: given, .. }
+            | ClientOutcome::Taken { sandbox: given, .. },
+        ) = outcome
+        else {
+            return false;
+        };
+        let node = &self.nodes[life.node];
+        let heard = node.life_since.max(life.born);
+        given != id
+            && (node.life == Life::Silent || self.clock.now().since(heard) < ORPHAN_GRACE_MS)
     }
 
     /// A reconcile counts from here on what was excused until now: what of it is over a tenant's
@@ -549,10 +599,10 @@ impl Simulation {
     fn carry_excess(&mut self) {
         let counts = self.quota_counts();
         for tenant in &self.tenants {
-            let (count, excused) = counts.get(&tenant.id).copied().unwrap_or_default();
+            let held = counts.get(&tenant.id).copied().unwrap_or_default();
             let carried = self.checks.quota_carried.entry(tenant.id).or_default();
-            let excess = count.saturating_sub(tenant.quota.bound());
-            *carried = excess.min(excused + *carried);
+            let excess = held.running.saturating_sub(tenant.quota.bound());
+            *carried = excess.min(held.running_excused + *carried);
         }
     }
 

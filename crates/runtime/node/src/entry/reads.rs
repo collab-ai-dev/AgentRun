@@ -31,7 +31,7 @@ use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND, decode};
 use crate::entry::live_row;
 use crate::envd::EnvdRun;
 use crate::error::{EngineError, Result, StoreSnafu};
-use crate::subsystems::NetworkTraffic;
+use crate::subsystems::{HeldSlotState, NetworkState, NetworkTraffic};
 
 /// The bound of the network's part of a usage reading.
 const USAGE_NETWORK_BOUND: Duration = Duration::from_secs(1);
@@ -214,6 +214,16 @@ impl<D: Driver + 'static> Engine<D> {
         let entry = live_row(core, sandbox)?;
         running_run(&entry, "a network binding read")?;
         crate::entry::policy_update::view_of(core, &entry)
+    }
+
+    /// What the node's native network holds; none on a node that has none.
+    pub fn network_state(&self) -> Option<NetworkState> {
+        self.core.network.network_state()
+    }
+
+    /// The network slots that runs hold: of the `most` sandboxes that come after `after`.
+    pub fn held_slots(&self, after: Option<SandboxId>, most: usize) -> Vec<HeldSlotState> {
+        self.core.network.held_slots(after, most)
     }
 
     /// One usage reading of a running sandbox.

@@ -3,9 +3,11 @@ id: 57
 title: "Real-backend acceptance needs a network account per node and one scenario at a time; nothing sets up or says either"
 type: test-infra
 labels: [type/test-infra, area/harness, priority/p1, needs/real-kernel]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 24036ac0"
 ---
 
 ## Summary

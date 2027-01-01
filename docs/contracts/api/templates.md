@@ -11,7 +11,7 @@
 
 | Route | Body or query | Answer |
 |---|---|---|
-| `PUT /v1/templates/{owner}/{name}` | `backend`, `manifest_digest`, `manifest`, `chain` (the disk chain document the manifest names, byte for byte), `lower_manifests?`, `origin`, `root` (the copy of `chain`), `copies` (the copy of every object the manifests name and of no other, at most 4,096), `start?`, `mount_slots?`, `published?`, `grants?`, `tools_release?` | `201` with the next version, or `200` with the version that already holds the same content (content-idempotent; no key needed) |
+| `PUT /v1/templates/{owner}/{name}` | `backend`, `manifest_digest`, `manifest`, `chain` (the disk chain document the manifest names, byte for byte), `lower_manifests?`, `origin`, `root` (the copy of `chain`), `copies` (the copy of every object the manifests name and of no other, at most 4,096), `start?`, `mount_slots?`, `scratch_disks?`, `published?`, `grants?`, `tools_release?` | `201` with the next version, or `200` with the version that already holds the same content (content-idempotent; no key needed) |
 | `GET /v1/templates/{owner}/{name}` | `version?` | `200` with one version the caller may read, else the latest: its start, slots, tools release and image digest, startup checkpoints and coverage (below) |
 | `GET /v1/templates/{owner}/{name}/versions` | `cursor`, `limit` | The versions the caller may read, oldest first |
 | `GET /v1/templates` | `cursor`, `limit` | The caller's own names, each at its latest version |
@@ -26,6 +26,15 @@ is an image manifest and has the digest named; `chain` is the document it names;
 `lower_manifests` holds the manifest of each image the document names and no other. The version's `virtual_size` and `runtime` are read
 from the document and stated by every read of the version. A document that names no runtime is of a Linux guest that takes the tools
 release's only architecture, refused with `409` where the release has more.
+
+`scratch_disks` lists up to four scratch disks, `{size_bytes, fs}`, that the version's sandboxes are expected to mount: each node that
+the version is distributed to has their empty filesystems ready ([mounts](../../node/mounts.md#scratch-disks)). It is part of the version's
+content and binds no create.
+
+Every read of a version lists its `layers`, the base first, each by the digest of its image's manifest and the bytes that the origin
+stores of it, and its `disk_digest`, the digest of the disk chain document of the root's own disk. A version published from a sandbox
+keeps the layers of its source and adds one for the files that changed (over four layers, the top one is folded into the new one); one published with its source's memory has the same layers and the
+same `disk_digest` as its source. The image of metadata over two or more layers is no layer and is not listed.
 
 Every read of a version states of each startup checkpoint its node `class`, whether it is `ready`, and `nodes`: how many nodes that take
 the caller's creates now restore it. `coverage` lists the node classes of the cell, `{class, nodes, covered}`, with `covered: true` where some
@@ -49,8 +58,8 @@ A version name is `owner/name@N`; a create may name `owner/name` (the latest, or
 startup checkpoint). The `start` object: `argv`, `user?`, `cwd?`, `env?`, `readiness{probe, period_ms 100..60000, timeout_secs 1..1800}` (a probe is `exec {argv}`, `tcp {port}` or `http {port, path}`),
 `liveness?{http_path|tcp, period_ms 1000..600000, timeout_ms, failure_threshold 1..100, initial_delay_ms <= 3600000}`, `restart?`
 (`never`, `on_failure`, `always`), `stop?`, `hooks?{before_checkpoint, after_restore}`, `prime?[{argv, timeout_ms 100..600000}]` (1 to 32 commands, 600,000 ms together; [what they do](../../control-plane/templates.md#startup-checkpoints)), `disk_atime?`, `dev_shm_mib? 1..1048576`, `envd?`,
-`sentry?` (default `false`: the only way to run a guest in the sentry), `sentry_options?{cpu_mitigations?, indirect_branch_barrier?, user_namespace?, landlock_file_rules?, tenant_root?, randomize_kstack_offset?, init_on_alloc?}` (each a boolean; `landlock_file_rules` and `tenant_root` default `true`,
-the other five `false`; refused without `sentry: true`, and `indirect_branch_barrier: true` without `cpu_mitigations: true`; unknown fields refused;
+`sentry?` (default `false`: the only way to run a guest in the sentry), `sentry_options?{cpu_mitigations?, indirect_branch_barrier?, user_namespace?, landlock_file_rules?, tenant_root?, randomize_kstack_offset?, init_on_alloc?, multicast?, urgent_data?, congestion_control?, socket_timestamps?, network_namespaces_max? 0..64}` (each but the last a boolean; `landlock_file_rules`, `tenant_root`, `multicast`, `urgent_data`, `congestion_control` and `socket_timestamps` default `true`,
+the other five `false`, and `network_namespaces_max` 64; refused without `sentry: true`, and `indirect_branch_barrier: true` without `cpu_mitigations: true`; unknown fields refused;
 what each option gives the guest: [sentry/integration.md](../../sentry/integration.md#registration-and-tools-releases)). `:template` takes the same
 `start` with the same refusals.
 A mount slot: `name`, `provider`, `access`, `guest_path?`, `volume?`, `required?` (default `true`).

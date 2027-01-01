@@ -352,6 +352,21 @@ pub trait NetworkPlane: Send + Sync {
         None
     }
 
+    /// What the plane holds of the node's native network, from memory and with no call to the
+    /// kernel; none where the node has none.
+    fn network_state(&self) -> Option<crate::subsystems::NetworkState> {
+        None
+    }
+
+    /// The slots that runs hold: of the `most` sandboxes that come after `after` in their order.
+    fn held_slots(
+        &self,
+        _after: Option<SandboxId>,
+        _most: usize,
+    ) -> Vec<crate::subsystems::HeldSlotState> {
+        Vec::new()
+    }
+
     /// A start of a VM that somebody waits for began: what builds and destroys slots makes way
     /// for it. Every one has its [`NetworkPlane::start_ended`], however it ends.
     fn start_began(&self) {}
@@ -579,6 +594,12 @@ pub trait MountPlane: Send + Sync {
     /// Releases the sandbox's mount sessions after its run ended.
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
 
+    /// Builds the base of a scratch disk of `shape` where none stands, so that the first start
+    /// that mounts one does not wait for it.
+    fn prepare_scratch_base(&self, _shape: agentrun_mounts::ScratchShape) -> Result<(), BoxError> {
+        Ok(())
+    }
+
     /// Removes each scratch base that no mount session holds, that was not handed out lately and
     /// whose file name `is_named` does not know; answers how many went and their bytes on disk.
     fn evict_scratch_bases(
@@ -769,6 +790,17 @@ impl MountPlane for NoMounts {
     }
 }
 
+/// What became of the wish to pause a sandbox because nobody uses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleHold {
+    /// No session is open, and a new one waits until the sandbox's route changes.
+    Held,
+    /// A session is open.
+    InUse,
+    /// Nobody said so in time.
+    Unanswered,
+}
+
 /// The data-plane sessions of a sandbox, as the network process reports them: idle pause reads
 /// them.
 pub trait SessionActivity: Send + Sync {
@@ -787,8 +819,24 @@ pub trait SessionActivity: Send + Sync {
     /// tells it nothing.
     fn on_sdk_drained(&self, _hook: super::DrainedHook) {}
 
-    /// States the sandbox's route to its owner again: the owner acknowledges a closed one anew.
+    /// States the sandbox's route to its owner again: the owner acknowledges a closed one anew,
+    /// and lets the sessions go on that it holds.
     fn state_again(&self, _sandbox: SandboxId) {}
+
+    /// Whether who opens the sessions can be asked now ([`SessionActivity::hold_if_idle`]).
+    fn answers(&self) -> bool {
+        true
+    }
+
+    /// Asks who opens the sessions, for `within` at most, whether the sandbox has none now, and
+    /// where it has none to let no new one to it: each waits until the sandbox's route changes or
+    /// is stated again. What was heard of it counts from then on.
+    fn hold_if_idle(&self, sandbox: SandboxId, _within: std::time::Duration) -> IdleHold {
+        if self.has_open_session(sandbox) {
+            return IdleHold::InUse;
+        }
+        IdleHold::Held
+    }
 
     /// Whether the network process serves now, by its beats. Never on a node that runs none.
     fn up(&self) -> bool {

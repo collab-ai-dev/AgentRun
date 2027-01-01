@@ -3,9 +3,11 @@ id: 62
 title: "On the x86_64 host the startup recorder's root device serves no read: no startup checkpoint's disk chain carries a recorded order"
 type: bug
 labels: [type/bug, area/node, area/remote, platform/x86_64, priority/p2, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M7
+resolution: "fixed in 29ec571e"
 ---
 
 ## Summary

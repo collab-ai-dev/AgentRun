@@ -355,6 +355,16 @@ impl MountPlane {
         &self.settings
     }
 
+    /// Builds the base of `shape` where none stands, ahead of the start that mounts such a disk.
+    /// Nothing is built for a disk larger than the guest volume the node sells: no start of one
+    /// comes here. Answers whether the base stands.
+    pub fn prepare_scratch(&self, shape: ScratchShape) -> Result<bool> {
+        if shape.size_bytes() > self.settings.sellable_disk_bytes {
+            return Ok(false);
+        }
+        self.providers.scratch().base(shape).map(|_| true)
+    }
+
     // ---------------------------------------------------------------- admission
 
     /// Admits a start's mounts before any side effect: merges the template's with the

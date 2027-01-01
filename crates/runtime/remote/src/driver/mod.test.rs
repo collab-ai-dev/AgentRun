@@ -339,6 +339,7 @@ fn driver_over(
         kernel,
         settings,
         FillSources {
+            indexes: Default::default(),
             engine: Engine::new(EngineSettings::default()),
             cache: None,
             sources,
@@ -683,6 +684,7 @@ fn a_memory_device_s_playback_fetch_runs_on_the_serving_runtime() {
         Arc::new(Kernel::default()),
         DriverSettings::default(),
         FillSources {
+            indexes: Default::default(),
             engine: Engine::new(EngineSettings::default()),
             cache: Some(cache),
             sources: vec![Arc::clone(&source) as Arc<dyn agentrun_remote_reads::RemoteSource>],
@@ -1626,6 +1628,7 @@ async fn the_images_of_a_start_are_played_back_together_and_once() {
         Arc::new(Kernel::default()),
         DriverSettings::default(),
         FillSources {
+            indexes: Default::default(),
             engine,
             cache: Some(cache),
             sources: vec![Arc::clone(&source) as Arc<dyn agentrun_remote_reads::RemoteSource>],
@@ -1713,6 +1716,7 @@ async fn a_disk_whose_base_is_founded_plays_back_its_chain_s_first_reads_once() 
                 ..DriverSettings::default()
             },
             FillSources {
+                indexes: Default::default(),
                 engine: Engine::new(EngineSettings::default()),
                 cache: Some(cache),
                 sources: vec![Arc::clone(&source) as Arc<dyn agentrun_remote_reads::RemoteSource>],

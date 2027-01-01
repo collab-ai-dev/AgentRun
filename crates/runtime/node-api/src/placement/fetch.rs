@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_domain::BUSY_RETRY_AFTER_MS;
 use agentrun_error::{ErrorExt, InternalCode, StatusCode as Closed};
-use agentrun_identity::TenantId;
+use agentrun_identity::SandboxId;
 use agentrun_internal_api::models as internal;
 use agentrun_launch::{PreAdmissionClass, Refusal, RefusalCode, RefusalSubject};
 use agentrun_node::{
@@ -24,13 +24,17 @@ use agentrun_node::{
 use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
 use parking_lot::Mutex;
+use snafu::ResultExt as _;
 use tokio::sync::{Semaphore, watch};
 
-use crate::control::{registered_pull, resolve_published};
+use crate::control::{deadline_of, registered_pull, resolve_published};
 use crate::distribution::PULL_BUDGET;
 use crate::error::NodeApiError;
 use crate::server::Shared;
-use crate::start::{Registered, WorkloadStart, ensure_policies, network_binding};
+use crate::start::{
+    Registered, WorkloadStart, descriptor_artifact, ensure_policies, ensure_restored,
+    network_binding,
+};
 
 /// The checkpoints resolved and laid out at once, each on a blocking thread beside the lanes'.
 const CHECKPOINTS: usize = 64;
@@ -250,21 +254,31 @@ pub(super) async fn fetch<D: Driver + 'static>(
     .await
 }
 
-/// The binding of `network`, once the policies it names are read of the cell, within `left`. A
-/// cell that does not answer is a fault of that path for the tenant, not of the node.
+/// The binding of `network` for `start`, once the policies it names are read of the checkpoint it
+/// restores and of the cell, within `left`. A cell that does not answer is a fault of that path
+/// for the tenant, not of the node.
 pub(super) async fn network<D: Driver + 'static>(
     shared: &Shared<D>,
-    tenant: &TenantId,
+    start: &WorkloadStart,
     network: &internal::NodeNetworkInput,
     left: Duration,
 ) -> Result<Option<NetworkBinding>, Arc<NodeApiError>> {
     let native = shared.settings.native();
     let sync = shared.settings.policy_sync.as_ref();
+    let sandbox = start.create.sandbox_id;
+    let tenant = &sandbox.tenant();
     let unanswered = |why: String| {
         let fault = Refusal::new(RefusalCode::NodeFault, why);
         refused(fault.with_subject(RefusalSubject::NetworkPolicy(tenant.to_string())))
     };
-    let read = ensure_policies(&native, sync, tenant, network, left);
+    let read = async {
+        match &start.registered {
+            Some(Registered::Snapshot(source, _)) => {
+                ensure_restored(shared, source, sandbox, network, left).await
+            }
+            _ => ensure_policies(&native, sync, tenant, network, left).await,
+        }
+    };
     match tokio::time::timeout(left, read).await {
         Ok(Ok(())) => network_binding(network, tenant, &native).map_err(Arc::new),
         Ok(Err(error)) if network_is_unavailable(&error) => Err(unanswered(error.to_string())),
@@ -370,6 +384,37 @@ async fn blocking<T: Send + 'static>(
             ))
         })?
         .map_err(Arc::new)
+}
+
+/// The canonical bytes of the inline network policy that the checkpoint `source` names carries,
+/// for a restore of `sandbox`: read of its files where the node holds it, else of its publication
+/// within `left`; none where it carries none. The error says why it was not read.
+pub(crate) async fn carried_policy<D: Driver + 'static>(
+    shared: &Shared<D>,
+    source: &internal::AuthorizedArtifactDescriptor,
+    sandbox: SandboxId,
+    left: Duration,
+) -> Result<Option<Vec<u8>>, String> {
+    let engine = shared.engine.clone();
+    let resolver = shared.settings.resolver.clone();
+    let source = source.clone();
+    let read = move || {
+        let artifact = descriptor_artifact(&source)?;
+        if engine.holds_artifact(&artifact) {
+            return Ok(engine.carried_policy(&artifact)?);
+        }
+        let Some(resolver) = resolver else {
+            return Ok(None);
+        };
+        resolver
+            .network_policy(&source, sandbox, deadline_of(left))
+            .context(crate::error::ResolveSnafu {
+                what: "a checkpoint's network policy",
+            })
+    };
+    blocking(&shared.placement.fetches, read)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Resolves the checkpoint `start` restores, then lays its closure out beside the pull of its

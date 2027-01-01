@@ -719,7 +719,12 @@ write-behind rooms, the startup floor).
 | The control process restarts | Nothing changes for the remote process; the new control process re-learns the backings with `List` |
 
 The control process watches the remote process over a health connection (`Watch`, a beat every
-500 ms). The end of a watch is the end of the process as far as the node knows: it is **down** until the next beat. A
+500 ms). The first beat names the process, and the control process holds it (a `pidfd`) beside the connection: a child or a
+stopped thread may keep the connection of an ended process open. The end of either is the end of the process as far as the
+node knows: it is **down** until the next beat. Where the control process sees no process of that ID and start time, as
+from another PID namespace, the connection alone tells. A process that answers the watch with another major of the channel is
+of **another version**, which the log and `agentrun_remote_health` tell apart from down; its backings are withdrawn like those of a
+process that is down. A
 dial alone proves nothing, because the service manager keeps the socket of a process that is gone and connects to
 it stay queued; one that finds the queue full gives up after 1 s. The process is **hung** after 10 missed beats (5 s), or when its shared state
 leaves a probe unanswered for 5 s; a silent process is not taken for down before that, which would withdraw the node's
@@ -763,6 +768,7 @@ full at once.
 | Term | Bound |
 |---|---|
 | Decoded block cache | `remote.decoded_cache_mib` (128) |
+| Indexes of open disk chains | `remote.chain_index_mib` (1,024): the merged indexes and the jump tables of every disk and image chain that is open, and while one opens the most that its open may hold at once, which its document says before a byte is asked for: 64 bytes for each run of its layers (two mappings for each in the merged view, beside the views that it is made of), 3 bytes for each 4 KiB of a compressed layer, and its bootstrap. A chain above the whole room is refused for good. One that finds it taken waits up to 5 s where opens that run may give enough back, and is refused for now where the open chains hold too much |
 | Decode buffer pool | 32 MiB: 512 frames of 64 KiB or 2,048 blocks of 16 KiB |
 | Spare user-copy buffers | 64 MiB ([the ring loop](#threads)) |
 | Buffers of device reads that wait | 256 MiB for every device's reads (memory devices, served disk bases, image devices): 192 MiB for reads whose bytes are here, held while they decode and copy, and 64 MiB for the few that fetch with their buffer. A read past its room waits for it as a task that holds no buffer (`agentrun_remote_device_reads_waiting_for_room`), until its guest read deadline; `agentrun_remote_device_reads_out_of_room_total` counts the reads answered an I/O error there |

@@ -45,6 +45,18 @@ pub trait ArtifactResolver: Send + Sync + std::fmt::Debug {
         deadline_unix_ms: u64,
     ) -> Result<RegisteredRoot, BoxError>;
 
+    /// The canonical bytes of the inline network policy that the checkpoint an authorized
+    /// descriptor names carries, read before `deadline_unix_ms` for the start of `sandbox`; none
+    /// where it carries none, or this node resolves none.
+    fn network_policy(
+        &self,
+        _descriptor: &internal::AuthorizedArtifactDescriptor,
+        _sandbox: SandboxId,
+        _deadline_unix_ms: u64,
+    ) -> Result<Option<Vec<u8>>, BoxError> {
+        Ok(None)
+    }
+
     /// A startup checkpoint a push of template targets names, as a restore of it would fetch it
     /// for `sandbox`, read before `deadline_unix_ms` with no grant: what its lay-out writes and
     /// fills.
@@ -104,6 +116,83 @@ fn wire_major(wire: &str) -> Option<u32> {
     let (major, minor) = wire.split_once('.')?;
     minor.parse::<u32>().ok()?;
     major.parse().ok()
+}
+
+/// The digest of a chain document a descriptor names.
+fn document_digest(text: Option<&String>) -> Result<Option<ObjectDigest>, BoxError> {
+    text.map(|text| {
+        ObjectDigest::parse(text)
+            .map_err(|error| boxed(NodeApiError::invalid(format!("chain document: {error}"))))
+    })
+    .transpose()
+}
+
+fn artifact_of(text: &str) -> Result<agentrun_identity::ArtifactId, BoxError> {
+    agentrun_identity::ArtifactId::parse(text)
+        .map_err(|error| boxed(NodeApiError::invalid(format!("artifact: {error}"))))
+}
+
+fn manifest_of(text: &str) -> Result<ContentDigest, BoxError> {
+    ContentDigest::parse(text)
+        .map_err(|error| boxed(NodeApiError::invalid(format!("manifest digest: {error}"))))
+}
+
+/// The published checkpoint `ready` names, as the reader is asked for it. The control plane
+/// authorized the read: the node evaluates no grant, and checks only what the root binds.
+fn published<'a>(
+    ready: &'a internal::ReadyArtifactDescriptor,
+    sandbox: SandboxId,
+    deadline_unix_ms: u64,
+    holders: &'a [SeedPeer],
+) -> Result<PublishedCheckpoint<'a>, BoxError> {
+    let size = match (ready.vcpus, ready.mem_mib) {
+        (Some(vcpus), Some(mem_mib)) => Size::new(vcpus, mem_mib).ok(),
+        _ => None,
+    };
+    Ok(PublishedCheckpoint {
+        artifact: artifact_of(&ready.artifact_id)?,
+        manifest: manifest_of(&ready.manifest_digest)?,
+        location: &ready.object_url,
+        reader: sandbox.tenant(),
+        sandbox,
+        rootfs_chain: document_digest(ready.rootfs_chain.as_ref().map(|c| &c.document_digest))?,
+        memory_chain: document_digest(ready.memory_chain.as_ref().map(|c| &c.document_digest))?,
+        cpu_template: &ready.cpu_template,
+        memory_base: base_of(ready.memory_base.as_deref()),
+        size,
+        disk_mib: ready.disk_mib,
+        deadline_unix_ms,
+        holders,
+        held_root: None,
+    })
+}
+
+/// The checkpoint only peers hold that `held` names, as the reader is asked for it: its root is
+/// the one the hold imported into the node's publication store.
+fn imported<'a>(
+    held: &'a internal::HeldArtifactDescriptor,
+    sandbox: SandboxId,
+    deadline_unix_ms: u64,
+    holders: &'a [SeedPeer],
+) -> Result<PublishedCheckpoint<'a>, BoxError> {
+    let root = ObjectDigest::parse(&held.root)
+        .map_err(|error| boxed(NodeApiError::invalid(format!("root: {error}"))))?;
+    Ok(PublishedCheckpoint {
+        artifact: artifact_of(&held.artifact_id)?,
+        manifest: manifest_of(&held.manifest_digest)?,
+        location: "",
+        reader: sandbox.tenant(),
+        sandbox,
+        rootfs_chain: document_digest(held.rootfs_chain.as_ref().map(|c| &c.document_digest))?,
+        memory_chain: document_digest(held.memory_chain.as_ref().map(|c| &c.document_digest))?,
+        cpu_template: &held.cpu_template,
+        memory_base: base_of(held.memory_base.as_deref()),
+        size: Size::new(held.vcpus, held.mem_mib).ok(),
+        disk_mib: Some(held.disk_mib),
+        deadline_unix_ms,
+        holders,
+        held_root: Some(root),
+    })
 }
 
 impl PublishedResolver {
@@ -181,44 +270,13 @@ impl PublishedResolver {
             self.check_memory(&held.agent_wire, &held.cpu_template, &held.restore_format)
                 .map_err(boxed)?;
         }
-        let artifact = agentrun_identity::ArtifactId::parse(&held.artifact_id)
-            .map_err(|error| boxed(NodeApiError::invalid(format!("artifact: {error}"))))?;
-        let manifest = ContentDigest::parse(&held.manifest_digest)
-            .map_err(|error| boxed(NodeApiError::invalid(format!("manifest digest: {error}"))))?;
-        let root = ObjectDigest::parse(&held.root)
-            .map_err(|error| boxed(NodeApiError::invalid(format!("root: {error}"))))?;
-        let chain = |chain: Option<&String>| -> Result<Option<ObjectDigest>, BoxError> {
-            chain
-                .map(|text| {
-                    ObjectDigest::parse(text).map_err(|error| {
-                        boxed(NodeApiError::invalid(format!("chain document: {error}")))
-                    })
-                })
-                .transpose()
-        };
         let holders = held
             .holders
             .iter()
             .filter_map(seed_peer)
             .collect::<Vec<_>>();
-        self.reader
-            .checkpoint(&PublishedCheckpoint {
-                artifact,
-                manifest,
-                location: "",
-                reader: sandbox.tenant(),
-                sandbox,
-                rootfs_chain: chain(held.rootfs_chain.as_ref().map(|c| &c.document_digest))?,
-                memory_chain: chain(held.memory_chain.as_ref().map(|c| &c.document_digest))?,
-                cpu_template: &held.cpu_template,
-                memory_base: base_of(held.memory_base.as_deref()),
-                size: Size::new(held.vcpus, held.mem_mib).ok(),
-                disk_mib: Some(held.disk_mib),
-                deadline_unix_ms,
-                holders: &holders,
-                held_root: Some(root),
-            })
-            .map_err(BoxError::new)
+        let asked = imported(held, sandbox, deadline_unix_ms, &holders)?;
+        self.reader.checkpoint(&asked).map_err(BoxError::new)
     }
 }
 
@@ -252,25 +310,6 @@ impl ArtifactResolver for PublishedResolver {
             )
             .map_err(boxed)?;
         }
-        let artifact = agentrun_identity::ArtifactId::parse(&ready.artifact_id)
-            .map_err(|error| boxed(NodeApiError::invalid(format!("artifact: {error}"))))?;
-        // The control plane authorized the read: the node evaluates no grant, and checks only
-        // what the root binds.
-        let manifest = ContentDigest::parse(&ready.manifest_digest)
-            .map_err(|error| boxed(NodeApiError::invalid(format!("manifest digest: {error}"))))?;
-        let chain = |chain: Option<&String>| -> Result<Option<ObjectDigest>, BoxError> {
-            chain
-                .map(|text| {
-                    ObjectDigest::parse(text).map_err(|error| {
-                        boxed(NodeApiError::invalid(format!("chain document: {error}")))
-                    })
-                })
-                .transpose()
-        };
-        let size = match (ready.vcpus, ready.mem_mib) {
-            (Some(vcpus), Some(mem_mib)) => Size::new(vcpus, mem_mib).ok(),
-            _ => None,
-        };
         // The holders the descriptor names: the restore reads from them from its first read.
         let holders = ready
             .holders
@@ -278,24 +317,28 @@ impl ArtifactResolver for PublishedResolver {
             .flatten()
             .filter_map(seed_peer)
             .collect::<Vec<_>>();
-        self.reader
-            .checkpoint(&PublishedCheckpoint {
-                artifact,
-                manifest,
-                location: &ready.object_url,
-                reader: sandbox.tenant(),
-                sandbox,
-                rootfs_chain: chain(ready.rootfs_chain.as_ref().map(|c| &c.document_digest))?,
-                memory_chain: chain(ready.memory_chain.as_ref().map(|c| &c.document_digest))?,
-                cpu_template: &ready.cpu_template,
-                memory_base: base_of(ready.memory_base.as_deref()),
-                size,
-                disk_mib: ready.disk_mib,
-                deadline_unix_ms,
-                holders: &holders,
-                held_root: None,
-            })
-            .map_err(BoxError::new)
+        let asked = published(ready, sandbox, deadline_unix_ms, &holders)?;
+        self.reader.checkpoint(&asked).map_err(BoxError::new)
+    }
+
+    fn network_policy(
+        &self,
+        descriptor: &internal::AuthorizedArtifactDescriptor,
+        sandbox: SandboxId,
+        deadline_unix_ms: u64,
+    ) -> Result<Option<Vec<u8>>, BoxError> {
+        let ready = descriptor.ready.as_ref();
+        let held = descriptor.held.as_ref().filter(|_| ready.is_none());
+        let named = (ready.and_then(|ready| ready.holders.as_ref()))
+            .or_else(|| held.map(|held| &held.holders));
+        let holders = named.into_iter().flatten().filter_map(seed_peer);
+        let holders = holders.collect::<Vec<_>>();
+        let asked = match (ready, held) {
+            (Some(ready), _) => published(ready, sandbox, deadline_unix_ms, &holders)?,
+            (None, Some(held)) => imported(held, sandbox, deadline_unix_ms, &holders)?,
+            (None, None) => return Ok(None),
+        };
+        self.reader.network_policy(&asked).map_err(BoxError::new)
     }
 
     fn template(
@@ -343,28 +386,20 @@ impl ArtifactResolver for PublishedResolver {
             &startup.restore_format,
         )
         .map_err(boxed)?;
-        let artifact = agentrun_identity::ArtifactId::parse(&startup.artifact_id)
-            .map_err(|error| boxed(NodeApiError::invalid(format!("artifact: {error}"))))?;
-        let manifest = ContentDigest::parse(&startup.manifest_digest)
-            .map_err(|error| boxed(NodeApiError::invalid(format!("manifest digest: {error}"))))?;
-        let chain = |chain: Option<&String>| -> Result<Option<ObjectDigest>, BoxError> {
-            chain
-                .map(|text| {
-                    ObjectDigest::parse(text).map_err(|error| {
-                        boxed(NodeApiError::invalid(format!("chain document: {error}")))
-                    })
-                })
-                .transpose()
-        };
+        let artifact = artifact_of(&startup.artifact_id)?;
         self.reader
             .checkpoint(&PublishedCheckpoint {
                 artifact,
-                manifest,
+                manifest: manifest_of(&startup.manifest_digest)?,
                 location: &startup.object_url,
                 reader: sandbox.tenant(),
                 sandbox,
-                rootfs_chain: chain(startup.rootfs_chain.as_ref().map(|c| &c.document_digest))?,
-                memory_chain: chain(startup.memory_chain.as_ref().map(|c| &c.document_digest))?,
+                rootfs_chain: document_digest(
+                    startup.rootfs_chain.as_ref().map(|c| &c.document_digest),
+                )?,
+                memory_chain: document_digest(
+                    startup.memory_chain.as_ref().map(|c| &c.document_digest),
+                )?,
                 cpu_template: &startup.cpu_template,
                 // It is a startup checkpoint: its own base.
                 memory_base: Some(artifact),

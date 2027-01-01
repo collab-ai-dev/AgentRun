@@ -564,7 +564,10 @@ mod linux {
         let mark = vmm.console_text().len();
         vmm.await_tick(mark);
         if let Some(cgroup) = &cgroup {
-            let names = cgroup.thread_names();
+            let mut names = cgroup.thread_names();
+            // A newer kernel runs its worker for large pages as a thread of the VMM, which it
+            // starts from a vCPU, and so in that one's cgroup.
+            names.retain(|name| !name.starts_with("kvm-nx-lpage"));
             assert_eq!(names.len(), 2, "{names:?}");
             assert!(names.iter().all(|n| n.starts_with("fc_vcpu")), "{names:?}");
         }

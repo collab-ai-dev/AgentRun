@@ -18,8 +18,8 @@ use agentrun_mounts::declaration::{
 use agentrun_mounts::scratch::{BaseFormatter, GIB, SparseDeltas};
 use agentrun_mounts::{
     AdmissionRequest, AttachmentPhase, Declaration, MemoryLedger, MountLedger, MountName,
-    MountPlane, PlaneSettings, Providers, ReconcileClass, RemountGeneration, ScratchBases, Source,
-    StartKind,
+    MountPlane, PlaneSettings, Providers, ReconcileClass, RemountGeneration, ScratchBases,
+    ScratchShape, Source, StartKind,
 };
 use agentrun_vmm_driver::{
     CaptureRequest, CreateRequest, Driver, MemoryForm, NetworkAttachment, StartRequest,
@@ -238,6 +238,22 @@ fn scratch_disks_join_the_vm_through_the_driver_and_leave_with_the_sandbox() {
             .exists(),
         "a teardown removes nothing of a base"
     );
+}
+
+/// The base of a scratch disk can stand before any sandbox mounts one, and no session holds it.
+#[test]
+fn a_base_is_prepared_ahead_of_its_first_disk() {
+    let node = Node::new();
+    let plane = node.plane();
+    let shape = |gib| ScratchShape::new(ScratchFs::Ext4, gib).unwrap();
+    let base = |gib: u32| (node.dir.path()).join(format!("data/scratch-bases/ext4-{gib}g.img"));
+    assert!(plane.prepare_scratch(shape(2)).unwrap());
+    assert!(plane.prepare_scratch(shape(2)).unwrap(), "it stands");
+    assert!(base(2).is_file());
+    assert!(node.ledger.sessions().unwrap().is_empty());
+    // The node sells 64 GiB: no disk of more comes here.
+    assert!(!plane.prepare_scratch(shape(65)).unwrap());
+    assert!(!base(65).exists());
 }
 
 #[test]

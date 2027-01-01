@@ -524,6 +524,7 @@ pub trait GuestAgent: Send + Sync {
             confinement: None,
             name: None,
             supervision: None,
+            whole_tree: None,
             oom_score_adj: None,
             output_window: None,
         };

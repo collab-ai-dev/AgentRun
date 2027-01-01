@@ -866,6 +866,7 @@ served call pays nothing. There are **10 kinds**; their order is the order of th
 | 7 | `route-change` | A route netlink request that changes | `EPERM`, in the acknowledgement |
 | 8 | `route-group` | A group of route events off the list, at `bind` or `setsockopt` | `EPERM` |
 | 9 | `fast-open` | `TCP_FASTOPEN` of a TCP socket | 0 with no effect |
+| 10 | `closed-feature` | A use of what the start closed of the sockets | As [network-and-ipc.md](network-and-ipc.md#what-a-start-closes) lists |
 
 `SO_ATTACH_FILTER` on a device-event socket is taken with no count: no event reaches that socket, so a filter has nothing to drop.
 The sentry checks the program's shape (`EINVAL` for a wrong structure size, 0 or more than 4,096 instructions) and reads it, and

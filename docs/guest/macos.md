@@ -31,7 +31,7 @@ checkpoint keeps what its guest booted with.
 
 A cold create, a kill, a memory capture that restores **on its node** (pause, local resume, restore, fork, automatic pause), and a template's startup checkpoint, which a create
 on any node of its class restores. Everything else that a sandbox can be asked is refused by the profile, before an operation is written: archive and moves, disk snapshots, rollback, replicas, warm stock, a resize, mounts, an application that the template starts, hooks and an environment. Exec, files and TCP
-forwards are admitted; a PTY, a named POSIX user and the environment file are not. A restore makes a new framebuffer, which the snapshot does not hold: before the guest runs again the node leaves
+forwards are admitted; a PTY, a named POSIX user, an exec that asks for its whole tree (`whole_tree`) and the environment file are not. A restore makes a new framebuffer, which the snapshot does not hold: before the guest runs again the node leaves
 one datagram in the mouse's socket, a pixel to the right and back, and the guest draws its whole screen when its driver takes it. A fork's children keep its processes and their output, forget the parent's requests and uploads, and share the template's machine identity; the node's randomness reseeds
 the kernel's generator, not what an application drew into its own memory.
 

@@ -14,12 +14,9 @@ use rustix::io::FdFlags;
 use crate::error::{Error, IoContext, refused};
 use crate::host::{
     Console, EnterRequest, HelperStart, Host, SentryStart, SystemHost, UserNs, View, ViewRequest,
-    cmdline_has, parse_own_cgroup, parse_stat_start,
+    parse_own_cgroup, parse_stat_start,
 };
 use crate::spec::UserNamespace;
-
-/// The word of the kernel's command line that asks the indirect branch barrier.
-pub const BRANCH_BARRIER: &str = "agentrun_sentry_branch_barrier=on";
 
 #[cfg(not(target_os = "linux"))]
 fn not_linux(what: &str) -> Error {
@@ -128,8 +125,8 @@ impl Host for SystemHost {
         )
     }
 
-    fn branch_barrier(&self) -> bool {
-        std::fs::read_to_string("/proc/cmdline").is_ok_and(|c| cmdline_has(&c, BRANCH_BARRIER))
+    fn command_line(&self) -> String {
+        std::fs::read_to_string("/proc/cmdline").unwrap_or_default()
     }
 
     fn open_console(&self, size: Option<TerminalSize>) -> Result<Console, Error> {

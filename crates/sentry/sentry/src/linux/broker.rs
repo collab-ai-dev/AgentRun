@@ -49,10 +49,10 @@ const SIOCSIFFLAGS: u64 = 0x8914;
 const IFF_UP: u16 = 0x1;
 
 /// Starts the broker: a `SOCK_SEQPACKET` pair, a fork that re-executes the sentry's own binary as
-/// `agentrun-sentry --netns-broker 3` (with `--userns-fd 4`), every higher descriptor closed.
-/// Answers the sentry's end of the channel.
+/// `agentrun-sentry --netns-broker 3` (with `--userns-fd 4`), every higher descriptor closed. It
+/// makes at most `network_namespaces` at once. Answers the sentry's end of the channel.
 #[allow(unsafe_code)]
-pub fn start_broker(userns: Option<i32>) -> SysResult<i32> {
+pub fn start_broker(userns: Option<i32>, network_namespaces: u32) -> SysResult<i32> {
     let mut pair = [-1i32; 2];
     // SAFETY: the call writes two descriptors into `pair`, borrowed mutably for the call.
     unsafe {
@@ -71,6 +71,8 @@ pub fn start_broker(userns: Option<i32>) -> SysResult<i32> {
         c"agentrun-sentry".to_owned(),
         c"--netns-broker".to_owned(),
         c"3".to_owned(),
+        c"--network-namespaces-max".to_owned(),
+        CString::new(network_namespaces.to_string()).map_err(|_| Errno::EINVAL)?,
     ];
     if userns.is_some() {
         words.push(c"--userns-fd".to_owned());
@@ -108,7 +110,7 @@ pub fn start_broker(userns: Option<i32>) -> SysResult<i32> {
 
 /// The broker's identity: as root, `CAP_SYS_ADMIN`, `CAP_NET_ADMIN` and `CAP_SYS_CHROOT` in the
 /// bounding, effective and permitted sets, no group, user and group 65533; not root, nothing.
-fn confine(userns: bool) -> SysResult<()> {
+fn confine(userns: bool, makes_namespaces: bool) -> SysResult<()> {
     let root = plain(libc::SYS_geteuid, [0; 6])? == 0;
     if root {
         for cap in 0..64u64 {
@@ -130,13 +132,16 @@ fn confine(userns: bool) -> SysResult<()> {
     sys::prctl(libc::PR_SET_DUMPABLE, 0, 0)?;
     sys::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as u64, 0)?;
     statx(-100, b"/", libc::AT_SYMLINK_NOFOLLOW as u32, 0x7ff)?;
-    let program = crate::filter::plain::broker(userns).map_err(|_| Errno::E2BIG)?;
+    let program =
+        crate::filter::plain::broker(userns, makes_namespaces).map_err(|_| Errno::E2BIG)?;
     super::seccomp::install(&program, super::seccomp::TSYNC)
 }
 
-/// The broker's loop, until its channel ends; answers its status.
-pub fn run(channel: i32, userns: Option<i32>) -> i32 {
-    let confined = confine(userns.is_some());
+/// The broker's loop, until its channel ends; answers its status. At most `network_namespaces`
+/// helpers live at once: a sentry that was taken over gets no more of it than its start said.
+pub fn run(channel: i32, userns: Option<i32>, network_namespaces: usize) -> i32 {
+    let most = network_namespaces.min(MAX_HELPERS);
+    let confined = confine(userns.is_some(), most > 0);
     #[allow(unsafe_code)]
     // SAFETY: descriptor 3 is the channel the sentry gave the broker alone.
     let channel = unsafe { OwnedFd::from_raw_fd(channel) };
@@ -167,9 +172,9 @@ pub fn run(channel: i32, userns: Option<i32>) -> i32 {
         };
         let msg = &buf[..n];
         let answer = if msg == MAKE {
-            // 3. A helper, while fewer than 64 live.
+            // 3. A helper, while fewer than the most live.
             drop(fds);
-            if helpers >= MAX_HELPERS {
+            if helpers >= most {
                 Err(Errno::ENOSPC)
             } else {
                 let made = start_helper(channel.as_raw_fd(), userns);

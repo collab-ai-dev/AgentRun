@@ -3,9 +3,11 @@ id: 54
 title: "Cloud Hypervisor patch 0030's restore-window tests panic on x86_64: their allocator has no IOAPIC interrupts"
 type: bug
 labels: [type/bug, area/vmm, area/harness, platform/x86_64, priority/p2, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in e6d50915"
 ---
 
 ## Summary
@@ -68,7 +70,7 @@ series, a fixup squashed into patch 0030's commit, and the series regenerated. O
 ## Acceptance criteria
 
 - [x] `scripts/upstream.py test cloud-hypervisor` passes on an x86_64 KVM host.
-- [ ] The fix is committed.
+- [x] The fix is committed: `e6d50915`.
 
 ## Review against sandbox-lab (2026-12-08)
 

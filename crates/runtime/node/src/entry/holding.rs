@@ -149,11 +149,9 @@ impl<D: Driver + 'static> Engine<D> {
         if shape.images.is_empty() {
             return RootHolding::default();
         }
-        let data_dir = &self.core.settings.data_dir;
-        let image_realized = |image: &RootImage| {
-            std::fs::symlink_metadata(chain_documents::decoded_image(data_dir, &image.assembly))
-                .is_ok_and(|meta| meta.is_file())
-        };
+        let data_dirs = self.core.settings.shard_dirs();
+        let image_realized =
+            |image: &RootImage| chain_documents::held_image(&data_dirs, &image.assembly).is_some();
         let dirs = self.core.chain_object_dirs();
         let image_encoded = |image: &RootImage| {
             image.layers.as_ref().is_some_and(|layers| {

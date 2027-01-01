@@ -3,6 +3,7 @@
 # A line goes when the runner gets what it needs.
 agentrun-vmm-firecracker|--test spawn|	AGENTRUN_FIRECRACKER_BINARY names none
 agentrun-vmm-firecracker|--test binary|	AGENTRUN_FIRECRACKER_BINARY is not set
+agentrun-pager|--test guest|	AGENTRUN_FIRECRACKER_BINARY is not set
 agentrun-vmm-cloud-hypervisor|--test spawn|	AGENTRUN_CLOUD_HYPERVISOR_BINARY names none
 agentrun-vmm-cloud-hypervisor|--test binary|	AGENTRUN_CLOUD_HYPERVISOR_BINARY names no binary
 agentrun-vmm-cloud-hypervisor|--test resize_proof|real::	AGENTRUN_CLOUD_HYPERVISOR_BINARY names no file

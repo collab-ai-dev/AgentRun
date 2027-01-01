@@ -3,9 +3,11 @@ id: 63
 title: "A Cloud Hypervisor node's default boot line names no root: every guest panics before its init"
 type: bug
 labels: [type/bug, area/node, area/vmm, priority/p1, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 2a10bb5d"
 ---
 
 ## Summary

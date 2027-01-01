@@ -24,6 +24,12 @@ fn a_client_s_requests_are_the_wire_s_operations() {
         serde_json::to_value(user.to_wire().unwrap()).unwrap(),
         json!({"argv": ["id"], "env": {"A": "b"}, "run_as": {"kind": "user", "name": "app"}})
     );
+    let mut whole = ExecRequest::new(["make"]);
+    whole.whole_tree = true;
+    assert_eq!(
+        serde_json::to_value(whole.to_wire().unwrap()).unwrap(),
+        json!({"argv": ["make"], "whole_tree": true})
+    );
     let mut out_of_range = ExecRequest::new(["true"]);
     out_of_range.oom_score_adj = Some(1001);
     assert!(out_of_range.to_wire().is_err());

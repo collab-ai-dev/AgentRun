@@ -714,7 +714,7 @@ fn a_restore_serves_each_image_it_does_not_hold_decoded_whose_chain_its_closure_
     std::fs::create_dir_all(held.parent().unwrap()).unwrap();
     std::fs::write(&held, b"decoded").unwrap();
     let overlay = overlay_of(data, &[&a, &b, &c], OverlayTransport::Block);
-    let images = super::images_to_serve(&served, Some(&overlay), data, false)
+    let images = super::images_to_serve(&served, Some(&overlay), &[data.to_path_buf()], false)
         .unwrap()
         .unwrap();
     assert_eq!(images.places, vec![1]);
@@ -726,8 +726,8 @@ fn a_restore_serves_each_image_it_does_not_hold_decoded_whose_chain_its_closure_
 
     // A pmem image maps a served device only where the VMM maps one as pmem.
     let pmem = overlay_of(data, &[&a, &b], OverlayTransport::Pmem);
-    assert!(super::images_to_serve(&served, Some(&pmem), data, false).is_err());
-    let images = super::images_to_serve(&served, Some(&pmem), data, true)
+    assert!(super::images_to_serve(&served, Some(&pmem), &[data.to_path_buf()], false).is_err());
+    let images = super::images_to_serve(&served, Some(&pmem), &[data.to_path_buf()], true)
         .unwrap()
         .unwrap();
     assert_eq!(images.places, vec![1]);
@@ -735,15 +735,15 @@ fn a_restore_serves_each_image_it_does_not_hold_decoded_whose_chain_its_closure_
     // Every image decoded, a closure that names none, or no overlay: nothing is served.
     let only_held = overlay_of(data, &[&a], OverlayTransport::Pmem);
     assert_eq!(
-        super::images_to_serve(&served, Some(&only_held), data, false).unwrap(),
+        super::images_to_serve(&served, Some(&only_held), &[data.to_path_buf()], false).unwrap(),
         None
     );
     assert_eq!(
-        super::images_to_serve(&closure(), Some(&overlay), data, true).unwrap(),
+        super::images_to_serve(&closure(), Some(&overlay), &[data.to_path_buf()], true).unwrap(),
         None
     );
     assert_eq!(
-        super::images_to_serve(&served, None, data, true).unwrap(),
+        super::images_to_serve(&served, None, &[data.to_path_buf()], true).unwrap(),
         None
     );
 }

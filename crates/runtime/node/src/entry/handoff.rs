@@ -283,6 +283,7 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
     core.network.hold_run(sandbox);
     match commit_pause(core, pausing, run, &captured, recorded, Some(backend)) {
         Ok(paused) => {
+            core.encodes_owed.nudge();
             core.mobility.hold(
                 sandbox,
                 HeldVm {

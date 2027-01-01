@@ -16,10 +16,14 @@ The public record of a version published from a sandbox names its checkpoint and
 
 The layers of the root chain, by digest and size, in the version's record.
 
+## State
+
+Every read of a version has `layers`, the base first, each by the digest of its manifest and the bytes that the origin stores of it, and `disk_digest`, the digest of the document of the root's own disk. They are read from the registration that the store keeps. The layer steps of the drill are written and compare a version with its source. They have not run on a host yet.
+
 ## Acceptance criteria
 
 - [ ] The layer steps of `scripts/managed-template-acceptance.sh` run and pass.
-- [ ] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
+- [x] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
 
 ## References
 

@@ -3,9 +3,11 @@ id: 56
 title: "The start's holes probe fails on every fresh node: the snapshots directory does not exist before the first capture"
 type: bug
 labels: [type/bug, area/node, area/publication, priority/p3]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in b78337f0"
 ---
 
 ## Summary

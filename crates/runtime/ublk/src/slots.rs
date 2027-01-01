@@ -41,7 +41,15 @@ static SLOTS: OnceLock<Arc<BlockSlots>> = OnceLock::new();
 
 /// Reserves every free descriptor below `below` for block devices, once for the process: before
 /// it opens a ring or a device. The process's limit of descriptors has to be above `below`.
+/// Nothing off Linux, which has no such device: every other file would get a high number, and
+/// macOS starts no process with one above 10,240.
 pub fn reserve_block_slots(below: u32) -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    // Two that reserve at once would each get a part of the numbers.
+    static RESERVES: Mutex<()> = Mutex::new(());
+    let _reserves = RESERVES.lock();
     if SLOTS.get().is_none() {
         let slots = BlockSlots::reserve(below, &METRICS)?;
         let _ = SLOTS.set(Arc::new(slots));

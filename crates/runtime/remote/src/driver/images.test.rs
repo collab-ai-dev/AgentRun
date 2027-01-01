@@ -164,6 +164,7 @@ async fn an_image_whose_layer_is_lost_or_whose_device_stops_leaves_the_others_to
         Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
         None,
         FillSources {
+            indexes: Default::default(),
             engine: Engine::new(EngineSettings::default()),
             cache: Some(cache),
             sources: vec![Arc::clone(&source) as Arc<dyn RemoteSource>],

@@ -58,9 +58,13 @@ impl ScratchShape {
 
     /// The shape a declaration's disk is admitted at: its size rounded up to whole GiB.
     pub fn of(spec: &ScratchSpec) -> Result<Self> {
-        let gib = spec.size_bytes.div_ceil(GIB);
-        match u32::try_from(gib) {
-            Ok(gib) => ScratchShape::new(spec.fs, gib),
+        ScratchShape::of_size(spec.fs, spec.size_bytes)
+    }
+
+    /// The shape of a disk of `size_bytes`, rounded up to whole GiB.
+    pub fn of_size(fs: ScratchFs, size_bytes: u64) -> Result<Self> {
+        match u32::try_from(size_bytes.div_ceil(GIB)) {
+            Ok(gib) => ScratchShape::new(fs, gib),
             Err(_) => invalid("a scratch disk", "a size too large to address"),
         }
     }

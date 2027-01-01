@@ -20,11 +20,13 @@ mod local;
 mod lookups;
 mod mounts;
 mod net;
+mod network_state;
 mod planes;
 mod published;
 mod read_roots;
 mod remote;
 mod rounds;
+mod run_tables;
 mod runs;
 pub(crate) mod served;
 
@@ -67,12 +69,16 @@ pub use net::{
     DrainedHook, Guests, KeptLink, NetConnection, NetLink, NetPlane, NoLink, ResumeAnswer,
     ResumeReply, SlotFacts, digest_bytes, export_entry, route_of,
 };
+pub use network_state::{
+    AddressState, HeldSlotState, NetworkState, StockState, SweepPassState, SweepState, TakenSlots,
+};
 pub use planes::{
     ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, Cut, EgressAdmission,
-    EndedRun, ExportTableEntry, ExportTree, FailedCommit, HeldSlot, LentNetwork, LiveMounts,
-    MountPlane, MountRefusal, MountedLive, NET_BEAT_BOUND, NET_GRACE, NativeGuest, NetworkPlane,
-    NetworkTraffic, NoArchives, NoMounts, NoNetwork, NoPublication, NoSessions, PolicyEvidence,
-    PolicyStep, PolicyTransfer, Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
+    EndedRun, ExportTableEntry, ExportTree, FailedCommit, HeldSlot, IdleHold, LentNetwork,
+    LiveMounts, MountPlane, MountRefusal, MountedLive, NET_BEAT_BOUND, NET_GRACE, NativeGuest,
+    NetworkPlane, NetworkTraffic, NoArchives, NoMounts, NoNetwork, NoPublication, NoSessions,
+    PolicyEvidence, PolicyStep, PolicyTransfer, Publication, ReplicaAnswer, ReplicaRound,
+    SessionActivity,
 };
 pub use planes::{EncodedRound, HandoffRound, RoundEncode, RoundFetched, StopEncode};
 pub use published::{

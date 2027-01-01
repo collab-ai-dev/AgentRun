@@ -153,6 +153,8 @@ jobs:
   privileged:
     name: privileged Linux suites and Redis
     runs-on: ubuntu-latest
+    # A suite that hangs is ended and named by its script; this is the bound on all else.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
       - name: Kernel features and tools the suites use
@@ -164,6 +166,7 @@ jobs:
           sudo modprobe vsock_loopback || true
           sudo modprobe erofs || true
           sudo modprobe nfsv3 || true
+          sudo modprobe nft_connlimit || true
       - name: Toolchain (pinned by rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: actions/cache@v4

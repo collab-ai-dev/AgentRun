@@ -12,6 +12,10 @@
 # their text pass, and any other still fails: a runner that lost a kernel module would else run less
 # each month and stay green. The last lines list every suite's result.
 #
+# A suite that has not ended after AGENTRUN_SUITE_BOUND_SECS (900, its build included) ends the run: its
+# processes, their kernel stacks and the kernel's last messages are printed, and no later suite runs, since
+# a process that the kernel does not let go may hold what the next one needs.
+#
 # Environment: CARGO_TARGET_DIR and the usual cargo variables are passed through, and so is every
 # AGENTRUN_ variable of the tests: AGENTRUN_FIRECRACKER_BINARY, _KERNEL, _ROOTFS and _MMIO,
 # AGENTRUN_CLOUD_HYPERVISOR_BINARY, _KERNEL, _ROOTFS and _CMDLINE, and AGENTRUN_TEST_STATIC_BINARY.
@@ -58,6 +62,7 @@ runner="target.${host}.runner=[$(IFS=,; echo "${words[*]}")]"
 suites=(
     "agentrun-net|--test kernel|"
     "agentrun-net|--test hub_start|"
+    "agentrun-net|--test direct|"
     "agentrun-ublk|--test device|"
     "agentrun-ublk|--test broken_ring|"
     "agentrun-ublk|--test block_slots|"
@@ -65,6 +70,7 @@ suites=(
     "agentrun-ublk|--test recovery|"
     "agentrun-uffd-sys|--lib|"
     "agentrun-pager|--test paging|"
+    "agentrun-pager|--test guest|"
     "agentrun-vmm-driver|--test cgroup|"
     "agentrun-vmm-firecracker|--test spawn|"
     "agentrun-vmm-firecracker|--test binary|"
@@ -80,6 +86,7 @@ suites=(
     "agentrun-image-tools|--lib|the_kernel_and_fsck_read_a_templates_images"
     "agentrun-image-tools|--lib|the_build_makes_the_writable_disk"
     "agentrun-linux-agent|--lib|in_a_mount_namespace"
+    "agentrun-linux-agent|--lib|in_a_cgroup_of_its_own"
     "agentrun-capability|--lib|probe"
     "agentrun-daemon|--test children|"
     "agentrun-daemon|--test pings|"
@@ -95,8 +102,56 @@ unlisted_skips() {
     ' "$2" -
 }
 
+suite_bound="${AGENTRUN_SUITE_BOUND_SECS:-900}"
+
+# what_hangs <session>: the processes of the session, the kernel stacks of their threads and the
+# kernel's last messages.
+what_hangs() {
+    local pid task
+    ps -s "$1" -o pid,ppid,stat,wchan:32,etimes,args 2>/dev/null | cut -c1-240 || true
+    for pid in $(ps -s "$1" -o pid= 2>/dev/null || true); do
+        for task in /proc/"$pid"/task/*; do
+            echo "--- ${task#/proc/} $(cat "$task/comm" 2>/dev/null || true)"
+            sudo -n cat "$task/stack" 2>/dev/null | head -12 || true
+        done
+    done | head -200 || true
+    echo "--- the kernel's last messages"
+    sudo -n dmesg 2>/dev/null | tail -40 || true
+}
+
+# bounded <log> <command>...: runs the command in a session of its own, its output in the log and here as
+# it comes; 124 where it had not ended at the bound. Its output is a file and no pipe, so a process that
+# survives its kill holds nobody who waits for the pipe's end.
+bounded() {
+    local log="$1" started="$SECONDS" session status=0
+    shift
+    setsid "$@" > "$log" 2>&1 < /dev/null &
+    session=$!
+    tail -n +1 -f --pid="$session" "$log" &
+    while kill -0 "$session" 2>/dev/null; do
+        if ((SECONDS - started >= suite_bound)); then
+            echo "==> not ended after $suite_bound s:"
+            what_hangs "$session"
+            sudo -n pkill -KILL -s "$session" || true
+            return 124
+        fi
+        sleep 0.2
+    done
+    wait "$session" || status=$?
+    # The rest of the log is shown before the next suite's first line.
+    wait "$!" || true
+    return "$status"
+}
+
 results=()
 failures=0
+# hung <suite>: ends the run at a suite that did not end.
+hung() {
+    echo
+    printf '%s\n' ${results[@]+"${results[@]}"}
+    fail "$1 had not ended after $suite_bound s; the suites after it did not run"
+}
+
 for suite in "${suites[@]}"; do
     IFS='|' read -r package target filter <<<"$suite"
     read -r -a selection <<<"$target"
@@ -104,8 +159,9 @@ for suite in "${suites[@]}"; do
     log="$(mktemp)"
     status=0
     # shellcheck disable=SC2086
-    cargo test --locked --config "$runner" -p "$package" "${selection[@]}" -- \
-        $filter --nocapture --test-threads=1 2>&1 | tee "$log" || status=$?
+    bounded "$log" cargo test --locked --config "$runner" -p "$package" "${selection[@]}" -- \
+        $filter --nocapture --test-threads=1 || status=$?
+    [ "$status" -ne 124 ] || hung "$suite"
     passed="$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "$log" | awk '{s += $1} END {print s + 0}')"
     skips="$(grep -c 'skipped:' "$log" || true)"
     unlisted="$(unlisted_skips "$suite" scripts/runner-skips.tsv < "$log")"
@@ -157,8 +213,8 @@ for fs in ext4 xfs btrfs; do
             mkdir "$scratch/mnt" &&
             sudo -n mount -o loop "$scratch/image" "$scratch/mnt" &&
             sudo -n chmod 1777 "$scratch/mnt" &&
-            TMPDIR="$scratch/mnt" cargo test --locked -p agentrun-cow -p agentrun-chains \
-                -p agentrun-block-sys
+            bounded "$scratch/log" env TMPDIR="$scratch/mnt" cargo test --locked -p agentrun-cow \
+                -p agentrun-chains -p agentrun-block-sys
     } || status=$?
     sudo -n umount "$scratch/mnt" 2>/dev/null || true
     rm -rf "$scratch"

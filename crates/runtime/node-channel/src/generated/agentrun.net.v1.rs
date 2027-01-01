@@ -13,7 +13,7 @@ pub struct ToNet {
     pub version: ::core::option::Option<Version>,
     #[prost(
         oneof = "to_net::Message",
-        tags = "2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17"
+        tags = "2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18"
     )]
     pub message: ::core::option::Option<to_net::Message>,
 }
@@ -67,6 +67,10 @@ pub mod to_net {
         /// ExportAdded with the same ask.
         #[prost(message, tag = "17")]
         ExportAdd(super::ExportAdd),
+        /// Say whether a sandbox is idle and, where it is, have its new sessions
+        /// wait; answered by an IdleAnswer with the same ask.
+        #[prost(message, tag = "18")]
+        Idle(super::IdleAsk),
     }
 }
 /// One entry of an execution's export table.
@@ -111,6 +115,16 @@ pub struct ExportAdd {
     pub key: ::core::option::Option<AdmissionKey>,
     #[prost(message, repeated, tag = "3")]
     pub entries: ::prost::alloc::vec::Vec<ExportEntry>,
+}
+/// A sandbox that is to pause because nobody uses it. Where it is idle its new
+/// sessions wait from the answer on: until its route, stated again or changed,
+/// says another state than pausing, and for 5 s at most where none comes.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct IdleAsk {
+    #[prost(uint64, tag = "1")]
+    pub ask: u64,
+    #[prost(string, tag = "2")]
+    pub sandbox_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UsageAsk {
@@ -388,7 +402,7 @@ pub struct FromNet {
     pub version: ::core::option::Option<Version>,
     #[prost(
         oneof = "from_net::Message",
-        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13"
+        tags = "2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14"
     )]
     pub message: ::core::option::Option<from_net::Message>,
 }
@@ -431,6 +445,9 @@ pub mod from_net {
         /// connection stays until this process drained, for its wakes and its beats.
         #[prost(message, tag = "13")]
         HandedOver(super::HandedOver),
+        /// The answer to an IdleAsk.
+        #[prost(message, tag = "14")]
+        Idle(super::IdleAnswer),
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -442,6 +459,15 @@ pub struct ExportAdded {
     /// Why the entries were not added; absent where each is in the table.
     #[prost(string, optional, tag = "2")]
     pub refused: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct IdleAnswer {
+    #[prost(uint64, tag = "1")]
+    pub ask: u64,
+    /// What a beat would say of the sandbox. Absent where it had no session
+    /// since the process started.
+    #[prost(message, optional, tag = "2")]
+    pub activity: ::core::option::Option<Activity>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UsageAnswer {

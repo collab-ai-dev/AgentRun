@@ -112,7 +112,8 @@ pub fn stat(places: &Places, request: &FileStatRequest) -> Result<FileStatRespon
     }
 }
 
-fn absolute(path: &str) -> Result<(), AgentError> {
+/// Refuses a path that is not absolute.
+pub(crate) fn absolute(path: &str) -> Result<(), AgentError> {
     if path.starts_with('/') {
         Ok(())
     } else {
@@ -126,6 +127,7 @@ pub mod resolve {
     use std::io;
     use std::os::fd::{AsRawFd as _, OwnedFd};
 
+    use agentrun_agent_core::files::LINKS_MOST;
     use rustix::fs::{Mode, OFlags, ResolveFlags};
 
     /// `path` relative to the tree's root: `.` for the root itself.
@@ -183,6 +185,31 @@ pub mod resolve {
         open(tree, &made, OFlags::PATH | OFlags::DIRECTORY, Mode::empty()).map(drop)
     }
 
+    /// The tenant path that `path` names once its links are followed within the tree, whether or
+    /// not a file is there.
+    pub fn landed(tree: &str, path: &str) -> io::Result<String> {
+        let mut path = path.to_owned();
+        for _ in 0..LINKS_MOST {
+            let flags = OFlags::PATH | OFlags::NOFOLLOW;
+            let found = match open(tree, &path, flags, Mode::empty()) {
+                Ok(found) => found,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
+                Err(error) => return Err(error),
+            };
+            // Of the opened link itself; of anything else it is an error.
+            let Ok(link) = rustix::fs::readlinkat(&found, "", Vec::new()) else {
+                return Ok(path);
+            };
+            let link = String::from_utf8(link.into_bytes())
+                .map_err(|_| io::Error::other("a link to a name that is not UTF-8"))?;
+            path = match (link.starts_with('/'), path.rsplit_once('/')) {
+                (false, Some((parent, _))) => format!("{parent}/{link}"),
+                _ => link,
+            };
+        }
+        Err(io::Error::other("too many links lead to the file"))
+    }
+
     /// Refuses a tenant path that passes a link, or whose last component is one.
     pub fn without_links(tree: &str, path: &str) -> io::Result<()> {
         open_with(
@@ -205,8 +232,7 @@ mod tree_files {
     use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 
     use agentrun_agent_core::files::{
-        DEFAULT_MODE, LINKS_MOST, download_of, in_place, io_refusal, movable, replaceable, settle,
-        stat_answer,
+        DEFAULT_MODE, download_of, in_place, io_refusal, movable, replaceable, settle, stat_answer,
     };
     use agentrun_agent_core::{DownloadSource, UploadOpen, UploadSink};
     use agentrun_guest_wire::AgentError;
@@ -227,31 +253,6 @@ mod tree_files {
     fn give(file: &File, (uid, gid): (u32, u32)) -> io::Result<()> {
         rustix::fs::fchown(file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))
             .map_err(Into::into)
-    }
-
-    /// The tenant path that `path` names once its links are followed within the tree, whether or
-    /// not a file is there.
-    fn landed(tree: &str, path: &str) -> io::Result<String> {
-        let mut path = path.to_owned();
-        for _ in 0..LINKS_MOST {
-            let flags = OFlags::PATH | OFlags::NOFOLLOW;
-            let found = match resolve::open(tree, &path, flags, Mode::empty()) {
-                Ok(found) => found,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(path),
-                Err(error) => return Err(error),
-            };
-            // Of the opened link itself; of anything else it is an error.
-            let Ok(link) = rustix::fs::readlinkat(&found, "", Vec::new()) else {
-                return Ok(path);
-            };
-            let link = String::from_utf8(link.into_bytes())
-                .map_err(|_| io::Error::other("a link to a name that is not UTF-8"))?;
-            path = match (link.starts_with('/'), path.rsplit_once('/')) {
-                (false, Some((parent, _))) => format!("{parent}/{link}"),
-                _ => link,
-            };
-        }
-        Err(io::Error::other("too many links lead to the file"))
     }
 
     /// An atomic upload's file beside its target, below its directory's descriptor: removed with
@@ -356,7 +357,7 @@ mod tree_files {
                 Ok(in_place(file))
             }
             TransferCommit::Atomic => {
-                let target = landed(tree, path).map_err(refuse)?;
+                let target = resolve::landed(tree, path).map_err(refuse)?;
                 let (parent, name) = target
                     .rsplit_once('/')
                     .filter(|(_, name)| !name.is_empty() && *name != "." && *name != "..")

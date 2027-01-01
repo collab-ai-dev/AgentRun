@@ -139,5 +139,22 @@ fn a_user_holds_a_part_of_the_places_and_gives_them_back() {
     assert_eq!(make(Some(1000)).err(), Some(Errno::ENOMEM));
     held.push(make(Some(1000)).unwrap());
     drop((held, other, admin));
-    assert!(world.kernel.net.places.0.lock().is_empty());
+    assert_eq!(world.kernel.net.places.held(), 0);
+}
+
+#[test]
+fn a_start_allows_as_many_namespaces_at_once_as_it_says() {
+    let world = World::with_features(crate::net::features::Features {
+        network_namespaces: 2,
+        ..Default::default()
+    });
+    let make = |user| crate::net::new_namespace(&world.kernel, user);
+    let admin = make(None).unwrap();
+    let user = make(Some(1000)).unwrap();
+    assert_eq!(make(None).err(), Some(Errno::ENOSPC));
+    assert_eq!(make(Some(1001)).err(), Some(Errno::ENOSPC));
+    drop(admin);
+    let other = make(Some(1001)).unwrap();
+    drop((user, other));
+    assert_eq!(world.kernel.net.places.held(), 0);
 }

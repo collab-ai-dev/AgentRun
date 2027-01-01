@@ -12,9 +12,13 @@ use agentrun_node::subsystems::{EgressAdmission, NetPlane, NetworkPlane, NoLink}
 use agentrun_node::{StandingBinding, StandingSlot};
 use agentrun_node_config::NodeConfiguration;
 
-use super::testkit::{FakeKernel, settings};
-use super::{NativeHost, NativeNetwork, NoPolicies, PolicySource, ResolvedPolicy};
+use super::testkit::{FakeKernel, settings, settings_with};
+use super::{NativeHost, NativeNetwork, NativeSettings, NoPolicies, PolicySource, ResolvedPolicy};
 use crate::topology::SlotTopology;
+
+/// The process ended at each step of its network's work.
+#[path = "native/killed.test.rs"]
+mod killed;
 
 const DIGEST: &str = "sha256:bb";
 /// A second policy a live update moves to: the effective digest of its document.
@@ -125,27 +129,21 @@ fn composed(
     low: u32,
     supervised: bool,
 ) -> crate::error::Result<Node> {
-    let hub = dir.path().join("arhub");
-    std::fs::write(&hub, b"").unwrap();
-    let host = NativeHost::over(settings(dir.path(), low, 8, 2), Arc::new(kernel.clone())).unwrap();
-    let net = Arc::new(NetPlane::new(dir.path(), Arc::new(NoLink)));
-    let topology = Arc::new(
-        SlotTopology::new(
-            &NodeConfiguration::default(),
-            NodeId::parse("node1").unwrap(),
-            Arc::clone(&net),
-        )
-        .with_hub_path(hub),
-    );
-    let native = NativeNetwork::compose(
-        host,
-        Arc::clone(&net),
-        topology,
-        policies,
-        standing,
-        slots,
-        &dir.path().join("run"),
-    )?;
+    let settings = settings(dir.path(), low, 8, 2);
+    composed_of(settings, dir, kernel, policies, standing, slots, supervised)
+}
+
+/// The same of `settings`.
+fn composed_of(
+    settings: NativeSettings,
+    dir: tempfile::TempDir,
+    kernel: FakeKernel,
+    policies: Arc<dyn PolicySource>,
+    standing: &[StandingBinding],
+    slots: &[StandingSlot],
+    supervised: bool,
+) -> crate::error::Result<Node> {
+    let (net, native) = network_over(settings, dir.path(), &kernel, policies, standing, slots)?;
     if supervised {
         let supervisor = Arc::new(EgressSupervisor::new(
             dir.path().join("workers"),
@@ -170,6 +168,39 @@ fn composed(
         net,
         native,
     })
+}
+
+/// The network of a process whose state is under `dir` and whose host is `kernel`.
+fn network_over(
+    settings: NativeSettings,
+    dir: &std::path::Path,
+    kernel: &FakeKernel,
+    policies: Arc<dyn PolicySource>,
+    standing: &[StandingBinding],
+    slots: &[StandingSlot],
+) -> crate::error::Result<(Arc<NetPlane>, Arc<NativeNetwork>)> {
+    let hub = dir.join("arhub");
+    std::fs::write(&hub, b"").unwrap();
+    let host = NativeHost::over(settings, Arc::new(kernel.clone()))?;
+    let net = Arc::new(NetPlane::new(dir, Arc::new(NoLink)));
+    let topology = Arc::new(
+        SlotTopology::new(
+            &NodeConfiguration::default(),
+            NodeId::parse("node1").unwrap(),
+            Arc::clone(&net),
+        )
+        .with_hub_path(hub),
+    );
+    let native = NativeNetwork::compose(
+        host,
+        Arc::clone(&net),
+        topology,
+        policies,
+        standing,
+        slots,
+        &dir.join("run"),
+    )?;
+    Ok((net, native))
 }
 
 /// Ends the node's process as a stop does.
@@ -211,7 +242,7 @@ fn standing(generation: u64, digest: &str) -> StandingBinding {
         generation,
         mark: 0x8000_0001,
         policy_digest: digest.to_owned(),
-        new_flows_per_sec: None,
+        flows: None,
     }
 }
 
@@ -310,7 +341,7 @@ fn a_guest_s_own_rate_goes_with_its_gate_and_outlives_a_restart_with_its_run_alo
         stop(&first);
         let Node { dir, kernel, .. } = first;
         let mut run = standing(2, DIGEST);
-        run.new_flows_per_sec = rate;
+        run.flows = rate.map(|rate| agentrun_domain::FlowLimits::new(Some(rate), None).unwrap());
         let runs: &[StandingBinding] = if runs_on { &[run] } else { &[] };
         let next = node_over(dir, kernel, Arc::new(OnePolicy), runs, 0, false);
         let expected = if runs_on && rate.is_some() {
@@ -1125,6 +1156,207 @@ fn an_abandon_the_hub_refuses_cuts_the_replacement_on_the_host_all_the_same() {
     assert!(!open_marks(&node).contains(&0x8000_0002));
     let evidence = node.native.policy_evidence(sandbox()).unwrap().unwrap();
     assert_eq!((evidence.phase, evidence.mark), ('a', 0x8000_0001));
+}
+
+/// The direct routes of [`trusting`]'s node: the bits 1, 2 and 4.
+const TRUSTED: [&str; 3] = ["20.1.0.0/16:443", "20.2.0.0/16:443", "20.3.0.0/16:443"];
+
+/// Policies by what they allow: the networks of [`TRUSTED`] that their digest names (`1`, `2`, `3`),
+/// by a profile that inspects where it ends in `i`.
+struct Networks;
+
+impl PolicySource for Networks {
+    fn resolve(&self, digest: &str) -> Option<ResolvedPolicy> {
+        let networks: Vec<String> = digest
+            .chars()
+            .filter(char::is_ascii_digit)
+            .map(|network| format!("\"20.{network}.0.0/16\""))
+            .collect();
+        let document = format!(
+            r#"{{"allow": {{"mode": "rules", "rules": [{{"transport": "tcp", "cidrs": [{}], "ports": [{{"first": 1, "last": 65535}}]}}]}}, "deny": []}}"#,
+            networks.join(", ")
+        );
+        let document = CanonicalPolicy::from_json(document.as_bytes()).unwrap();
+        Some(ResolvedPolicy {
+            effective: *document.digest(),
+            restrictions: vec![Arc::new(document)],
+            grants: None,
+            inspected: digest.ends_with('i'),
+            dns: Vec::new(),
+        })
+    }
+}
+
+/// A node with direct routes, over `standing` in its store.
+fn trusting(dir: tempfile::TempDir, kernel: FakeKernel, standing: &[StandingBinding]) -> Node {
+    let settings = settings_with(dir.path(), 0, 8, 2, &TRUSTED).unwrap();
+    composed_of(
+        settings,
+        dir,
+        kernel,
+        Arc::new(Networks),
+        standing,
+        &[],
+        true,
+    )
+    .unwrap()
+}
+
+/// An admission of run 2 under `digest`, its guest's open flows counted where `own_limit`.
+fn admission_under(digest: &str, own_limit: bool) -> EgressAdmission {
+    let limits = || agentrun_domain::FlowLimits::new(None, Some(64)).unwrap();
+    EgressAdmission {
+        policy_digest: digest.into(),
+        flows: own_limit.then(limits),
+        ..admission(0x8000_0001, 2)
+    }
+}
+
+/// A node whose one run is admitted so.
+fn trusting_with(digest: &str, own_limit: bool) -> (Node, EgressAdmission) {
+    let node = trusting(tempfile::tempdir().unwrap(), FakeKernel::default(), &[]);
+    node.native.lend(sandbox(), 2, 1, soon()).unwrap();
+    NetworkPlane::bind(node.native.as_ref(), sandbox(), 2, digest).unwrap();
+    let admission = admission_under(digest, own_limit);
+    node.native.assign(&admission).unwrap();
+    node.native.admit(&admission).unwrap();
+    (node, admission)
+}
+
+/// The direct routes that the hub gives the one guest: a bit for each.
+fn given(node: &Node) -> Option<u32> {
+    let state = node.kernel.state.lock();
+    let words: Vec<u32> = state
+        .hub_data
+        .iter()
+        .filter(|((map, _), _)| map.starts_with("direct_"))
+        .map(|(_, word)| u32::from_ne_bytes(word[..4].try_into().unwrap()))
+        .collect();
+    assert!(words.len() < 2, "{words:?}");
+    words.first().copied()
+}
+
+#[test]
+fn a_guest_is_given_the_direct_routes_its_policy_allows_whole() {
+    for (digest, own_limit, expected) in [
+        ("1", false, Some(0b001)),
+        ("13", false, Some(0b101)),
+        // Nothing of the list, a profile that inspects, and a limit that the worker counts.
+        ("7", false, None),
+        ("123i", false, None),
+        ("123", true, None),
+    ] {
+        let (node, admission) = trusting_with(digest, own_limit);
+        assert_eq!(given(&node), expected, "{digest} {own_limit}");
+        // Told again, the binding stays as it is.
+        NetworkPlane::bind(node.native.as_ref(), sandbox(), 2, digest).unwrap();
+        node.native.admit(&admission).unwrap();
+        assert_eq!(given(&node), expected, "{digest} {own_limit}");
+
+        // A start gives the same to the run that goes on.
+        stop(&node);
+        let Node { dir, kernel, .. } = node;
+        let mut run = standing(2, digest);
+        run.flows = admission.flows;
+        let next = trusting(dir, kernel, &[run]);
+        assert_eq!(
+            given(&next),
+            expected,
+            "{digest} {own_limit}, after a start"
+        );
+    }
+}
+
+#[test]
+fn a_start_without_direct_routes_leaves_none_and_a_guest_that_ended_has_none() {
+    let stopped = || {
+        let (node, _) = trusting_with("12", false);
+        stop(&node);
+        let Node { dir, kernel, .. } = node;
+        // What the maps hold after the start is what the start's own seal wrote: the install
+        // empties those that its rules read.
+        kernel.state.lock().hub_data.clear();
+        (dir, kernel)
+    };
+    let (dir, kernel) = stopped();
+    let runs = [standing(2, "12")];
+    let next = node_over(dir, kernel, Arc::new(Networks), &runs, 0, true);
+    assert_eq!(given(&next), None);
+
+    let (dir, kernel) = stopped();
+    assert_eq!(given(&trusting(dir, kernel, &[])), None);
+}
+
+#[test]
+fn an_update_takes_the_direct_routes_it_refuses_with_the_gate_and_gives_its_own_after_it() {
+    use agentrun_node::subsystems::PolicyStep;
+    for (next, both, after) in [
+        ("23", Some(0b010), Some(0b110)),
+        ("3", None, Some(0b100)),
+        ("123i", None, None),
+    ] {
+        let (node, first) = trusting_with("12", false);
+        let mut transfer = transfer(&first, 2);
+        transfer.next.policy_digest = next.into();
+        let step = |step| node.native.policy_step(sandbox(), &transfer, step);
+        step(PolicyStep::Stage).unwrap();
+        assert_eq!(given(&node), Some(0b011));
+
+        // The gate moved and the commit did not: what both policies allow is all the guest has.
+        node.kernel.state.lock().fail_root = Some("a live update's commit");
+        assert!(step(PolicyStep::Commit).is_err());
+        assert_eq!(given(&node), both, "{next}");
+        // Given up, the policy that stands gives its own again.
+        node.kernel.state.lock().fail_root = None;
+        step(PolicyStep::Abandon).unwrap();
+        assert_eq!(given(&node), Some(0b011), "{next}");
+        NetworkPlane::bind(node.native.as_ref(), sandbox(), 2, "12").unwrap();
+        assert_eq!(given(&node), Some(0b011), "{next}");
+
+        step(PolicyStep::Stage).unwrap();
+        // What the next policy adds is refused: the guest keeps what both allow.
+        node.kernel.state.lock().fail_hub = Some("an update's interception");
+        step(PolicyStep::Commit).unwrap();
+        assert_eq!(given(&node), both, "{next}");
+        node.kernel.state.lock().fail_hub = None;
+        step(PolicyStep::Abandon).unwrap();
+        assert_eq!(given(&node), Some(0b011), "{next}");
+
+        step(PolicyStep::Stage).unwrap();
+        step(PolicyStep::Commit).unwrap();
+        assert_eq!(given(&node), after, "{next}");
+    }
+}
+
+#[test]
+fn an_update_leaves_a_guest_whose_open_flows_are_counted_without_a_direct_route() {
+    use agentrun_node::subsystems::PolicyStep;
+    let (node, first) = trusting_with("12", true);
+    let mut transfer = transfer(&first, 2);
+    transfer.next.policy_digest = "123".into();
+    for step in [PolicyStep::Stage, PolicyStep::Commit] {
+        node.native.policy_step(sandbox(), &transfer, step).unwrap();
+        assert_eq!(given(&node), None);
+    }
+}
+
+#[test]
+fn a_direct_route_to_what_is_denied_or_without_its_ports_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    for selector in [
+        // A private range is denied until the operator opens it.
+        "10.1.0.0/16:443",
+        "20.1.0.0/16",
+        "20.1.0.0/16:53",
+    ] {
+        let error = settings_with(dir.path(), 0, 8, 2, &[selector]).unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.starts_with("network.native.trusted_direct")
+                || error.contains("network.native.trusted_direct: "),
+            "{selector}: {error}"
+        );
+    }
 }
 
 #[test]

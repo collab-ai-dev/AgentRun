@@ -433,7 +433,7 @@ async fn the_exit_alone_takes_no_place_of_a_client() {
     assert!(matches!(control(&mut told), GuestFrame::Exit(_)));
 }
 
-/// A leader that ended at once, which the platform saw ended for memory.
+/// A leader that ended at once, which the platform saw ended for memory and whose time it counted.
 struct EndedForMemory;
 
 impl ProcessControl for EndedForMemory {
@@ -454,10 +454,14 @@ impl ProcessControl for EndedForMemory {
     fn oom_killed(&self, ended: &ExitInfo) -> bool {
         ended.code == 137
     }
+
+    fn cpu_time(&self) -> Option<Duration> {
+        Some(Duration::from_micros(1250))
+    }
 }
 
 #[tokio::test]
-async fn a_leader_the_platform_saw_ended_for_memory_ends_oom_killed() {
+async fn the_exit_states_an_end_for_memory_and_the_time_used() {
     let process = Arc::new(Process::new(
         ProcessRef {
             kind: ProcessKind::Execution,
@@ -475,6 +479,7 @@ async fn a_leader_the_platform_saw_ended_for_memory_ends_oom_killed() {
         panic!("not an execution's exit");
     };
     assert_eq!(frame.result.oom_killed, Some(true));
+    assert_eq!(frame.result.cpu_time_us, Some(1250));
     assert!(!Inert.oom_killed(&info));
 }
 

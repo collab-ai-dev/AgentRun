@@ -463,6 +463,9 @@ pub struct ExecOutput {
     pub exit_code: i64,
     pub setup_error: Option<String>,
     pub oom_killed: bool,
+    /// What the command and everything it started used, where the guest counts it
+    /// ([`ExecRequest::whole_tree`](super::ExecRequest::whole_tree)).
+    pub cpu_time: Option<Duration>,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     /// The bytes of the middle of `stdout` that were past [`RunOptions::max_output`] and left out.
@@ -571,6 +574,7 @@ impl Collected {
             exit_code: result.exit_code,
             setup_error: result.setup_error,
             oom_killed: result.oom_killed.unwrap_or(false),
+            cpu_time: result.cpu_time_us.map(Duration::from_micros),
             omitted_stdout: self.stdout.omitted,
             omitted_stderr: self.stderr.omitted,
             lost_stdout: stdout,

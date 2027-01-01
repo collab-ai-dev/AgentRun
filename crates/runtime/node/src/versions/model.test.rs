@@ -770,7 +770,12 @@ fn two_disks_read_right_whichever_of_them_a_version_has() {
     }
     assert!(stats.takes > 400 && stats.folds > 10, "{stats:?}");
     assert!(stats.uploaded > 20, "{stats:?}");
-    assert!(stats.by_rules > 0 && stats.for_room > 0, "{stats:?}");
+    assert!(stats.by_rules > 0, "{stats:?}");
+    // The room is measured for files whose holes take none, as on Linux alone.
+    assert!(
+        stats.for_room > 0 || cfg!(not(target_os = "linux")),
+        "{stats:?}"
+    );
     assert!(
         stats.clones > 0 && stats.opened > 0 && stats.paused > 0,
         "{stats:?}"

@@ -4,6 +4,8 @@
 use std::os::fd::RawFd;
 use std::path::Path;
 
+use agentrun_guest_wire::boot::ClosedSockets;
+
 /// The sentry beside an agent that runs from the tools drive.
 pub const DRIVE_SENTRY: &str = "/run/agentrun-tools/bin/agentrun-sentry";
 /// The sentry of the image, beside an agent of the image.
@@ -75,6 +77,10 @@ pub struct Launch<'a> {
     pub barrier: bool,
     /// The tenant's user namespace.
     pub userns: Option<RawFd>,
+    /// What the start closes to the tenants of their sockets.
+    pub closed: ClosedSockets,
+    /// The most network namespaces at once beside the first, where the start says.
+    pub network_namespaces: Option<u32>,
     /// Landlock's file rules stay on.
     pub file_rules: bool,
     /// The one user of a tenant with no root.
@@ -84,8 +90,9 @@ pub struct Launch<'a> {
 }
 
 /// The arguments in their order: `--log-fd`, `--aspace-fd`, `--control-fd`, `--confine`,
-/// `--bind-point-fd`, `--no-guest-record-locks`; then `--indirect-branch-barrier`, `--userns-fd`,
-/// `--no-landlock-file-rules` and `--tenant-user` where they apply; then `--bind-fd <root> /`.
+/// `--bind-point-fd`, `--no-guest-record-locks`; then `--indirect-branch-barrier`, `--close`,
+/// `--network-namespaces-max`, `--userns-fd`, `--no-landlock-file-rules` and `--tenant-user` where
+/// they apply; then `--bind-fd <root> /`.
 /// No watchdog thread: the agent's diagnostics ask the check. The record locks are the sentry's
 /// own, always: the agent takes none of a tenant file, nothing else in the guest opens the
 /// tenant tree, and a live mount carries no lock to its server, so a lock of the guest kernel
@@ -106,6 +113,12 @@ pub fn sentry_args(launch: &Launch<'_>) -> Vec<String> {
     ];
     if launch.barrier {
         args.push("--indirect-branch-barrier".into());
+    }
+    if let Some(list) = launch.closed.list() {
+        args.extend(["--close".into(), list]);
+    }
+    if let Some(most) = launch.network_namespaces {
+        args.extend(["--network-namespaces-max".into(), most.to_string()]);
     }
     if let Some(userns) = launch.userns {
         args.extend(["--userns-fd".into(), userns.to_string()]);

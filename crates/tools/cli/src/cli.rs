@@ -611,6 +611,10 @@ pub struct ExecArgs {
     /// The liveness checks that fail one after the other before the command is ended.
     #[arg(long, value_name = "COUNT", default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..), requires = "liveness")]
     pub liveness_failures: u32,
+    /// Holds the command together with everything it starts: a kill ends all of it, also a
+    /// program that began a session of its own, and the JSON output states the CPU time it used.
+    #[arg(long, conflicts_with = "android")]
+    pub whole_tree: bool,
     /// Sends this process's standard input to the command.
     #[arg(long, short)]
     pub interactive: bool,
@@ -634,6 +638,7 @@ impl ExecArgs {
                 .map(|name| agentrun_sdk::data_plane::RunAs::User { name }),
             name: self.name.clone(),
             supervision: self.supervision(),
+            whole_tree: self.whole_tree,
             ..agentrun_sdk::data_plane::ExecRequest::default()
         }
     }

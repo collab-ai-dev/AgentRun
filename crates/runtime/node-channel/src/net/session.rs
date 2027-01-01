@@ -3,8 +3,8 @@
 //! queue, and the descriptor each `Admit` and `ExportImage` carries. What a `State` leaves served
 //! is the serving end's own to reconcile.
 //!
-//! Routes never wait behind egress: `Route`, `Unroute`, `Usage` and `Resumed` apply as they are
-//! read; every other message goes into one ordered queue per connection, at most
+//! Routes never wait behind egress: `Route`, `Unroute`, `Idle`, `Usage` and `Resumed` apply as they
+//! are read; every other message goes into one ordered queue per connection, at most
 //! [`MAX_ORDERED`] deep. A change the serving end does not know ends the connection, and the
 //! control process states everything again when it reconnects.
 
@@ -51,6 +51,8 @@ pub enum ToNetKind {
     ExportImage,
     /// `ExportAdd`.
     ExportAdd,
+    /// `Idle`.
+    Idle,
 }
 
 impl ToNetKind {
@@ -72,6 +74,7 @@ impl ToNetKind {
             M::Inspect(_) => ToNetKind::Inspect,
             M::ExportImage(_) => ToNetKind::ExportImage,
             M::ExportAdd(_) => ToNetKind::ExportAdd,
+            M::Idle(_) => ToNetKind::Idle,
         }
     }
 
@@ -84,7 +87,11 @@ impl ToNetKind {
     pub const fn immediate(self) -> bool {
         matches!(
             self,
-            ToNetKind::Route | ToNetKind::Unroute | ToNetKind::Usage | ToNetKind::Resumed
+            ToNetKind::Route
+                | ToNetKind::Unroute
+                | ToNetKind::Idle
+                | ToNetKind::Usage
+                | ToNetKind::Resumed
         )
     }
 }

@@ -197,11 +197,12 @@ impl Runtime<'_> {
         };
 
         // 12. The sentry, and the record with its PID.
+        let kernel = self.host.command_line();
         let launch = Launch {
             aspace: aspace.as_raw_fd(),
             control: listener.as_raw_fd(),
             confine: &root,
-            barrier: self.host.branch_barrier(),
+            kernel: &kernel,
             view: &prepared,
             console: console.as_ref().map(|c| c.slave.as_raw_fd()),
             hostname: view.hostname.as_deref(),

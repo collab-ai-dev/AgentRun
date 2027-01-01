@@ -12,6 +12,11 @@ milestone: none
 
 `vmm.tools_drive` is opened where the operator put it. Its tools store holds only the drives that managed template versions pin. A drive that is replaced under running guests changes what they read.
 
+## Current behavior
+
+- At its start a node takes the configured drive into the pool of its tools store under the drive's digest, and its guests open that file (`hold_configured`, `crates/runtime/node/src/entry/pushed_tools.rs`). A drive that the operator replaces changes nothing for the guests that run.
+- The step of `scripts/cloudhv-acceptance.sh` is written. It has not run on a host with KVM since, so this issue stays open.
+
 ## Proposed solution
 
 The import of the configured drive into the tools store at the start of the node, and guests that open the stored inode.

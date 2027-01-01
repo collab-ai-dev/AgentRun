@@ -68,6 +68,8 @@ async fn a_failing_execution_is_started_again_on_failure() {
     agent.set_supervision_timings(quick());
     let mut client = Client::connect(&agent);
     client.hello().await;
+    // Each run leaves something running.
+    record.left.lock().extend(100..200);
     execute(
         &mut client,
         "e1",
@@ -78,11 +80,17 @@ async fn a_failing_execution_is_started_again_on_failure() {
     assert_eq!(command.last_end.unwrap().exit_code, 3);
     assert!(!command.last_end.unwrap().liveness);
     assert!(record.spawns.lock().len() >= 3);
+    let left = record.left.lock();
+    assert!(
+        !left.contains(&100) && !left.contains(&101),
+        "the next run needs the ports of what the run before left"
+    );
 }
 
 #[tokio::test]
 async fn a_clean_exit_ends_an_on_failure_supervision() {
     let (agent, record) = agent(AgentBounds::DEFAULT);
+    record.left.lock().insert(100);
     agent.set_supervision_timings(quick());
     let mut client = Client::connect(&agent);
     client.hello().await;
@@ -97,6 +105,10 @@ async fn a_clean_exit_ends_an_on_failure_supervision() {
     assert_eq!(command.restarts, 0);
     assert!(!command.running);
     assert_eq!(record.spawns.lock().len(), 1);
+    assert!(
+        record.left.lock().contains(&100),
+        "nothing ends because its parent ended"
+    );
 }
 
 #[tokio::test]

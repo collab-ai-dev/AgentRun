@@ -4008,6 +4008,13 @@ components:
       required: [kind]
       properties:
         kind: {type: string, enum: [linux_kernel]}
+    TemplateLayer:
+      type: object
+      description: A read-only layer of a template version's root.
+      required: [digest, size_bytes]
+      properties:
+        digest: {$ref: "#/components/schemas/Digest", description: The digest of the manifest of the layer's image.}
+        size_bytes: {type: integer, format: int64, minimum: 0, description: The bytes that the origin stores of the layer.}
     TemplateList:
       type: object
       required: [templates, next_cursor]
@@ -4104,6 +4111,11 @@ components:
           type: array
           maxItems: 16
           items: {$ref: "#/components/schemas/TemplateMountSlot"}
+        scratch_disks:
+          type: array
+          maxItems: 4
+          description: The scratch disks that sandboxes of the version are expected to mount. Each node that holds the version has the empty filesystem of each ready, so that the first create there does not wait for it. It binds no create - one still declares each disk that it mounts.
+          items: {$ref: "#/components/schemas/TemplateScratchDisk"}
         published: {type: boolean}
         grants:
           type: array
@@ -4128,6 +4140,13 @@ components:
             mapping:
               linux_kernel: "#/components/schemas/TemplateKernelBoot"
               uefi: "#/components/schemas/TemplateFirmwareBoot"
+    TemplateScratchDisk:
+      type: object
+      additionalProperties: false
+      required: [size_bytes, fs]
+      properties:
+        size_bytes: {type: integer, format: int64, minimum: 1, description: "Rounded up to whole GiB, as a create's is."}
+        fs: {$ref: "#/components/schemas/MountEphemeralFs"}
     TemplateSentryOptions:
       type: object
       additionalProperties: false
@@ -4139,6 +4158,11 @@ components:
         tenant_root: {type: boolean, default: true}
         randomize_kstack_offset: {type: boolean, default: false}
         init_on_alloc: {type: boolean, default: false}
+        multicast: {type: boolean, default: true}
+        urgent_data: {type: boolean, default: true}
+        congestion_control: {type: boolean, default: true}
+        socket_timestamps: {type: boolean, default: true}
+        network_namespaces_max: {type: integer, format: int32, minimum: 0, maximum: 64, default: 64}
     TemplateStart:
       type: object
       additionalProperties: false
@@ -4202,7 +4226,7 @@ components:
     TemplateVersion:
       type: object
       description: One version of a template.
-      required: [owner, name, version, backend, manifest_digest, origin, start, mount_slots, tools_release, published, startups, virtual_size, created_at_ms]
+      required: [owner, name, version, backend, manifest_digest, origin, start, mount_slots, scratch_disks, tools_release, published, startups, layers, virtual_size, created_at_ms]
       properties:
         owner: {$ref: "#/components/schemas/TenantId"}
         name: {$ref: "#/components/schemas/TemplateName"}
@@ -4218,6 +4242,11 @@ components:
           type: array
           maxItems: 16
           items: {$ref: "#/components/schemas/TemplateMountSlot"}
+        scratch_disks:
+          type: array
+          maxItems: 4
+          description: The scratch disks that its registration declared.
+          items: {$ref: "#/components/schemas/TemplateScratchDisk"}
         tools_release:
           oneOf:
             - {$ref: "#/components/schemas/ToolsReleaseName"}
@@ -4231,6 +4260,12 @@ components:
           type: array
           description: The node classes of the cell and whether a startup checkpoint of the version restores on each. Counted at the read from the nodes that take the caller's creates now; absent where this replica hears no node.
           items: {$ref: "#/components/schemas/TemplateCoverage"}
+        layers:
+          type: array
+          maxItems: 4
+          description: The read-only layers under the root's own disk, the base first. Two versions that name one layer share what the origin stores of it. Empty where the root is one whole disk.
+          items: {$ref: "#/components/schemas/TemplateLayer"}
+        disk_digest: {$ref: "#/components/schemas/Digest", description: "The digest of the document that lists the blocks of the root's own disk: the writable disk over the layers, or the whole disk. Versions of one digest start from one disk."}
         virtual_size: {type: integer, format: int64, minimum: 0, description: "The root disk's size in bytes: what each start of the version is charged at least."}
         runtime: {$ref: "#/components/schemas/TemplateRuntime"}
         created_at_ms: {type: integer, format: int64, minimum: 0}

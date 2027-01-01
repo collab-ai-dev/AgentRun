@@ -194,6 +194,15 @@ pub enum EngineError {
         location: Location,
     },
 
+    /// Somebody came to a sandbox that was to pause because nobody uses it. No caller sees it:
+    /// the node alone asks for such a pause.
+    #[snafu(display("sandbox {sandbox} is used again and does not pause for being idle"))]
+    UsedAgain {
+        sandbox: SandboxId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// What the sandbox's own application asks for: another node would do no better, and nothing
     /// is tried again.
     #[snafu(display("the guest of {sandbox} aborted the operation in its hook: {reason}"))]
@@ -386,6 +395,13 @@ pub enum EngineError {
         what: String,
         reason: String,
         retryable: bool,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the remote process is of another version: {source}"))]
+    RemoteVersion {
+        source: agentrun_node_channel::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -643,7 +659,7 @@ impl ErrorExt for EngineError {
             EngineError::TemplateNotFound { .. } => {
                 return StatusCode::Public(PublicCode::NotFound.answer());
             }
-            EngineError::NotCapturable { .. } => {
+            EngineError::NotCapturable { .. } | EngineError::UsedAgain { .. } => {
                 return StatusCode::Public(PublicCode::NotCapturable.answer());
             }
             EngineError::ArtifactUnavailable { .. } => I::ArtifactUnavailable,
@@ -664,6 +680,7 @@ impl ErrorExt for EngineError {
             | EngineError::Record { .. }
             | EngineError::HolderUnreadable { .. } => I::StoreFailed,
             EngineError::Subsystem { error, .. } => return error.status_code(),
+            EngineError::RemoteVersion { source, .. } => return source.status_code(),
             EngineError::Chain { source, .. } => return source.status_code(),
             EngineError::NoWarm { stock_held, .. } => {
                 if *stock_held {

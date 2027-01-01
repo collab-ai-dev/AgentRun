@@ -83,8 +83,15 @@ pub(crate) struct KernelState {
     pub elements: BTreeMap<(String, String, Vec<u8>), Option<String>>,
     /// The hub's set elements, by set and key.
     pub hub_elements: BTreeSet<(String, Vec<u8>)>,
+    /// What the hub's maps give, by map and key.
+    pub hub_data: BTreeMap<(String, Vec<u8>), Vec<u8>>,
     /// The guests' own rates of new flows, by set and generation mark.
     pub own_rates: BTreeMap<(String, Vec<u8>), u32>,
+    /// How many more changes take effect before the process that asks for them is killed; none
+    /// where nothing kills it.
+    pub dies_after: Option<usize>,
+    /// The changes that took effect.
+    pub changes: usize,
     next_index: u32,
 }
 
@@ -94,11 +101,29 @@ fn stuck(zone: u16) -> Refusal {
 }
 
 impl KernelState {
+    /// Whether the process was killed: nothing it asks for happens any more.
+    pub fn is_killed(&self) -> bool {
+        self.dies_after == Some(0)
+    }
+
+    /// One change that outlives the process, which a killed one no longer makes.
+    pub fn change(&mut self) -> Result<(), BoxError> {
+        if self.is_killed() {
+            return Err(refused("the process was killed"));
+        }
+        if let Some(left) = &mut self.dies_after {
+            *left -= 1;
+        }
+        self.changes += 1;
+        Ok(())
+    }
+
     fn remove(&mut self, tap: &str) -> Result<(), BoxError> {
         if self.fail_removals > 0 {
             self.fail_removals -= 1;
             return Err(refused("the TAP stays"));
         }
+        self.change()?;
         self.taps.remove(tap);
         Ok(())
     }
@@ -144,8 +169,12 @@ impl KernelState {
                 Command::AddElements { set, items, .. } => {
                     for item in items {
                         match item {
-                            Item::Key { key, .. } => {
-                                self.hub_elements.insert((set.clone(), key.bytes.clone()));
+                            Item::Key { key, data, .. } => {
+                                let at = (set.clone(), key.bytes.clone());
+                                self.hub_elements.insert(at.clone());
+                                if let Some(data) = data {
+                                    self.hub_data.insert(at, data.bytes.clone());
+                                }
                             }
                             // One that is there keeps its rate.
                             Item::Limited { key, rate, .. } => {
@@ -160,13 +189,16 @@ impl KernelState {
                 Command::DestroyElements { set, items, .. } => {
                     for item in items {
                         if let Item::Key { key, .. } = item {
-                            self.hub_elements.remove(&(set.clone(), key.bytes.clone()));
-                            self.own_rates.remove(&(set.clone(), key.bytes.clone()));
+                            let at = (set.clone(), key.bytes.clone());
+                            self.hub_elements.remove(&at);
+                            self.hub_data.remove(&at);
+                            self.own_rates.remove(&at);
                         }
                     }
                 }
                 Command::FlushSet { name, .. } => {
                     self.hub_elements.retain(|(set, _)| set != name);
+                    self.hub_data.retain(|(set, _), _| set != name);
                     self.own_rates.retain(|(set, _), _| set != name);
                 }
                 _ => {}
@@ -287,6 +319,7 @@ impl HubKernel for FakeKernel {
             if state.taps.contains_key(name.as_str()) {
                 return Err(refused("a link already has the TAP's name"));
             }
+            state.change()?;
             state.made += 1;
             state.next_index += 1;
             let index = state.next_index;
@@ -329,6 +362,7 @@ impl HubKernel for FakeKernel {
             state.fail_hub_after = None;
             return Err(refused(what));
         }
+        state.change()?;
         state.hub.push(what);
         state.apply_hub(transaction);
         Ok(())
@@ -339,6 +373,7 @@ impl HubKernel for FakeKernel {
         if state.fail_root == Some(what) {
             return Err(refused(what));
         }
+        state.change()?;
         state.root.push(what);
         state.policy_writes += usize::from(transaction.render().contains(" ar_policy_"));
         state.apply_root(transaction);
@@ -391,10 +426,12 @@ impl HubKernel for FakeKernel {
             state.fail_purges -= 1;
             return Err(refused("the purge"));
         }
+        state.change()?;
         state.purges.push(purge.clone());
         Ok(Purged {
             deleted: 0,
             sockets: 0,
+            onward: Vec::new(),
             refused: state.stuck.iter().copied().map(stuck).collect(),
         })
     }
@@ -404,6 +441,7 @@ impl HubKernel for FakeKernel {
         if state.fail_sweep {
             return Err(refused("the sweep"));
         }
+        state.change()?;
         state.sweeps.push(pass.generations().len());
         Ok(pass
             .zones()
@@ -446,6 +484,17 @@ impl HubKernel for FakeKernel {
 
 /// A native node file's settings over `root`, its stock `low`..`high` with `inline` permits.
 pub(crate) fn settings(root: &std::path::Path, low: u32, high: u32, inline: u32) -> NativeSettings {
+    settings_with(root, low, high, inline, &[]).unwrap()
+}
+
+/// The same for a node whose direct routes are `trusted`.
+pub(crate) fn settings_with(
+    root: &std::path::Path,
+    low: u32,
+    high: u32,
+    inline: u32,
+    trusted: &[&str],
+) -> crate::error::Result<NativeSettings> {
     let mut configuration = NodeConfiguration::default();
     configuration.node.system_dir = root.join("system");
     configuration.node.run_dir = root.join("run");
@@ -456,11 +505,12 @@ pub(crate) fn settings(root: &std::path::Path, low: u32, high: u32, inline: u32)
     configuration.pool.slot.refill_workers = 2;
     configuration.pool.slot.inline_builds = inline;
     configuration.admission.max_network_slots = 64;
+    configuration.network.native.trusted_direct =
+        trusted.iter().map(|one| one.to_string()).collect();
     std::fs::create_dir_all(&configuration.node.system_dir).unwrap();
     NativeSettings::of(
         &configuration,
         NodeId::parse("node1").unwrap(),
         (0x8000_0000, 0x8000_0000),
     )
-    .unwrap()
 }

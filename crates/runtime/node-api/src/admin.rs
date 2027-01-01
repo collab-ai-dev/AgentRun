@@ -3,6 +3,10 @@
 //! - `POST /v1/drain` holds the operator's drain (stored before the answer); `DELETE` ends it.
 //!   Running sandboxes stay.
 //! - `GET /v1/info`: the build's version, the drain, the backend and what it offers, the host.
+//! - `GET /v1/network`: what the native network holds, from the node's memory: its stock of slots,
+//!   its addresses, the last sweep. With `?slots=true` it adds the slots that runs hold, `limit`
+//!   (100) of them after the sandbox `after`, and where the next page goes on. `404` on a node
+//!   without a native network.
 //! - `PUT /v1/templates/{name}` registers a node-configured template (a standalone node's
 //!   first template): `{backend, rootfs: {path}, mounts}`, the path the absolute path of the
 //!   root's manifest in a complete-local origin. A name is an alias for one identity: `201` with
@@ -23,11 +27,12 @@ use std::sync::Arc;
 
 use agentrun_error::{InternalCode, OperationKind};
 use agentrun_node::progress::{self, Stall};
+use agentrun_node::subsystems::{HeldSlotState, NetworkState};
 use agentrun_node::{GateState, LaneKind, Phase, RegisterOutcome, TemplateRegistration};
 use agentrun_vmm_driver::Driver;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, RawQuery, Request, State};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
 use axum::routing::{get, post, put};
@@ -35,6 +40,7 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::answer::{json, node_answer};
+use crate::control::{param, query_params, sandbox_id};
 use crate::error::{NodeApiError, Result};
 use crate::server::Shared;
 use crate::settings::HostFacts;
@@ -57,6 +63,19 @@ struct InfoAnswer {
     draining: bool,
     backends: std::collections::BTreeMap<String, Vec<&'static str>>,
     host: HostFacts,
+}
+
+/// What `GET /v1/network` answers.
+#[derive(Serialize)]
+struct NetworkAnswer {
+    #[serde(flatten)]
+    state: NetworkState,
+    /// The page of slots, where one was asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slots: Option<Vec<HeldSlotState>>,
+    /// The `after` of the next page; none after the last one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next: Option<String>,
 }
 
 /// What a health route answers.
@@ -109,6 +128,7 @@ impl OperatorRoutes {
         Router::new()
             .route("/v1/drain", post(drain::<D>).delete(undrain::<D>))
             .route("/v1/info", get(info::<D>))
+            .route("/v1/network", get(network::<D>))
             .route("/v1/templates/{first}", put(template_register::<D>))
             .route("/v1/templates/{first}/startup", post(template_startup::<D>))
             .route_layer(from_fn_with_state(shared.clone(), gate::<D>))
@@ -255,6 +275,40 @@ async fn info<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>) -> Resp
     )
 }
 
+/// The slots of a page, where the request does not say, and at most.
+const SLOTS_PAGE: usize = 100;
+const SLOTS_PAGE_MOST: usize = 500;
+
+async fn network<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    answer(network_inner(&shared, raw.as_deref()))
+}
+
+fn network_inner<D: Driver + 'static>(shared: &Shared<D>, raw: Option<&str>) -> Result<Response> {
+    let params = query_params(raw);
+    let is_paged = match param(&params, "slots") {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(NodeApiError::invalid("slots is true or false")),
+    };
+    let after = param(&params, "after").map(sandbox_id).transpose()?;
+    let limit = param(&params, "limit").map_or(Ok(SLOTS_PAGE), |text| {
+        let limit = text
+            .parse()
+            .ok()
+            .filter(|limit| (1..=SLOTS_PAGE_MOST).contains(limit));
+        limit.ok_or_else(|| NodeApiError::invalid(format!("limit is 1 to {SLOTS_PAGE_MOST}")))
+    })?;
+    let state = (shared.engine.network_state())
+        .ok_or_else(|| NodeApiError::not_found("a native network of this node"))?;
+    let slots = is_paged.then(|| shared.engine.held_slots(after, limit));
+    let last = slots.as_ref().filter(|slots| slots.len() == limit);
+    let next = last.and_then(|slots| Some(slots.last()?.sandbox.to_string()));
+    Ok(json(StatusCode::OK, &NetworkAnswer { state, slots, next }))
+}
+
 /// The most mount slots a registration names.
 const MOUNTS_MAX: usize = 64;
 
@@ -266,6 +320,8 @@ struct RegisterBody {
     rootfs: RootfsBody,
     #[serde(default)]
     mounts: Vec<serde_json::Value>,
+    #[serde(default)]
+    scratch_disks: Vec<serde_json::Value>,
 }
 
 /// The root a registration names: its manifest's absolute path.
@@ -317,6 +373,7 @@ async fn register<D: Driver + 'static>(
         backend: backend_name(&body.backend),
         manifest: std::path::PathBuf::from(body.rootfs.path),
         mounts: body.mounts,
+        scratch_disks: body.scratch_disks,
         start: None,
     };
     let outcome = shared

@@ -3,9 +3,11 @@ id: 67
 title: "Cloud Hypervisor has no start-up proof for vCPU resize or memory grow and shrink: every resizable sandbox is refused"
 type: feature
 labels: [type/feature, area/vmm, area/node, priority/p2, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 0f89a246"
 ---
 
 ## Summary

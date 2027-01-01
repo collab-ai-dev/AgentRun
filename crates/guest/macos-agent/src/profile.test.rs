@@ -75,6 +75,7 @@ fn spec(kind: LaunchKind, run_as: Option<RunAs>, confinement: Option<Confinement
         run_as,
         confinement,
         oom_score_adj: None,
+        whole_tree: WholeTree::Unasked,
     }
 }
 
@@ -91,7 +92,12 @@ fn a_process_runs_as_root_with_pipes_and_no_confinement() {
     for spec in admitted {
         ProfileAdmission::check_launch(&spec).unwrap();
     }
+    let mut whole = spec(LaunchKind::Pipes, None, None);
+    whole.whole_tree = WholeTree::Preferred;
+    ProfileAdmission::check_launch(&whole).unwrap();
+    whole.whole_tree = WholeTree::Required;
     let refused = [
+        whole,
         spec(
             LaunchKind::Pty {
                 rows: 24,

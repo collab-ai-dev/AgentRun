@@ -805,23 +805,59 @@ acc_expect "none of another" "0 0.0" "$(phase_between a b live_mount_acquire)"
 
     # -- what a publication made
 
-    def published(self, producer):
+    def published(self, producer, kept=("sha256:a",), disk="sha256:d"):
         record = json.dumps({"startups": [{"artifact_id": "art1-s", "producer": producer}]})
+        versions = self.versions(
+            {"drill-base": (["sha256:a"], "sha256:d"), "drill-held": (kept, disk)}
+        )
         stubs = f"""
 ops_dir="${{T}}"
 pub_op=op
 store_url=http://store
 tenant_id=t
 echo '{{"result":{{"template":{{"startup_artifact_id":"art1-s"}}}}}}' > "${{T}}/op.json"
-http() {{ echo '{record}' > "$1"; }}
-layers_unported=""
-acc_unported() {{ :; }}
+{versions}
+http() {{ case "$3" in http://store/*) echo '{record}' > "$1" ;; *) version "$1" "$3" ;; esac; }}
 """
-        return self.verdicts(TEMPLATE, ["operation_names", "captured"], stubs, "captured drill-held drill-held")
+        helpers = ["operation_names", "images_of", "captured"]
+        return self.verdicts(TEMPLATE, helpers, stubs, "captured drill-held drill-held drill-base")
+
+    @staticmethod
+    def versions(of):
+        """`version <out> <url>` writes the public record of the version that the URL names."""
+        records = {
+            name: {"layers": [{"digest": layer} for layer in layers], "disk_digest": disk}
+            for name, (layers, disk) in of.items()
+        }
+        cases = "".join(f"*/{name}) echo '{json.dumps(body)}' > \"$1\" ;; " for name, body in records.items())
+        return f"""
+report_dir="${{T}}"
+api_url=http://api
+tenant_id=t
+tenant_token=token
+version() {{ case "$2" in {cases} *) echo '{{}}' > "$1" ;; esac; }}
+"""
 
     def test_a_checkpoint_built_by_a_start_is_no_capture(self):
         self.sound(self.published("source"))
         self.broken(self.published("start"), "made from its source")
+
+    def test_a_capture_stands_on_the_images_of_its_source(self):
+        self.broken(self.published("source", kept=("sha256:a", "sha256:b")), "keeps its source's layers")
+        self.broken(self.published("source", disk="sha256:e"), "its disk stands on its source's")
+
+    def test_a_published_version_adds_one_layer(self):
+        def added(layers, source=("sha256:a",)):
+            versions = self.versions({"base": (source, "sha256:d"), "next": (layers, "sha256:e")})
+            stubs = versions + 'http() { version "$1" "$3"; }\n'
+            return self.verdicts(TEMPLATE, ["images_of", "one_layer_more"], stubs, "one_layer_more next base")
+
+        self.sound(added(["sha256:a", "sha256:b"]))
+        self.sound(added(["sha256:a", "sha256:b", "sha256:c"], source=("sha256:a", "sha256:b")))
+        for layers in (["sha256:a"], ["sha256:b"], ["sha256:a", "sha256:b", "sha256:c"], []):
+            self.broken(added(layers), "adds one")
+        # Two records that name no layers are not two versions of the same ones.
+        self.broken(added([], source=()), "adds one")
 
     # The suites that a runner may leave out.
 
@@ -887,6 +923,67 @@ acc_unported() {{ :; }}
         for line in source("runner-skips.tsv").splitlines():
             if not line.startswith("#"):
                 self.assertIn(f'"{line.split(chr(9))[0]}"', suites)
+
+    # -- a node's hub beside its book of slots
+
+    HUB = """
+held="at0abaaaaaaaaaa" ready="at0abbbbbbbbbbb" flows="tcp 6 zone=7 src=192.0.2.1 dst=192.0.2.2" neighbours=""
+stock='"target":1,"ready":1,"building":0,"attaching":0,"pooled":0,"held":1,"released":0,"doomed":0,"strays":0'
+waiting=0 links="${held} ${ready}"
+state() {
+  echo '{"hub":"arhub-0ab","stock":{'"${stock}"'},"sweep":{"waiting":'"${waiting}"',"apart":0},'
+  echo '"slots":[{"sandbox":"one","tap":"'"${held}"'","zone":7}]}'
+}
+ip() {
+  local link index=3
+  [[ "$1 $2" == "-n arhub-0ab" ]] && shift 2
+  case "$*" in
+    "-o link show") echo "2: hup@if9: <UP> mtu 1500"
+      for link in ${links}; do echo "$(( index++ )): ${link}: <BROADCAST> mtu 1500"; done ;;
+    "neigh show nud permanent") printf '%s' "${neighbours}" ;;
+    "netns exec arhub-0ab conntrack -L") printf '%s\\n' "${flows}" ;;
+  esac
+}
+conntrack() { :; }
+sleep() { now_ms=$(( now_ms + 30000 )); }
+"""
+
+    def hub(self, changed):
+        names = ["acc_json", "_acc_hub_left", "acc_hub_settled"]
+        return self.verdicts("acceptance-lib.sh", names, self.HUB, f"{changed}\nacc_hub_settled the-node state")
+
+    def test_a_hub_holds_what_the_nodes_book_says_and_no_more(self):
+        self.sound(self.hub(""))
+        self.sound(self.hub('neighbours="198.18.0.2 dev hup lladdr 02:53:42:00:00:03 PERMANENT"'))
+        for broken, step in [
+            ('links="${links} at0abcccccccccc"', "3 TAPs for 2 slots"),
+            ('links="${ready} at0abcccccccccc"', "no TAP at0abaaaaaaaaaa of one"),
+            ('neighbours="198.18.0.6 dev ${held} lladdr 02:53:42:00:00:02 PERMANENT"', "the neighbour 198.18.0.6"),
+            ('flows="${flows} zone=12"', "flows in the zones 12 of no run"),
+            ("waiting=2", "2 that wait for the sweep"),
+            ('stock="${stock/\\"strays\\":0/\\"strays\\":1}"', "1 strays"),
+            ("state() { return 1; }", "did not say what its network holds"),
+        ]:
+            with self.subTest(broken):
+                self.broken(self.hub(broken), step)
+
+    def test_a_flow_of_an_admission_is_told_from_the_hosts_own(self):
+        flow = "{} 6 431999 ESTABLISHED src=10.0.0.2 dst=192.0.2.1 sport=40000 dport=443 [ASSURED] {}use=1\n"
+        listing = "".join([
+            flow.format("tcp     ", "mark=0 "),
+            flow.format("tcp     ", ""),
+            flow.format("tcp     ", "mark=16384 zone=3 "),
+            flow.format("tcp     ", "mark=2147483649 zone=12 "),
+            flow.format("udp     ", "mark=4294967295 "),
+        ])
+        script = function("linux-suites.sh", "marked_flows") + "\nmarked_flows"
+        ran = subprocess.run(["bash", "-c", script], input=listing, capture_output=True, text=True, check=True)
+        self.assertEqual(
+            ran.stdout.splitlines(), ["tcp zone=12 mark=2147483649", "udp zone=0 mark=4294967295"]
+        )
+        kinds = re.findall(r'> "\$\{dir\}/(\w+)"', function("linux-suites.sh", "snapshot"))
+        compared = re.search(r"^for kind in (.*); do$", source("linux-suites.sh"), re.M).group(1).split()
+        self.assertEqual(sorted(kinds), sorted(compared), "a list is made and not compared, or the other way round")
 
     def test_a_suite_without_a_test_is_one_of_the_list_and_no_other_is(self):
         suites = re.search(r"^named_suites=\((.*?)^\)", source("linux-suites.sh"), re.M | re.S).group(1)

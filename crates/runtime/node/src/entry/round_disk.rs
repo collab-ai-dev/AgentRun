@@ -23,7 +23,6 @@ use parking_lot::Mutex;
 
 use crate::engine::Core;
 use crate::entry::disk_settle::whole_in;
-use crate::entry::remote::FETCHED_CLOSURE;
 use crate::entry::round_part::STAGED_MOST;
 use crate::ledger::Need;
 use crate::metrics::{METRICS, RoundDiskEnd};
@@ -166,9 +165,13 @@ fn import<D: Driver + 'static>(
     earlier: Option<StagedDelta>,
 ) -> Result<Option<(PublishedDisk, StagedDelta)>, String> {
     let earlier = earlier.filter(|staged| staged.is_of(drive, &document));
+    let closure = core.closure_directory(&artifact, None, |shards| {
+        chain_documents::template_base(shards, &document).map(|(image, _)| image)
+    });
     let base = match &earlier {
         Some(staged) => Some(staged.base()),
-        None => chain_documents::template_base(&core.settings.data_dir, &document),
+        // Of the shard alone that the closure comes in: the disk links its image.
+        None => chain_documents::template_base(&[core.data_dir_of(&closure)], &document),
     };
     let Some((image, below)) = base else {
         return Ok(None);
@@ -193,10 +196,6 @@ fn import<D: Driver + 'static>(
             .map(|layer| (layer.name.to_string(), layer.encoded_size))
             .collect(),
     };
-    let closure = core
-        .settings
-        .snapshots_dir()
-        .join(format!("{FETCHED_CLOSURE}{artifact}"));
     let _charge =
         (core.ledger.background(&closure, &need)).map_err(|refused| refused.to_string())?;
     let disk = PublishedDisk {

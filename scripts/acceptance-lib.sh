@@ -2014,6 +2014,68 @@ _acc_log_hub() {
     | sed -n 's/.* hub=\(arhub-[a-z0-9]*\).*/\1/p' | grep .
 }
 
+# _acc_hub_left <state> <links> <neighbours> <flows>: what a hub holds that the node's book of slots,
+# as GET /v1/network?slots=true gives it, does not account for, or has yet to remove. The three
+# others are the listings of `ip` and conntrack(8) in the hub; nothing where the two agree.
+_acc_hub_left() {
+  python3 -I - "$@" <<'PY'
+import json, re, sys
+state = json.load(open(sys.argv[1], encoding="utf-8"))
+links, neighbours, flows = (open(path, encoding="utf-8").read().splitlines() for path in sys.argv[2:5])
+stock, sweep, slots, left = state["stock"], state["sweep"], state["slots"], []
+for name in ("building", "attaching", "released", "doomed", "strays"):
+    if stock[name]:
+        left.append(f"{stock[name]} {name}")
+if sweep["waiting"]:
+    left.append(f"{sweep['waiting']} that wait for the sweep")
+if sweep["apart"]:
+    left.append(f"{sweep['apart']} that the kernel did not delete")
+tap = re.compile(r"\bat" + re.escape(state["hub"].removeprefix("arhub-")) + r"[0-9a-f]{10}\b")
+taps = {found.group() for found in map(tap.search, links) if found}
+booked = stock["ready"] + stock["pooled"] + stock["held"]
+if len(taps) != booked:
+    left.append(f"{len(taps)} TAPs for {booked} slots")
+left += [f"no TAP {slot['tap']} of {slot['sandbox']}" for slot in slots if slot["tap"] not in taps]
+left += [f"the neighbour {line.strip()}" for line in neighbours if tap.search(line)]
+zones = {int(zone) for line in flows for zone in re.findall(r"\bzone=(\d+)", line)} - {0}
+strange = sorted(zones - {slot["zone"] for slot in slots})
+if strange:
+    left.append("flows in the zones " + " ".join(map(str, strange)) + " of no run")
+print("; ".join(left[:8]))
+PY
+}
+
+# acc_hub_settled <label> <command...>: the hub of a node comes to hold the TAPs of the slots in
+# the node's book and no other, no neighbour on one, and no flow but those of the runs that hold a
+# slot. The command prints GET /v1/network?slots=true&limit=500. Flows are compared where the host
+# has conntrack(8).
+acc_hub_settled() {
+  local label="$1" dir left deadline hub; shift
+  dir="$(mktemp -d)"
+  deadline=$(( $(acc_now_ms) + ${ACC_HUB_SETTLE_SECS:-60} * 1000 ))
+  while :; do
+    left="the node did not say what its network holds"
+    if "$@" > "${dir}/state" 2>/dev/null && hub="$(acc_json "${dir}/state" hub 2>/dev/null)"; then
+      ip -n "${hub}" -o link show > "${dir}/links" 2>/dev/null
+      ip -n "${hub}" neigh show nud permanent > "${dir}/neighbours" 2>/dev/null
+      : > "${dir}/flows"
+      if command -v conntrack > /dev/null 2>&1; then
+        ip netns exec "${hub}" conntrack -L > "${dir}/flows" 2>/dev/null
+      fi
+      left="$(_acc_hub_left "${dir}/state" "${dir}/links" "${dir}/neighbours" "${dir}/flows" 2>&1)"
+    fi
+    [[ -n "${left}" ]] && (( $(acc_now_ms) < deadline )) || break
+    sleep 0.5
+  done
+  rm -f "${dir}"/{state,links,neighbours,flows}
+  rmdir "${dir}"
+  if [[ -z "${left}" ]]; then
+    acc_pass "${label}: its hub holds what its book of slots says"
+  else
+    acc_fail "${label}: its hub holds what its book of slots does not say: ${left}"
+  fi
+}
+
 _acc_nft_has_table() {
   nft list table "$1" "$2" >/dev/null 2>&1
 }

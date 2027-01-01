@@ -1169,6 +1169,13 @@ pub struct ExecRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub supervision: Option<Supervision>,
+    /// True holds the execution together with everything it starts: a kill ends all of it, also a program that began a session of its own, and the exit states the CPU time it used. A guest that cannot hold it together refuses the start. Absent or false, a kill reaches the execution's process group.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub whole_tree: Option<bool>,
     /// The process's OOM score adjustment, written as it starts. Absent leaves what it inherits, which is 0. The node gives a negative value to a daemon of its own in the guest; a process's children inherit it.
     #[serde(
         default,
@@ -1205,6 +1212,19 @@ pub struct ExecResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub oom_killed: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sentry_end: Option<SentryEnd>,
+    /// The CPU time in microseconds that the execution and everything it started used until this end, in processes that ended as well. Stated where a Linux guest holds them together (`whole_tree`, and a supervised execution).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cpu_time_us: Option<u64>,
 }
 
 /// The `exit` member of [`GuestFrame`].
@@ -2920,6 +2940,67 @@ pub struct SentryDiagnostics {
         skip_serializing_if = "Option::is_none"
     )]
     pub error: Option<String>,
+}
+
+/// How the sentry ended that an execution ran in, where its end took the execution with it: exit_code is 137 then, whatever the program did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SentryEnd {
+    pub kind: SentryEndKind,
+    /// For a panic, the file and the line of the sentry's code, as file:line. The panic's text stays in the sentry's log.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub panicked_at: Option<String>,
+}
+
+/// panic: the sentry's code panicked. refused_call: it made a system call that its own filter refuses. fault: it met a memory or an instruction fault. killed: the guest kernel or a program outside the sentry killed it, for memory above all. stopped: the agent ended it, whose control connection had ended. exit: any other end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum SentryEndKind {
+    #[serde(rename = "panic")]
+    Panic,
+    #[serde(rename = "refused_call")]
+    RefusedCall,
+    #[serde(rename = "fault")]
+    Fault,
+    #[serde(rename = "killed")]
+    Killed,
+    #[serde(rename = "stopped")]
+    Stopped,
+    #[serde(rename = "exit")]
+    Exit,
+}
+
+impl SentryEndKind {
+    /// Every value, in the schema's order.
+    pub const ALL: [SentryEndKind; 6] = [
+        SentryEndKind::Panic,
+        SentryEndKind::RefusedCall,
+        SentryEndKind::Fault,
+        SentryEndKind::Killed,
+        SentryEndKind::Stopped,
+        SentryEndKind::Exit,
+    ];
+
+    /// The value's text on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SentryEndKind::Panic => "panic",
+            SentryEndKind::RefusedCall => "refused_call",
+            SentryEndKind::Fault => "fault",
+            SentryEndKind::Killed => "killed",
+            SentryEndKind::Stopped => "stopped",
+            SentryEndKind::Exit => "exit",
+        }
+    }
+}
+
+impl std::fmt::Display for SentryEndKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// The watchdog's check at the request: the tenant threads and the control requests stuck in the sentry, and a dispatch of async events that does not end.

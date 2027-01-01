@@ -999,7 +999,12 @@ fn a_disk_whose_request_hangs_keeps_its_writer_and_the_guest_runs() {
         .driver
         .cut_disks(op(), &vm, &[disk_cut(data, "w1.data.cow")])
         .unwrap_err();
-    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    // Linux alone shows the files of another process: elsewhere the move stays in doubt.
+    let told = match cfg!(target_os = "linux") {
+        true => Disposition::NotApplied,
+        false => Disposition::Indeterminate,
+    };
+    assert_eq!(error.disposition(), told, "{error:?}");
     assert_eq!(vm.phase(), VmPhase::Running);
     // The fake VMM is no process whose files can be read, so nobody can say which writer it
     // serves: the old writer is not sealed, and every file of the move is kept.

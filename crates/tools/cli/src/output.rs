@@ -436,6 +436,7 @@ impl Output {
                 "exit_code": output.exit_code,
                 "setup_error": output.setup_error,
                 "oom_killed": output.oom_killed,
+                "cpu_time_us": output.cpu_time.map(|used| used.as_micros() as u64),
                 "stdout": String::from_utf8_lossy(&output.stdout),
                 "stderr": String::from_utf8_lossy(&output.stderr),
             }),
@@ -514,6 +515,20 @@ impl Output {
                                 .join(", ")
                         },
                     ),
+                    (
+                        "layers",
+                        if version.layers.is_empty() {
+                            "-".to_string()
+                        } else {
+                            (version.layers.iter())
+                                .map(|layer| {
+                                    format!("{} ({} bytes)", layer.digest, layer.size_bytes)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        },
+                    ),
+                    ("disk_digest", or_dash(version.disk_digest.clone())),
                     ("created_at_ms", version.created_at_ms.to_string()),
                 ];
                 if let Some(created) = created {

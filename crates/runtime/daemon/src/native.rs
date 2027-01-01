@@ -36,20 +36,23 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use agentrun_domain::FlowLimits;
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, NodeId, SandboxId, Uuid};
 use agentrun_net::nft::model::{TableRef, Transaction};
 use agentrun_net::{
-    AdmissionMark, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, Halved, HostNames, HubLimits,
-    HubPlan, HubSettings, HubTables, Ipam, IpamSettings, LiveBinding, MarkRange, PolicyTable,
-    PolicyTableSettings, Refusal, Retired, SlotGeneration, StockSettings, SweepPass, host_gate,
-    in_halves, seal_host_gates,
+    AdmissionMark, Binding, FragmentLimits, GATEWAY_MAC, GUEST_MAC, GuestLink, Halved, HostNames,
+    HubLimits, HubPlan, HubSettings, HubTables, Ipam, IpamSettings, LiveBinding, MarkRange,
+    PolicyTable, PolicyTableSettings, Refusal, Retired, SlotGeneration, StockSettings, SweepPass,
+    host_gate, in_halves, seal_host_gates,
 };
-use agentrun_network_policy::{CanonicalPolicy, Cidr, PolicyDigest};
+use agentrun_network_policy::{
+    CanonicalPolicy, Cidr, Composition, DirectRoutes, DirectSelector, DirectSelectors, PolicyDigest,
+};
 use agentrun_node::egress::{EgressSupervisor, ExecutionKey};
 use agentrun_node::subsystems::{
-    EgressAdmission, HeldSlot, LentNetwork, NET_GRACE, NativeGuest, NetPlane, NetworkPlane,
-    PolicyEvidence, PolicyStep, PolicyTransfer,
+    EgressAdmission, HeldSlot, HeldSlotState, LentNetwork, NET_GRACE, NativeGuest, NetPlane,
+    NetworkPlane, NetworkState, PolicyEvidence, PolicyStep, PolicyTransfer,
 };
 use agentrun_node::{StandingBinding, StandingSlot};
 use agentrun_node_channel::net::v1 as wire;
@@ -116,6 +119,24 @@ impl ResolvedPolicy {
         named
             .filter(|policy| seen.insert(*policy.digest()))
             .collect()
+    }
+
+    /// What a generation is bound to under the policy: its interception, and of the node's
+    /// `selectors` those it reaches past its worker. None where the profile inspects, or where the
+    /// sandbox has a limit of its own for open flows (`own_limit`), which its worker counts.
+    fn binding(&self, selectors: &DirectSelectors, own_limit: bool) -> Binding {
+        let by_the_worker = self.inspected || own_limit || selectors.is_empty();
+        let direct = match by_the_worker {
+            true => DirectRoutes::default(),
+            false => Composition::folded(self.restrictions.clone(), self.grants.clone())
+                .inspect_err(|error| tracing::warn!(%error, "a policy composes nothing: its guest has no direct route"))
+                .map(|composed| composed.direct_routes(selectors))
+                .unwrap_or_default(),
+        };
+        Binding {
+            inspected: self.inspected,
+            direct,
+        }
     }
 
     /// What composes the policy under `digest`, for a worker that has its documents.
@@ -278,12 +299,30 @@ impl NativeSettings {
             &network.nat64,
         )
         .map_err(|error| invalid("network.deny_always_file", error))?;
+        let trusted = |error| invalid("network.native.trusted_direct", error);
+        // What the node is made of is nobody's service: its pools and its guests' links.
+        let mut own = pools.clone();
+        if ipv4.is_some() {
+            own.push(cidr(
+                "network.native.guest_ipv4_cidr",
+                &native.guest_ipv4_cidr,
+            )?);
+        }
+        if ipv6.is_some() {
+            own.push(cidr(
+                "network.native.guest_ipv6_cidr",
+                &native.guest_ipv6_cidr,
+            )?);
+        }
+        let selectors = native.direct_selectors().map_err(trusted)?;
+        let direct = DirectSelectors::new(selectors, &deny, &own).map_err(trusted)?;
         let policy = PolicyTableSettings {
             names: names.clone(),
             pools: pools.clone(),
             deny: Arc::new(deny),
             marks,
             resolver: native.dns_resolver,
+            direct: direct.clone(),
         };
         let hub = HubSettings {
             names: names.clone(),
@@ -293,8 +332,12 @@ impl NativeSettings {
             limits: HubLimits {
                 flows_per_second: native.hub.flows_per_second,
                 flow_burst: native.hub.flow_burst,
+                direct_flows: Some(native.workers.max_flows_per_sandbox),
                 ..HubLimits::default()
             },
+            direct,
+            // Read of the host as the hub is made.
+            node_addresses: Vec::new(),
         };
         let pool = &configuration.pool;
         let stock = StockSettings {
@@ -472,9 +515,34 @@ fn claim_on_host(_settings: NativeSettings) -> Result<NativeHost> {
     .build())
 }
 
+/// The part of `settings` that the host decides: the node's own addresses, and whether it has direct
+/// routes at all. Where the host's own rules end them, every flow goes by its worker: a flow that
+/// was sent the direct way would end without a word.
+#[cfg(target_os = "linux")]
+fn on_this_host(mut settings: NativeSettings) -> Result<NativeSettings> {
+    if settings.hub.direct.is_empty() {
+        return Ok(settings);
+    }
+    settings.hub.node_addresses =
+        agentrun_net::sys::addresses().map_err(boxed_net("read the host's addresses"))?;
+    let blocked = blocked_direct(&settings.names, settings.hub.direct.as_slice());
+    if !blocked.is_empty() {
+        settings.hub.direct = DirectSelectors::default();
+        settings.policy.direct = DirectSelectors::default();
+        for line in &blocked {
+            tracing::warn!(
+                "network.native.trusted_direct serves nothing until the next start: {line}"
+            );
+        }
+    }
+    Ok(settings)
+}
+
 #[cfg(target_os = "linux")]
 fn claim_on_host(settings: NativeSettings) -> Result<NativeHost> {
     use agentrun_net::{Claim, ClaimDecision, claim_install};
+
+    let settings = on_this_host(settings)?;
 
     let dir = &settings.claim_directory;
     std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
@@ -613,29 +681,52 @@ fn claim_lock(path: &std::path::Path, wait: std::time::Duration) -> Result<std::
     }
 }
 
-/// What of the host's own rules ends a guest's direct traffic, a line for each, for the node of
-/// `names`: a packet passes every chain of the forward hook, not only the node's.
+/// What of the host ends a guest's direct traffic to `selectors`, a line for each, for the node of
+/// `names`: a packet passes every chain of the forward hook, not only the node's. None where the
+/// node has no selector: its workers dial from the host itself.
 #[cfg(target_os = "linux")]
-pub fn dropped_forwards(names: &HostNames) -> Vec<String> {
+pub fn blocked_direct(names: &HostNames, selectors: &[DirectSelector]) -> Vec<String> {
+    use agentrun_network_policy::Family;
+
+    if selectors.is_empty() {
+        return Vec::new();
+    }
+    let of = |family| {
+        let mut families = selectors.iter().map(|selector| selector.cidr().family());
+        families.any(|its| its == family)
+    };
+    let off = [
+        (Family::V4, "net.ipv4.ip_forward"),
+        (Family::V6, "net.ipv6.conf.all.forwarding"),
+    ];
+    let off = off.into_iter().filter(|(family, key)| {
+        let path = format!("/proc/sys/{}", key.replace('.', "/"));
+        of(*family) && !std::fs::read_to_string(path).is_ok_and(|text| text.trim() == "1")
+    });
+    let mut lines: Vec<String> = off.map(|(_, key)| format!("{key} is not 1")).collect();
     let uplink = names.uplink_root();
     let chains = match agentrun_net::sys::dropping_chains(uplink.as_str()) {
         Ok(chains) => chains,
-        Err(error) => return vec![format!("the host's forward chains were not read: {error}")],
+        Err(error) => {
+            lines.push(format!("the host's forward chains were not read: {error}"));
+            return lines;
+        }
     };
     let line = |chain: &agentrun_net::DroppingChain| {
         format!(
-            "{chain} drops what it does not know and no rule of its table names {uplink}: a \
-             guest's traffic without a proxy ends there (beside Docker: iptables -I DOCKER-USER -i \
+            "{chain} drops what it does not know and no rule of its table names {uplink}: what a \
+             guest sends past its worker ends there (beside Docker: iptables -I DOCKER-USER -i \
              {uplink} -j ACCEPT and iptables -I DOCKER-USER -o {uplink} -j ACCEPT, and ip6tables \
              the same)"
         )
     };
-    chains.iter().map(line).collect()
+    lines.extend(chains.iter().map(line));
+    lines
 }
 
 /// Off Linux nothing is forwarded.
 #[cfg(not(target_os = "linux"))]
-pub fn dropped_forwards(_names: &HostNames) -> Vec<String> {
+pub fn blocked_direct(_names: &HostNames, _selectors: &[DirectSelector]) -> Vec<String> {
     Vec::new()
 }
 
@@ -646,8 +737,10 @@ struct Bound {
     run: u64,
     generation: SlotGeneration,
     digest: String,
-    /// The profile its interception element stands for.
-    inspected: bool,
+    /// Whether its worker counts its open flows by a limit of its own.
+    own_limit: bool,
+    /// What the hub holds of it.
+    binding: Binding,
 }
 
 /// A run bound again at the start: what the seals write for it.
@@ -664,6 +757,7 @@ fn live_bindings(
     slots: &SlotBook,
     marks: MarkRange,
     policies: &dyn PolicySource,
+    selectors: &DirectSelectors,
     standing: &[StandingBinding],
 ) -> Vec<LiveRun> {
     let live = standing.iter().filter_map(|run| {
@@ -678,6 +772,7 @@ fn live_bindings(
         let mark = AdmissionMark::new(marks, run.mark)
             .inspect_err(|error| tracing::warn!(%sandbox, %error, "a live run's mark is not of the node's range: it stays denied until its admission is told again"))
             .ok()?;
+        let own_limit = counts_open_flows(run.flows);
         Some(LiveRun {
             sandbox,
             mark,
@@ -685,12 +780,18 @@ fn live_bindings(
                 run: run.generation,
                 generation: claimed.generation,
                 digest: digest.clone(),
-                inspected: policy.inspected,
+                own_limit,
+                binding: policy.binding(selectors, own_limit),
             },
-            new_flows_per_sec: run.new_flows_per_sec,
+            new_flows_per_sec: run.flows.and_then(|flows| flows.new_per_sec()),
         })
     });
     live.collect()
+}
+
+/// Whether the sandbox of `flows` has a limit of its own for the flows it holds open.
+fn counts_open_flows(flows: Option<FlowLimits>) -> bool {
+    flows.is_some_and(|flows| flows.open().is_some())
 }
 
 /// The zones of what the kernel refused to delete.
@@ -748,6 +849,8 @@ pub struct NativeNetwork {
     net: Arc<NetPlane>,
     topology: Arc<SlotTopology>,
     kernel: Arc<dyn HubKernel>,
+    /// The node's direct routes, as the hub has them.
+    selectors: DirectSelectors,
     tables: HubTables,
     policies: Arc<dyn PolicySource>,
     slots: Arc<SlotBook>,
@@ -848,13 +951,19 @@ impl NativeNetwork {
             strays = taken.strays,
             "the slots an earlier process left are taken over"
         );
-        let live = live_bindings(&slots, settings.marks, &*policies, standing);
+        let live = live_bindings(
+            &slots,
+            settings.marks,
+            &*policies,
+            &settings.hub.direct,
+            standing,
+        );
         let marks: Vec<_> = live
             .iter()
             .map(|run| LiveBinding {
                 admission: run.mark,
                 generation: run.bound.generation.mark(),
-                inspected: run.bound.inspected,
+                binding: run.bound.binding,
                 new_flows_per_sec: run.new_flows_per_sec,
             })
             .collect();
@@ -916,6 +1025,7 @@ impl NativeNetwork {
             net,
             topology,
             kernel,
+            selectors: settings.hub.direct,
             tables,
             policies,
             slots,
@@ -1083,8 +1193,9 @@ impl NativeNetwork {
                 "generations are set apart: their addresses are not given out until a later sweep removes what they left"
             );
         }
-        self.slots.pass_ended(&ended);
-        agentrun_net::NET_METRICS.swept(begun.elapsed());
+        let took = begun.elapsed();
+        self.slots.pass_ended(&ended, took);
+        agentrun_net::NET_METRICS.swept(took);
         ended.alone.is_empty() && ended.again.is_empty()
     }
 
@@ -1188,19 +1299,25 @@ impl NativeNetwork {
     /// What binds the generation of the slot run `run` holds to `digest`, and the change of the
     /// hub that does it: what the guest sends goes to its worker, as the policy's profile says.
     /// None where the run is bound to it. A digest no source resolves leaves the slot denied.
+    /// `own_limit` is whether the sandbox has a limit of its own for open flows; none keeps what the
+    /// run was last said to have.
     fn binding_of(
         &self,
         sandbox: SandboxId,
         run: u64,
         generation: SlotGeneration,
         digest: &str,
+        own_limit: Option<bool>,
     ) -> std::result::Result<Option<(Bound, Transaction)>, BoxError> {
         // The binding of an earlier run went, or goes, with that run's slot.
         let bound = self.bound_on(&sandbox, generation);
-        if bound
-            .as_ref()
-            .is_some_and(|bound| bound.run == run && bound.digest == digest)
-        {
+        let own_limit = own_limit.unwrap_or_else(|| {
+            let held = bound.as_ref().filter(|bound| bound.run == run);
+            held.is_some_and(|bound| bound.own_limit)
+        });
+        if bound.as_ref().is_some_and(|bound| {
+            bound.run == run && bound.digest == digest && bound.own_limit == own_limit
+        }) {
             return Ok(None);
         }
         let Some(policy) = self.policies.resolve(digest) else {
@@ -1209,15 +1326,17 @@ impl NativeNetwork {
             ))));
         };
         let mark = generation.mark();
+        let binding = policy.binding(&self.selectors, own_limit);
         let interception = match bound {
-            Some(bound) => self.tables.rebind(mark, bound.inspected, policy.inspected),
-            None => self.tables.bind(mark, policy.inspected),
+            Some(bound) => self.tables.rebind(mark, bound.binding, binding),
+            None => self.tables.bind(mark, binding),
         };
         let wanted = Bound {
             run,
             generation,
             digest: digest.to_owned(),
-            inspected: policy.inspected,
+            own_limit,
+            binding,
         };
         Ok(Some((wanted, interception)))
     }
@@ -1371,6 +1490,38 @@ impl NativeNetwork {
         })
     }
 
+    /// Records the permissions an update left to `generation` before its commit.
+    fn narrowed(&self, sandbox: &SandboxId, generation: SlotGeneration, direct: DirectRoutes) {
+        if let Some(bound) = self.bound.lock().get_mut(sandbox)
+            && bound.generation == generation
+        {
+            bound.binding.direct = direct;
+        }
+    }
+
+    /// What `generation` is bound to, and what it is bound to under the policy that stands once
+    /// `transfer` is given up. None where nothing bound it or no content resolves that policy: the
+    /// permissions of both policies are all it keeps then.
+    fn standing_binding(
+        &self,
+        sandbox: &SandboxId,
+        generation: SlotGeneration,
+        transfer: &PolicyTransfer,
+    ) -> Option<(Bound, Bound)> {
+        let held = self.bound_on(sandbox, generation)?;
+        let digest = &transfer.previous.policy_digest;
+        let binding = self
+            .policies
+            .resolve(digest)?
+            .binding(&self.selectors, held.own_limit);
+        let standing = Bound {
+            digest: digest.clone(),
+            binding,
+            ..held.clone()
+        };
+        Some((held, standing))
+    }
+
     /// One step of a live update of `sandbox`, whose slot generation is `generation`.
     fn update_step(
         &self,
@@ -1433,10 +1584,23 @@ impl NativeNetwork {
                     policy.effective,
                     EvidencePhase::Committed,
                 )?;
-                self.kernel.gate(
-                    &self.tables.transfer(previous_mark, next_mark),
-                    "a live update's hub gate",
-                )?;
+                // No packet passes by a permission that either policy refuses: what the next one
+                // gives beyond the previous waits for the commit.
+                let held = self.bound_on(&sandbox, generation);
+                let own_limit = held.as_ref().is_some_and(|bound| bound.own_limit);
+                let next = policy.binding(&self.selectors, own_limit);
+                let mut binding = held.map_or(
+                    Binding {
+                        inspected: !next.inspected,
+                        direct: DirectRoutes::default(),
+                    },
+                    |bound| bound.binding,
+                );
+                binding.direct = binding.direct.common(&next.direct);
+                let mut gate = self.tables.transfer(previous_mark, next_mark);
+                gate.append(self.tables.permit(generation.mark(), &binding.direct));
+                self.kernel.gate(&gate, "a live update's hub gate")?;
+                self.narrowed(&sandbox, generation, binding.direct);
                 let commit = agentrun_net::commit_update(
                     &self.claim,
                     generation.mark(),
@@ -1452,16 +1616,13 @@ impl NativeNetwork {
                         _ => return Err(error),
                     }
                 }
-                // The interception follows the new profile.
-                let inspected = self
-                    .bound_on(&sandbox, generation)
-                    .map_or(!policy.inspected, |bound| bound.inspected);
-                let interception =
-                    self.tables
-                        .rebind(generation.mark(), inspected, policy.inspected);
-                let moved = self.kernel.gate(&interception, "an update's interception");
-                if let Err(error) = &moved {
-                    tracing::warn!(%sandbox, %error, "an update's interception element was refused");
+                // The interception and the direct routes follow the new policy.
+                let moved = self.tables.rebind(generation.mark(), binding, next);
+                match self.kernel.gate(&moved, "an update's interception") {
+                    Ok(()) => binding = next,
+                    Err(error) => {
+                        tracing::warn!(%sandbox, %error, "an update's interception element was refused");
+                    }
                 }
                 self.bound.lock().insert(
                     sandbox,
@@ -1469,11 +1630,8 @@ impl NativeNetwork {
                         run,
                         generation,
                         digest: transfer.next.policy_digest.clone(),
-                        inspected: if moved.is_ok() {
-                            policy.inspected
-                        } else {
-                            inspected
-                        },
+                        own_limit,
+                        binding,
                     },
                 );
                 self.slots
@@ -1501,11 +1659,21 @@ impl NativeNetwork {
                     self.feeds
                         .restate((transfer.previous.epoch, transfer.previous.mark));
                 }
-                // The hub gate goes back to the admission that stands where a commit moved it.
-                let guest = self.kernel.gate(
-                    &self.tables.transfer(next_mark, previous_mark),
-                    "a live update's hub gate",
-                );
+                // The hub gate goes back to the admission that stands where a commit moved it, and
+                // with it what its policy gave.
+                let mut gate = self.tables.transfer(next_mark, previous_mark);
+                let standing = self.standing_binding(&sandbox, generation, transfer);
+                if let Some((held, standing)) = &standing {
+                    gate.append(self.tables.rebind(
+                        generation.mark(),
+                        held.binding,
+                        standing.binding,
+                    ));
+                }
+                let guest = self.kernel.gate(&gate, "a live update's hub gate");
+                if let (Ok(()), Some((_, standing))) = (&guest, standing) {
+                    self.bound.lock().insert(sandbox, standing);
+                }
                 // And the replacement's mark is cut on the host whatever the hub answered.
                 let digest = self.effective(&transfer.previous.policy_digest)?;
                 let restored = self.evidence(
@@ -1592,6 +1760,14 @@ impl agentrun_vmm_driver::SlotSource for PooledSlots {
 impl NetworkPlane for NativeNetwork {
     fn native_guest(&self) -> Option<NativeGuest> {
         Some(self.guest.clone())
+    }
+
+    fn network_state(&self) -> Option<NetworkState> {
+        Some(self.slots.state())
+    }
+
+    fn held_slots(&self, after: Option<SandboxId>, most: usize) -> Vec<HeldSlotState> {
+        self.slots.held_page(after, most)
     }
 
     fn retiring_admissions(&self, epoch: u64) -> usize {
@@ -1858,7 +2034,9 @@ impl NetworkPlane for NativeNetwork {
     ) -> std::result::Result<(), BoxError> {
         let bind = || {
             let held = self.slots.held_claim(&sandbox, generation)?;
-            let binding = self.binding_of(sandbox, generation, held.generation, policy_digest)?;
+            // The admission that opens its gates brings the limits of its own.
+            let held = held.generation;
+            let binding = self.binding_of(sandbox, generation, held, policy_digest, None)?;
             if let Some((bound, interception)) = binding {
                 self.kernel
                     .gate(&interception, "a binding's interception")?;
@@ -1876,7 +2054,13 @@ impl NetworkPlane for NativeNetwork {
             .held_claim(&sandbox, run)
             .map_err(component("find an admission's slot"))?;
         let binding = self
-            .binding_of(sandbox, run, held.generation, &admission.policy_digest)
+            .binding_of(
+                sandbox,
+                run,
+                held.generation,
+                &admission.policy_digest,
+                Some(counts_open_flows(admission.flows)),
+            )
             .map_err(component("bind an admission's slot"))?;
         // The slot waits for the admission's retirement from here: the worker may confirm it as
         // soon as the admission is queued.

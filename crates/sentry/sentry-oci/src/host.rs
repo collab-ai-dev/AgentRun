@@ -141,8 +141,8 @@ pub trait Host: Sync {
     fn read_ahead(&self, program: &Path);
     /// Opens the switcher's device.
     fn open_aspace(&self) -> Result<OwnedFd, Error>;
-    /// Whether the guest kernel's command line asks the indirect branch barrier.
-    fn branch_barrier(&self) -> bool;
+    /// The guest kernel's command line; empty where it cannot be read.
+    fn command_line(&self) -> String;
     /// Opens a pseudo-terminal of a size.
     fn open_console(&self, size: Option<TerminalSize>) -> Result<Console, Error>;
     /// Makes a terminal the runtime's controlling terminal.
@@ -219,6 +219,12 @@ pub fn parse_own_cgroup(text: &str) -> Option<String> {
 /// Whether the kernel command line holds a word, as a whole word.
 pub fn cmdline_has(cmdline: &str, word: &str) -> bool {
     cmdline.split_whitespace().any(|w| w == word)
+}
+
+/// The value of an argument `key=value` of the kernel command line: the last of several.
+pub fn cmdline_value<'a>(cmdline: &'a str, key: &str) -> Option<&'a str> {
+    let of = |w: &'a str| w.strip_prefix(key)?.strip_prefix('=');
+    cmdline.split_whitespace().filter_map(of).next_back()
 }
 
 #[cfg(test)]

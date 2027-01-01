@@ -83,6 +83,7 @@ fn fills(root: &std::path::Path, source: Arc<MemorySource>) -> Arc<Fills> {
         Arc::new(StoreDirs::new(vec![root.join("hydrated")], 95)),
         None,
         FillSources {
+            indexes: Default::default(),
             engine: Engine::new(EngineSettings::default()),
             cache: Some(cache),
             sources: vec![source as Arc<dyn RemoteSource>],

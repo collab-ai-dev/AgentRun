@@ -12,9 +12,10 @@ mod support;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,8 @@ const TAKES: &str = "AGENTRUN_UBLK_TEST_TAKES";
 const SOON: Duration = Duration::from_secs(10);
 /// The bound of a process's end.
 const END: Duration = Duration::from_secs(20);
+/// The bound of a server's next word: a start, a take-over or a stop of its device.
+const HEARD: Duration = Duration::from_secs(60);
 
 /// What a copy of this binary is run for.
 enum Role {
@@ -104,7 +107,8 @@ fn take_over(dev_id: u32, disk: DiskShape, backing: impl BlockBacking + 'static)
 /// A copy of this binary that runs one test as a server.
 struct Server {
     child: Child,
-    lines: BufReader<ChildStdout>,
+    /// What the server says, until its output ends.
+    words: Receiver<String>,
     devices: Vec<u32>,
 }
 
@@ -132,23 +136,31 @@ impl Server {
             command.env(TAKES, device.to_string());
         }
         let mut child = command.spawn().unwrap();
-        let lines = BufReader::new(child.stdout.take().unwrap());
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let (said, words) = channel();
+        // A thread of its own: a server that the kernel holds says nothing and does not end.
+        thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                let word = line.trim().strip_prefix("server: ");
+                if word.is_some_and(|word| said.send(word.to_owned()).is_err()) {
+                    return;
+                }
+            }
+        });
         Server {
             child,
-            lines,
+            words,
             devices: Vec::new(),
         }
     }
 
     /// What the server says next.
     fn hear(&mut self) -> String {
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let read = self.lines.read_line(&mut line).unwrap();
-            assert!(read > 0, "the server ended");
-            if let Some(word) = line.trim().strip_prefix("server: ") {
-                return word.to_owned();
+        match self.words.recv_timeout(HEARD) {
+            Ok(word) => word,
+            Err(RecvTimeoutError::Disconnected) => panic!("the server ended"),
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("the server says nothing:\n{}", self.stacks())
             }
         }
     }
@@ -190,18 +202,26 @@ impl Server {
 }
 
 impl Drop for Server {
-    /// A test that failed leaves neither the server nor a device.
+    /// A test that failed leaves neither the server nor a device, unless the kernel does not let
+    /// the device go: the test ends all the same, and says so.
     fn drop(&mut self) {
         if !thread::panicking() {
             return;
         }
         let _ = self.child.kill();
-        let Ok(control) = agentrun_ublk::ControlThread::spawn(None) else {
-            return;
-        };
-        for device in &self.devices {
-            let _ = control.stop(*device);
-            let _ = delete_device(&control, *device);
+        let devices = std::mem::take(&mut self.devices);
+        let named = format!("{devices:?}");
+        let removal = thread::spawn(move || {
+            let Ok(control) = agentrun_ublk::ControlThread::spawn(None) else {
+                return;
+            };
+            for device in devices {
+                let _ = control.stop(device);
+                let _ = delete_device(&control, device);
+            }
+        });
+        if !within(END, || removal.is_finished()) {
+            eprintln!("devices {named} stay: the kernel does not let them go");
         }
     }
 }
@@ -343,6 +363,8 @@ fn no_write_is_lost_as_a_server_is_killed() {
     assert!(within(END, || server.ended()), "{}", server.stacks());
     let at_the_kill = written();
     let next = Server::next(NAME, dir.path(), dev_id);
+    let ended = within(HEARD, || writers.iter().all(|w| w.is_finished()));
+    assert!(ended, "{} of {WRITES} writes ended", written());
     for writer in writers {
         writer.join().unwrap();
     }

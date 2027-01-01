@@ -87,6 +87,7 @@ pub(crate) async fn run<S: GuestStream>(
         confinement: None,
         name: None,
         supervision: None,
+        whole_tree: None,
         oom_score_adj: None,
         output_window: None,
     };

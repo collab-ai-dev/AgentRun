@@ -21,6 +21,7 @@ pub(crate) fn check(request: &AgentRequest) -> Result<(), AgentError> {
         AgentRequest::CreateSession(session) => check_session(session),
         AgentRequest::OpenTransfer(open) => check_transfer(open),
         AgentRequest::StatFile(stat) => check_path(&stat.path),
+        AgentRequest::WatchFiles(watch) => check_path(&watch.path),
         _ => Ok(()),
     }
 }

@@ -15,7 +15,7 @@ The node's control listener (`api.listen`, `api.transport`; mutual TLS where not
 |---|---|---|
 | `/internal/v1/...` (node control) | `nodeControl`: the cell's control token for this node | API servers, the admin worker, the collector |
 | `/v1/...` (public shape, standalone only) | Tenant bearers from the node's configuration | Tenants of a standalone node |
-| `/v1/drain`, `/v1/info`, `/livez`, `/readyz` | Node admin token (`/livez`, `/readyz` none) | Operators, probes |
+| `/v1/drain`, `/v1/info`, `/v1/network`, `/livez`, `/readyz` | Node admin token (`/livez`, `/readyz` none) | Operators, probes |
 
 A managed node's public routes are off: tenants reach a managed node only through the cell and the data plane. Placement and facts are gRPC on the fact
 listener ([contracts/placement.md](placement.md), [contracts/fact-plane.md](fact-plane.md)).
@@ -196,9 +196,10 @@ before it asks again ([artifacts/publication.md](../artifacts/publication.md#rea
 | Route | Behavior |
 |---|---|
 | `POST /v1/drain` | Close new admissions (the operator's fence reason); `DELETE /v1/drain` reopens; running sandboxes stay |
-| `PUT /v1/templates/{name}` | `{backend, rootfs {path}, mounts (at most 64)}`, answered `{template}`: register a node-configured template (a standalone node's first template) |
+| `PUT /v1/templates/{name}` | `{backend, rootfs {path}, mounts (at most 64), scratch_disks (at most 4, each {size_bytes, fs}: the node builds their bases)}`, answered `{template}`: register a node-configured template (a standalone node's first template) |
 | `POST /v1/templates/{name}/startup` | `{vcpus (1), mem_mib (512)}`, answered `{template, vcpus, mem_mib, built_at}`: build its startup checkpoint synchronously in a place of the mutations lane; a later build replaces it, a request during a build, or while the node still registers the template its file names, is told to retry, and until one exists a start of the bare name answers `snapshot_not_ready` |
 | `GET /v1/info` | `{version, draining, backends (name to capabilities), host {kvm, page_size, soft_dirty}}` |
+| `GET /v1/network` | What the native network holds, from the node's memory and with no call to the kernel: `{hub, uplink, stock {target, ready, building, attaching, pooled, held, released, doomed, strays, waiting}, taken {ready, waited, built, refused}, addresses {in_use, sweeping, cooling, free}, sweep {waiting, oldest_secs, apart, last {ended_secs_ago, took_ms, taken, left}}}`. `?slots=true` adds `slots`, the slots that runs hold in the order of their sandboxes (`{sandbox, run, tap, zone, subnet, admissions, vmms}`), `limit` of them (100, at most 500) after the sandbox `after`, and `next` where a page follows. `404` on a node without a native network |
 | `GET /livez` | `200` while the node makes progress ([node/control-process.md](../node/control-process.md#health)) |
 | `GET /readyz` | `200` in the serving phase; the body carries the fence reasons and `traffic_degraded`, neither of which changes the status |
 

@@ -665,11 +665,11 @@ fn a_closure_that_left_the_node_is_forgotten_and_one_that_is_here_stays_noted() 
         (noted.contains(artifact), settling.laid(artifact))
     };
     let start = Instant::now();
-    settling.forget_gone(&node.dir.path().join("none"), start);
+    settling.forget_gone(&[node.dir.path().join("none")], start);
     assert_eq!(noted(gone.artifact_id), (true, true), "nothing was listed");
-    settling.forget_gone(&snapshots, start + FORGET_EVERY / 2);
+    settling.forget_gone(std::slice::from_ref(&snapshots), start + FORGET_EVERY / 2);
     assert_eq!(noted(gone.artifact_id), (true, true), "not yet");
-    settling.forget_gone(&snapshots, start + FORGET_EVERY);
+    settling.forget_gone(std::slice::from_ref(&snapshots), start + FORGET_EVERY);
     assert_eq!(noted(gone.artifact_id), (false, false));
     assert_eq!(noted(here.artifact_id), (true, true));
 }

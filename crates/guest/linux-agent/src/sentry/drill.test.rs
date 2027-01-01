@@ -10,6 +10,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_agent_core::sentries::OwnSentry as _;
 use agentrun_sentry_control::{Reply, Spawn};
@@ -105,6 +106,10 @@ impl SentryHost for DrillHost {
         }
     }
 
+    fn ended(&self, pid: i32, most: Duration) -> Option<i32> {
+        self.real.ended(pid, most)
+    }
+
     fn stop(&self, pid: i32) {
         self.real.stop(pid);
     }
@@ -146,6 +151,8 @@ pub(super) fn drill(binary: PathBuf, tenant_root: bool) -> Drill {
     };
     let settings = SentrySettings {
         barrier: false,
+        closed: Default::default(),
+        network_namespaces: None,
         userns: false,
         file_rules: true,
         tenant_root,

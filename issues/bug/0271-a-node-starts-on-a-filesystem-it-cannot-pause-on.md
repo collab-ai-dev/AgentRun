@@ -3,9 +3,11 @@ id: 271
 title: "A node starts on a filesystem without FS_IOC_FIEMAP and loses a sandbox at its pause"
 type: bug
 labels: [type/bug, area/node, platform/x86_64, priority/p2]
-status: open
+status: closed
 opened: 2026-12-27
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in d59a4c61"
 ---
 
 ## Summary
@@ -58,8 +60,8 @@ Production names ext4 for each data directory, so this concerns a wrongly prepar
 
 ## Acceptance criteria
 
-- [ ] A node whose data directory is on a tmpfs refuses to start with allocate-ahead on, and says why.
-- [ ] A test runs each of the probes against a filesystem that passes and one that does not.
+- [x] A node whose data directory is on a tmpfs refuses to start with allocate-ahead on, and says why: `a_node_opens_no_delta_root_that_its_file_system_s_probe_refuses`.
+- [x] A test runs each of the probes against a filesystem that passes and one that does not: `crates/runtime/cow/src/probe.test.rs`.
 
 ## References
 

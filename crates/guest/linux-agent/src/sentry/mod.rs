@@ -17,12 +17,13 @@
 //!   holds a file of it keeps the copy busy, which puts it back and names the holders.
 //! - **The end** (the connection's end, a read error, a bad length field): pending requests fail;
 //!   under the start lock the sentry's process group is killed and waited for, every process in it
-//!   ends with 137, and its directory is cleared. The ring outlives the sentry, so a drain still
-//!   reads its last lines.
+//!   ends with 137 and how the sentry ended ([`ended`]), and its directory is cleared. The ring
+//!   outlives the sentry, so a drain still reads its last lines.
 //! - **Diagnostics** read it in process: the agent is the one writer of its record, as the OCI
 //!   runtime is of its index.
 
 pub mod args;
+pub mod ended;
 pub mod launch;
 pub mod link;
 pub mod ring;
@@ -45,15 +46,15 @@ use agentrun_agent_core::{
     SpawnedProcess,
 };
 use agentrun_guest_wire::AgentError;
-use agentrun_guest_wire::boot::SentryArguments;
+use agentrun_guest_wire::boot::{ClosedSockets, SentryArguments};
 use agentrun_guest_wire::operations::OutputStream;
 use agentrun_sentry_control::{ControlClient, Reply, Request};
 use parking_lot::Mutex;
 
 use self::args::TenantUser;
 use self::launch::{
-    SentryProcess, check_confinement, check_tenant, find_program, other_user, refusal_of,
-    spawn_request, tree_is_file, tree_read,
+    SentryProcess, check_confinement, check_tenant, check_tree, find_program, other_user,
+    refusal_of, spawn_request, tree_is_file, tree_read,
 };
 use self::link::{Leader, Link, MemoryEnd, ReplyReceiver, SENTRY_ENDED};
 use self::ring::LogRing;
@@ -73,6 +74,10 @@ const PAGE: u64 = agentrun_sentry_memory::PAGE_BYTES;
 pub struct SentrySettings {
     /// `--indirect-branch-barrier`.
     pub barrier: bool,
+    /// `--close`: what the start closes to the tenants of their sockets.
+    pub closed: ClosedSockets,
+    /// `--network-namespaces-max`, where the start says.
+    pub network_namespaces: Option<u32>,
     /// A user namespace of the tenant's own range.
     pub userns: bool,
     /// Landlock's file rules stay on.
@@ -86,6 +91,8 @@ impl SentrySettings {
     pub fn of(arguments: &SentryArguments) -> SentrySettings {
         SentrySettings {
             barrier: arguments.indirect_branch_barrier,
+            closed: arguments.closed,
+            network_namespaces: arguments.network_namespaces,
             userns: arguments.user_namespace,
             file_rules: arguments.landlock_file_rules,
             tenant_root: arguments.tenant_root,
@@ -139,6 +146,10 @@ pub trait SentryHost: Send + Sync + 'static {
     /// and connects to it. A start that fails leaves nothing behind.
     fn start(&self, plan: &StartPlan) -> Result<Booted, String>;
 
+    /// Waits, `most` at most, for a sentry whose connection ended to end by itself: the status its
+    /// parent ended with, 128 plus the signal where one ended that. None where it did not.
+    fn ended(&self, pid: i32, most: Duration) -> Option<i32>;
+
     /// Kills the sentry's process group and waits until no process of it is left.
     fn stop(&self, pid: i32);
 
@@ -164,6 +175,7 @@ struct Running {
     /// The start's serial, its ring's.
     serial: u64,
     link: Arc<Link>,
+    log: Arc<LogRing>,
     pid: i32,
     dir: PathBuf,
     /// Its end's steps ran.
@@ -286,7 +298,7 @@ impl AgentSentry {
         let dead = self.inner.record.lock().running.clone();
         if let Some(dead) = dead {
             // The dead sentry's area goes before the next sentry starts.
-            self.finish(&dead);
+            self.finish(&dead, ended::OWN_END);
         }
         starts.serial += 1;
         let serial = starts.serial;
@@ -337,6 +349,7 @@ impl AgentSentry {
         let running = Arc::new(Running {
             serial,
             link: Arc::clone(&link),
+            log: ring,
             pid,
             dir: dir.clone(),
             ended: AtomicBool::new(false),
@@ -371,7 +384,7 @@ impl AgentSentry {
         // Every mount the tree holds enters before the first process; a start whose view does
         // not follow the tree ends.
         if let Err(why) = self.sync(&running) {
-            self.finish(&running);
+            self.finish(&running, Duration::ZERO);
             return Err(failed(format!(
                 "the sentry's view of the mounts did not change: {why}"
             )));
@@ -382,12 +395,13 @@ impl AgentSentry {
     /// The end of a sentry whose connection ended, on its reader's thread.
     fn end(&self, running: &Arc<Running>) {
         let _starts = self.inner.starts.lock();
-        self.finish(running);
+        self.finish(running, ended::OWN_END);
     }
 
-    /// The end's steps, once: the link marked dead, the process group killed and waited for,
-    /// every process ended with 137, the directory cleared. Under the start lock.
-    fn finish(&self, running: &Running) {
+    /// The end's steps, once: the link marked dead, `own_end` for the sentry to end by itself, the
+    /// process group killed and waited for, every process ended with 137, the directory cleared.
+    /// Under the start lock.
+    fn finish(&self, running: &Running, own_end: Duration) {
         if running.ended.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -396,8 +410,12 @@ impl AgentSentry {
         // the reader has yet to see it end.
         running.link.end();
         running.link.shutdown();
+        let status = self.inner.host.ended(running.pid, own_end);
         self.inner.host.stop(running.pid);
-        running.link.finish_all(ENDED_CODE);
+        let end = ended::end_of(status, &running.log);
+        let at = end.panicked_at.as_deref().unwrap_or("-");
+        crate::log::line(&format!("the sentry's end was {}, at {at}", end.kind));
+        running.link.finish_all(ENDED_CODE, &end);
         let mut view = running.view.lock();
         self.inner.host.clear(&running.dir);
         *view = Entered::default();
@@ -572,6 +590,7 @@ impl AgentSentry {
     /// birth thread.
     pub fn ask_start(&self, spec: &LaunchSpec) -> Result<Asked, SpawnError> {
         check_confinement(spec.confinement.as_ref()).map_err(refused)?;
+        check_tree(spec.whole_tree).map_err(refused)?;
         let tree = &self.inner.tree;
         let read = |path: &str| {
             tree_read(tree, path)

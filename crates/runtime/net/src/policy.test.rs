@@ -8,6 +8,30 @@ use crate::deny::DenySet;
 use crate::marks::MarkRange;
 use crate::names::HostNames;
 
+/// A table with one selector forwards to it and back, and nothing else of the hub's.
+#[test]
+fn a_node_with_a_selector_forwards_a_transit_address_to_it() {
+    let open = DenySet::new(&[Cidr::parse("10.0.0.0/8").unwrap()], &[], &[]).unwrap();
+    let selector = "10.1.0.0/16:443".parse().unwrap();
+    let table = PolicyTable::new(PolicyTableSettings {
+        direct: DirectSelectors::new(vec![selector], &open, &[]).unwrap(),
+        ..settings()
+    });
+    let text = table.install().render();
+    let up = format!("av{}*", table.settings.names.tag());
+    for line in [
+        "add chain inet ar_policy_node-a direct\n".to_owned(),
+        "add chain inet ar_policy_node-a leaves { type nat hook postrouting priority 100; policy accept; }\n".to_owned(),
+        format!("add rule inet ar_policy_node-a forward iifname \"{up}\" jump direct\n"),
+        format!("add rule inet ar_policy_node-a forward oifname \"{up}\" drop\n"),
+        "add rule inet ar_policy_node-a direct drop\n".to_owned(),
+    ] {
+        assert!(text.contains(&line), "missing: {line}\n{text}");
+    }
+    assert!(!text.contains(&format!("forward iifname \"{up}\" drop")));
+    assert!(table.install().encode().len() >= table.install().commands().len());
+}
+
 fn settings() -> PolicyTableSettings {
     PolicyTableSettings {
         names: HostNames::new(NodeId::parse("node-a").unwrap()),
@@ -18,6 +42,7 @@ fn settings() -> PolicyTableSettings {
         deny: Arc::new(DenySet::new(&[], &[], &[]).unwrap()),
         marks: MarkRange::DEFAULT,
         resolver: "1.1.1.1:53".parse().unwrap(),
+        direct: DirectSelectors::default(),
     }
 }
 

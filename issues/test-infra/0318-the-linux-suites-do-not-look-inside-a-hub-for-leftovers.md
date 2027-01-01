@@ -18,12 +18,12 @@ A leak of one conntrack entry or permanent neighbour for each guest shows after 
 
 ## Current behavior
 
-- `scripts/linux-suites.sh` compares the names of namespaces, tables, block devices, links, cgroups and mounts before and after. It does not count conntrack entries, rules, routes, neighbours, or links inside a namespace. `scripts/privileged-tests.sh` compares nothing.
+- `scripts/linux-suites.sh` compares the names of namespaces, tables, block devices, links, cgroups and mounts before and after. It compares the host's routing rules, permanent neighbours and the flows that carry an admission's mark as well, and fails on a new one; new routes are noted. The flows need `conntrack(8)` on the host. It looks into no namespace. `scripts/privileged-tests.sh` compares nothing.
 - Firecracker keeps its I/O events until the last memory slot is set (`upstream/firecracker/src/vmm/src/vstate/ioevents.rs`). No test or script would notice a later patch that breaks this.
 
 ## Proposed solution
 
-Add to the snapshot of the suites the counts of conntrack entries, rules, routes and permanent neighbours of the host, and at the end of a drill compare a node's hub with its book: links, neighbours and entries that belong to no slot fail it. For the order, one restore under a trace of `ioctl`, which fails on a memory slot or a vCPU that follows the first I/O event.
+At the end of a drill compare a node's hub with its book: links, neighbours and entries that belong to no slot fail it. For the order, one restore under a trace of `ioctl`, which fails on a memory slot or a vCPU that follows the first I/O event.
 
 ## Alternatives considered
 
@@ -31,7 +31,8 @@ Add to the snapshot of the suites the counts of conntrack entries, rules, routes
 
 ## Acceptance criteria
 
-- [ ] A test that leaves a permanent neighbour or a conntrack entry behind fails the suites.
+- [x] A test that leaves a permanent neighbour or a conntrack entry on the host fails the suites.
+- [ ] A drill fails where a node's hub holds a link, a neighbour or an entry that belongs to no slot.
 - [ ] The order's check passes on the present VMM and fails with the patch taken out.
 
 ## References

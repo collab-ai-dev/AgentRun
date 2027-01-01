@@ -104,6 +104,87 @@ fn the_node_s_own_routes_stay_but_for_those_of_an_earlier_pool() {
     assert_eq!(beside.stale, [earlier]);
 }
 
+#[test]
+fn what_an_earlier_configuration_left_on_the_node_s_links_is_told_from_the_rest() {
+    const STEERED: u32 = 8;
+    let own = [(UPLINK, "uplink0"), (STEERED, "steer0")];
+    let held = |index, address: &str, prefix| LinkAddress {
+        index,
+        address: address.parse().unwrap(),
+        prefix,
+    };
+    let planned = [PlannedAddress {
+        link: "uplink0".to_owned(),
+        address: "10.240.0.1".parse().unwrap(),
+        prefix: 31,
+        no_dad: false,
+    }];
+    let old = held(UPLINK, "10.99.0.1", 31);
+    let old_v6 = held(UPLINK, "fd00:99::2", 126);
+    // Planned for another link.
+    let misplaced = held(STEERED, "10.240.0.1", 31);
+    let found = [
+        held(UPLINK, "10.240.0.1", 31),
+        old,
+        old_v6,
+        misplaced,
+        held(UPLINK, "fe80::1", 64),
+        held(ETH0, "10.99.0.7", 24),
+    ];
+    assert_eq!(
+        earlier_addresses(&found, &own, &planned),
+        [old, old_v6, misplaced]
+    );
+
+    let planned = [PlannedRoute {
+        link: "steer0".to_owned(),
+        destination: Some(("10.240.0.0".parse().unwrap(), 16)),
+        target: crate::plan::RouteTarget::Device,
+    }];
+    let mut connected = route("10.240.0.0/31", &[UPLINK]);
+    connected.protocol = 2;
+    let found = [
+        route("10.240.0.0/16", &[STEERED]),
+        route("10.99.0.0/16", &[STEERED]),
+        connected,
+        route("10.98.0.0/16", &[ETH0]),
+        route("10.97.0.0/16", &[STEERED, ETH0]),
+    ];
+    assert_eq!(earlier_routes(&found, &own, &planned), [found[1].clone()]);
+}
+
+#[test]
+fn a_dumped_address_is_read_and_deleted_as_it_was_read() {
+    let local = LinkAddress {
+        index: UPLINK,
+        address: "10.99.0.1".parse().unwrap(),
+        prefix: 31,
+    };
+    let mut dumped = vec![AF_INET, 31, 0x80, 0];
+    dumped.extend_from_slice(&UPLINK.to_ne_bytes());
+    // The other end's comes first.
+    put(&mut dumped, IFA_ADDRESS, &[10, 99, 0, 0]);
+    put(&mut dumped, IFA_LOCAL, &[10, 99, 0, 1]);
+    assert_eq!(parse_address(&dumped), Some(local));
+    assert_eq!(parse_address(&dumped[..6]), None);
+
+    for held in [
+        local,
+        LinkAddress {
+            index: UPLINK,
+            address: "fd00:99::2".parse().unwrap(),
+            prefix: 126,
+        },
+    ] {
+        let bytes = DeleteAddress(held).encode(4).unwrap();
+        assert_eq!(bytes[4..6], RTM_DELADDR.to_ne_bytes());
+        assert_eq!(parse_address(&bytes[16..]), Some(held));
+    }
+    let asked = address_dump_request(Family::V6, 3);
+    assert_eq!(asked[4..6], RTM_GETADDR.to_ne_bytes());
+    assert_eq!(asked[16], AF_INET6);
+}
+
 /// A dump's message for a route, as the kernel lays it out.
 fn dumped(header: [u8; 8], flags: u32, attributes: &[(u16, &[u8])]) -> Vec<u8> {
     let mut bytes = header.to_vec();

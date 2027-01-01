@@ -511,6 +511,13 @@ impl<D: Driver + 'static> Engine<D> {
         if request.budget.is_zero() {
             return Err(EngineError::invalid("a take's budget is above 0"));
         }
+        if options.network_unreached {
+            no_warm(NoWarmReason::Network);
+            return Err(EngineError::NoWarm {
+                stock_held: false,
+                location: snafu::location!(),
+            });
+        }
         let deadline = Instant::now() + request.budget;
         // A take's toolkit mounts are checked and their images held before any stock moves.
         self.admit_toolkits(

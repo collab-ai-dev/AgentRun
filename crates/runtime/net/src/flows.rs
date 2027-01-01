@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::conntrack::{CtEntry, TableFill, ct_dump_request, parse_ct_entry};
+use crate::direct::REFUSED_DIRECT;
 use crate::error::Result;
 use crate::exchange::{DELETES_JOINED, NetlinkQuery};
 use crate::hub::{HUB_TABLE, REFUSED_DATAGRAMS, REFUSED_TAPS, REFUSED_TCP};
@@ -52,6 +53,8 @@ pub struct HubLook {
     pub refused_tcp: u64,
     /// The packets refused as past a guest's rate of every other new flow, since then.
     pub refused_datagrams: u64,
+    /// The packets refused as past the direct flows one guest holds open, since then.
+    pub refused_direct: u64,
     /// The TAPs a flow was refused on in the last minute.
     pub refused_taps: Vec<String>,
     /// The packets of egress workers that the root namespace dropped as sent to a destination of
@@ -70,6 +73,7 @@ pub fn look_at_hub(query: &mut NetlinkQuery) -> Result<HubLook> {
         match name.as_str() {
             REFUSED_TCP => look.refused_tcp = packets,
             REFUSED_DATAGRAMS => look.refused_datagrams = packets,
+            REFUSED_DIRECT => look.refused_direct = packets,
             _ => {}
         }
     }
@@ -78,8 +82,8 @@ pub fn look_at_hub(query: &mut NetlinkQuery) -> Result<HubLook> {
 }
 
 /// The zone of the guest an entry may be taken from, where a trim may delete it. A TCP
-/// connection that is open carries bytes, and the guest's worker bounds how many there are; an
-/// entry in no zone is no guest's.
+/// connection that is open carries bytes, and how many there are is bounded, by the guest's worker
+/// and for its direct flows by the hub; an entry in no zone is no guest's.
 fn may_go(entry: &CtEntry) -> Option<u16> {
     let zone = entry.zones.find(|_| true)?;
     let open = entry

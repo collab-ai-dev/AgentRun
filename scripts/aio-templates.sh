@@ -227,22 +227,66 @@ aio_settle_failures() {
   printf '%s\n' "${count:-0}"
 }
 
+# aio_prime
+#
+# The prime of a template's start, as JSON: the first calls that an agent makes, which a startup
+# build runs once the gateway answers, so that its checkpoint and its read record hold what they
+# touch. A command in the shell service, one file written, read, listed and removed, and the
+# business's own service. Each is a call of the image's gateway from inside the guest, with the
+# image's own Python, and fails on any answer but 200; the service is given 60 s to come up, since
+# the gateway answers before the image's other programs have started.
+aio_prime() {
+  python3 -I - "${AIO_GATEWAY_PORT}" "${AIO_BUSINESS_PORT}" <<'PY'
+import json
+import sys
+
+gateway, business = (int(port) for port in sys.argv[1:3])
+call = (
+    "import json,sys,urllib.request as r; "
+    f"q=r.Request('http://127.0.0.1:{gateway}'+sys.argv[1], sys.argv[2].encode(), "
+    "{'Content-Type': 'application/json'}); "
+    "a=r.urlopen(q, timeout=55); a.read(); sys.exit(a.status != 200)"
+)
+service = (
+    "import sys,time,urllib.request as r\n"
+    "end=time.monotonic()+60\n"
+    "while True:\n"
+    "  try:\n"
+    f"    sys.exit(r.urlopen('http://127.0.0.1:{business}/', timeout=5).status != 200)\n"
+    "  except OSError as e:\n"
+    "    if time.monotonic() > end: sys.exit(str(e))\n"
+    "    time.sleep(0.5)\n"
+)
+probe = "/tmp/agentrun-prime"
+calls = [
+    ("/v1/shell/exec", {"command": f"echo primed > {probe} && id -un", "timeout": 50}),
+    ("/v1/file/read", {"file": probe}),
+    ("/v1/file/list", {"path": "/tmp"}),
+    ("/v1/shell/exec", {"command": f"rm -f {probe}", "timeout": 50}),
+]
+prime = [{"argv": ["python3", "-c", service], "timeout_ms": 70000}]
+prime += [
+    {"argv": ["python3", "-c", call, path, json.dumps(body)], "timeout_ms": 60000}
+    for path, body in calls
+]
+print(json.dumps(prime))
+PY
+}
+
 # aio_template_tables <templates> <objects> <backend> <ready-secs> <dev-shm-mib>
 #
-# Each template's table: its root's manifest, the image's own start with the /dev/shm, and a
-# readiness check of the gateway. The start comes from the producer's report.
+# Each template's table: its root's manifest, the image's own start with the /dev/shm and the
+# prime, and a readiness check of the gateway. The start comes from the producer's report.
 aio_template_tables() {
-  local templates="$1" objects="$2" backend="$3" ready_secs="$4" dev_shm_mib="$5"
-  # The reference's start held a prime (the first calls an agent makes), which a startup build
-  # ran so its snapshot held what they touch. The tables go to stdout, the step to stderr.
-  acc_unported "the AIO templates' prime in their start" \
-    "a template start has no prime: a startup build runs its settle commands alone" >&2
-  python3 -I - "${templates}" "${objects}" "${backend}" "${ready_secs}" "${dev_shm_mib}" "${AIO_GATEWAY_PORT}" <<'PY'
+  local templates="$1" objects="$2" backend="$3" ready_secs="$4" dev_shm_mib="$5" prime
+  prime=$(aio_prime) || return 1
+  python3 -I - "${templates}" "${objects}" "${backend}" "${ready_secs}" "${dev_shm_mib}" "${AIO_GATEWAY_PORT}" "${prime}" <<'PY'
 import json
 import os
 import sys
 
 templates, objects, backend, ready, shm, port = sys.argv[1:7]
+prime = json.loads(sys.argv[7])
 q = json.dumps  # a JSON string is a TOML basic string
 with open(os.path.join(templates, "templates.tsv")) as handle:
     rows = [line.rstrip("\n").split("\t") for line in handle if line.strip()]
@@ -263,6 +307,11 @@ for name, _ident, manifest, _vsize, _document in rows:
     print(f"cwd = {q(start.get('cwd') or '/')}")
     print(f"user = {q(start.get('user') or 'root')}")
     print(f"dev_shm_mib = {int(shm)}")
+    print("prime = [")
+    for command in prime:
+        words = ", ".join(q(word) for word in command["argv"])
+        print(f"  {{ argv = [{words}], timeout_ms = {command['timeout_ms']} }},")
+    print("]")
     print()
     print(f"[{table}.start.readiness]")
     print("period_ms = 500")
@@ -276,19 +325,16 @@ PY
 #
 # The wire start of each template, as a registration carries it.
 aio_template_starts() {
-  local templates="$1" ready_secs="$2" dev_shm_mib="$3" out="$4"
+  local templates="$1" ready_secs="$2" dev_shm_mib="$3" out="$4" prime
   mkdir -p "${out}" || return 1
-  # The reference's start held a prime: the first calls an agent makes (a shell command, a file
-  # written, read and listed, the business's service, the file removed, the shell sessions
-  # closed), which a startup build ran so its snapshot and first-read record held what they touch.
-  acc_unported "the AIO templates' prime in their wire start" \
-    "a template start has no prime: a startup build runs its settle commands alone"
-  python3 -I - "${templates}" "${ready_secs}" "${dev_shm_mib}" "${out}" "${AIO_GATEWAY_PORT}" <<'PY'
+  prime=$(aio_prime) || return 1
+  python3 -I - "${templates}" "${ready_secs}" "${dev_shm_mib}" "${out}" "${AIO_GATEWAY_PORT}" "${prime}" <<'PY'
 import json
 import os
 import sys
 
 templates, ready, shm, out, port = sys.argv[1:6]
+prime = json.loads(sys.argv[6])
 with open(os.path.join(templates, "templates.tsv")) as handle:
     rows = [line.rstrip("\n").split("\t") for line in handle if line.strip()]
 for name, *_rest in rows:
@@ -305,6 +351,7 @@ for name, *_rest in rows:
             "period_ms": 500,
             "timeout_secs": int(ready),
         },
+        "prime": prime,
     }
     with open(os.path.join(out, f"{name}.json.partial"), "w") as handle:
         json.dump(start, handle, sort_keys=True)

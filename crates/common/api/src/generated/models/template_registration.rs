@@ -31,6 +31,9 @@ pub struct TemplateRegistration {
     pub start: Option<models::TemplateStart>,
     #[serde(rename = "mount_slots", skip_serializing_if = "Option::is_none")]
     pub mount_slots: Option<Vec<models::TemplateMountSlot>>,
+    /// The scratch disks that sandboxes of the version are expected to mount. Each node that holds the version has the empty filesystem of each ready, so that the first create there does not wait for it. It binds no create - one still declares each disk that it mounts.
+    #[serde(rename = "scratch_disks", skip_serializing_if = "Option::is_none")]
+    pub scratch_disks: Option<Vec<models::TemplateScratchDisk>>,
     #[serde(rename = "published", skip_serializing_if = "Option::is_none")]
     pub published: Option<bool>,
     #[serde(rename = "grants", skip_serializing_if = "Option::is_none")]
@@ -61,6 +64,7 @@ impl TemplateRegistration {
             copies,
             start: None,
             mount_slots: None,
+            scratch_disks: None,
             published: None,
             grants: None,
             tools_release: None,

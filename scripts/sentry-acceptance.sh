@@ -51,6 +51,9 @@ The sentry's options (each off unless named):
   --no-tenant-root             the tenant has no root: one user, no capability
   --kstack-offset              randomize the kernel stack offset
   --init-on-alloc              zero memory on allocation
+  --close-sockets              no multicast, urgent data, choice of the congestion control or
+                               receive time of a socket
+  --network-namespaces N       the most network namespaces at once, 0 to 64
 EOF
   exit 2
 }
@@ -77,6 +80,8 @@ landlock_file_rules=true
 tenant_root=true
 kstack_offset=false
 init_on_alloc=false
+open_sockets=true
+network_namespaces=64
 
 while (( $# > 0 )); do
   case "$1" in
@@ -102,6 +107,8 @@ while (( $# > 0 )); do
     --no-tenant-root) tenant_root=false; shift ;;
     --kstack-offset) kstack_offset=true; shift ;;
     --init-on-alloc) init_on_alloc=true; shift ;;
+    --close-sockets) open_sockets=false; shift ;;
+    --network-namespaces) (( $# >= 2 )) || usage; network_namespaces="$2"; shift 2 ;;
     *) usage ;;
   esac
 done
@@ -307,7 +314,7 @@ env = {}
 cwd = "/"
 user = "${start_user}"
 sentry = true
-sentry_options = { cpu_mitigations = ${cpu_mitigations}, indirect_branch_barrier = ${branch_barrier}, user_namespace = ${user_namespace}, landlock_file_rules = ${landlock_file_rules}, tenant_root = ${tenant_root}, randomize_kstack_offset = ${kstack_offset}, init_on_alloc = ${init_on_alloc} }
+sentry_options = { cpu_mitigations = ${cpu_mitigations}, indirect_branch_barrier = ${branch_barrier}, user_namespace = ${user_namespace}, landlock_file_rules = ${landlock_file_rules}, tenant_root = ${tenant_root}, randomize_kstack_offset = ${kstack_offset}, init_on_alloc = ${init_on_alloc}, multicast = ${open_sockets}, urgent_data = ${open_sockets}, congestion_control = ${open_sockets}, socket_timestamps = ${open_sockets}, network_namespaces_max = ${network_namespaces} }
 
 [template.artifacts.acceptance.start.readiness]
 period_ms = 200

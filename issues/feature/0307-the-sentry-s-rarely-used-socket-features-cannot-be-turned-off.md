@@ -29,6 +29,16 @@ A feature that no program of a template uses is only a way into the guest kernel
 - The filter is built from the same switches, so a feature that is off is not in it.
 - Measure a server of files of 1 KiB, 64 KiB and 1 MiB with `sendfile` as it is and as a copy. If the copy is cheap it replaces the pages, else it is a sixth switch.
 
+## State
+
+Built, with two options in place of six, since a list is shorter on a boot line:
+
+- The sentry takes `--close LIST` with the names `multicast`, `urgent_data`, `congestion_control` and `socket_timestamps`, and `--network-namespaces-max N` from 0 to 64, where 0 makes none.
+- `sentry_options` of a template has the fields `multicast`, `urgent_data`, `congestion_control`, `socket_timestamps` (true by default) and `network_namespaces_max` (64 by default).
+- An option that only sets a field of a socket, such as the hop limit of a group, stays open: the runtimes of several languages set it at their start and would fail. The join and the send are refused.
+
+Unit tests cover each link from the template to the filter. No guest has run with a feature closed, and the two measurements below wait.
+
 ## Alternatives considered
 
 Off by default: it would break templates that work today, and nothing tells their owners why.
@@ -36,7 +46,7 @@ Off by default: it would break templates that work today, and nothing tells thei
 ## Acceptance criteria
 
 - [ ] A template sets each option; the sandbox's sentry starts with it, and a start without the sentry that names one is refused.
-- [ ] With a feature off, its calls answer as listed and the filter refuses its numbers.
+- [x] With a feature off, its calls answer as listed and the filter refuses its numbers.
 - [ ] The language suites pass with the defaults.
 - [ ] The cost of a copy in place of the pages is a row of the measurements.
 

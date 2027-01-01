@@ -21,6 +21,8 @@ A tenant's program meets it at the first `setfacl` of a file the image brought: 
 - The scenario `r2.published-trees` stops at its second version: `os.removexattr("/data/acl/file", "system.posix_acl_access")` answers `EOPNOTSUPP` for a file that the first version published with an ACL. Seen on a host with KVM, in a Firecracker guest with the kernel 6.18.48.
 - The guest's root is an overlay over EROFS layers (`scripts/guest/kernel/common.config` turns ACLs on in all of them). `ovl_set_acl` (`fs/overlayfs/inode.c` of Linux 6.18) asks the inode that the file has now whether it takes an ACL: `if (!realinode->i_op->set_acl) return -EOPNOTSUPP;`. An EROFS inode is read-only and has no such operation, so the call ends there, before the copy to the upper layer that a few lines later would have made it possible.
 
+- The patch below is the first of `upstream/patches/linux` since 2026-12-26. No guest ran on a kernel built with it yet: the kernels of the last runs were built on 2026-12-21.
+
 ## Proposed solution
 
 A patch of the guest kernel: `ovl_set_acl` asks the upper layer, where the ACL goes, and no longer the file's present inode: `d_inode(workdir)->i_op->set_acl`, beside the check of `IS_POSIXACL(d_inode(workdir))` that stands there. Offer it to the kernel's maintainers.

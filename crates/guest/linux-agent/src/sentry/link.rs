@@ -15,10 +15,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::os::fd::BorrowedFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use agentrun_guest_wire::operations::SentryEnd;
 use agentrun_sentry_control::{
     ControlReader, ControlSender, Event, Incoming, MemoryCause, Received, Reply, Request, Spawn,
 };
@@ -39,6 +40,8 @@ pub struct Leader {
     pid: AtomicI32,
     ended: watch::Sender<Option<i64>>,
     oom: AtomicBool,
+    /// How the sentry ended, where its end was the process's.
+    sentry_end: OnceLock<SentryEnd>,
 }
 
 impl Leader {
@@ -47,6 +50,7 @@ impl Leader {
             pid: AtomicI32::new(0),
             ended: watch::Sender::new(None),
             oom: AtomicBool::new(false),
+            sentry_end: OnceLock::new(),
         })
     }
 
@@ -81,6 +85,11 @@ impl Leader {
     /// Whether the sentry ended it for memory.
     pub fn oom_killed(&self) -> bool {
         self.oom.load(Ordering::Acquire)
+    }
+
+    /// How the sentry ended, where its end was the process's.
+    pub fn sentry_end(&self) -> Option<&SentryEnd> {
+        self.sentry_end.get()
     }
 }
 
@@ -370,14 +379,16 @@ impl Link {
         }
     }
 
-    /// Ends every leader the link holds with `code`, once the sentry's processes are gone.
-    pub fn finish_all(&self, code: i64) {
+    /// Ends every leader the link holds with `code`, once the sentry, which ended as `end`, and
+    /// its processes are gone.
+    pub fn finish_all(&self, code: i64, end: &SentryEnd) {
         let leaders = {
             let mut table = self.table.lock();
             table.early.clear();
             std::mem::take(&mut table.leaders)
         };
         for leader in leaders.into_values() {
+            let _ = leader.sentry_end.set(end.clone());
             leader.finish(code);
         }
     }

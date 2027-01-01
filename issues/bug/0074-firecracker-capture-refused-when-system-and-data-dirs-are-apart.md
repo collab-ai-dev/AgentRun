@@ -3,9 +3,11 @@ id: 74
 title: "A Firecracker capture is refused on a node whose system directory and first data directory are different filesystems: its outputs are hard-linked from the checkpoint into the run directory"
 type: bug
 labels: [type/bug, area/vmm, priority/p1, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 7ba350f3 and 8982f3d3"
 ---
 
 ## Summary

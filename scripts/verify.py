@@ -864,7 +864,6 @@ SETTINGS_NOT_READ = {
     "pager_recovery": "no node starts a pager yet",
     "serve_held_images": "the check of the file refuses true",
     "serve_overlay_startup_builds": "the check of the file refuses true",
-    "trusted_direct": "the check of the file refuses any",
     "firmware_state": "the check of the file takes one value",
     "allow_shared_mount_server": "the check of the file is what asks for it",
 }
@@ -1106,6 +1105,7 @@ ROUTES_WITHOUT_CONTRACT = {
     ("agentrun-node-api", "GET", "/readyz"): "a probe",
     ("agentrun-node-api", "GET", "/metrics"): "the scrape of a node, behind its control token",
     ("agentrun-node-api", "GET", "/v1/info"): "the operator's own route of one node, behind the admin token",
+    ("agentrun-node-api", "GET", "/v1/network"): "the operator's own route of one node, behind the admin token",
     ("agentrun-node-api", "POST", "/v1/drain"): "the operator's own route of one node, behind the admin token",
     ("agentrun-node-api", "DELETE", "/v1/drain"): "the operator's own route of one node, behind the admin token",
     ("agentrun-node-api", "PUT", "/v1/templates/{}"): "the operator's own route of one node, behind the admin token",
@@ -1778,6 +1778,7 @@ def gate_drill_steps():
     run([sys.executable, os.path.join("scripts", "pvm-acceptance.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "replica-writer.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "regression.test.py")], capture=True)
+    run([sys.executable, os.path.join("scripts", "trace-rtnl.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "seed-sweep.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "e2b-candidate.test.py")], capture=True)
     run([sys.executable, os.path.join("scripts", "aio-business-images.test.py")], capture=True)

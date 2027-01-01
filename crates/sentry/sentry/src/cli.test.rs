@@ -53,6 +53,10 @@ fn every_option_takes_its_value() {
         "abort",
         "--indirect-branch-barrier",
         "--no-guest-record-locks",
+        "--close",
+        "multicast,congestion_control",
+        "--network-namespaces-max",
+        "3",
     ]);
     assert_eq!(o.aspace_fd, Some(5));
     assert_eq!(o.control_fd, Some(6));
@@ -72,6 +76,15 @@ fn every_option_takes_its_value() {
     assert_eq!(o.watchdog_action, WatchdogAction::Abort);
     assert!(o.indirect_branch_barrier);
     assert!(o.no_guest_record_locks);
+    assert_eq!(
+        o.features,
+        Features {
+            multicast: false,
+            congestion_control: false,
+            network_namespaces: 3,
+            ..Features::default()
+        }
+    );
     assert_eq!(o.named_fds(), vec![2, 5, 6, 7, 8, 9, 10]);
 }
 
@@ -83,6 +96,9 @@ fn defaults_are_root_and_the_root_directory() {
     // The record locks of the guest kernel are on unless a launcher turns them off, and the
     // option needs no --confine.
     assert!(!o.no_guest_record_locks);
+    // Everything of the sockets is open, and a close needs no --confine either.
+    assert_eq!(o.features, Features::default());
+    run(&["--close", "urgent_data"]).check().unwrap();
     run(&["--no-guest-record-locks"]).check().unwrap();
 }
 
@@ -253,6 +269,16 @@ fn help_after_exec_belongs_to_the_program() {
 }
 
 #[test]
+fn a_close_names_what_it_knows_and_the_namespaces_keep_to_the_helpers() {
+    refused(&["--close"]);
+    refused(&["--close", ""]);
+    refused(&["--close", "multicast,raw"]);
+    refused(&["--network-namespaces-max", "65"]);
+    refused(&["--network-namespaces-max", "-1"]);
+    refused(&["--network-namespaces-max", "few"]);
+}
+
+#[test]
 fn dump_and_broker_branch() {
     assert_eq!(
         parse(&words(&["--dump", "42", "--dump-control", "/s"])).unwrap(),
@@ -267,7 +293,22 @@ fn dump_and_broker_branch() {
         parse(&words(&["--netns-broker", "3", "--userns-fd", "4"])).unwrap(),
         Command::Broker {
             channel: 3,
-            userns: Some(4)
+            userns: Some(4),
+            network_namespaces: 64,
+        }
+    );
+    assert_eq!(
+        parse(&words(&[
+            "--netns-broker",
+            "3",
+            "--network-namespaces-max",
+            "0"
+        ]))
+        .unwrap(),
+        Command::Broker {
+            channel: 3,
+            userns: None,
+            network_namespaces: 0,
         }
     );
 }

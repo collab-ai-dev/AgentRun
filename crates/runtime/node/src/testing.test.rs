@@ -4686,8 +4686,10 @@ pub struct PublisherState {
     pub round_encoder: Option<crate::subsystems::RoundEncoder>,
     /// Every stop encoded over rounds: its checkpoint and the chain of the last round.
     pub stop_encodes: Vec<(ArtifactId, agentrun_identity::ChainIdentity)>,
-    /// The chain a stop's encode over rounds answers, where set.
-    pub stop_chain: Option<agentrun_identity::ChainIdentity>,
+    /// The chain each of them answered, in the same order.
+    pub stop_chains: Vec<agentrun_identity::ChainIdentity>,
+    /// The next stop encodes fail.
+    pub stop_encode_fails: u32,
     /// The step runner itself, which carries out every step.
     pub real: Option<Arc<RealSteps>>,
 }
@@ -4805,6 +4807,8 @@ impl RealSteps {
 #[derive(Debug, Default)]
 pub struct FakePublisher {
     pub state: Mutex<PublisherState>,
+    /// The objects of the node's publication store, which a stop's encode writes.
+    pub objects: PathBuf,
 }
 
 impl FakePublisher {
@@ -4926,16 +4930,23 @@ impl crate::subsystems::Publication for FakePublisher {
         stop: &crate::subsystems::StopEncode<'_>,
     ) -> Result<agentrun_identity::ChainIdentity, BoxError> {
         let mut state = self.state.lock();
+        if state.stop_encode_fails > 0 {
+            state.stop_encode_fails -= 1;
+            return Err(BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a stop's encode".to_owned(),
+                reason: "an injected failure".to_owned(),
+                retryable: false,
+                location: snafu::location!(),
+            }));
+        }
         state.stop_encodes.push((stop.artifact, stop.parent));
-        if let Some(encoder) = &state.round_encoder {
-            return encoder.encode_stop(stop);
-        }
-        if let Some(chain) = state.stop_chain {
-            return Ok(chain);
-        }
-        Ok(agentrun_identity::ChainIdentity::of_bytes(
-            format!("{}:stop", stop.artifact).as_bytes(),
-        ))
+        let chain = match &state.round_encoder {
+            Some(encoder) => encoder.encode_stop(stop)?,
+            // Two generations: the rounds' and the stop's.
+            None => stored_chain(&self.objects, stop.artifact, true, &[3, 5]),
+        };
+        state.stop_chains.push(chain);
+        Ok(chain)
     }
 
     fn holds_chain(&self, chain: agentrun_identity::ChainIdentity) -> bool {
@@ -5466,10 +5477,28 @@ pub const CHAIN_PAGES: u64 = 4;
 
 /// A memory chain of [`CHAIN_PAGES`] pages, one generation for each of `fills`, oldest first,
 /// each owning every page with data pages of its fill (chains of one first fill share their
-/// oldest generation), whose first reads were page 1. Its objects and document are written into
-/// the node's publication store, the data objects only where `with_data`. Answers its identity.
+/// oldest generation), whose first reads were page 1. Its objects and document are written where
+/// the node keeps what it installed, the data objects only where `with_data`. Answers its identity.
 pub fn memory_chain(
     node: &FakeNode,
+    with_data: bool,
+    fills: &[u8],
+) -> agentrun_identity::ChainIdentity {
+    let objects = node.settings.data_dir.join("published").join("objects");
+    let subject = ArtifactId::new_v7(false, tenant());
+    stored_chain(&objects, subject, with_data, fills)
+}
+
+/// The chain of a running handoff's rounds, as the publisher leaves it in its store.
+pub fn rounds_chain(node: &FakeNode) -> agentrun_identity::ChainIdentity {
+    let subject = ArtifactId::new_v7(false, tenant());
+    stored_chain(&node.publisher.objects, subject, true, &[9])
+}
+
+/// [`memory_chain`] of the checkpoint `subject`, written into `objects`.
+pub fn stored_chain(
+    objects: &Path,
+    subject: ArtifactId,
     with_data: bool,
     fills: &[u8],
 ) -> agentrun_identity::ChainIdentity {
@@ -5479,8 +5508,7 @@ pub fn memory_chain(
     };
     use agentrun_identity::ObjectDigest;
     const PAGES: u64 = CHAIN_PAGES;
-    let objects = node.settings.data_dir.join("published").join("objects");
-    fs::create_dir_all(&objects).unwrap();
+    fs::create_dir_all(objects).unwrap();
     let written = |bytes: &[u8], write: bool| {
         let object = ChainObject {
             media_type: "application/octet-stream".to_owned(),
@@ -5510,7 +5538,7 @@ pub fn memory_chain(
         .collect();
     let frozen = MemoryChainDocument {
         minimum_reader_major: 2,
-        subject: ArtifactId::new_v7(false, tenant()),
+        subject,
         regions: vec![Region {
             guest_base: 0,
             len: PAGES * PAGE_SIZE,
@@ -5535,6 +5563,11 @@ pub fn memory_chain(
     let name = ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes()));
     fs::write(objects.join(name.to_string()), frozen.bytes()).unwrap();
     chain
+}
+
+/// Settings of a node over its data directory and `data-2` in it.
+pub fn two_data_dirs(settings: &mut EngineSettings) {
+    settings.data_dirs = vec![settings.data_dir.clone(), settings.data_dir.join("data-2")];
 }
 
 impl FakeNode {
@@ -5600,7 +5633,15 @@ impl FakeNode {
 
     /// [`FakeNode::local`] that runs the mount plane `mounts`.
     pub fn local_with_mounts(mounts: Arc<dyn crate::subsystems::MountPlane>) -> FakeNode {
-        FakeNode::build(TemplateHooks::default(), |_| {}, true, Some(mounts))
+        FakeNode::local_mounting(mounts, |_| {})
+    }
+
+    /// [`FakeNode::local_with_mounts`] with its settings changed by `tune`.
+    pub fn local_mounting(
+        mounts: Arc<dyn crate::subsystems::MountPlane>,
+        tune: impl FnOnce(&mut EngineSettings),
+    ) -> FakeNode {
+        FakeNode::build(TemplateHooks::default(), tune, true, Some(mounts))
     }
 
     /// [`FakeNode::local`] with its settings changed by `tune`.
@@ -5704,7 +5745,10 @@ impl FakeNode {
             backings,
             disk: Arc::new(FakeDisk::default()),
             remote: Arc::new(FakeRemote::default()),
-            publisher: Arc::new(FakePublisher::default()),
+            publisher: Arc::new(FakePublisher {
+                objects: crate::entry::maintenance::publication_root(&settings).join("objects"),
+                ..FakePublisher::default()
+            }),
             network: Arc::new(FakeNetwork {
                 journal: host.journal.clone(),
                 ..FakeNetwork::default()
@@ -5823,6 +5867,25 @@ impl FakeNode {
         if let Some(engine) = self.engine.take() {
             engine.halt();
         }
+    }
+
+    /// Makes the checkpoint `artifact` of `id` a held capture's diff over the rounds' chain
+    /// `parent`, with its encode owed, as a running handoff's stop leaves it.
+    pub fn owe_over_rounds(
+        &self,
+        id: SandboxId,
+        artifact: ArtifactId,
+        parent: agentrun_identity::ChainIdentity,
+    ) {
+        let core = &self.engine().core;
+        let checkpoint = crate::entry::create::load_checkpoint(core, &artifact).unwrap();
+        let sealing = core.store.begin_sealing(agentrun_node_store::SealingStep {
+            sandbox_id: id,
+            artifact_id: artifact,
+            directory: checkpoint.directory.clone(),
+        });
+        crate::entry::encode::owe_encode_over(core, artifact, id, parent, &sealing).unwrap();
+        FakeDriver::mark_diff(Path::new(&checkpoint.directory));
     }
 
     /// A `SIGKILL` of the control process and its restart.
@@ -6047,6 +6110,23 @@ impl FakeNode {
             base,
         };
         (disk, shown)
+    }
+
+    /// Gives the node's first data directory the most snapshots, so that what comes to the node
+    /// finds its home in its second one, `data-2` in the first; answers the second. The node's
+    /// settings name both ([`two_data_dirs`]).
+    pub fn home_in_the_second(&self) -> PathBuf {
+        let first = self.settings.data_dir.clone();
+        let second = first.join("data-2");
+        assert!(self.settings.data_dirs.contains(&second));
+        for dir in [&first, &second] {
+            self.disk.set_at(dir, 100_000);
+        }
+        self.engine().observe_disk_pressure();
+        let old = first.join("snapshots").join("old");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("memory"), vec![1u8; 4 << 20]).unwrap();
+        second
     }
 
     /// Has the node hold decoded, as a pull of its template would leave it, the image that the

@@ -3,9 +3,11 @@ id: 64
 title: "A Cloud Hypervisor capture and restore hand the jailed VMM files its account cannot reach: every capture fails on a node that runs as root"
 type: bug
 labels: [type/bug, area/vmm, priority/p1, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 4a82392e"
 ---
 
 ## Summary

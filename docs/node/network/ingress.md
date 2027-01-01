@@ -173,6 +173,24 @@ bounded by time and by the streams of their connection, with no count of their o
 route to land. Evidence (sandbox-lab): historical measurement M-280: before route waits, 1 to 95 of 1,000
 creates had their first call refused for `creating`, 0.3 to 1.1 ms after the create's answer at the median.
 
+### Sessions of a sandbox that is to pause
+
+Before the node pauses a sandbox because nobody uses it, it asks the network process (`Idle`,
+[contracts/node-channels.md](../../contracts/node-channels.md#the-network-channel)). The answer is the sandbox's activity as a beat
+states it. Where it is not busy, new sessions wait from the answer on, in the same way as for a route on its way:
+
+1. **The answer and the hold are one step.** A session is counted before it binds to its run, and it binds under the lock that
+the answer is given under. So it is either counted in the answer, or it finds the hold and waits.
+
+2. The hold ends with the next route that says another state than `pausing`: `paused`, which the request then wakes, or
+`running`, where the pause failed or was given up. It lasts at most 5 s where no route comes, and each request waits for its own
+`handshake_timeout_ms` at most. One that had its session already keeps it while it waits.
+
+3. A request about the SDK daemon's health, or one that points at a desktop, does not wait once it has read the route: it is
+refused, retryably.
+
+A process that handed over to its successor still takes requests on the connections it has, so both are asked.
+
 **Limit.** The target of a restore from an artifact holds no route until its first row commit, which comes
 before its VM starts; a request that reaches the target in that window, which can only be one that does not
 follow the restore's answer, is answered `not_here`, and the public ingress resolves the owner again

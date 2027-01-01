@@ -423,8 +423,8 @@ fn each_request_costs_the_operations_that_it_needs_and_no_more() {
         assert_eq!(admission, Admission::Queued);
     };
     assert_eq!(cost(&mut scattered), (one, one));
-    // Over blocks that are the writer's already nothing is recorded.
-    assert_eq!(cost(&mut scattered), (1, 1));
+    // Over blocks that are the writer's already it costs no more.
+    assert_eq!(cost(&mut scattered), (one, one));
     // A sector of a block of the base: the block is read, then written whole.
     let mut sector = |memory: &mut Memory, engine: &mut CowEngine, id: u64| {
         memory.write(engine, id, 40 * B + 512, vec![4; 512]);

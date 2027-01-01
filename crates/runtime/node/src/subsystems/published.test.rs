@@ -199,6 +199,42 @@ fn a_root_makes_its_files_carried_or_read_by_their_copies_and_is_read_once() {
 }
 
 #[test]
+fn the_network_policy_of_a_closure_is_read_with_its_root() {
+    let artifact = ArtifactId::new_v7(false, tenant());
+    let policy: &[u8] = b"policy bytes";
+    let files: &[(&str, &[u8])] = &[("manifest.json", b"{}"), ("network-policy", policy)];
+    let (root, stored) = root_of(artifact, files, &["manifest.json", "network-policy"], None);
+    let (reads, reader) = reader_of(stored);
+    let asked = asked(artifact, &root);
+    let read = reader.network_policy(&asked).unwrap();
+    assert_eq!(read.as_deref(), Some(policy));
+    // The restore that follows reads the root no more.
+    let (checkpoint, _) = reader.checkpoint(&asked).unwrap();
+    let mut named = checkpoint.carried.iter();
+    assert!(named.any(|file| file.name == "network-policy" && file.bytes == policy));
+    assert_eq!(reads.roots_read.load(Ordering::SeqCst), 1);
+    assert_eq!(reads.documents_read.load(Ordering::SeqCst), 0);
+
+    // A root that had no room for it names its copy, whose bytes are checked.
+    let (root, stored) = root_of(artifact, files, &["manifest.json"], None);
+    let (reads, reader) = reader_of(stored);
+    let asked = self::asked(artifact, &root);
+    let name = ObjectName::Content(ObjectDigest::of_bytes(policy));
+    let key = format!("objects/{name}.{}", root.copy_of(&name).unwrap());
+    *reads.documents.lock() = vec![(key.clone(), policy.to_vec())];
+    let read = reader.network_policy(&asked).unwrap();
+    assert_eq!(read.as_deref(), Some(policy));
+    *reads.documents.lock() = vec![(key, b"other bytes!".to_vec())];
+    reader.network_policy(&asked).unwrap_err();
+
+    // A closure that carries none says so.
+    let (root, stored) = root_of(artifact, &files[..1], &["manifest.json"], None);
+    let (_, reader) = reader_of(stored);
+    let asked = self::asked(artifact, &root);
+    assert_eq!(reader.network_policy(&asked).unwrap(), None);
+}
+
+#[test]
 fn a_root_that_binds_another_artifact_or_manifest_is_refused() {
     let artifact = ArtifactId::new_v7(false, tenant());
     let other = ArtifactId::new_v7(false, tenant());

@@ -199,6 +199,7 @@ pub enum BackgroundLoop {
     Maintenance,
     Hydration,
     Networks,
+    Encodes,
     Flat,
     Chore,
     Death,
@@ -218,6 +219,42 @@ pub enum DeathReason {
     VmmExited,
     /// A keeper ended it: the backing it read through ended or stopped answering.
     BackingLost,
+}
+
+/// The judgement of the remote process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "state")]
+pub enum RemoteHealthLabel {
+    /// No beat read yet.
+    Unknown,
+    /// It serves and presents devices.
+    Serving,
+    /// It recovers, or presents no device.
+    NotServing,
+    /// It stopped beating, or its shared state stalls.
+    Hung,
+    /// It ended.
+    Down,
+    /// It speaks another major version of the channel.
+    OtherVersion,
+}
+
+/// How the sentry of a sandbox ended, as its guest's agent says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "kind")]
+pub enum SentryEndLabel {
+    /// Its code panicked.
+    Panic,
+    /// It made a call that its own filter refuses.
+    RefusedCall,
+    /// It met a memory or an instruction fault.
+    Fault,
+    /// The guest kernel or a program outside it killed it, for memory above all.
+    Killed,
+    /// The agent ended it, whose control connection had ended.
+    Stopped,
+    /// Any other end.
+    Exit,
 }
 
 /// Why a keeper of the remote process's backings ended a run.
@@ -337,6 +374,8 @@ pub enum Holder {
     Image,
     /// The chain of a memory base that a checkpoint was published over lately.
     MemoryBase,
+    /// A memory encode the node owes, or a checkpoint whose memory is the chain of one.
+    MemoryEncode,
     /// A sandbox or a checkpoint whose guest mounts a toolkit, or a start that is about to.
     Toolkit,
     /// An import in custody.
@@ -527,7 +566,9 @@ impl From<RefusalCode> for CreateRefusal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "source")]
 pub enum PolicyReadSource {
-    /// The cell, for a start: the inline policy of a checkpoint another node captured.
+    /// The closure of the checkpoint a start restores: the inline policy its run was under.
+    Closure,
+    /// The cell, for a start: an inline policy the checkpoint's closure did not give.
     ControlPlane,
     /// The cell, for the tenant's catalog: a version its synchronization named.
     Catalog,
@@ -1111,6 +1152,10 @@ pub struct EngineMetrics {
     pub vmm_deaths_total: Counter<DeathReason, { DeathReason::CARDINALITY }>,
     /// Running rows that a sweep found with no VMM and no operation on them, ended by it.
     pub runs_without_vmm_total: Counter,
+    /// Sentries of sandboxes that ended and took the SDK daemon with them, by how.
+    pub sentry_ends_total: Counter<SentryEndLabel, { SentryEndLabel::CARDINALITY }>,
+    /// Panics of a sentry at a place where another sandbox's panicked within the hour.
+    pub sentry_panics_again_total: Counter,
     /// Turns of the background loops that panicked, by loop.
     pub background_panics_total: Counter<BackgroundLoop, { BackgroundLoop::CARDINALITY }>,
     /// Runs a keeper of the remote process's backings ended, by why.
@@ -1257,6 +1302,8 @@ pub struct EngineMetrics {
     pub launch_plans: Gauge,
     /// 1 while the remote process serves, judged by its beats; 0 otherwise.
     pub remote_up: Gauge,
+    /// 1 for the judgement of the remote process that holds now.
+    pub remote_health: Gauge<RemoteHealthLabel, { RemoteHealthLabel::CARDINALITY }>,
     /// 1 while the network process serves, judged by its beats; 0 otherwise.
     pub net_up: Gauge,
     /// 1 while the node reports its traffic degraded: its mark epoch is retiring, or its

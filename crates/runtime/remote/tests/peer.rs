@@ -940,6 +940,7 @@ async fn a_chain_document_is_asked_of_the_origin_and_of_a_hinted_holder_at_once(
         Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
         None,
         FillSources {
+            indexes: Default::default(),
             engine: Arc::clone(&engine),
             cache: None,
             sources: Vec::new(),
@@ -1171,6 +1172,7 @@ async fn a_restore_s_file_is_read_from_a_holder_that_its_source_finds() {
         Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
         None,
         FillSources {
+            indexes: Default::default(),
             engine: Arc::clone(&engine),
             cache: None,
             sources: vec![Arc::new(OriginSource::new(origin.clone())) as Arc<dyn RemoteSource>],

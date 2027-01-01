@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use super::{bind_slots, check_slots};
+use super::{bind_slots, check_scratch_disks, check_slots};
 use crate::testing::live_mount;
 
 fn slots() -> agentrun_domain::MountSlots {
@@ -35,6 +35,30 @@ fn slots_are_checked_together() {
         assert!(check_slots(&bad).is_err(), "{bad:?}");
     }
     assert!(check_slots(&[]).unwrap().as_slice().is_empty());
+}
+
+#[test]
+fn a_declared_scratch_disk_has_the_shape_of_a_create_s() {
+    let disk = |size_bytes: u64, fs: &str| json!({"size_bytes": size_bytes, "fs": fs});
+    let names = |declared: &[serde_json::Value]| -> Vec<String> {
+        let shapes = check_scratch_disks(declared).unwrap();
+        shapes.iter().map(|shape| shape.base_name()).collect()
+    };
+    assert_eq!(
+        names(&[disk(1 << 30, "ext4"), disk((1 << 30) + 1, "xfs")]),
+        ["ext4-1g.img", "xfs-2g.img"]
+    );
+    assert!(names(&[]).is_empty());
+    for bad in [
+        vec![disk(0, "ext4")],
+        vec![disk(u64::MAX, "ext4")],
+        vec![disk(1 << 30, "btrfs")],
+        vec![json!({"size_bytes": 1 << 30})],
+        vec![json!({"size_bytes": 1 << 30, "fs": "ext4", "guest_path": "/x"})],
+        vec![disk(1 << 30, "ext4"); 5],
+    ] {
+        assert!(check_scratch_disks(&bad).is_err(), "{bad:?}");
+    }
 }
 
 #[test]

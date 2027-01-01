@@ -32,10 +32,12 @@ pub enum RefusalKind {
     RouteGroup = 8,
     /// `TCP_FASTOPEN` of a listener.
     FastOpen = 9,
+    /// A use of what the start closed of the guest's sockets.
+    ClosedFeature = 10,
 }
 
 /// The number of kinds.
-pub const KINDS: usize = 10;
+pub const KINDS: usize = 11;
 
 impl RefusalKind {
     pub const ALL: [RefusalKind; KINDS] = [
@@ -49,6 +51,7 @@ impl RefusalKind {
         RefusalKind::RouteChange,
         RefusalKind::RouteGroup,
         RefusalKind::FastOpen,
+        RefusalKind::ClosedFeature,
     ];
 
     /// The kind's index in the counts.
@@ -69,6 +72,7 @@ impl RefusalKind {
             RefusalKind::RouteChange => "route-change",
             RefusalKind::RouteGroup => "route-group",
             RefusalKind::FastOpen => "fast-open",
+            RefusalKind::ClosedFeature => "closed-feature",
         }
     }
 }

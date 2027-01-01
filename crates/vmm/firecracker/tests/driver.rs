@@ -2389,6 +2389,38 @@ fn a_shed_of_a_vm_whose_balloon_hints_nothing_is_refused_before_any_request() {
     assert!(vmm.lines().is_empty());
 }
 
+#[test]
+fn a_shed_of_a_guest_restored_from_a_local_image_is_refused_before_any_request() {
+    let node = node();
+    let dir = checkpointed(&node, "for-shed");
+    let description = node.description();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    let vm = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    let error = node
+        .driver
+        .shed(op(), &vm, shed(Duration::from_secs(5)))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(vmm.lines().is_empty());
+}
+
 // ---- inventory
 
 #[test]

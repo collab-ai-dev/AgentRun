@@ -6,9 +6,12 @@
 //! 11-13 the number and the x32 bit; 14-115 the frequent argument checks; 116-207 the table of 92
 //! numbers; 208 a jump over the allow; 209 the allow; 210-685 the rare checks; 686 the refuse; the
 //! tail from 687: the vDSO clock rule (8 instructions) when the vDSO range is known, then kill.
+//! What the start closes of the guest's sockets is not listed, and the program is that much
+//! shorter.
 
 use agentrun_aspace_sys::request;
-use agentrun_sentry_kernel::net::consts::SEND_FLAGS;
+use agentrun_sentry_kernel::io::ioctl::SIOCGSTAMP;
+use agentrun_sentry_kernel::net::Features;
 use agentrun_sentry_kernel::net::options::{Call as OptionCall, filter_pairs};
 
 use super::blocks::{SocketKind, no_bit_of, one_of, options, socket};
@@ -128,7 +131,17 @@ pub const FCNTL_COMMANDS: [u32; 14] = [3, 4, 1030, 2, 5, 6, 1031, 1032, 1033, 10
 
 /// The flags no send of the sentry has: all but those the socket calls take. `MSG_ZEROCOPY` and
 /// `MSG_FASTOPEN` are among them, and so is every flag a later kernel adds.
-pub const SEND_REFUSED: u32 = !(SEND_FLAGS as u32);
+pub const fn send_refused(features: &Features) -> u32 {
+    !(features.send_flags() as u32)
+}
+
+/// The `ioctl` requests of the sentry. Where the start closed urgent data `SIOCATMARK` stays: a
+/// peer may send some all the same, and a receive of the sentry asks whether it stands at it.
+fn requests(features: &Features) -> Vec<u32> {
+    let closed = |request: u32| request == SIOCGSTAMP && !features.socket_timestamps;
+    IOCTL_REQUESTS.into_iter().filter(|r| !closed(*r)).collect()
+}
+
 /// `PROT_EXEC`.
 pub const PROT_EXEC: u32 = 4;
 /// The `mmap` flags the sentry refuses itself: `MAP_HUGETLB`, `MAP_GROWSDOWN`, `MAP_LOCKED`,
@@ -201,8 +214,14 @@ pub fn vdso_rule_range(vdso: Option<Range>) -> Option<Range> {
     vdso.filter(|&(s, e)| s < e && (s >> 32) == ((e - 1) >> 32))
 }
 
-/// Builds the sentry's filter for a text `[start, end)` and the vDSO range when known.
-pub fn program(text: Range, vdso: Option<Range>, refuse: u32) -> Result<Vec<Insn>, TooFar> {
+/// Builds the sentry's filter for a text `[start, end)`, the vDSO range when known, and what the
+/// start leaves open of the guest's sockets.
+pub fn program(
+    text: Range,
+    vdso: Option<Range>,
+    features: &Features,
+    refuse: u32,
+) -> Result<Vec<Insn>, TooFar> {
     let mut b = Builder::new();
     let tail = b.label();
     // 0-2: the architecture.
@@ -220,10 +239,10 @@ pub fn program(text: Range, vdso: Option<Range>, refuse: u32) -> Result<Vec<Insn
     b.ret(KILL_PROCESS);
     b.place(not_x32);
     // 14-115: the frequent checks.
-    one_of(&mut b, nr::IOCTL, 1, u32::MAX, &IOCTL_REQUESTS, refuse);
+    one_of(&mut b, nr::IOCTL, 1, u32::MAX, &requests(features), refuse);
     one_of(&mut b, nr::FUTEX, 1, u32::MAX, &FUTEX_OPS, refuse);
-    no_bit_of(&mut b, nr::SENDMSG, 2, SEND_REFUSED, refuse);
-    no_bit_of(&mut b, nr::SENDTO, 3, SEND_REFUSED, refuse);
+    no_bit_of(&mut b, nr::SENDMSG, 2, send_refused(features), refuse);
+    no_bit_of(&mut b, nr::SENDTO, 3, send_refused(features), refuse);
     mmap(&mut b, refuse);
     no_bit_of(&mut b, nr::MPROTECT, 2, PROT_EXEC, refuse);
     one_of(&mut b, nr::FCNTL, 1, u32::MAX, &FCNTL_COMMANDS, refuse);
@@ -263,13 +282,13 @@ pub fn program(text: Range, vdso: Option<Range>, refuse: u32) -> Result<Vec<Insn
     options(
         &mut b,
         nr::SETSOCKOPT,
-        &filter_pairs(OptionCall::Set),
+        &filter_pairs(OptionCall::Set, features),
         refuse,
     );
     options(
         &mut b,
         nr::GETSOCKOPT,
-        &filter_pairs(OptionCall::Get),
+        &filter_pairs(OptionCall::Get, features),
         refuse,
     );
     // 686: anything else.

@@ -719,12 +719,13 @@ impl<D: Driver + 'static> Engine<D> {
             ParentKind::RawFile => Some(dir.join(&base)),
             ParentKind::DeviceDescriptor => {
                 let descriptor = read_descriptor(&dir.join(&base))?;
-                let image =
-                    chain_documents::decoded_image(&core.settings.data_dir, &descriptor.content);
-                crate::entry::image_uses::uses(&image);
-                std::fs::metadata(&image)
-                    .is_ok_and(|meta| meta.is_file() && meta.len() == descriptor.size)
-                    .then_some(image)
+                let shards = core.settings.shard_dirs();
+                let image = chain_documents::held_image(&shards, &descriptor.content);
+                image.filter(|image| {
+                    crate::entry::image_uses::uses(image);
+                    std::fs::metadata(image)
+                        .is_ok_and(|meta| meta.is_file() && meta.len() == descriptor.size)
+                })
             }
             ParentKind::SealedDelta => {
                 return Err(EngineError::invalid("a chain whose base is a delta"));

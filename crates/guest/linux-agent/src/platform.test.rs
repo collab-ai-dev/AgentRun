@@ -24,6 +24,7 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         )),
         privileged: false,
         oom: Arc::default(),
+        trees: None,
     };
     let environment = Arc::new(crate::application::HeldEnvironment::new(
         crate::application::Environment::new(EPOCH.to_owned()),

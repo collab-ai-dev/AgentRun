@@ -1315,6 +1315,111 @@ fn a_memory_chain_whose_device_is_gone_is_sealed_as_it_was_written() {
     assert!(plan.unwrap().is_none());
 }
 
+/// A filled copy of the part 1 to 1 of a chain at `path`: a sealed layer of `pages` pages over
+/// `memory.base`, with data at `written`.
+fn filled_part(path: &std::path::Path, pages: u64, written: &[u64]) -> crate::flat::FilledPart {
+    use std::os::unix::fs::FileExt;
+    agentrun_chains::Writer::create(
+        path.parent().unwrap(),
+        path.file_name().unwrap().to_str().unwrap(),
+        agentrun_cow::delta::ParentKind::RawFile,
+        super::MEMORY_BASE,
+        pages * 4096,
+        agentrun_chains::WriterOptions {
+            payload_cache: agentrun_cow::delta::PayloadCache::PageCache,
+            allocate_ahead: 0,
+            ..agentrun_chains::WriterOptions::default()
+        },
+    )
+    .unwrap();
+    for page in written {
+        write_memory_page(path, *page, 7);
+    }
+    let chain = agentrun_identity::ChainIdentity::parse(&format!("sha256:{}", "ab".repeat(32)));
+    let chain = chain.unwrap();
+    let mut header = agentrun_chains::writer::seal(path).unwrap();
+    header.remote = Some(agentrun_cow::delta::RemotePart {
+        digest: *chain.as_bytes(),
+        first: 1,
+        last: 1,
+    });
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.write_all_at(&header.encode().unwrap()[..], 0).unwrap();
+    crate::flat::FilledPart {
+        path: path.to_path_buf(),
+        chain,
+        first: 1,
+        last: 1,
+    }
+}
+
+/// Every guest over one filled part is given the table that the first one derived. The part's
+/// device, which has the same pages in other places, and a part filled anew have their own.
+#[test]
+fn the_guests_over_one_part_share_a_derived_table_and_another_form_has_its_own() {
+    const PAGES: u64 = 64;
+    let mut settings = LocalSettings::new("data", "templates", "memory.img");
+    let dir = crate::testing::extent_dir("rt");
+    settings.data_dir = dir.path().join("data");
+    settings.templates_dir = dir.path().join("templates");
+    settings.layered_memory = true;
+    let assembly = LocalAssembly::open(settings).unwrap();
+    let image = dir.path().join("image");
+    let sized = fs::File::create(&image).unwrap();
+    sized.set_len(PAGES * 4096).unwrap();
+    let path = dir.path().join("filled.m.cow");
+    let part = filled_part(&path, PAGES, &[10, 40]);
+    let head = part.link_name();
+    let vm_of = |name: &str| {
+        let vm = dir.path().join(name);
+        fs::create_dir(&vm).unwrap();
+        agentrun_chains::VmDir::at(&vm)
+    };
+    let derived_alone = |vm: &agentrun_chains::VmDir| {
+        let (table, _, _) = super::runs::of_chain(vm.path(), &head, None).unwrap();
+        table.encode().unwrap()
+    };
+
+    let mut tables = Vec::new();
+    for name in ["a", "b", "c"] {
+        let vm = vm_of(name);
+        let laid_out = assembly.stand_on_part(&vm, &image, &part).unwrap();
+        let table = fs::read(laid_out.runs.unwrap()).unwrap();
+        assert_eq!(table, derived_alone(&vm));
+        tables.push(table);
+    }
+    assert_eq!(assembly.run_tables.derived(), 1);
+
+    // The device of the same part, by its descriptor.
+    let vm = vm_of("device");
+    let bytes = fs::read(&path).unwrap();
+    let sealed = agentrun_cow::SealedDelta::decode(&bytes).unwrap();
+    let mut header = sealed.header().clone();
+    header.part_kind = agentrun_cow::delta::PartKind::RemoteDescriptor;
+    agentrun_cow::file::write_descriptor(&vm.file(&head), &header, sealed.map()).unwrap();
+    let remote = crate::flat::RemotePart {
+        chain: part.chain,
+        first: part.first,
+        last: part.last,
+    };
+    let place = super::LayerPlace::of_device(&remote);
+    let (runs, size) = assembly.write_run_table(&vm, &head, vec![place]).unwrap();
+    let table = fs::read(runs).unwrap();
+    assert_eq!((&table, size), (&derived_alone(&vm), PAGES * 4096));
+    assert_ne!(table, tables[0]);
+    assert_eq!(assembly.run_tables.derived(), 2);
+
+    // A part that is filled again after its removal is another file under the same name.
+    fs::remove_file(&path).unwrap();
+    let part = filled_part(&path, PAGES, &[10, 11, 50]);
+    let vm = vm_of("again");
+    let laid_out = assembly.stand_on_part(&vm, &image, &part).unwrap();
+    let table = fs::read(laid_out.runs.unwrap()).unwrap();
+    assert_eq!(table, derived_alone(&vm));
+    assert_ne!(table, tables[0]);
+    assert_eq!(assembly.run_tables.derived(), 3);
+}
+
 #[test]
 fn a_bases_data_is_sought_once_and_again_for_another_base() {
     const PAGES: u64 = 64;

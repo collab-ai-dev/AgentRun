@@ -676,3 +676,93 @@ fn a_link_replaced_between_commits_misses_no_route() {
         });
     assert_eq!(told, plane.route(&id));
 }
+
+/// The number of the ask that `link` was sent, once it was.
+fn asked_on(link: &KeptLink) -> u64 {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        for message in routes(&link.take()) {
+            if let wire::to_net::Message::Idle(ask) = message {
+                return ask.ask;
+            }
+        }
+        assert!(Instant::now() < until, "nobody was asked");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn every_process_that_opens_sessions_is_asked_whether_a_sandbox_is_idle() {
+    use crate::subsystems::IdleHold;
+    let long = Duration::from_secs(10);
+    let node = FakeNode::new();
+    let first = Arc::new(KeptLink::default());
+    let plane = Arc::new(NetPlane::new(node.dir.path(), Arc::clone(&first) as _));
+    let id = crate::testing::sandbox();
+    let says = |ask, idle: Option<wire::activity::Idle>| wire::IdleAnswer {
+        ask,
+        activity: idle.map(|idle| wire::Activity {
+            sandbox_id: id.to_string(),
+            idle: Some(idle),
+        }),
+    };
+    let busy = || Some(wire::activity::Idle::Busy(wire::Busy {}));
+    // Nobody opens a session on a node that watches no network process.
+    assert!(plane.answers());
+    assert_eq!(plane.hold_if_idle(id, long), IdleHold::Held);
+    assert!(first.take().is_empty());
+    // One that never beat is not asked.
+    plane.watch_link();
+    assert!(!plane.answers());
+    assert_eq!(plane.hold_if_idle(id, long), IdleHold::Unanswered);
+    assert!(first.take().is_empty());
+    plane.beat(0, &wire::Beat::default());
+    assert!(plane.answers());
+
+    let asks = |within| {
+        let plane = Arc::clone(&plane);
+        std::thread::spawn(move || plane.hold_if_idle(id, within))
+    };
+    for (idle, expected, closed) in [
+        (None, IdleHold::Held, None),
+        (
+            Some(wire::activity::Idle::Since(7)),
+            IdleHold::Held,
+            Some(7_000),
+        ),
+        (busy(), IdleHold::InUse, None),
+    ] {
+        let asker = asks(long);
+        plane.idle(0, &says(asked_on(&first), idle));
+        assert_eq!(asker.join().unwrap(), expected);
+        assert_eq!(plane.last_session_close_ms(id), closed);
+    }
+    // An answer that comes too late is heard all the same, and ends no later ask.
+    let late = {
+        let asker = asks(Duration::from_millis(20));
+        let ask = asked_on(&first);
+        assert_eq!(asker.join().unwrap(), IdleHold::Unanswered);
+        ask
+    };
+    let asker = asks(long);
+    let ask = asked_on(&first);
+    assert_ne!(ask, late);
+    plane.idle(0, &says(late, busy()));
+    plane.idle(0, &says(ask, Some(wire::activity::Idle::Since(8))));
+    assert_eq!(asker.join().unwrap(), IdleHold::Held);
+
+    // Between two processes nobody can say it; then both have to.
+    plane.handed_over(0);
+    assert!(!plane.answers());
+    let second = Arc::new(KeptLink::default());
+    let connection = plane.relink(Arc::clone(&second) as _);
+    assert!(plane.answers());
+    let asker = asks(long);
+    plane.idle(connection, &says(asked_on(&second), None));
+    plane.idle(0, &says(asked_on(&first), busy()));
+    assert_eq!(
+        asker.join().unwrap(),
+        IdleHold::InUse,
+        "a session of the one that leaves"
+    );
+}

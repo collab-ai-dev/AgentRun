@@ -140,7 +140,7 @@ most 24 hours ahead. An accept error sleeps 50 ms and goes on; a peer that fails
 
 The control process dials `<run_dir>/net/net.sock` for ingress, and one private socket per egress worker group. A newer connection
 replaces the older one; messages buffered on the older one are dropped. **Routes never wait behind egress**: the network
-process applies `Route`, `Unroute`, `Usage` and `Resumed` as it reads them; every other message (admissions, retirements,
+process applies `Route`, `Unroute`, `Idle`, `Usage` and `Resumed` as it reads them; every other message (admissions, retirements,
 policy changes) goes into one ordered queue per connection, at most 4,096 deep, because an admission enters
 the hub to bind its sockets, and a route held behind it would answer an exec of a started sandbox as not here.
 
@@ -164,6 +164,7 @@ connection that asked. One of an admission the worker does not serve and that ha
 | To net | `PolicyTransfer` / from net `PolicyTransferAck` | Prepare owned sockets, publish the replacement, or close a transfer; the receipt is scoped to the connection, operation and admission pair. Listeners take the replacement's mark first: where one does not, nothing changed and the step is refused. A close of another operation than the prepared one changes nothing. An `Admit` of exactly the prepared replacement publishes it, and one of the admission that stands gives the transfer up |
 | From net | `Beat` | Every second: status and session activity. An egress worker beats from the first `State` of a connection on, with its status alone; its connection is ended after 5 s without a frame |
 | From net | `Resume` / to net `Resumed` | Resume a paused sandbox a request came for; the outcome |
+| To net / from net | `Idle` | Whether a sandbox is idle, which is to pause because nobody uses it / its activity as a beat states it, or none where it had no session. Where it is not busy, its new sessions wait from the answer on ([node/network/ingress.md](../node/network/ingress.md#sessions-of-a-sandbox-that-is-to-pause)) |
 | From net | `Admitted`, `AdmitRefused` | Whether an admission's listeners are bound and its export server serves |
 | From net | `Retired` | No socket of the admission is left, in the hub or towards its upstreams |
 | From net | `SdkClosed` | Nothing is left in flight on a closed SDK route |

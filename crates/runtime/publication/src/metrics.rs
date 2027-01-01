@@ -1,7 +1,7 @@
 //! The publication's metrics. The control process, which encodes, and the remote process, which
 //! sends, each serve both collections with their own counts.
 
-use agentrun_metrics::{Collection, Counter, Histogram, LabelSet};
+use agentrun_metrics::{Collection, Counter, Gauge, Histogram, LabelSet};
 
 /// A phase of an `encode` or a `send`. The first five are an encode's, the others a send's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
@@ -102,6 +102,12 @@ pub struct EncodeMetrics {
     pub failed_total: Counter,
     /// Projections repaired from a selected result.
     pub repairs_total: Counter,
+    /// Encodes the node owes.
+    pub pending: Gauge,
+    /// Owed encodes that the node tries no more by itself: a caller that needs one does.
+    pub given_up: Gauge,
+    /// How long the oldest owed encode has waited.
+    pub oldest_pending_seconds: Gauge,
 }
 
 impl std::fmt::Debug for EncodeMetrics {

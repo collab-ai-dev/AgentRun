@@ -111,7 +111,7 @@ struct Fake {
     checks: std::sync::atomic::AtomicU32,
     /// Each launch's signals: `true` for SIGKILL.
     signals: Arc<Mutex<Vec<bool>>>,
-    launches: std::sync::atomic::AtomicU64,
+    launches: Arc<std::sync::atomic::AtomicU64>,
     /// The code each launch ends with at once, and what it wrote; none runs on.
     ends: Mutex<Option<(i64, String)>>,
     /// The code the stop command ends with.
@@ -130,6 +130,8 @@ struct Fake {
     took: Mutex<Vec<Option<String>>>,
     /// Every launch of the application: its ID and its exit.
     runs: Mutex<Vec<(u64, watch::Receiver<Option<i64>>)>>,
+    /// The launches whose leavings were ended, each with the launches there were at that moment.
+    left: Arc<Mutex<Vec<(u64, u64)>>>,
 }
 
 impl Fake {
@@ -146,9 +148,11 @@ impl AppHost for Fake {
         &self,
         command: ExecRequest,
         env: BTreeMap<String, String>,
+        what: LaunchFor,
     ) -> BoxFuture<Result<Launched, AgentError>> {
         use std::sync::atomic::Ordering;
         let stops = command.argv[0] == "/stop";
+        assert_eq!(what == LaunchFor::Aside, stops);
         if !stops {
             self.took.lock().push(env.get("TOKEN").cloned());
         }
@@ -175,12 +179,18 @@ impl AppHost for Fake {
             self.runs.lock().push((id, exit.clone()));
         }
         let for_memory = Arc::new(AtomicBool::new(self.for_memory.load(Ordering::SeqCst)));
+        let left = Arc::clone(&self.left);
+        let launches = Arc::clone(&self.launches);
         Box::pin(async move {
             Ok(Launched {
                 id,
+                end_left: Arc::new(move || {
+                    left.lock().push((id, launches.load(Ordering::SeqCst)));
+                    Box::pin(std::future::ready(()))
+                }),
                 said,
                 for_memory,
-                signal: Box::new(move |kill| {
+                signal: Arc::new(move |kill| {
                     signals.lock().push(kill);
                     if immortal {
                         return;
@@ -269,6 +279,7 @@ fn declared(restart: Option<RestartPolicy>) -> StartApplicationRequest {
                 }),
                 restart,
             }),
+            whole_tree: None,
             oom_score_adj: None,
             output_window: None,
         },
@@ -323,6 +334,10 @@ async fn an_ended_application_is_failed_with_its_code_and_what_it_wrote_last() {
             assert_eq!(replaced.phase, ApplicationPhase::Ready, "{replaced:?}");
             settle().await;
             assert_eq!(application.status().phase, ApplicationPhase::Ready);
+            assert!(
+                host.left.lock().is_empty(),
+                "its stop ends what it launched"
+            );
         }
     }
 }
@@ -532,6 +547,7 @@ async fn a_restart_in_a_supervisions_pause_leaves_one_process() {
     // It ended at once, and the supervision waits its first pause.
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(host.alive().is_empty());
+    assert_eq!(*host.left.lock(), [(1, 1)], "its next run needs its ports");
     *host.ends.lock() = None;
     let asked = replacing(&environment, 1, 5_000);
     let replaced = application.restart("a", &asked).await;
@@ -549,6 +565,30 @@ async fn a_restart_in_a_supervisions_pause_leaves_one_process() {
         3,
         "a start, a stop, a start"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_an_ended_run_left_is_ended_before_the_next_one_starts() {
+    let host = Arc::new(Fake::default());
+    let environment = Environment::new(EPOCH.to_owned());
+    *host.ends.lock() = Some((9, String::new()));
+    let application = running(&host, None, held(&environment)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(application.status().phase, ApplicationPhase::Failed);
+    assert!(
+        host.left.lock().is_empty(),
+        "nothing ends because its parent ended"
+    );
+    // The stop is the second launch and the new run the third, which ends at once as well.
+    let asked = replacing(&environment, 1, 5_000);
+    let failed = application.restart("a", &asked).await.unwrap();
+    assert_eq!(failed.phase, ApplicationPhase::Failed);
+    assert_eq!(*host.left.lock(), [(1, 2), (3, 3)]);
+    *host.ends.lock() = None;
+    let asked = replacing(&environment, 2, 5_000);
+    let replaced = application.restart("b", &asked).await.unwrap();
+    assert_eq!(replaced.phase, ApplicationPhase::Ready, "{replaced:?}");
+    assert_eq!(host.left.lock().len(), 2, "each is ended once");
 }
 
 #[tokio::test(start_paused = true)]

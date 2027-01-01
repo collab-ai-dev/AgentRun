@@ -11,9 +11,9 @@ use agentrun_rtnl::{AddressRequest, Datagrams, NetlinkSocket, RouteOrigin, Route
 use snafu::ResultExt;
 
 use crate::conntrack::{
-    CtEntry, IPPROTO_TCP, SockEntry, TableFill, ct_delete_request, ct_dump_request,
-    ct_stats_request, parse_ct_entry, parse_ct_stats, parse_sock_entry_of, sock_destroy_request,
-    sock_dump_request_of,
+    CtEntry, IPPROTO_TCP, OnwardFlow, SockEntry, TableFill, ct_delete_onward, ct_delete_request,
+    ct_dump_request, ct_stats_request, parse_ct_entry, parse_ct_stats, parse_sock_entry_of,
+    sock_destroy_request, sock_dump_request_of,
 };
 use crate::error::{ChannelSnafu, KernelSnafu, ReplySnafu, Result, RtnlSnafu, SystemSnafu};
 use crate::joined::{BatchError, BatchSender};
@@ -27,7 +27,7 @@ use crate::nft::netlink::{
     batch_delimiter, error_code, set_acknowledged, set_sequence, split,
 };
 use crate::plan::{PlannedAddress, PlannedRoute, RouteTarget};
-use crate::sweep::{Purge, Purged, Refusal, SweepPass};
+use crate::sweep::{Purge, Purged, Refusal, SweepPass, SweptHub};
 
 /// The deletes one datagram carries: each is acknowledged alone, about 2 µs an entry.
 pub const DELETES_JOINED: usize = 64;
@@ -559,6 +559,13 @@ impl NetlinkQuery {
             .collect())
     }
 
+    /// Deletes the entries that this namespace has of `flows`, and answers how many the kernel
+    /// refused. One that is gone counts as deleted.
+    pub fn delete_onward(&mut self, flows: &[OnwardFlow]) -> Result<usize> {
+        let refused = self.delete_all(flows, ct_delete_onward, "a direct flow's delete")?;
+        Ok(refused.len())
+    }
+
     /// Dumps a family's TCP sockets in any state.
     pub fn tcp_sockets(&mut self, family: Family) -> Result<Vec<SockEntry>> {
         self.sockets(family, IPPROTO_TCP, None)
@@ -614,12 +621,20 @@ pub fn sweep_hub_sockets(diag: &mut NetlinkQuery, pass: &SweepPass) -> Result<Ve
 }
 
 /// The second half of the hub's part of a sweep pass: the conntrack entries of its zones.
-/// Answers those the kernel refused to delete.
+/// Answers those the kernel refused to delete, and the flows the host has entries of.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn sweep_hub_conntrack(conntrack: &mut NetlinkQuery, pass: &SweepPass) -> Result<Vec<Refusal>> {
+pub fn sweep_hub_conntrack(conntrack: &mut NetlinkQuery, pass: &SweepPass) -> Result<SweptHub> {
     let entries = conntrack.conntrack_owned(|entry| pass.zone_of(entry))?;
     let refused = conntrack.conntrack_delete(&entries)?;
-    Ok(refusals(refused).collect())
+    Ok(SweptHub {
+        refused: refusals(refused).collect(),
+        onward: onward_of(entries),
+    })
+}
+
+fn onward_of(entries: Vec<(CtEntry, u16)>) -> Vec<OnwardFlow> {
+    let entries = entries.into_iter();
+    entries.filter_map(|(entry, _)| entry.onward).collect()
 }
 
 /// The first half of the purge at start: the hub's TCP sockets on the listeners' addresses at the
@@ -651,6 +666,7 @@ pub fn purge_hub_conntrack(conntrack: &mut NetlinkQuery, purge: &Purge) -> Resul
         deleted: entries.len() - refused.len(),
         sockets: 0,
         refused: refusals(refused).collect(),
+        onward: onward_of(entries),
     })
 }
 

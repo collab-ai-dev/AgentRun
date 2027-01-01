@@ -1,6 +1,7 @@
 use super::{
-    BlockCompressor, CODEC_LZ4, CODEC_ZSTD, FLAG_DIGEST, FLAG_HEADER_AUTHORITATIVE, ReadScratch,
-    ZFILE_RECORD_BYTES, ZFile, ZFileEncoder, ZFileRecord, ZstdCompressor, lz4_literals,
+    BlockCompressor, CODEC_LZ4, CODEC_ZSTD, FLAG_DIGEST, FLAG_HEADER_AUTHORITATIVE, JumpTable,
+    ReadScratch, ZFILE_RECORD_BYTES, ZFile, ZFileEncoder, ZFileRecord, ZstdCompressor,
+    lz4_literals, max_frame, table_bytes,
 };
 use crate::error::{Refusal, Result};
 
@@ -730,5 +731,24 @@ mod pooled {
         let held = Flaky::new(Vec::new());
         *held.held.lock() = Some(0..0);
         assert!(!zfile.holds_kept(&held, 0, 4096, Some(&kept)));
+    }
+}
+
+#[test]
+fn a_jump_table_takes_no_more_than_a_plan_counts() {
+    for block in [4_096, 8_192, 16_384, 32_768, 65_536u32] {
+        for blocks in [1u32, 7, 8, 9, 64, 65, 1_000, 4_097] {
+            let original = u64::from(blocks) * u64::from(block);
+            let frame = max_frame(block).to_le_bytes();
+            let table = frame.repeat(blocks as usize);
+            let jump = JumpTable::build(&table, ZFILE_RECORD_BYTES, block, 0).unwrap();
+            let (held, read) = table_bytes(original);
+            assert!(
+                jump.heap_bytes() as u64 <= held,
+                "{blocks} of {block}: {} above {held}",
+                jump.heap_bytes()
+            );
+            assert!(table.len() as u64 <= read, "{blocks} of {block}");
+        }
     }
 }

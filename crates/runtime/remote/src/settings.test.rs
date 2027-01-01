@@ -116,12 +116,14 @@ fn the_remote_keys_reach_the_read_engine() {
     configuration.remote.background_budget = 64;
     configuration.remote.demand_ceiling = 256;
     configuration.remote.window_budget_mib = 128;
+    configuration.remote.chain_index_mib = 64;
     configuration.remote.startup_floor_follows = false;
     configuration.remote.floor_window_ms = 2_500;
     configuration.remote.floor_hold_ms = 1_000;
     configuration.remote.floor_raise_percent = 150;
     configuration.remote.floor_cut_percent = 25;
     let settings = ProcessSettings::from_section(&configuration.remote(), 32);
+    assert_eq!(settings.bounds.chain_index_bytes(), 64 << 20);
     let scheduler = settings.engine.scheduler;
     // The memory fills' default is what a smaller budget has beside the others' floors.
     assert_eq!(

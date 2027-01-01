@@ -121,10 +121,12 @@ pub(crate) fn in_doubt_error(sandbox: SandboxId) -> ErrorRecord {
     )
 }
 
-/// The checkpoint record of a capture of `entry`. The scratch disks that the capture dropped and
-/// what the guest was started with are named in the checkpoint first, so that its files say it too.
+/// The checkpoint record of a capture of `entry`. The scratch disks that the capture dropped, what
+/// the guest was started with and the inline network policy it runs under, as `policies` holds it,
+/// go into the checkpoint first, so that its files say it too.
 pub(crate) fn checkpoint_record(
     entry: &SandboxEntry,
+    policies: Option<&crate::policies::PolicyCatalog>,
     operation: OperationId,
     captured: &Captured,
     disk_chain: Option<serde_json::Value>,
@@ -135,6 +137,7 @@ pub(crate) fn checkpoint_record(
         crate::entry::carried_scratch::write(&captured.directory, disks)?;
     }
     crate::entry::carried_start::write(&captured.directory, record)?;
+    crate::entry::carried_policy::write(&captured.directory, entry, policies)?;
     Ok(CheckpointRecord {
         sandbox_id: entry.sandbox_id,
         operation_id: operation,

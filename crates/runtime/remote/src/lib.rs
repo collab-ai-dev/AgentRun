@@ -44,6 +44,7 @@ pub mod generations;
 pub mod held;
 pub mod held_dirs;
 pub mod hot;
+pub mod indexes;
 pub mod inventory;
 pub mod keeper;
 pub mod lag;

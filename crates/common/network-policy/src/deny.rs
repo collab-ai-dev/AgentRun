@@ -49,6 +49,16 @@ pub struct AddressRange {
 }
 
 impl AddressRange {
+    /// The range of one address.
+    pub fn one(address: IpAddr) -> Self {
+        let (family, bits) = bits(address);
+        AddressRange {
+            family,
+            first: bits,
+            last: bits,
+        }
+    }
+
     /// The range a network covers.
     pub fn of(cidr: Cidr) -> Self {
         let (family, first) = bits(cidr.network());

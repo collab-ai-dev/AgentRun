@@ -65,7 +65,11 @@ fn dump(d: &cli::DumpArgs) -> i32 {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn run(command: cli::Command) -> i32 {
     match command {
-        cli::Command::Broker { channel, userns } => linux::broker::run(channel, userns),
+        cli::Command::Broker {
+            channel,
+            userns,
+            network_namespaces,
+        } => linux::broker::run(channel, userns, network_namespaces as usize),
         cli::Command::Run(o) => linux::start::run(&o),
         cli::Command::Help | cli::Command::Dump(_) => 1,
     }

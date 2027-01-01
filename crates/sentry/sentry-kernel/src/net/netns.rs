@@ -19,25 +19,51 @@ pub const FIRST_PING_RANGE: (u32, u32) = (0, 2_147_483_647);
 /// maker keeps for the whole sandbox.
 pub const USER_PLACES: u32 = 16;
 
-/// The made namespaces each user holds.
+/// The places of the made namespaces: as many as the start allows, and a part of them for each
+/// user.
 #[derive(Debug)]
-pub struct Places(Lock<BTreeMap<u32, u32>>);
+pub struct Places {
+    most: u32,
+    held: Lock<Held>,
+}
 
-impl Default for Places {
-    fn default() -> Places {
-        Places(Lock::new(BTreeMap::new()))
-    }
+/// The places that are held: all of them, and those of each user without `CAP_SYS_ADMIN`.
+#[derive(Debug, Default)]
+struct Held {
+    all: u32,
+    of_users: BTreeMap<u32, u32>,
 }
 
 impl Places {
-    /// A place of `user`: `ENOSPC` while the user holds [`USER_PLACES`].
-    pub fn take(self: &Arc<Places>, user: u32) -> SysResult<Place> {
-        let mut held = self.0.lock();
-        let of_user = held.entry(user).or_insert(0);
-        if *of_user >= USER_PLACES {
+    pub fn new(most: u32) -> Places {
+        Places {
+            most,
+            held: Lock::new(Held::default()),
+        }
+    }
+
+    /// The most namespaces at once.
+    pub fn most(&self) -> u32 {
+        self.most
+    }
+
+    /// The namespaces that hold a place.
+    pub fn held(&self) -> u32 {
+        self.held.lock().all
+    }
+
+    /// A place, of `user` where the maker of the namespace is one: `ENOSPC` while all are held,
+    /// or the user holds [`USER_PLACES`].
+    pub fn take(self: &Arc<Places>, user: Option<u32>) -> SysResult<Place> {
+        let mut held = self.held.lock();
+        let of_user = user.map(|u| held.of_users.get(&u).copied().unwrap_or(0));
+        if held.all >= self.most || of_user.is_some_and(|n| n >= USER_PLACES) {
             return Err(Errno::ENOSPC);
         }
-        *of_user += 1;
+        held.all += 1;
+        if let Some(user) = user {
+            *held.of_users.entry(user).or_insert(0) += 1;
+        }
         Ok(Place {
             places: Arc::clone(self),
             user,
@@ -45,20 +71,23 @@ impl Places {
     }
 }
 
-/// One user's place, given back when it drops.
+/// A place, given back when it drops.
 #[derive(Debug)]
 pub struct Place {
     places: Arc<Places>,
-    user: u32,
+    user: Option<u32>,
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        let mut held = self.places.0.lock();
-        if let Some(of_user) = held.get_mut(&self.user) {
+        let mut held = self.places.held.lock();
+        held.all -= 1;
+        if let Some(user) = self.user
+            && let Some(of_user) = held.of_users.get_mut(&user)
+        {
             *of_user -= 1;
             if *of_user == 0 {
-                held.remove(&self.user);
+                held.of_users.remove(&user);
             }
         }
     }

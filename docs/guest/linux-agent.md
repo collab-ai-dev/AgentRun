@@ -176,7 +176,8 @@ once `InputRefused` with `ended`, and everything sent to it later goes nowhere.
 connection. An attach that asks for the exit alone takes nobody's place and holds back no output.
 
 5. `KillExecution` signals the whole process group. `CloseSession` ends every process of a PTY's session, also the background jobs
-to which an interactive shell gave groups of their own; a program that began a session of its own runs on. **Both also end what a
+to which an interactive shell gave groups of their own; a program that began a session of its own runs on, except of an execution that
+asked for its whole tree, of a supervised one and of the application ([A cgroup of its own](#a-cgroup-of-its-own)). **Both also end what a
 process left running after its own end**, for as long as the agent keeps its record (item 6): the leader is reaped by then and its PID may
 be another process's, so the agent signals only the members of a group or session of that number while no process has the number. The kernel gives
 a number out again only once no process, group or session has it. A process that left nothing when it was reaped is never looked for. Nothing
@@ -238,7 +239,22 @@ set to the process's, `--chdir`. With a workspace it binds each entry of the gue
 root, mounts the view at `/workspace` and remounts `/` read-only. At its deadline it is killed (exit 137). A bubblewrap
 that ended without reporting that the command ran ends with exit -1 and `setup_error`.
 
-No process gets a cgroup of its own; a kill reaches its group or session. **Every confinement but `kernel` shares the guest
+### A cgroup of its own
+
+An execution that asks for it (`whole_tree`), a supervised one and each run of the application start in a cgroup of their own,
+`/sys/fs/cgroup/user/run-N`. A caller asks so that a kill leaves nothing of a build tool or a test server behind, and to read what the command
+cost; the other two because their next run needs the ports and the locks of everything that the run before started. That also holds a program that
+began a session of its own, which no signal to a group or a session reaches.
+
+- A kill signals the group and ends the cgroup with `cgroup.kill`, and with it what is forked meanwhile. SIGTERM goes to the group alone.
+- The child enters between fork and exec, by a file that the agent opened. The cgroup has no controller, so memory is counted and limited in
+`user` as before. It is removed once its last process ended and its command is forgotten.
+- The exit states `cpu_time_us`, the cgroup's `usage_usec` once the output drained: the CPU time of the command and of everything it started, in processes that ended as well. The kernel counts it without a controller. What runs on after that is not in it.
+- Where no cgroup can be made or entered (the guest's root may do that to its own hierarchy), a supervised execution and the application run all the same, and a kill reaches their group. An execution that asked is refused as `unsupported`, before its program runs.
+- The SDK's daemon moves itself out of it into `user/sdk`, so a kill of the daemon ends no command of the SDK that left its group.
+- Every other command pays nothing for this and has no cgroup: a kill reaches its group or session. In a sentry guest no command has one, and one that asks is refused.
+
+**Every confinement but `kernel` shares the guest
 kernel** with the process it confines.
 
 In a sentry guest every execution and session runs in the sentry, with no confinement named or with `kernel`: `hardened`, `sandbox` and a
@@ -276,7 +292,7 @@ readiness, supervision and optional stop declaration, under the reserved name `t
 it); a memory snapshot carries the declaration. No restart accepts a command, user, directory or readiness override.
 
 A replacement (create or resume with `restart_application`, or the explicit restart route) is serialized with automatic launches
-of the name. It runs the optional stop command, terminates the managed group (SIGTERM, SIGKILL after 10 s) and waits for the exit;
+of the name. It runs the optional stop command, terminates the managed group (SIGTERM, SIGKILL after 10 s), ends what else the run started, and waits up to 2 s for that to be gone;
 then it invalidates the old supervision and starts the fixed command with the selected defaults. Every step works within the
 replacement's one deadline. **The old process is the application until it has ended**: a stop command that fails or runs too long, or a process that
 outlives SIGKILL, leaves the replacement failed and starts nothing, and the old process keeps its supervision, its generation and
@@ -306,11 +322,11 @@ An execute with a name may carry a supervision (at most 32 names):
 | Counters | An execution that takes over a name goes on with its counts, unless the name ended 600 s ago or more. A report lists 32 names at most |
 | Restore | Each check waits out its initial delay again, with no failure counted |
 | A hold within a check | A check that failed counts only where no freeze, workload hold, hook or restore began or stood between its begin and its end: each is counted as it begins, since a short one may come and go inside one check |
-| What a run leaves | Once a leader that was told to end has exited, what is left of its group is killed before the leader is reaped, so the next run finds its port free |
+| What a run leaves | Once a leader that was told to end has exited, everything else that the run started is killed before the leader is reaped, so the next run finds its port free. Of a run that ended by itself, it is killed when the next run is decided, before the pause; where none follows it runs on. A launcher of the application that ended with 0 and declares a stop is the exception: its stop ends what it launched |
 
 A supervision needs a name, and a liveness a process on the guest's network: a sandbox with a private network is refused. The SDK's execute carries one, and
 `agentrun sandbox exec --name NAME` with `--restart` and `--liveness tcp:PORT` or `http:PORT/PATH` asks for it; that command answers the first end. A client
-stops a supervised name by killing it. The application owns `template-start`, supervised only where it declares liveness or a
+stops a supervised name by killing it. `--whole-tree`, `whole_tree` in the SDK, asks for the cgroup of a command that nobody supervises. The application owns `template-start`, supervised only where it declares liveness or a
 restart; the SDK daemon is always supervised.
 
 ## Memory guard
@@ -449,7 +465,7 @@ its own, on every connection.
 |---|---|
 | `OpenTransfer` | An upload into a file or a download of it, as raw frames under credit; regular files and devices only |
 | `StatFile` | Metadata of one path |
-| `WatchFiles` | inotify; on queue overflow the tree is compared with its last record; at most 65,536 entries a watch; a watch ends with its connection |
+| `WatchFiles` | What changes in a file, a directory, or with `recursive` a whole tree, over inotify; at most 65,536 entries a watch; a watch ends with its connection |
 | Port forward | The line protocol on port 1025 ([contracts/guest-wire.md](../contracts/guest-wire.md#port-forwarding)) |
 
 | Transfer item | Upload | Download |
@@ -466,6 +482,20 @@ queue and grants credit as it writes, so a frozen or slow filesystem stalls that
 replaced file's owner, and its mode unless the open names one. The target is what a link names, not the link. An upload that ends in any other way leaves no
 file. A client that gives an upload up says so (`EndTransfer`), and its place and its file go at once. At the cap of open transfers, an open reclaims the upload without a connection longest. **No transfer
 calls `fsync`.**
+
+**A watch** is of the path that the request names, a link at its end followed, and it stands in the directory that holds it: a file that an
+editor replaces, or a directory that is removed and made again, stays watched. It ends with that directory. No link in the tree is followed.
+
+| Watch item | Rule |
+|---|---|
+| Order | Events of one watch come in the kernel's order; writes that follow each other and are read together are told once |
+| A new directory | Watched first and read then; what is in it is told as `created`, once |
+| A move | `renamed` names the old path. Where the new one is in the watch, it follows as `created`, with everything in it |
+| A directory that leaves | Its own event covers what it holds; `rm -r` removes, and so tells, each entry |
+| Lost events (the kernel's queue overflowed, or a filesystem in the tree was unmounted) | The tree is read again and compared with the record: what is new, gone or differs in inode, size or time is told. Something told before may be told again |
+| The bound | A larger tree is refused. In one that grows past it, a new entry is still told and not recorded, and a new directory is not looked into; the agent's log says so once |
+| A slow peer | Each event waits for its place in the data lane, so the kernel's queue fills, and the comparison finds what it lost |
+| Not seen | A write through a shared mapping; a filesystem that is mounted in the tree after the watch began |
 
 **A connection's writer.** One writer task owns a connection's write side and serves four bounded lanes in this order:
 

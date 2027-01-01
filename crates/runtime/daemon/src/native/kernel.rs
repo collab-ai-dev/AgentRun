@@ -104,8 +104,8 @@ mod linux {
     use agentrun_net::nft::model::{TableRef, Transaction};
     use agentrun_net::sys::{HubThreads, NetNamespace, NetlinkQuery, NfSocket, TapQueue};
     use agentrun_net::{
-        HubLook, HubPlan, HubTables, IfName, JoinedSocket, LinkCounters, LinkView, Purge, Purged,
-        Refusal, SweepPass, TableSocket, TapSettings, Trimmed,
+        HubLook, HubPlan, HubTables, IfName, JoinedSocket, LinkCounters, LinkView, OnwardFlow,
+        Purge, Purged, Refusal, SweepPass, TableSocket, TapSettings, Trimmed,
     };
 
     use super::{HubKernel, SlotQueue};
@@ -329,6 +329,29 @@ mod linux {
             *links = Some(Arc::clone(&view));
             Ok(view)
         }
+
+        /// Deletes the host's own entries of direct flows whose hub's are gone: a peer that never
+        /// closes would keep each for days. One that stays carries nothing, since the hub knows no
+        /// flow of it.
+        fn forget_onward(&self, flows: &[OnwardFlow]) {
+            if flows.is_empty() {
+                return;
+            }
+            let deleted = over_kept(
+                &self.root_looks,
+                || NetlinkQuery::conntrack().map_err(boxed),
+                |query| query.delete_onward(flows),
+            );
+            match deleted {
+                Ok(0) => {}
+                Ok(stay) => {
+                    tracing::info!(stay, "the host keeps entries of ended direct flows");
+                }
+                Err(error) => {
+                    tracing::info!(%error, stay = flows.len(), "the host keeps entries of ended direct flows");
+                }
+            }
+        }
     }
 
     impl HubKernel for LinuxHub {
@@ -393,10 +416,13 @@ mod linux {
 
         fn purge(&self, purge: &Purge) -> Result<Purged, BoxError> {
             let owned = purge.clone();
-            self.threads
+            let purged = self
+                .threads
                 .run(move || agentrun_net::sys::purge_hub(&owned))
                 .map_err(boxed)?
-                .map_err(boxed)
+                .map_err(boxed)?;
+            self.forget_onward(&purged.onward);
+            Ok(purged)
         }
 
         fn look(&self) -> Result<HubLook, BoxError> {
@@ -438,9 +464,11 @@ mod linux {
                 let diag = self.threads.run(NetlinkQuery::sock_diag).map_err(boxed)?;
                 Ok((diag.map_err(boxed)?, self.query()?))
             };
-            over_kept(&self.sweeps, make, |(diag, hub)| {
+            let swept = over_kept(&self.sweeps, make, |(diag, hub)| {
                 agentrun_net::sys::sweep_hub(diag, hub, pass)
-            })
+            })?;
+            self.forget_onward(&swept.onward);
+            Ok(swept.refused)
         }
 
         fn root_element(

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 
@@ -29,14 +29,20 @@ pub(crate) struct Driver {
     polls: Vec<u64>,
     /// The ring can no longer be entered.
     pub(crate) broken: bool,
+    /// The spare ring can no longer be entered either.
+    spare_broken: bool,
+    /// The tags whose held fetch came over the spare ring, and the completions there.
+    on_spare: BTreeSet<(u16, u16)>,
+    spare_done: VecDeque<IoCompletion>,
     /// The errnos that the next entries of the ring answer.
     pub(crate) faults: VecDeque<i32>,
     /// Whether the thread waits in its ring.
     waits: bool,
     /// Whether the thread panics as it takes the next completions.
     pub(crate) panics: bool,
-    /// The rings that were closed.
+    /// The rings that were closed, and those that forgot what they had queued.
     pub(crate) closed: usize,
+    forgot: usize,
     /// The errno the next command push answers, after as many pushes that are taken.
     refuse_push: Option<i32>,
     refuse_after: usize,
@@ -46,6 +52,18 @@ pub(crate) struct Driver {
     pending: usize,
     /// The most that were queued at an entry of the ring.
     most_pending: usize,
+}
+
+impl Driver {
+    /// A held fetch completes in the ring that it came over.
+    fn completed(&mut self, tag: (u16, u16), user_data: u64, result: i32) {
+        let ring = if self.on_spare.remove(&tag) {
+            &mut self.spare_done
+        } else {
+            &mut self.done
+        };
+        ring.push_back(IoCompletion { user_data, result });
+    }
 }
 
 /// What the threads that map descriptors do, apart from the driver: a queue is mapped by whoever
@@ -94,10 +112,7 @@ impl Fake {
         let user_data = self.wait_for("a held fetch", |d| d.held.remove(&(q_id, tag)));
         self.with(|d| {
             d.descriptors.insert((q_id, tag), desc);
-            d.done.push_back(IoCompletion {
-                user_data,
-                result: UBLK_IO_RES_OK,
-            });
+            d.completed((q_id, tag), user_data, UBLK_IO_RES_OK);
         });
     }
 
@@ -115,7 +130,7 @@ impl Fake {
     /// Completes a held fetch with `result` (an abort, or a failure).
     pub(crate) fn complete(&self, q_id: u16, tag: u16, result: i32) {
         let user_data = self.wait_for("a held fetch", |d| d.held.remove(&(q_id, tag)));
-        self.with(|d| d.done.push_back(IoCompletion { user_data, result }));
+        self.with(|d| d.completed((q_id, tag), user_data, result));
     }
 
     /// The device stops: every held fetch is aborted.
@@ -131,6 +146,7 @@ impl Fake {
 struct FakeRing {
     fake: Fake,
     doorbell: UnixStream,
+    is_spare: bool,
 }
 
 struct FakeDescriptors {
@@ -180,7 +196,8 @@ impl QueueRing for FakeRing {
     }
 
     fn queued(&mut self) -> usize {
-        self.fake.with(|d| d.pending)
+        let is_spare = self.is_spare;
+        self.fake.with(|d| if is_spare { 0 } else { d.pending })
     }
 
     fn push_command(
@@ -190,7 +207,21 @@ impl QueueRing for FakeRing {
         cmd: &UblkIoCommand,
         user_data: u64,
     ) -> io::Result<()> {
+        let is_spare = self.is_spare;
         self.fake.with(|d| {
+            let tag = (cmd.q_id, cmd.tag);
+            if is_spare {
+                // The driver takes an answer only for a request that it handed out.
+                if d.held.contains_key(&tag) {
+                    let result = -EBUSY;
+                    d.spare_done.push_back(IoCompletion { user_data, result });
+                } else {
+                    d.commits.push((cmd.q_id, cmd.tag, cmd.result));
+                    d.held.insert(tag, user_data);
+                    d.on_spare.insert(tag);
+                }
+                return Ok(());
+            }
             if d.refuse_push.is_some() && d.refuse_after > 0 {
                 d.refuse_after -= 1;
             } else if let Some(errno) = d.refuse_push.take() {
@@ -223,6 +254,13 @@ impl QueueRing for FakeRing {
         let (driver, changed) = &*self.fake.0;
         let deadline = Instant::now() + WAIT;
         let mut held = driver.lock();
+        if self.is_spare {
+            return if held.spare_broken {
+                Err(io::Error::from_raw_os_error(EBADF))
+            } else {
+                Ok(held.spare_done.len())
+            };
+        }
         if let Some(errno) = held.faults.pop_front() {
             return Err(io::Error::from_raw_os_error(errno));
         }
@@ -256,6 +294,10 @@ impl QueueRing for FakeRing {
     }
 
     fn reap(&mut self, out: &mut Vec<IoCompletion>) {
+        if self.is_spare {
+            self.fake.with(|d| out.extend(d.spare_done.drain(..)));
+            return;
+        }
         let panics = self.fake.with(|d| {
             d.waits = false;
             out.extend(d.done.drain(..));
@@ -266,6 +308,13 @@ impl QueueRing for FakeRing {
 
     fn has_overflowed(&mut self) -> bool {
         false
+    }
+
+    fn forget_queued(&mut self) {
+        self.fake.with(|d| {
+            d.pending = 0;
+            d.forgot += 1;
+        });
     }
 }
 
@@ -286,12 +335,14 @@ pub(crate) fn ring_thread_on(fake: &Fake, pool: Arc<ReadPool>) -> QueueThread {
     let (notify, poll) = UnixStream::pair().unwrap();
     notify.set_nonblocking(true).unwrap();
     poll.set_nonblocking(true).unwrap();
-    let ring = FakeRing {
+    let ring = |is_spare| FakeRing {
         fake: fake.clone(),
         doorbell: poll.try_clone().unwrap(),
+        is_spare,
     };
     QueueThread::start(
-        ring,
+        ring(false),
+        ring(true),
         Arc::new(OwnedFd::from(notify)),
         Arc::new(OwnedFd::from(poll)),
         "ublk-ring-test".into(),
@@ -799,8 +850,49 @@ fn a_request_held_past_the_stall_is_found() {
     assert_eq!(handle.join(WAIT), Some(QueueEnd::Stopped));
 }
 
+/// A device stops once each request that the driver handed out has an answer, and its queues are
+/// joined after the stop. So the requests of a broken ring are answered before that.
 #[test]
-fn a_ring_that_cannot_be_entered_fails_every_device_and_closes_before_a_queue_ends() {
+fn a_broken_ring_s_requests_are_refused_until_the_queue_is_joined() {
+    let fake = Fake::default();
+    let thread = ring_thread(&fake);
+    let (_file, device) = char_device();
+    let memory = Arc::new(Memory {
+        stuck_at: Some(0),
+        ..Memory::new()
+    });
+    let backend = Arc::new(BackendSlot::bound(Box::new(MemoryRef(Arc::clone(&memory)))));
+    let specs = [0, 1].map(|q_id| spec(&device, q_id, &backend));
+    let health = Arc::clone(&specs[0].health);
+    let queues = specs.map(|spec| thread.serve(spec).unwrap());
+    // One request waits for its bytes as the ring breaks, and the thread never hears of another.
+    fake.request(0, 1, desc(UBLK_IO_OP_READ, 0, 1));
+    fake.with(|d| d.broken = true);
+    fake.request(1, 2, desc(UBLK_IO_OP_WRITE, 8, 1));
+    assert_eq!(fake.commit(0, 1, 1), -EIO);
+    assert_eq!(fake.commit(1, 2, 1), -EIO);
+    assert!(health.reason().is_some());
+    assert!(!thread.is_alive());
+    // The guests go on asking until their devices are stopped.
+    fake.request(0, 1, desc(UBLK_IO_OP_READ, 8, 1));
+    fake.request(1, 3, desc(UBLK_IO_OP_READ, 8, 1));
+    assert_eq!(fake.commit(0, 1, 2), -EIO);
+    assert_eq!(fake.commit(1, 3, 1), -EIO);
+    assert_eq!(fake.with(|d| (d.forgot, d.closed)), (1, 0));
+
+    // A queue ends as it is joined, and the rings with the last one.
+    assert_eq!(queues[0].join(WAIT), Some(QueueEnd::Failed { errno: EIO }));
+    assert_eq!(thread.queues(), 1);
+    fake.request(1, 0, desc(UBLK_IO_OP_READ, 8, 1));
+    assert_eq!(fake.commit(1, 0, 1), -EIO);
+    assert_eq!(queues[1].join(WAIT), Some(QueueEnd::Failed { errno: EIO }));
+    fake.wait_for("both rings' close", |d| (d.closed == 2).then_some(()));
+    assert_eq!(Arc::strong_count(&device), 1);
+    memory.open();
+}
+
+#[test]
+fn a_thread_whose_two_rings_break_closes_them_and_ends_its_queues() {
     let fake = Fake::default();
     let thread = ring_thread(&fake);
     let (_file, device) = char_device();
@@ -809,18 +901,15 @@ fn a_ring_that_cannot_be_entered_fails_every_device_and_closes_before_a_queue_en
     let healths = specs.each_ref().map(|spec| Arc::clone(&spec.health));
     let queues = specs.map(|spec| thread.serve(spec).unwrap());
     assert!(thread.is_alive());
-    fake.with(|d| d.broken = true);
+    fake.with(|d| (d.broken, d.spare_broken) = (true, true));
+    // An older driver takes the requests back as the rings close, and nobody joins before that.
+    fake.wait_for("both rings' close", |d| (d.closed == 2).then_some(()));
     for (queue, health) in queues.iter().zip(&healths) {
         assert_eq!(queue.join(WAIT), Some(QueueEnd::Failed { errno: EIO }));
         assert!(
             health
                 .reason()
                 .is_some_and(|reason| reason.contains("ring failed"))
-        );
-        assert_eq!(
-            fake.with(|d| d.closed),
-            1,
-            "a queue ends with its ring closed"
         );
     }
     // The thread is gone: a new queue cannot be handed over.
