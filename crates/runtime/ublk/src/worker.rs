@@ -34,6 +34,7 @@ use snafu::ResultExt;
 use crate::error::{ControlGoneSnafu, IoSnafu, Result};
 use crate::metrics::{DeviceFailure, METRICS, ReadPath, ReadStep, ThreadKind, UblkMetrics};
 use crate::queue::{QueueState, TagEvent, TagState, command_token, split_token};
+use crate::refusal::{Left, refuse_until_stopped};
 use crate::request::{
     Answer, BackendSlot, Bound, Detached, Handed, IoOp, errno, is_large_read, map_request, serve,
 };
@@ -293,6 +294,9 @@ pub trait QueueRing: Send + 'static {
     fn reap(&mut self, out: &mut Vec<IoCompletion>);
     /// Whether completions wait in the kernel because the ring had no room for them.
     fn has_overflowed(&mut self) -> bool;
+    /// Forgets the submissions that the kernel has yet to take, with the files they hold open.
+    /// The ring is entered no more.
+    fn forget_queued(&mut self);
 }
 
 /// What a queue serves: its device's character device, its place on the device, and the
@@ -393,27 +397,39 @@ pub enum QueueEnd {
     Failed { errno: i32 },
 }
 
+/// A queue's end, once it ended, and whether somebody waits for it.
+#[derive(Debug, Default)]
+struct Ending {
+    end: Option<QueueEnd>,
+    is_awaited: bool,
+}
+
+/// A queue's end, which its ring thread tells and its handle waits for.
+type Done = Arc<(Mutex<Ending>, Condvar)>;
+
 /// A queue a ring thread serves: its end, once it ended, and the time its oldest request has
 /// been held.
 #[derive(Debug)]
 pub struct QueueHandle {
-    done: Arc<(Mutex<Option<QueueEnd>>, Condvar)>,
+    done: Done,
     busy_since: Arc<AtomicU64>,
     epoch: Instant,
 }
 
 impl QueueHandle {
-    /// Waits for the queue's end, at most `wait`.
+    /// Waits for the queue's end, at most `wait`. Its device has to be stopped: a queue whose
+    /// ring broke answers the driver until somebody waits for its end, and no longer.
     pub fn join(&self, wait: Duration) -> Option<QueueEnd> {
-        let (end, changed) = &*self.done;
-        let mut end = end.lock();
+        let (ending, changed) = &*self.done;
+        let mut ending = ending.lock();
+        ending.is_awaited = true;
         let deadline = Instant::now() + wait;
-        while end.is_none() {
-            if changed.wait_until(&mut end, deadline).timed_out() {
+        while ending.end.is_none() {
+            if changed.wait_until(&mut ending, deadline).timed_out() {
                 break;
             }
         }
-        *end
+        ending.end
     }
 
     /// Whether the queue's thread has held one request for `stall` or longer.
@@ -484,9 +500,11 @@ impl fmt::Debug for QueueThread {
 impl QueueThread {
     /// Starts a ring thread named `name` over `ring`: a caller writes `notify` after handing a
     /// queue over, and the ring polls `poll` (one eventfd serves as both on Linux). Reads no
-    /// backing detaches go to `pool`.
+    /// backing detaches go to `pool`. The thread enters `spare` once `ring` broke, to answer what
+    /// its queues' devices still wait for.
     pub fn start<R: QueueRing>(
         ring: R,
+        spare: R,
         notify: Arc<OwnedFd>,
         poll: Arc<OwnedFd>,
         name: String,
@@ -504,7 +522,7 @@ impl QueueThread {
         let thread = std::thread::Builder::new()
             .name(name)
             .spawn(move || {
-                Worker::new(ring, woken, pool).run(rx, &living);
+                Worker::new(ring, spare, woken, pool).run(rx, &living);
                 metrics.threads(ThreadKind::Ring, -1);
             })
             .context(IoSnafu {
@@ -578,17 +596,24 @@ impl Drop for QueueThread {
     }
 }
 
-struct Slot {
-    spec: QueueSpec,
+pub(crate) struct Slot {
+    pub(crate) spec: QueueSpec,
     descriptors: Box<dyn Descriptors>,
     state: QueueState,
     /// The slot's generation: an answer for an earlier queue in this slot is dropped.
     generation: u64,
-    done: Arc<(Mutex<Option<QueueEnd>>, Condvar)>,
+    done: Done,
     busy_since: Arc<AtomicU64>,
     failure: Option<i32>,
     /// Given back as the slot goes.
     _place: Place,
+}
+
+impl Slot {
+    /// Whether somebody waits for the queue's end, or nobody ever will.
+    pub(crate) fn is_awaited(&self) -> bool {
+        Arc::strong_count(&self.done) == 1 || self.done.0.lock().is_awaited
+    }
 }
 
 /// How a request a pass took ended on that pass.
@@ -601,6 +626,8 @@ enum Started {
 
 struct Worker<R: QueueRing> {
     ring: R,
+    /// Entered once `ring` broke.
+    spare: R,
     wake: Arc<Wake>,
     slots: Vec<Option<Slot>>,
     epoch: Instant,
@@ -627,11 +654,12 @@ struct Worker<R: QueueRing> {
 }
 
 impl<R: QueueRing> Worker<R> {
-    fn new(ring: R, wake: Arc<Wake>, pool: Arc<ReadPool>) -> Self {
+    fn new(ring: R, spare: R, wake: Arc<Wake>, pool: Arc<ReadPool>) -> Self {
         let (answer_tx, answers) = mpsc::channel();
         let metrics = pool.shared.metrics;
         Worker {
             ring,
+            spare,
             wake,
             slots: Vec::new(),
             epoch: Instant::now(),
@@ -667,19 +695,27 @@ impl<R: QueueRing> Worker<R> {
     }
 
     /// Ends every queue with `reason`. The devices' failure is raised first, for whoever ends
-    /// their guests. The ring closes before a joiner hears: the close cancels the fetches that
-    /// the driver holds, and with them it takes back the requests that were being served here,
-    /// which it waits for as it stops the device.
+    /// their guests and stops them. The stop waits for the requests that were being served here:
+    /// until then the thread answers each with an error.
     fn give_up(self, reason: &str) {
         self.metrics.ring_thread_ended();
         for slot in self.slots.iter().flatten() {
             slot.spec.health.fail(DeviceFailure::Ring, reason);
         }
-        let Worker { ring, slots, .. } = self;
+        let Worker {
+            mut ring,
+            spare,
+            slots,
+            ..
+        } = self;
+        ring.forget_queued();
+        let mut left: Vec<Option<Left>> = (slots.into_iter().flatten())
+            .map(|slot| Some(Left::new(slot)))
+            .collect();
+        refuse_until_stopped(spare, &mut left);
+        // With no ring to answer over, an older driver takes the requests back as this one closes.
         drop(ring);
-        for slot in slots.into_iter().flatten() {
-            end(slot, QueueEnd::Failed { errno: errno::EIO });
-        }
+        left.into_iter().flatten().for_each(Left::end);
     }
 
     fn serve(&mut self, commands: &Receiver<Command>) {
@@ -866,7 +902,7 @@ impl<R: QueueRing> Worker<R> {
         let mut state = QueueState::new(spec.q_id, spec.shape.queue_depth);
         let tags = state.arm();
         let clear_admin = spec.clear_admin;
-        let done = Arc::new((Mutex::new(None), Condvar::new()));
+        let done = Done::default();
         let busy_since = Arc::new(AtomicU64::new(0));
         let handle = QueueHandle {
             done: Arc::clone(&done),
@@ -1240,11 +1276,11 @@ fn in_turns(completions: &mut Vec<IoCompletion>) {
 
 /// Drops the queue's slot (its mapping, its hold on the character device and its place), then
 /// tells its joiner.
-fn end(slot: Slot, how: QueueEnd) {
+pub(crate) fn end(slot: Slot, how: QueueEnd) {
     let done = Arc::clone(&slot.done);
     drop(slot);
-    let (state, changed) = &*done;
-    *state.lock() = Some(how);
+    let (ending, changed) = &*done;
+    ending.lock().end = Some(how);
     changed.notify_all();
 }
 

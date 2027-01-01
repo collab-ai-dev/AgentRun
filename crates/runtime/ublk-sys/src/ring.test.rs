@@ -25,6 +25,19 @@ fn an_io_ring_refuses_other_commands_and_buffers() {
 }
 
 #[test]
+fn a_ring_given_up_holds_no_file_and_is_entered_no_more() {
+    let Some(mut ring) = ring() else { return };
+    let (reader, _writer) = std::io::pipe().unwrap();
+    let fd = Arc::new(OwnedFd::from(reader));
+    ring.push_poll(&fd, 42).unwrap();
+    assert_eq!(Arc::strong_count(&fd), 2);
+    ring.forget_queued();
+    assert_eq!(Arc::strong_count(&fd), 1);
+    let entered = ring.submit_and_wait(0);
+    assert_eq!(entered.unwrap_err().kind(), io::ErrorKind::NotConnected);
+}
+
+#[test]
 fn a_poll_completes_when_its_descriptor_is_readable() {
     let Some(mut ring) = ring() else { return };
     let (reader, mut writer) = std::io::pipe().unwrap();

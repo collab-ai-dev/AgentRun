@@ -14,6 +14,11 @@ use crate::worker::{Descriptors, MapDescriptors, QueueRing, QueueThread, ReadPoo
 /// Submissions of a ring thread's ring.
 pub const RING_ENTRIES: u32 = 1024;
 
+/// Submissions and completions of a ring thread's spare ring, which waits for the other to break:
+/// 24 KiB, made with the thread, since what breaks a ring may be that the kernel has no memory.
+const SPARE_ENTRIES: u32 = 128;
+const SPARE_COMPLETIONS: u32 = 1_024;
+
 /// Completions of a ring thread's ring: each tag of each of its queues may complete at once, as
 /// when many devices stop together. 4,096 devices of 4 queues of 64 tags are as many on each of 64
 /// threads. Past it the kernel allocates a place for each completion, and one it has no memory for
@@ -67,16 +72,23 @@ impl QueueRing for IoRing {
     fn has_overflowed(&mut self) -> bool {
         IoRing::has_overflowed(self)
     }
+
+    fn forget_queued(&mut self) {
+        IoRing::forget_queued(self)
+    }
 }
 
 impl QueueThread {
-    /// Starts a ring thread named `name` over a new ring of its own; reads no backing detaches
+    /// Starts a ring thread named `name` over new rings of its own; reads no backing detaches
     /// go to `pool`.
     pub fn spawn(name: String, pool: Arc<ReadPool>) -> Result<Self> {
         let ring = IoRing::new(RING_ENTRIES, RING_COMPLETIONS).context(IoSnafu {
             op: "set up a ublk ring",
         })?;
+        let spare = IoRing::new(SPARE_ENTRIES, SPARE_COMPLETIONS).context(IoSnafu {
+            op: "set up a ring thread's spare ring",
+        })?;
         let wake = Arc::new(eventfd()?);
-        QueueThread::start(ring, Arc::clone(&wake), wake, name, pool)
+        QueueThread::start(ring, spare, Arc::clone(&wake), wake, name, pool)
     }
 }

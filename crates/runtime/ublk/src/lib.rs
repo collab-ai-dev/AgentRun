@@ -34,6 +34,7 @@ mod lifecycle;
 mod mark;
 mod metrics;
 mod queue;
+mod refusal;
 mod request;
 mod rings;
 mod room;
