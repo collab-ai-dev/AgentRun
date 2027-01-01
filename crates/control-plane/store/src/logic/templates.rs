@@ -619,6 +619,7 @@ fn registered(
         && of.origin == request.origin
         && of.start == request.start
         && of.mount_slots == request.mount_slots
+        && of.scratch_disks == request.scratch_disks
         && of.runtime == request.runtime
         && version.body.grants == grants;
     if !same {
@@ -650,12 +651,13 @@ fn registered(
 }
 
 /// Registers a template's next version, or answers the version that already holds the same
-/// content (manifest, backend, origin, start, slots, audience and tools pin), wherever its copies
-/// are. One that brings a startup checkpoint makes a version that holds it.
+/// content (manifest, backend, origin, start, slots, scratch disks, audience and tools pin),
+/// wherever its copies are. One that brings a startup checkpoint makes a version that holds it.
 pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<Registered> {
-    // No mount slot, said or left out, is one content.
+    // No mount slot or scratch disk, said or left out, is one content.
     let mut request = request.clone();
     request.mount_slots = request.mount_slots.filter(|slots| !slots.is_empty());
+    request.scratch_disks = request.scratch_disks.filter(|disks| !disks.is_empty());
     let request = &request;
     let owner = &request.owner;
     let name = &request.name;
@@ -741,6 +743,7 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         "origin": request.origin,
         "start": request.start,
         "mount_slots": request.mount_slots,
+        "scratch_disks": request.scratch_disks,
         "grants": grants,
         "published": published,
         "tools": (&tools.release, &tools.image.digest),
@@ -864,6 +867,7 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         startups: Vec::new(),
         startup_artifacts: Vec::new(),
         mount_slots: request.mount_slots.clone(),
+        scratch_disks: request.scratch_disks.clone(),
         tools: Some(tools),
     };
     let body = VersionBody {
@@ -1461,6 +1465,7 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
             copies: record.copies.clone(),
             lower_manifests: record.lower_manifests.clone(),
             mount_slots: record.mount_slots.clone(),
+            scratch_disks: record.scratch_disks.clone(),
             start_vm: start_vm(record.start.as_ref()),
         });
     }

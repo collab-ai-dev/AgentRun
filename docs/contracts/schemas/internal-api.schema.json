@@ -13724,6 +13724,14 @@
       "$ref": "#/$defs/TemplateMountSlot"
      }
     },
+    "scratch_disks": {
+     "type": "array",
+     "maxItems": 4,
+     "description": "The scratch disks that the version declares. A node that holds the version builds the base of each ahead of the creates that mount it. Absent is none.",
+     "items": {
+      "$ref": "#/$defs/TemplateScratchDisk"
+     }
+    },
     "start_vm": {
      "$ref": "#/$defs/TemplateStartVm"
     }
@@ -15535,6 +15543,14 @@
       "$ref": "#/$defs/TemplateMountSlot"
      }
     },
+    "scratch_disks": {
+     "type": "array",
+     "maxItems": 4,
+     "description": "The scratch disks that the version declares.",
+     "items": {
+      "$ref": "#/$defs/TemplateScratchDisk"
+     }
+    },
     "tools": {
      "$ref": "#/$defs/TemplateTools"
     }
@@ -15638,6 +15654,14 @@
      "maxItems": 16,
      "items": {
       "$ref": "#/$defs/TemplateMountSlot"
+     }
+    },
+    "scratch_disks": {
+     "type": "array",
+     "maxItems": 4,
+     "description": "The scratch disks that the version declares.",
+     "items": {
+      "$ref": "#/$defs/TemplateScratchDisk"
      }
     },
     "verified": {
@@ -16521,6 +16545,24 @@
        "uefi": "#/components/schemas/TemplateFirmwareBoot"
       }
      }
+    }
+   }
+  },
+  "TemplateScratchDisk": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "size_bytes",
+    "fs"
+   ],
+   "properties": {
+    "size_bytes": {
+     "type": "integer",
+     "format": "int64",
+     "minimum": 1
+    },
+    "fs": {
+     "$ref": "#/$defs/NodeMountEphemeralFs"
     }
    }
   },

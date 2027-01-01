@@ -805,23 +805,59 @@ acc_expect "none of another" "0 0.0" "$(phase_between a b live_mount_acquire)"
 
     # -- what a publication made
 
-    def published(self, producer):
+    def published(self, producer, kept=("sha256:a",), disk="sha256:d"):
         record = json.dumps({"startups": [{"artifact_id": "art1-s", "producer": producer}]})
+        versions = self.versions(
+            {"drill-base": (["sha256:a"], "sha256:d"), "drill-held": (kept, disk)}
+        )
         stubs = f"""
 ops_dir="${{T}}"
 pub_op=op
 store_url=http://store
 tenant_id=t
 echo '{{"result":{{"template":{{"startup_artifact_id":"art1-s"}}}}}}' > "${{T}}/op.json"
-http() {{ echo '{record}' > "$1"; }}
-layers_unported=""
-acc_unported() {{ :; }}
+{versions}
+http() {{ case "$3" in http://store/*) echo '{record}' > "$1" ;; *) version "$1" "$3" ;; esac; }}
 """
-        return self.verdicts(TEMPLATE, ["operation_names", "captured"], stubs, "captured drill-held drill-held")
+        helpers = ["operation_names", "images_of", "captured"]
+        return self.verdicts(TEMPLATE, helpers, stubs, "captured drill-held drill-held drill-base")
+
+    @staticmethod
+    def versions(of):
+        """`version <out> <url>` writes the public record of the version that the URL names."""
+        records = {
+            name: {"layers": [{"digest": layer} for layer in layers], "disk_digest": disk}
+            for name, (layers, disk) in of.items()
+        }
+        cases = "".join(f"*/{name}) echo '{json.dumps(body)}' > \"$1\" ;; " for name, body in records.items())
+        return f"""
+report_dir="${{T}}"
+api_url=http://api
+tenant_id=t
+tenant_token=token
+version() {{ case "$2" in {cases} *) echo '{{}}' > "$1" ;; esac; }}
+"""
 
     def test_a_checkpoint_built_by_a_start_is_no_capture(self):
         self.sound(self.published("source"))
         self.broken(self.published("start"), "made from its source")
+
+    def test_a_capture_stands_on_the_images_of_its_source(self):
+        self.broken(self.published("source", kept=("sha256:a", "sha256:b")), "keeps its source's layers")
+        self.broken(self.published("source", disk="sha256:e"), "its disk stands on its source's")
+
+    def test_a_published_version_adds_one_layer(self):
+        def added(layers, source=("sha256:a",)):
+            versions = self.versions({"base": (source, "sha256:d"), "next": (layers, "sha256:e")})
+            stubs = versions + 'http() { version "$1" "$3"; }\n'
+            return self.verdicts(TEMPLATE, ["images_of", "one_layer_more"], stubs, "one_layer_more next base")
+
+        self.sound(added(["sha256:a", "sha256:b"]))
+        self.sound(added(["sha256:a", "sha256:b", "sha256:c"], source=("sha256:a", "sha256:b")))
+        for layers in (["sha256:a"], ["sha256:b"], ["sha256:a", "sha256:b", "sha256:c"], []):
+            self.broken(added(layers), "adds one")
+        # Two records that name no layers are not two versions of the same ones.
+        self.broken(added([], source=()), "adds one")
 
     # The suites that a runner may leave out.
 

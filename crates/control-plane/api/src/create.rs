@@ -2831,6 +2831,7 @@ pub fn registered_ref(record: &internal::StoreTemplateRecord) -> internal::Regis
         copies: record.copies.clone(),
         lower_manifests: record.lower_manifests.clone(),
         mount_slots: record.mount_slots.clone(),
+        scratch_disks: record.scratch_disks.clone(),
         start_vm: start_vm(record.start.as_ref()),
     }
 }

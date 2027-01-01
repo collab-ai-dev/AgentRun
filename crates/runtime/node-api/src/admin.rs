@@ -320,6 +320,8 @@ struct RegisterBody {
     rootfs: RootfsBody,
     #[serde(default)]
     mounts: Vec<serde_json::Value>,
+    #[serde(default)]
+    scratch_disks: Vec<serde_json::Value>,
 }
 
 /// The root a registration names: its manifest's absolute path.
@@ -371,6 +373,7 @@ async fn register<D: Driver + 'static>(
         backend: backend_name(&body.backend),
         manifest: std::path::PathBuf::from(body.rootfs.path),
         mounts: body.mounts,
+        scratch_disks: body.scratch_disks,
         start: None,
     };
     let outcome = shared

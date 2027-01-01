@@ -51,6 +51,9 @@ pub struct StoreTemplateRecord {
     pub startup_artifacts: Vec<models::InternalArtifactRecord>,
     #[serde(rename = "mount_slots", skip_serializing_if = "Option::is_none")]
     pub mount_slots: Option<Vec<models::TemplateMountSlot>>,
+    /// The scratch disks that the version declares.
+    #[serde(rename = "scratch_disks", skip_serializing_if = "Option::is_none")]
+    pub scratch_disks: Option<Vec<models::TemplateScratchDisk>>,
     #[serde(rename = "tools", skip_serializing_if = "Option::is_none")]
     pub tools: Option<models::TemplateTools>,
 }
@@ -96,6 +99,7 @@ impl StoreTemplateRecord {
             startups,
             startup_artifacts,
             mount_slots: None,
+            scratch_disks: None,
             tools: None,
         }
     }

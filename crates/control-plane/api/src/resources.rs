@@ -13,7 +13,7 @@ use agentrun_artifact_format::{Boot, Manifest, VersionImages};
 use agentrun_cp_placement::nodes::NodeList;
 use agentrun_domain::{IdempotencyKey, PageLimit, WarmProfileId};
 use agentrun_error::PublicCode;
-use agentrun_identity::{ArtifactId, DigestRoute, TemplateName, TenantId};
+use agentrun_identity::{ArtifactId, DigestRoute, ObjectDigest, TemplateName, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::path::InternalPath;
 use agentrun_scheduling::{Holding, SharedMap};
@@ -282,6 +282,44 @@ pub fn toolkit(stored: &internal::StoreToolkit) -> Option<public::Toolkit> {
     })
 }
 
+/// The layers under the root of `record`, the base first. Its registration kept the manifests in
+/// the order in which a node attaches the images: where the root has two layers or more, the image
+/// of their metadata comes before them.
+fn layers_of(record: &internal::StoreTemplateRecord) -> Result<Vec<public::TemplateLayer>> {
+    let images = record.lower_manifests.as_deref().unwrap_or_default();
+    let layers = match images {
+        [_, layers @ ..] if !layers.is_empty() => layers,
+        one => one,
+    };
+    (layers.iter())
+        .map(|layer| {
+            let value = serde_json::Value::Object(layer.clone().into_iter().collect());
+            let manifest = Manifest::from_json(&value).map_err(|error| {
+                ApiError::refused(
+                    PublicCode::Internal,
+                    format!(
+                        "version {} holds no manifest of a layer: {error}",
+                        record.artifact_id
+                    ),
+                )
+            })?;
+            let blobs = &manifest.document().blobs;
+            Ok(public::TemplateLayer {
+                digest: manifest.digest().to_string(),
+                size_bytes: blobs.iter().map(|blob| blob.size).sum(),
+            })
+        })
+        .collect()
+}
+
+/// The digest of the document of the root's own disk, which the durable location
+/// (`origin://<origin>/objects/<digest>.<copy>`) of `record` is a copy of.
+fn disk_digest_of(record: &internal::StoreTemplateRecord) -> Option<String> {
+    let (_, key) = record.durable_location.as_deref()?.rsplit_once('/')?;
+    let (name, _) = key.rsplit_once('.')?;
+    ObjectDigest::parse(name).is_ok().then(|| name.to_owned())
+}
+
 /// The public template version of a stored one, with what `nodes` restore of it.
 pub fn template_version(
     record: &internal::StoreTemplateRecord,
@@ -312,6 +350,12 @@ pub fn template_version(
             .map(|s| same_shape("mount slots", s))
             .transpose()?
             .unwrap_or_default(),
+        scratch_disks: record
+            .scratch_disks
+            .as_ref()
+            .map(|disks| same_shape("scratch disks", disks))
+            .transpose()?
+            .unwrap_or_default(),
         tools_release: record.tools.as_ref().map(|t| t.release.clone()),
         // A published version's artifact is published, and says so in its ID.
         published: ArtifactId::parse(&record.artifact_id).is_ok_and(|id| id.is_published()),
@@ -331,6 +375,8 @@ pub fn template_version(
             })
             .collect(),
         coverage,
+        layers: layers_of(record)?,
+        disk_digest: disk_digest_of(record),
         virtual_size: record.virtual_size,
         runtime: record
             .runtime
@@ -1102,7 +1148,8 @@ impl Resources {
         crate::guests::check_version(
             crate::guests::profile_of(runtime.as_ref()),
             request.start.as_ref(),
-            (request.mount_slots.as_ref()).is_some_and(|slots| !slots.is_empty()),
+            (request.mount_slots.as_ref()).is_some_and(|slots| !slots.is_empty())
+                || (request.scratch_disks.as_ref()).is_some_and(|disks| !disks.is_empty()),
         )?;
         let mut body = internal::StoreTemplateRegistration {
             runtime,
@@ -1130,6 +1177,11 @@ impl Resources {
                 .mount_slots
                 .as_ref()
                 .map(|s| same_shape("mount slots", s))
+                .transpose()?,
+            scratch_disks: request
+                .scratch_disks
+                .as_ref()
+                .map(|disks| same_shape("scratch disks", disks))
                 .transpose()?,
             tools_release: request.tools_release.clone(),
             verified: None,

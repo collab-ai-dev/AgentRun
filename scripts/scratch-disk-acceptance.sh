@@ -389,16 +389,15 @@ scratch_mode=$(( 8#750 ))
 request="${report_dir}/scratch-create.json"
 printf '{"source": {"kind": "boot", "template": "scratchy", "vcpus": 1, "mem_mib": 512}, "mounts": [{"name": "scratch", "guest_path": "/scratch", "source": {"kind": "ephemeral", "size_bytes": 1073741824, "fs": "ext4", "owner": "nobody", "mode": %d}, "snapshot_policy": "excluded"}]}\n' \
   "${scratch_mode}" > "${request}"
-template_why="a node's template routes take only provider mount slots, so no template declares a scratch disk; the node builds a base at the first create that names one"
 base_image="${data_dir}/scratch-bases/ext4-1g.img"
 
 # ---------------------------------------------------------------------------------------------
 acc_note "a create mounts a clone"
-acc_unported "put a template with a scratch disk" "${template_why}"
-timed template-put succeeds "put the template scratchy, with no mounts" admin PUT /v1/templates/scratchy \
-  "{\"backend\": \"firecracker\", \"rootfs\": {\"path\": \"${ACC_OVERLAY_MANIFEST:-}\"}, \"mounts\": []}"
-acc_unported "the template put built the base ext4-1g.img" "${template_why}"
-acc_unported "the base is read-only" "${template_why}"
+timed template-put succeeds "put a template with a scratch disk" admin PUT /v1/templates/scratchy \
+  "{\"backend\": \"firecracker\", \"rootfs\": {\"path\": \"${ACC_OVERLAY_MANIFEST:-}\"}, \"mounts\": [], \"scratch_disks\": [{\"size_bytes\": 1073741824, \"fs\": \"ext4\"}]}"
+acc_expect "the template put built the base ext4-1g.img" 1073741824 "$(stat -c %s "${base_image}" 2>&1)"
+acc_expect "the base is read-only" 444 "$(stat -c %a "${base_image}" 2>&1)"
+base_inode="$(stat -c %i "${base_image}" 2> /dev/null)"
 acc_wait_overlay_decoded "${report_dir}/node.log" \
   || { acc_note "the scratchy overlay was never decoded: a byte count would be wrong"; exit 1; }
 timed create create "a create with a scratch disk" --request "${request}"
@@ -410,9 +409,7 @@ if [[ "${scratch_kib}" =~ ^[0-9]+$ ]] && (( scratch_kib >= 900 * 1024 && scratch
 else
   acc_fail "/scratch holds '${scratch_kib}' KiB, not between 900 MiB and 1 GiB"
 fi
-if [[ -e "${base_image}" ]]; then
-  acc_note "the base the create built: $(stat -c 'mode %a, %s bytes, %b blocks of %B' "${base_image}")"
-fi
+acc_expect "the create built no other base" "${base_inode:-no base}" "$(stat -c %i "${base_image}" 2>&1)"
 # The tools drive is drive 0 and the root's writable disk the drive after it; the scratch disk
 # comes after the root's images, which are drives only where the node attaches them as such.
 root_drive=1

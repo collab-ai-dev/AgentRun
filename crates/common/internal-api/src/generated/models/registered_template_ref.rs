@@ -41,6 +41,9 @@ pub struct RegisteredTemplateRef {
     /// The version's mount slots. A boot of the version holds a read-only placeholder at each fixed guest path; the create's own mounts arrive bound. Absent is none.
     #[serde(rename = "mount_slots", skip_serializing_if = "Option::is_none")]
     pub mount_slots: Option<Vec<models::TemplateMountSlot>>,
+    /// The scratch disks that the version declares. A node that holds the version builds the base of each ahead of the creates that mount it. Absent is none.
+    #[serde(rename = "scratch_disks", skip_serializing_if = "Option::is_none")]
+    pub scratch_disks: Option<Vec<models::TemplateScratchDisk>>,
     #[serde(rename = "start_vm", skip_serializing_if = "Option::is_none")]
     pub start_vm: Option<models::TemplateStartVm>,
 }
@@ -72,6 +75,7 @@ impl RegisteredTemplateRef {
             tools: None,
             kernels: None,
             mount_slots: None,
+            scratch_disks: None,
             start_vm: None,
         }
     }

@@ -295,6 +295,13 @@ impl MountPlane for PlaneMounts {
             })
     }
 
+    fn prepare_scratch_base(&self, shape: ScratchShape) -> Result<(), BoxError> {
+        self.plane
+            .prepare_scratch(shape)
+            .map(drop)
+            .map_err(BoxError::new)
+    }
+
     fn evict_scratch_bases(
         &self,
         is_named: &dyn Fn(&str) -> bool,

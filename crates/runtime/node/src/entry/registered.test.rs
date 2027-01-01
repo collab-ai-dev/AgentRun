@@ -177,6 +177,7 @@ fn publish(node: &FakeNode, layers: usize) -> Published {
     let reference = internal::RegisteredTemplateRef {
         runtime: None,
         mount_slots: None,
+        scratch_disks: None,
         start_vm: None,
         artifact_id: format!("art1-t0a1b2c3-{}", "0123456789abcdef".repeat(2)),
         manifest_digest: upper_digest(&manifest),

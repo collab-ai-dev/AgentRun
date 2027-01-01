@@ -153,6 +153,7 @@ fn registration(node: &FakeNode, name: &str, manifest: PathBuf) -> TemplateRegis
             .to_owned(),
         manifest,
         mounts: Vec::new(),
+        scratch_disks: Vec::new(),
         start: Some(serde_json::json!({
             "argv": ["python3", "-m", "http.server"],
             "readiness": {"probe": {"kind": "tcp", "port": 8000}, "period_ms": 100, "timeout_secs": 30},
@@ -453,6 +454,7 @@ fn the_node_file_s_templates_register_and_a_broken_one_is_skipped() {
         remote_rootfs: Some(RemoteRootfs { manifest_path }),
         mounts: Vec::new(),
         start: None,
+        scratch_disks: Vec::new(),
     };
     settings
         .artifacts
@@ -1343,4 +1345,54 @@ fn a_uefi_node_registers_a_whole_disk_of_its_own_runtime_and_no_other_root() {
         .register_template(&start("win", manifest))
         .unwrap_err();
     assert!(error.to_string().contains("own runtime"), "{error}");
+}
+
+/// The bases of the scratch disks that a template declares stand once it is registered, and a
+/// second registration builds again one that the disk guard took. A disk larger than the node
+/// sells has none, and a full filesystem is given none.
+#[test]
+fn a_registration_builds_the_bases_of_its_scratch_disks() {
+    let mounts = tempfile::tempdir().unwrap();
+    let plane = crate::testing::live_mounts(mounts.path(), 1);
+    let node = FakeNode::local_mounting(plane, |settings| {
+        settings.guest = Some(kit(&settings.system_dir));
+    });
+    let work = tempfile::tempdir().unwrap();
+    let manifest = overlay_root(work.path(), &work.path().join("origin"), 1, 0x41);
+    let register = |name: &str, disks: Vec<serde_json::Value>| {
+        let registration = TemplateRegistration {
+            scratch_disks: disks,
+            ..registration(&node, name, manifest.clone())
+        };
+        node.engine().register_template(&registration)
+    };
+    let disk = |gib: u64, fs: &str| serde_json::json!({"size_bytes": gib << 30, "fs": fs});
+    let bases = || {
+        let names = fs::read_dir(mounts.path().join("scratch-bases"));
+        let mut names: Vec<String> = (names.into_iter().flatten())
+            .map(|name| name.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let asked = || vec![disk(1, "ext4"), disk(3, "xfs"), disk(1 << 11, "ext4")];
+    register("py", asked()).unwrap();
+    assert_eq!(bases(), ["ext4-1g.img", "xfs-3g.img"]);
+    let base = mounts.path().join("scratch-bases").join("ext4-1g.img");
+    assert!(fs::metadata(&base).unwrap().permissions().readonly());
+
+    fs::remove_file(&base).unwrap();
+    let again = register("py", asked()).unwrap();
+    assert!(matches!(again, RegisterOutcome::Held(_)));
+    assert!(base.is_file());
+
+    fs::remove_file(&base).unwrap();
+    node.disk.set_at(&node.settings.data_dir, 990_000);
+    register("py", asked()).unwrap();
+    assert!(!base.exists(), "the disk guard would take it again");
+
+    // One that is no disk refuses the whole registration.
+    let refused = register("other", vec![disk(1, "btrfs")]).unwrap_err();
+    assert!(refused.to_string().contains("a scratch disk"), "{refused}");
+    assert!(node.assembly.resolve_template("other").is_err());
 }

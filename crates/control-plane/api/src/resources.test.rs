@@ -78,6 +78,7 @@ fn registration(seed: &str) -> public::TemplateRegistration {
         copies,
         start: None,
         mount_slots: None,
+        scratch_disks: None,
         published: None,
         grants: None,
         tools_release: None,
@@ -153,6 +154,67 @@ fn a_registration_names_a_copy_of_each_object_and_of_no_other() {
     request.root = layer.unwrap().clone();
     let refused = why(&request);
     assert!(refused.contains("disk chain document"), "{refused}");
+}
+
+/// A read of a version names the layers of its root, the base first, and not the image of their
+/// metadata, which a registration keeps before them; and the document of the root's own disk.
+#[test]
+fn a_version_names_its_layers_and_its_own_disk() {
+    let role = RootRole::OverlayLower;
+    let (base, _) = test_support::image("base", role.clone());
+    let (change, _) = test_support::image("change", role);
+    let layers = vec![base.digest(), change.digest()];
+    let (metadata, _) = test_support::image("metadata", RootRole::OverlayMetadata { layers });
+    let held = |images: &[&agentrun_artifact_format::Frozen<Manifest>]| {
+        let mut record = crate::testkit::version(&[]);
+        record.lower_manifests = Some(
+            (images.iter())
+                .map(|image| serde_json::from_slice(image.bytes()).unwrap())
+                .collect(),
+        );
+        record
+    };
+    let named = |record: &internal::StoreTemplateRecord| {
+        let version = template_version(record, None).unwrap();
+        (version.layers.into_iter())
+            .map(|layer| (layer.digest, layer.size_bytes))
+            .collect::<Vec<_>>()
+    };
+    let layer = |image: &agentrun_artifact_format::Frozen<Manifest>| {
+        let stored: u64 = image.document().blobs.iter().map(|blob| blob.size).sum();
+        assert!(stored > 0);
+        (image.digest().to_string(), stored)
+    };
+    assert_eq!(
+        named(&held(&[&metadata, &base, &change])),
+        [layer(&base), layer(&change)]
+    );
+    assert_eq!(named(&held(&[&base])), [layer(&base)]);
+    // A whole disk lies over none.
+    let mut whole = held(&[]);
+    assert_eq!(named(&whole), []);
+    whole.lower_manifests = None;
+    assert_eq!(named(&whole), []);
+
+    let mut disk = |location: Option<&str>| {
+        whole.durable_location = location.map(str::to_owned);
+        template_version(&whole, None).unwrap().disk_digest
+    };
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let copy = "0190f000aaaa7bbb8ccc000000000001";
+    let location = format!("origin://s3-main/objects/{digest}.{copy}");
+    assert_eq!(disk(Some(&location)), Some(digest));
+    assert_eq!(disk(Some("s3://bucket/x")), None);
+    assert_eq!(disk(None), None);
+
+    // What is no manifest is not passed over: the version would name too few layers.
+    let mut broken = held(&[&base]);
+    broken.lower_manifests.as_mut().unwrap()[0].remove("blobs");
+    let error = template_version(&broken, None).unwrap_err();
+    assert!(
+        error.to_string().contains("no manifest of a layer"),
+        "{error}"
+    );
 }
 
 /// A system that brings its own firmware boots at one shape, with the tools of its own platform.

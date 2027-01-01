@@ -1029,6 +1029,8 @@ pub mod template_runtime;
 pub use self::template_runtime::TemplateRuntime;
 pub mod template_runtime_boot;
 pub use self::template_runtime_boot::TemplateRuntimeBoot;
+pub mod template_scratch_disk;
+pub use self::template_scratch_disk::TemplateScratchDisk;
 pub mod template_sentry_options;
 pub use self::template_sentry_options::TemplateSentryOptions;
 pub mod template_start;

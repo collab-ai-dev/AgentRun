@@ -876,6 +876,9 @@ pub struct TemplateRegistration {
     pub manifest: PathBuf,
     /// Its mount slots.
     pub mounts: Vec<serde_json::Value>,
+    /// The scratch disks its sandboxes are expected to mount, each `{size_bytes, fs}`: the node
+    /// builds their bases with the registration.
+    pub scratch_disks: Vec<serde_json::Value>,
     /// Its start, in the public start's shape.
     pub start: Option<serde_json::Value>,
 }
@@ -1347,6 +1350,12 @@ pub fn configured_registrations(
                 .map(serde_json::to_value)
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|error| format!("template {name}'s mounts: {error}"))?;
+            let scratch_disks = template
+                .scratch_disks
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|error| format!("template {name}'s scratch disks: {error}"))?;
             let start = template
                 .start
                 .as_ref()
@@ -1358,6 +1367,7 @@ pub fn configured_registrations(
                 backend: configured_backend(template.backend).to_owned(),
                 manifest: root.manifest_path.clone(),
                 mounts,
+                scratch_disks,
                 start,
             })
         })
@@ -1446,11 +1456,21 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// Registers a node-configured template: checked, its images decoded, its row saved, then
-    /// held. The same content under its name answers what it holds; other content a conflict.
+    /// held. The same content under its name answers what it holds; other content a conflict. The
+    /// bases of the scratch disks that the registration declares stand once it answers.
     pub fn register_template(
         &self,
         registration: &TemplateRegistration,
     ) -> Result<RegisterOutcome> {
+        let scratch = super::slots::check_scratch_disks(&registration.scratch_disks)?;
+        let outcome = self.hold_registration(registration)?;
+        if !matches!(outcome, RegisterOutcome::Conflict { .. }) {
+            self.prepare_scratch_bases(&scratch);
+        }
+        Ok(outcome)
+    }
+
+    fn hold_registration(&self, registration: &TemplateRegistration) -> Result<RegisterOutcome> {
         let core = &self.core;
         core.check_alive()?;
         check_template_name(&registration.name)?;

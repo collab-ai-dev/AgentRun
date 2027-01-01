@@ -25,6 +25,8 @@ use std::time::{Duration, Instant};
 
 use agentrun_internal_api::models as internal;
 use agentrun_metrics::LabelSet;
+use agentrun_mounts::ScratchShape;
+use agentrun_mounts::declaration::ScratchFs;
 use agentrun_node::{Engine, METRICS, TemplateTargetState};
 use agentrun_vmm_driver::Driver;
 use parking_lot::{Condvar, Mutex};
@@ -86,6 +88,9 @@ pub trait Puller: Send + Sync {
     fn pull(&self, template: &internal::RegisteredTemplateRef) -> PullEnd;
     /// A target became held.
     fn became_held(&self);
+    /// A target that declares `disks` became held: the node builds the base of each ahead of the
+    /// creates that mount it.
+    fn prepare_scratch(&self, _disks: &[internal::TemplateScratchDisk]) {}
     /// A push named `templates`: the node lets go of what it holds at their head of the
     /// templates it does not name.
     fn let_go_heads(&self, _templates: &[internal::RegisteredTemplateRef]) {}
@@ -107,6 +112,9 @@ struct Entry {
     phase: TargetPhase,
     /// Failed pulls since the last that held.
     failures: u32,
+    /// Whether the bases of its scratch disks were asked for since it became held. The disk guard
+    /// may take one away, and the create that mounts it builds it again.
+    scratch_asked: bool,
 }
 
 impl Entry {
@@ -163,6 +171,8 @@ struct Step {
     starts: Vec<internal::RegisteredTemplateRef>,
     /// Whether a target became held.
     became_held: bool,
+    /// The scratch disks of the targets that became held, whose bases are to be built.
+    scratch: Vec<internal::TemplateScratchDisk>,
     /// The earliest retry still ahead.
     next_retry: Option<Instant>,
 }
@@ -234,6 +244,7 @@ impl PushedTemplates {
                     template: template.clone(),
                     phase: TargetPhase::Wanted,
                     failures: 0,
+                    scratch_asked: false,
                 },
             };
             entries.push(entry);
@@ -282,6 +293,10 @@ impl PushedTemplates {
             entry.phase = match std::mem::replace(&mut entry.phase, TargetPhase::Wanted) {
                 _ if held => {
                     step.became_held |= entry.phase != TargetPhase::Held;
+                    if !std::mem::replace(&mut entry.scratch_asked, true) {
+                        step.scratch
+                            .extend(entry.template.scratch_disks.iter().flatten().cloned());
+                    }
                     entry.failures = 0;
                     TargetPhase::Held
                 }
@@ -292,6 +307,7 @@ impl PushedTemplates {
                 // Given back, retry passed, or wanted.
                 _ => TargetPhase::Wanted,
             };
+            entry.scratch_asked &= held;
             if entry.phase == TargetPhase::Wanted && pulling < MAX_PULLS {
                 entry.phase = TargetPhase::Pulling;
                 pulling += 1;
@@ -340,6 +356,9 @@ impl PushedTemplates {
                 }
                 for template in step.starts {
                     self.spawn_pull(puller, template);
+                }
+                if !step.scratch.is_empty() {
+                    puller.prepare_scratch(&step.scratch);
                 }
             }
             let mut state = self.state.lock();
@@ -522,6 +541,20 @@ impl<D: Driver + 'static> Puller for EnginePuller<D> {
             startups.relay_images(&self.engine);
         }
         self.engine.wake_hydration();
+    }
+
+    fn prepare_scratch(&self, disks: &[internal::TemplateScratchDisk]) {
+        let shapes: Vec<ScratchShape> = (disks.iter())
+            .filter_map(|disk| {
+                let fs = match disk.fs {
+                    internal::NodeMountEphemeralFs::Ext4 => ScratchFs::Ext4,
+                    internal::NodeMountEphemeralFs::Xfs => ScratchFs::Xfs,
+                };
+                // One that no node can address is refused to the create that mounts it.
+                ScratchShape::of_size(fs, disk.size_bytes).ok()
+            })
+            .collect();
+        self.engine.prepare_scratch_bases(&shapes);
     }
 
     fn let_go_heads(&self, templates: &[internal::RegisteredTemplateRef]) {

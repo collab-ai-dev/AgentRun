@@ -528,19 +528,38 @@ published() { # <label> <sandbox> <body>: a publication followed to its end; sta
   return 1
 }
 
-layers_unported="AgentRun's origin keeps no manifest and its template record names none, so a version's layers are not read"
+images_of() { # <name> <layers|disk>: the digests of the layers of a template's latest version, base first, or
+              # the digest of its root's own disk
+  local record="${report_dir}/$1-version.json" read='" ".join(l["digest"] for l in d["layers"])' out
+  [[ "$2" == disk ]] && read='d["disk_digest"]'
+  http "${record}" GET "${api_url}/v1/templates/${tenant_id}/$1" "${tenant_token}" > /dev/null
+  out="$(jpy "${record}" "${read}" 2> /dev/null)"
+  printf '%s\n' "${out:-no $2 in the record of $1}"
+}
 
 operation_names() { # <field>: what the ended publication ${pub_op} made, by its result
   jv "${ops_dir}/${pub_op}.json" "result.template.$1"
 }
 
-captured() { # <label> <name>: the version's one checkpoint is what the publication captured of its source
+one_layer_more() { # <name> <source>: the version's layers are those of its source and one over them
+  local next kept
+  next="$(images_of "$1" layers)"
+  kept="$(images_of "$2" layers)"
+  if [[ "${next}" == "${kept} sha256:"* && "${next#"${kept} "}" != *" "* ]]; then
+    acc_pass "the version keeps its source's layer and adds one"
+  else
+    acc_fail "the version keeps its source's layer and adds one: it has ${next}, its source ${kept}"
+  fi
+}
+
+captured() { # <label> <name> <source>: the version's one checkpoint is what the publication captured of its
+             # source, a sandbox of the template <source>, over that template's own images
   local record="${report_dir}/$2-registration.json"
   http "${record}" GET "${store_url}/internal/v1/templates/${tenant_id}/$2?reader=${tenant_id}" "${secrets}/store-token" > /dev/null
   acc_expect "$1: the snapshot is the capture, made from its source" "$(operation_names startup_artifact_id) source" \
     "$(jpy "${record}" '"%s %s" % (d["startups"][0]["artifact_id"], d["startups"][0]["producer"])')"
-  acc_unported "$1: the version keeps its source's layers" "${layers_unported}"
-  acc_unported "$1: and its disk stands on its source's" "${layers_unported}"
+  acc_expect "$1: the version keeps its source's layers" "$(images_of "$3" layers)" "$(images_of "$2" layers)"
+  acc_expect "$1: and its disk stands on its source's" "$(images_of "$3" disk)" "$(images_of "$2" disk)"
 }
 
 upload() { # <label> <out>: the overlay root acc_overlay_root last made, uploaded to the cell's origin;
@@ -1402,7 +1421,7 @@ for direct in report.get("direct") or []:
   else
     acc_fail "drill-layered: its record's startups[0].artifact_id is ${art:-absent}"
   fi
-  acc_unported "the version keeps its source's layer and adds one" "${layers_unported}"
+  one_layer_more drill-layered drill-overlay
   create "$(restore_body "$(tref drill-layered)")"
   id="${sid}"
   acc_expect "drill-layered: a restore answers" 201 "${st}"
@@ -1445,7 +1464,7 @@ section_memory() {
   fi
   guest "${source}" "echo ${token1} > /dev/shm/held && echo ${token1} > /root/held && sync" > /dev/null
   published "drill-held" "${source}" "{\"name\":\"drill-held\",\"origin\":\"${origin_id}\",\"memory\":\"source\"}"
-  captured drill-held drill-held
+  captured drill-held drill-held drill-base
   end_sandbox "${source}"
   call "${tenant_token}" GET "/v1/templates/${tenant_id}/drill-held"
   acc_expect "drill-held: the version holds exactly one startup snapshot" 1 "$(jpy "${last}" 'len(d["startups"])')"
@@ -1467,7 +1486,7 @@ section_memory() {
     guest "${restored}" "echo ${token2} > /dev/shm/again && echo ${token2} > /root/again && sync" > /dev/null
     published "drill-held-again" "${restored}" \
       "{\"name\":\"drill-held-again\",\"origin\":\"${origin_id}\",\"memory\":\"source\"}"
-    captured drill-held-again drill-held-again
+    captured drill-held-again drill-held-again drill-held
     end_sandbox "${restored}"
     create "$(restore_body "$(tref drill-held-again)")"
     again="${sid}"

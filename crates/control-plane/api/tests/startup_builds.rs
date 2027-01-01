@@ -376,7 +376,8 @@ async fn a_build_tells_its_node_the_slots_of_the_version() {
         {"name": "cache", "provider": "nas", "access": "read_only", "guest_path": "/cache",
             "required": false},
     ]);
-    let more = json!({"mount_slots": slots});
+    let disks = json!([{"size_bytes": 1 << 30, "fs": "xfs"}]);
+    let more = json!({"mount_slots": slots, "scratch_disks": disks});
     register_template_of(&cell.store, cell.tenant(), "python", 1, more).await;
     for at in 0..2 {
         restate(&cell, at, |_, traits| {
@@ -386,7 +387,9 @@ async fn a_build_tells_its_node_the_slots_of_the_version() {
     let accepted = build(&cell, json!({}), "m-1").await;
     assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
     let (_, request) = plan(&cell, &accepted).await;
-    let told = &request["workload"]["start"]["registered"]["mount_slots"];
+    let registered = &request["workload"]["start"]["registered"];
+    assert_eq!(registered["scratch_disks"], disks);
+    let told = &registered["mount_slots"];
     let paths: Vec<_> = told
         .as_array()
         .unwrap()

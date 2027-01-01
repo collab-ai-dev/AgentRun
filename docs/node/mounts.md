@@ -252,6 +252,13 @@ shape, built once under a lock of the shape with `mkfs` and 4096-byte blocks (an
 journal unwritten; the guest mounts it with `noinit_itable`). Bases live in `scratch-bases/` of the first data directory, published
 without a sync (the node claims the directory per host incarnation); the disk guard evicts unused bases.
 
+- **Ahead of the first create**: a template may declare up to four scratch disks, `scratch_disks`, each a size and a
+filesystem. The node builds the base of each as it registers the template (`PUT /v1/templates/{name}`, or the node file at
+each start), and a node of a cell as it comes to hold a version that the cell distributes to it. So the first create there
+waits for no `mkfs`. The declaration binds no create: one still declares each disk that it mounts, and may declare any
+other. Nothing is built for a disk larger than the guest volume the node sells, nor while the disk guard evicts. A base
+that fails is built, or refused with its reason, by the create that mounts it.
+
 - **The VM** gets each disk as a drive after the root's, in name order: a local copy-on-write delta of its own over the
 shared base ([node/disks/roots.md](disks/roots.md#scratch-disks)), so a teardown removes nothing of the base.
 

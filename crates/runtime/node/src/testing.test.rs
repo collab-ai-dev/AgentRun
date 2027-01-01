@@ -5633,7 +5633,15 @@ impl FakeNode {
 
     /// [`FakeNode::local`] that runs the mount plane `mounts`.
     pub fn local_with_mounts(mounts: Arc<dyn crate::subsystems::MountPlane>) -> FakeNode {
-        FakeNode::build(TemplateHooks::default(), |_| {}, true, Some(mounts))
+        FakeNode::local_mounting(mounts, |_| {})
+    }
+
+    /// [`FakeNode::local_with_mounts`] with its settings changed by `tune`.
+    pub fn local_mounting(
+        mounts: Arc<dyn crate::subsystems::MountPlane>,
+        tune: impl FnOnce(&mut EngineSettings),
+    ) -> FakeNode {
+        FakeNode::build(TemplateHooks::default(), tune, true, Some(mounts))
     }
 
     /// [`FakeNode::local`] with its settings changed by `tune`.

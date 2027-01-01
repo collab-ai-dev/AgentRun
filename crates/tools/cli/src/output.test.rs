@@ -48,6 +48,10 @@ fn version() -> TemplateVersion {
             ready: true,
             ..StartupCheckpoint::default()
         }],
+        layers: vec![models::TemplateLayer {
+            digest: format!("sha256:{}", "b".repeat(64)),
+            size_bytes: 4096,
+        }],
         ..TemplateVersion::default()
     }
 }
@@ -187,6 +191,7 @@ fn a_registration_says_whether_it_made_a_version() {
         "{text}"
     );
     assert!(text.contains("artifact-s (2 vCPU, 1024 MiB)"), "{text}");
+    assert!(text.contains("bb (4096 bytes)\n"), "{text}");
     let value = Output::TemplateVersion {
         version: Box::new(version()),
         created: Some(true),

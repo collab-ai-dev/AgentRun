@@ -515,6 +515,20 @@ impl Output {
                                 .join(", ")
                         },
                     ),
+                    (
+                        "layers",
+                        if version.layers.is_empty() {
+                            "-".to_string()
+                        } else {
+                            (version.layers.iter())
+                                .map(|layer| {
+                                    format!("{} ({} bytes)", layer.digest, layer.size_bytes)
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        },
+                    ),
+                    ("disk_digest", or_dash(version.disk_digest.clone())),
                     ("created_at_ms", version.created_at_ms.to_string()),
                 ];
                 if let Some(created) = created {

@@ -107,6 +107,10 @@ reference for the placeholders alone. Placement counts the providers of the boun
 of the required slots. A create from a snapshot binds none: it carries the mounts its sandbox had. A template a node's own file configures has its slots
 there, and that node binds them by the same rule.
 
+A version may also declare `scratch_disks`, the sizes and filesystems of the scratch disks its sandboxes are expected to mount. They are part of
+its content, a version published from a sandbox keeps those of its source, and they bind no create: each node the version is distributed to builds their
+empty filesystems ahead ([node/mounts.md](../node/mounts.md#scratch-disks)). A version whose guest mounts no disk of the host is refused with one.
+
 ### Versions and holds
 
 | Route | Behavior |

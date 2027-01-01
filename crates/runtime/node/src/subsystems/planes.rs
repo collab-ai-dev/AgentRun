@@ -594,6 +594,12 @@ pub trait MountPlane: Send + Sync {
     /// Releases the sandbox's mount sessions after its run ended.
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
 
+    /// Builds the base of a scratch disk of `shape` where none stands, so that the first start
+    /// that mounts one does not wait for it.
+    fn prepare_scratch_base(&self, _shape: agentrun_mounts::ScratchShape) -> Result<(), BoxError> {
+        Ok(())
+    }
+
     /// Removes each scratch base that no mount session holds, that was not handed out lately and
     /// whose file name `is_named` does not know; answers how many went and their bytes on disk.
     fn evict_scratch_bases(
