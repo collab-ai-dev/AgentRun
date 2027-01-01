@@ -9,12 +9,13 @@
 
 mod support;
 
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -319,7 +320,8 @@ fn a_server_killed_in_a_read_of_its_own_device_gives_it_up() {
 #[test]
 fn no_write_is_lost_as_a_server_is_killed() {
     const NAME: &str = "no_write_is_lost_as_a_server_is_killed";
-    const WRITES: u64 = 600;
+    /// The blocks that both writers go round, each its half, until the next server has served them.
+    const AREA: u64 = 600;
 
     fn stored(dir: &Path) -> FileDisk {
         let mut options = OpenOptions::new();
@@ -328,7 +330,8 @@ fn no_write_is_lost_as_a_server_is_killed() {
         file.set_len(SIZE).unwrap();
         FileDisk(file)
     }
-    let block = |n: u64| vec![(n % 250) as u8 + 1; BLOCK];
+    // Another content for each write of the same block.
+    let block = |n: u64| vec![(n % 251) as u8 + 1; BLOCK];
 
     match role() {
         Some(Role::First(dir)) => serve(disk(2, false), stored(&dir)),
@@ -345,34 +348,48 @@ fn no_write_is_lost_as_a_server_is_killed() {
     let dev_id = server.device();
     let path = format!("/dev/ublkb{dev_id}");
     let done = Arc::new(AtomicU64::new(0));
+    let enough = Arc::new(AtomicBool::new(false));
     let writers: Vec<_> = (0..2u64)
         .map(|writer| {
             let (path, done) = (path.clone(), Arc::clone(&done));
+            let enough = Arc::clone(&enough);
             thread::spawn(move || {
                 let file = direct(&path, true).unwrap();
-                for n in (writer..WRITES).step_by(2) {
-                    write(&file, n * BLOCK as u64, &block(n)).unwrap();
+                let mut last = BTreeMap::new();
+                let mut n = writer;
+                while !enough.load(Ordering::Relaxed) {
+                    write(&file, n % AREA * BLOCK as u64, &block(n)).unwrap();
+                    last.insert(n % AREA, n);
                     done.fetch_add(1, Ordering::Relaxed);
+                    n += 2;
                 }
+                last
             })
         })
         .collect();
     let written = || done.load(Ordering::Relaxed);
-    assert!(within(SOON, || written() > WRITES / 6));
+    assert!(within(SOON, || written() > AREA / 6));
     server.kill();
     assert!(within(END, || server.ended()), "{}", server.stacks());
     let at_the_kill = written();
     let next = Server::next(NAME, dir.path(), dev_id);
+    // They write on until the next server has served them for a while, so the kill is never late.
+    let went_on = within(HEARD, || written() > at_the_kill + AREA / 6);
+    enough.store(true, Ordering::Relaxed);
+    assert!(went_on, "{} writes after {at_the_kill}", written());
     let ended = within(HEARD, || writers.iter().all(|w| w.is_finished()));
-    assert!(ended, "{} of {WRITES} writes ended", written());
+    assert!(ended, "a writer waits after {} writes", written());
+    let mut last = BTreeMap::new();
     for writer in writers {
-        writer.join().unwrap();
+        last.extend(writer.join().unwrap());
     }
-    eprintln!("{at_the_kill} of {WRITES} writes ended before the take-over");
-    assert!(at_the_kill < WRITES, "the kill came after the last write");
+    eprintln!(
+        "{at_the_kill} of {} writes ended before the take-over",
+        written()
+    );
     let file = direct(&path, false).unwrap();
-    for n in 0..WRITES {
-        let found = read(&file, n * BLOCK as u64, BLOCK).unwrap();
+    for (at, n) in last {
+        let found = read(&file, at * BLOCK as u64, BLOCK).unwrap();
         assert!(found == block(n), "write {n}");
     }
     drop(file);
