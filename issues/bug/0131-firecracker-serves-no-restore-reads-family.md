@@ -3,9 +3,11 @@ id: 131
 title: "Firecracker serves no vmm_restore_reads_total, and the driver interface's collect_metrics has no caller"
 type: bug
 labels: [type/bug, area/vmm, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 3d02b739"
 ---
 
 ## Summary
@@ -34,7 +36,7 @@ None: the evidence is the code path the summary names.
 
 ## Analysis
 
-Inferred from code reading; marked as a hypothesis until a run confirms it. Not yet fixed.
+Found by code reading. Fixed since.
 
 ## Proposed next steps
 
@@ -43,8 +45,8 @@ Inferred from code reading; marked as a hypothesis until a run confirms it. Not 
 
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix: `a_restore_is_counted_by_how_it_read`; the driver interface has no `collect_metrics` any more.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green: the CI run of `98f771ad` on Linux ran the whole workspace; three tests failed in it, two that assume a data directory of the host and one that did not wait for a hook, and none of them is about this issue.
 
 ## References
 

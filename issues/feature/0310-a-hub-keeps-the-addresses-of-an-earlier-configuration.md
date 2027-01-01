@@ -3,9 +3,11 @@ id: 310
 title: "A node's hub keeps the addresses and inner routes of an earlier configuration"
 type: feature
 labels: [type/feature, area/node, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in fa6021ab"
 ---
 
 ## Summary
@@ -32,8 +34,8 @@ After the hub stands, list the addresses of the links that the node made (both e
 
 ## Acceptance criteria
 
-- [ ] A start with another uplink subnet and another pool leaves no address and no route of the old ones, on either side.
-- [ ] An address on a link that the node did not make is left alone.
+- [x] A start with another uplink subnet and another pool leaves no address and no route of the old ones, on either side: `a_start_with_other_pools_leaves_no_address_and_no_route_of_the_old_ones`.
+- [x] An address on a link that the node did not make is left alone: the same test.
 
 ## References
 

@@ -3,9 +3,11 @@ id: 78
 title: "A keeper ends runs of a restore burst: a backing whose open runs is listed as ended, or closed as unheld, and the verdict lands once the row runs"
 type: bug
 labels: [type/bug, area/node, area/remote, priority/p1, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-09
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 6da4b306"
 ---
 
 ## Summary

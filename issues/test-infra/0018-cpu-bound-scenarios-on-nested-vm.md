@@ -3,9 +3,11 @@ id: 18
 title: "R1 burst.simulated-50 and R2 replica-loss are CPU-bound on the nested development VM"
 type: test-infra
 labels: [type/test-infra, area/harness, platform/aarch64, priority/p2, needs/bare-metal]
-status: open
+status: closed
 opened: 2026-12-04
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in b106f18e"
 ---
 
 ## Summary

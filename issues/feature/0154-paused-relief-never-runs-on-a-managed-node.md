@@ -3,9 +3,11 @@ id: 154
 title: "Paused relief never runs on a managed node: high or critical disk pressure brings no archive forward and deletes no uncovered checkpoint"
 type: feature
 labels: [type/feature, area/publication, area/node, priority/p2]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 3d02b739 and 2e15b4b8"
 ---
 
 ## Summary
@@ -30,8 +32,8 @@ None.
 
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix: `delayed_archives_are_brought_forward_before_any_pause_is_deleted`.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green: the CI run of `98f771ad` on Linux ran the whole workspace; three tests failed in it, two that assume a data directory of the host and one that did not wait for a hook, and none of them is about this issue.
 
 ## References
 

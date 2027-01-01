@@ -3,9 +3,11 @@ id: 60
 title: "Workspace tests fail on a root x86_64 host with a tmpfs /tmp and 240 CPUs: six tests assume the development host and one Linux-only test never ran"
 type: test-infra
 labels: [type/test-infra, area/harness, area/node, area/guest, platform/x86_64, priority/p2]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 056a524b and e69344ae"
 ---
 
 ## Summary

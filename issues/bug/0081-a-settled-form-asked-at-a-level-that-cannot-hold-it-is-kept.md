@@ -3,9 +3,11 @@ id: 81
 title: "A settled form asked at a level that cannot hold it is kept, not refused: flat_disk at head or hot, flat_memory below full"
 type: bug
 labels: [type/bug, area/control-plane, priority/p3]
-status: in-progress
+status: closed
 opened: 2026-12-09
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in b5eaea10"
 ---
 
 ## Summary

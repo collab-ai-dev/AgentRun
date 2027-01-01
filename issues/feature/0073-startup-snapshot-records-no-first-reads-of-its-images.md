@@ -3,9 +3,11 @@ id: 73
 title: "A startup checkpoint records no first reads of its overlay images: a first start across nodes fetches each of their reads from the origin as the guest faults"
 type: feature
 labels: [type/feature, area/node, area/remote, area/publication, priority/p2, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M7
+resolution: "fixed in a48ed3f2"
 ---
 
 ## Summary

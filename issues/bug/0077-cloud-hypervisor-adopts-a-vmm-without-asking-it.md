@@ -3,9 +3,11 @@ id: 77
 title: "Cloud Hypervisor adopts a VMM without asking it: a hung VMM is adopted, a paused VM is adopted running"
 type: bug
 labels: [type/bug, area/vmm, area/node, priority/p2, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 56cec67e"
 ---
 
 ## Summary

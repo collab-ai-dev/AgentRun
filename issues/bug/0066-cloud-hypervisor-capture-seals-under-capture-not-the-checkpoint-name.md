@@ -3,9 +3,11 @@ id: 66
 title: "A Cloud Hypervisor capture into the node's staging directory seals its drives as `capture.d<i>.cow`, so the node cuts the live writer again"
 type: bug
 labels: [type/bug, area/vmm, area/node, priority/p1, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 9d7fc575"
 ---
 
 ## Summary

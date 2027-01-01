@@ -3,9 +3,11 @@ id: 80
 title: "A template pushed at head or hot is pulled and decoded whole on every node: the levels hold what full holds, where sandbox-lab holds the head and the first reads"
 type: feature
 labels: [type/feature, area/node, area/control-plane, priority/p2]
-status: in-progress
+status: closed
 opened: 2026-12-09
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 784a6c80"
 ---
 
 ## Summary

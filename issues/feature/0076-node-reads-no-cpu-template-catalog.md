@@ -3,9 +3,11 @@ id: 76
 title: "A node reads no CPU template catalog: no node applies a CPU template, and Cloud Hypervisor writes no CPU profile file"
 type: feature
 labels: [type/feature, area/node, area/vmm, priority/p2, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in b655d464"
 ---
 
 ## Summary

@@ -3,9 +3,11 @@ id: 75
 title: "A served backing's close outlasts its 10 s wait when its VM ends: the remote process abandons its tasks, and the node's later closes are refused as already closing"
 type: bug
 labels: [type/bug, area/node, priority/p2, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in d3a50174"
 ---
 
 ## Summary

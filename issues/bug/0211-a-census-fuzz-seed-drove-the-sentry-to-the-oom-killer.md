@@ -3,9 +3,11 @@ id: 211
 title: "A census fuzz seed drove the sentry to the guest's OOM killer"
 type: bug
 labels: [type/bug, area/sentry, priority/p2, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-17
+closed: 2027-01-01
 milestone: S10
+resolution: "fixed in e69344ae"
 ---
 
 ## Summary

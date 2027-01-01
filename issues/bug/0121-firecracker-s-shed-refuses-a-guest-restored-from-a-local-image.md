@@ -3,9 +3,11 @@ id: 121
 title: "Firecracker's shed does not refuse a guest restored from a local image (latent)"
 type: bug
 labels: [type/bug, area/vmm, area/guest, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in b3fb1ff3"
 ---
 
 ## Summary

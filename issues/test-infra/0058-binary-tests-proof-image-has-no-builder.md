@@ -3,9 +3,11 @@ id: 58
 title: "The VMM binary tests' proof image has no builder: their booted-guest tests are skipped wherever nobody made one by hand"
 type: test-infra
 labels: [type/test-infra, area/vmm, area/harness, priority/p2, needs/real-kernel]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in afa32258"
 ---
 
 ## Summary

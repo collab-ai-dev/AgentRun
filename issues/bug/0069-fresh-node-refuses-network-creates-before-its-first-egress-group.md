@@ -3,9 +3,11 @@ id: 69
 title: "A node that just started refuses networked creates for want of an egress worker group: the cell places on it before its first group is prepared"
 type: bug
 labels: [type/bug, area/node, area/control-plane, priority/p2]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in c032177a"
 ---
 
 ## Summary

@@ -3,9 +3,11 @@ id: 70
 title: "A Cloud Hypervisor startup image writes the guest's zero pages as data: its base is not sparse where the design says a page that reads as zero is a hole"
 type: bug
 labels: [type/bug, area/vmm, area/node, priority/p2, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 3f4aae89"
 ---
 
 ## Summary

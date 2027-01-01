@@ -3,9 +3,11 @@ id: 59
 title: "r2.e2b.sdk looks for the pinned SDK only under ~/.cache: it misses the venv verify.py builds under AGENTRUN_E2B_SDK_CACHE or XDG_CACHE_HOME"
 type: test-infra
 labels: [type/test-infra, area/harness, priority/p3]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 1f72c517"
 ---
 
 ## Summary

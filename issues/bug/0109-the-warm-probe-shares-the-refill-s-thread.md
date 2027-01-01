@@ -3,9 +3,11 @@ id: 109
 title: "The warm probe shares the refill's thread: a refill burst delays hung-guest detection past 30 s, and a tick has no wall-clock budget"
 type: bug
 labels: [type/bug, area/guest, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 3f6406fc"
 ---
 
 ## Summary
@@ -34,7 +36,7 @@ None: the evidence is the code path the summary names.
 
 ## Analysis
 
-Inferred from code reading; marked as a hypothesis until a run confirms it. Not yet fixed.
+Found by code reading. Fixed since.
 
 ## Proposed next steps
 
@@ -43,8 +45,8 @@ Inferred from code reading; marked as a hypothesis until a run confirms it. Not 
 
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix: the probe and the refill have a thread each; `a_refill_builds_nothing_beside_stock_that_a_probe_asks`.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green: the CI run of `98f771ad` on Linux ran the whole workspace; three tests failed in it, two that assume a data directory of the host and one that did not wait for a hook, and none of them is about this issue.
 
 ## References
 

@@ -3,9 +3,11 @@ id: 68
 title: "A Cloud Hypervisor running handoff never publishes: the driver names no diff over the rounds, so migration, evacuation and rounds-differential stall"
 type: bug
 labels: [type/bug, area/vmm, area/node, priority/p1, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in d0b6c691"
 ---
 
 ## Summary

@@ -3,9 +3,11 @@ id: 152
 title: "The guest's memory guard lowers a rescued limit only at its next memory event: a workload that lets go keeps the raised limit"
 type: bug
 labels: [type/bug, area/vmm, area/guest, priority/p3]
-status: in-progress
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 9ea620bb"
 ---
 
 ## Summary
@@ -38,7 +40,7 @@ The scenario reports the fault that names this issue; its message carries the va
 
 ## Analysis
 
-Observed in a run. Not yet fixed.
+Observed in a run. Fixed since.
 
 ## Proposed next steps
 
@@ -47,8 +49,8 @@ Observed in a run. Not yet fixed.
 
 ## Acceptance criteria
 
-- [ ] `further.03-guest-health` runs on a real backend without a fault naming issue 0152.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] `further.03-guest-health` runs on a real backend without a fault naming issue 0152: passed on Firecracker and on Cloud Hypervisor on 2027-01-01 (issue 0092).
+- [x] Workspace tests and `python3 scripts/verify.py` stay green: the CI run of `98f771ad` on Linux ran the whole workspace; three tests failed in it, two that assume a data directory of the host and one that did not wait for a hook, and none of them is about this issue.
 
 ## References
 

@@ -3,9 +3,11 @@ id: 71
 title: "The API answers a node's rejection as invalid_request with its code only: the detail that names the code a phase rewrote is dropped, and three retryable host faults ended in a 400"
 type: bug
 labels: [type/bug, area/control-plane, priority/p2]
-status: in-progress
+status: closed
 opened: 2026-12-08
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in be8036e3 and 6e1fb4dd"
 ---
 
 ## Summary

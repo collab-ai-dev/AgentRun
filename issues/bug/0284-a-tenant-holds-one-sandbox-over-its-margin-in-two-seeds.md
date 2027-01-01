@@ -3,9 +3,11 @@ id: 284
 title: "A tenant holds one sandbox more than its limit and margin in two seeds of the simulated store workload"
 type: bug
 labels: [type/bug, area/control-plane, priority/p3]
-status: open
+status: closed
 opened: 2026-12-30
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in b477328e"
 ---
 
 ## Summary

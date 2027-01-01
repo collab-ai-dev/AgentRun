@@ -3,9 +3,11 @@ id: 106
 title: "A take never checks its network against the node: required capabilities, adapter profile and guest families are bound unchecked"
 type: bug
 labels: [type/bug, area/guest, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in e31fe735"
 ---
 
 ## Summary
