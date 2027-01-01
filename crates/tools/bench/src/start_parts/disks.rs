@@ -7,18 +7,26 @@
 //! - `encode`: a sealed delta into a layer of the publication store.
 //! - `decode`: that layer into the pages of a flat file, each window by one thread; compared with
 //!   what the disk read.
+//! - `served-first`, `served-again`: 4 KiB at random places of the layers, decoded through the
+//!   cache that the process's served disks share; then the same places once more, as the next
+//!   sandbox of the image reads them.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agentrun_artifact_format::ObjectName;
 use agentrun_bench::levels::error::{Result, UsageSnafu};
 use agentrun_chains::cut::Drive;
 use agentrun_chains::{BaseSource, DiskChain, VmDir, WriterOptions};
 use agentrun_cow::engine::{CowEngine, EngineOptions};
 use agentrun_identity::TenantId;
-use agentrun_layer_codec::{ChainReader, OpenLayer, ReadScratch};
+use agentrun_layer_codec::{ChainReader, DecodedBlocks, OpenLayer, ReadScratch};
+use agentrun_publication::disk::Span;
 use agentrun_publication::store::PublicationStore;
 use agentrun_publication::{Compression, Stop};
+use agentrun_remote::decoded::DecodedCache;
 use agentrun_remote_reads::SplitMix64;
 use snafu::ensure;
 
@@ -38,6 +46,12 @@ pub struct Args {
     /// The times of each step.
     #[arg(long, default_value_t = 64)]
     times: usize,
+    /// The decoded blocks that are kept, in MiB (`remote.decoded_cache_mib`); 0 keeps none.
+    #[arg(long, default_value_t = 128)]
+    decoded_cache_mib: u64,
+    /// The reads of a served disk.
+    #[arg(long, default_value_t = 8_192)]
+    served_reads: usize,
     /// The threads of the steps that several do at once.
     #[arg(long, value_delimiter = ',', default_values_t = [1usize, 4])]
     threads: Vec<usize>,
@@ -48,6 +62,38 @@ const ROOT: u32 = 1;
 const PIECE: u64 = 64 << 10;
 /// The bytes that one thread decodes at once.
 const WINDOW: u64 = 1 << 20;
+/// The bytes of one read of a served disk.
+const SERVED: usize = 4096;
+
+thread_local! {
+    static SCRATCH: RefCell<ReadScratch> = RefCell::new(ReadScratch::new());
+}
+
+/// A published layer.
+#[derive(Clone)]
+struct Layer {
+    path: PathBuf,
+    name: ObjectName,
+    payload: Span,
+}
+
+/// A reader of `layers`, lowest first, whose decoded blocks `cache` keeps where there is one.
+fn chain_of(
+    layers: &[Layer],
+    size: u64,
+    cache: Option<&Arc<dyn DecodedBlocks>>,
+) -> Result<ChainReader<Vec<u8>>> {
+    let mut opened = Vec::new();
+    for layer in layers {
+        let bytes = std::fs::read(&layer.path).named("a layer's file")?;
+        let open = OpenLayer::open_payload(bytes, layer.payload.into()).named("a layer")?;
+        opened.push(match cache {
+            Some(cache) => open.with_blocks(Arc::clone(cache), layer.name),
+            None => open,
+        });
+    }
+    ChainReader::from_layers(size, opened).named("the chain")
+}
 
 struct Disk {
     drive: Drive,
@@ -181,7 +227,11 @@ pub fn run(args: &Args) -> Result<Vec<Cell>> {
                 &Stop::new(),
             )
             .named("a layer")?;
-            encoded.lock()[number] = Some((store.object_path(&layer.name), layer.payload));
+            encoded.lock()[number] = Some(Layer {
+                path: store.object_path(&layer.name),
+                name: layer.name,
+                payload: layer.payload,
+            });
             Ok(())
         })?;
         cells.push(Cell::of("encode", threads, &each, all).moving(args.delta_mib << 20));
@@ -197,13 +247,7 @@ pub fn run(args: &Args) -> Result<Vec<Cell>> {
     );
     let wanted = whole(&disk)?;
     for &threads in &args.threads {
-        let mut opened = Vec::new();
-        for (path, payload) in &layers {
-            let bytes = std::fs::read(path).named("a layer's file")?;
-            let layer = OpenLayer::open_payload(bytes, (*payload).into());
-            opened.push(layer.named("a layer")?);
-        }
-        let reader = ChainReader::from_layers(size, opened).named("the chain")?;
+        let reader = chain_of(&layers, size, None)?;
         let flat = scratch.path().join(format!("flat-{threads}"));
         let file = std::fs::File::create(&flat).named("the flat file")?;
         file.set_len(size).named("the flat file")?;
@@ -221,6 +265,40 @@ pub fn run(args: &Args) -> Result<Vec<Cell>> {
             return fail("the decode", "the flat file is not what the disk reads");
         }
         std::fs::remove_file(&flat).named("the flat file")?;
+        cells.extend(served(args, threads, &layers, &wanted)?);
+    }
+    Ok(cells)
+}
+
+/// Reads the disk of `layers` at random places, and at the same places again.
+fn served(args: &Args, threads: usize, layers: &[Layer], wanted: &[u8]) -> Result<Vec<Cell>> {
+    let kept = DecodedCache::of_mib(args.decoded_cache_mib);
+    let cache = kept.clone().map(|kept| kept as Arc<dyn DecodedBlocks>);
+    let reader = chain_of(layers, wanted.len() as u64, cache.as_ref())?;
+    let mut rng = SplitMix64::new(11);
+    let blocks = (wanted.len() / SERVED) as u64;
+    let places: Vec<usize> = (0..args.served_reads)
+        .map(|_| rng.below(blocks) as usize * SERVED)
+        .collect();
+    let mut cells = Vec::new();
+    for step in ["served-first", "served-again"] {
+        let before = kept.as_ref().map(|kept| kept.report().hits);
+        let (each, all) = together(threads, places.len(), |number| {
+            let at = places[number];
+            let mut read = [0u8; SERVED];
+            SCRATCH
+                .with_borrow_mut(|scratch| reader.read(at as u64, &mut read, scratch))
+                .named("a read of the served disk")?;
+            if read != wanted[at..at + SERVED] {
+                return fail("a read of the served disk", format!("wrong bytes at {at}"));
+            }
+            Ok(())
+        })?;
+        if let Some((kept, before)) = kept.as_ref().zip(before) {
+            let hits = kept.report().hits - before;
+            eprintln!("{step} by {threads}: {hits} blocks came from the cache");
+        }
+        cells.push(Cell::of(step, threads, &each, all).moving(SERVED as u64));
     }
     Ok(cells)
 }

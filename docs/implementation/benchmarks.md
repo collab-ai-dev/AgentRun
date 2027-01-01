@@ -259,7 +259,7 @@ source's runs, and AgentRun's own where a row names its commit.
 | Placed burst | Creates sent as a scheduler replica sends them, over one placement channel, timed to their settle frames; the consumer holds the checkpoint at `head`, `hot`, `full` or as settled forms | Two nodes | Placement workers by CPU count, one start bound, the ends' own channel, devices started ahead (M-287, M-290, M-301) |
 | Cross-node application populations | A producer builds each template's startup checkpoint from its registration and publishes it; a consumer that never held it is pushed it at a level; origin 1 ms and 30 ms away; five placed bursts of 1,000 to usable | Two nodes, an object store, a delay emulator sized to its delay | The build over served devices that may fill nothing, `nopvspin`, the application settle (M-292, M-293, M-295, M-319) |
 | Host probes | Kernel lock waits by class and process; KVM VM creates and their parts; `epoll_ctl` of the VMMs; VMM exit times; a histogram delta between two scrapes; a page-cache warmer | root, bpftrace | Diagnostic only: no latency of a traced cell is quoted |
-| Parts of a start (`agentrun-bench-start-parts`) | Each part by itself, with no guest. `slots`: a network slot built, taken, recycled and swept in a namespace of its own, with or without others that change links; `processes`: a leaf made, a VMM process built for the stock, taken, spawned without stock and ended; `reads`: the read engine over an origin that answers late, for distant, adjacent, shared and held bytes; `memory`: threads that touch a paged chain; `disks`: a VM's disk laid out and opened by depth, a delta encoded, an image decoded. `reads`, `memory` and `disks` compare what they read with what was written | Linux and root for `slots` and `processes`, a Firecracker for `processes`, userfaultfd for `memory`; else a temporary directory | Nothing yet: with its defaults a part is a check of some seconds |
+| Parts of a start (`agentrun-bench-start-parts`) | Each part by itself, with no guest. `slots`: a network slot built, taken, recycled and swept in a namespace of its own, with or without others that change links; `processes`: a leaf made, a VMM process built for the stock, taken, spawned without stock and ended; `reads`: the read engine over an origin that answers late, for distant, adjacent, shared and held bytes, for fills, and for guests beside fills; `memory`: threads that touch a paged chain; `disks`: a VM's disk laid out and opened by depth, a delta encoded, an image decoded, a served disk read through the decoded cache; `devices`: `ublk` devices started, read, touched as mapped memory and stopped. All but `slots` and `processes` compare what they read with what was written | Linux and root for `slots`, `processes` and `devices`, a Firecracker for `processes`, userfaultfd for `memory`, the ublk driver for `devices`; else a temporary directory | Nothing yet: with its defaults a part is a check of some seconds. [Which command decides which default](#defaults-of-the-remote-process) |
 
 ### Control plane
 
@@ -316,6 +316,34 @@ source's runs, and AgentRun's own where a row names its commit.
 | Residual encode, equal pages | An encode inside a handoff's stop; pages equal to their parent | A snapshot filesystem | Equal pages left out at the ends of a layered checkpoint's runs (M-61) |
 | Capture writes, written pages | Direct against buffered capture; dirty log against pagemap | KVM | M-56, M-57, M-98, holes (M-58) |
 | Guest reclaim | Re-reads after an idle; paced against always-on reclaim | KVM | The reclaim ages (M-49), the pacer (M-55) |
+
+### Defaults of the remote process
+
+Each default of the remote process that a measurement can decide, and the command that prints the figure behind it. Every option named is the
+setting itself, so two runs that differ in it alone compare two values; `B` stands for `agentrun-bench-start-parts`. The figures count only under
+the rules of [Authority](#authority), and a choice that a whole population must confirm says so.
+
+| Setting | Command | Figure |
+|---|---|---|
+| The miss window | `B reads --steps far,row --delay-ms 10 --first-window-kib N` | `row` p50 and its requests, against what `far` takes longer |
+| `remote_read.stream.max_window_bytes` | `B reads --steps row --delay-ms 30 --line-mib 500 --window-kib N` | `row` rate |
+| `remote_read.stream.readahead_percent` | `B reads --steps row --delay-ms 30 --line-mib 500 --readahead-percent N` | `row` rate |
+| `remote_read.hedge.quantile` | `B reads --steps far --reads 2048 --late-one-in 64 --late-ms 200 --hedge-quantile Q`, and with `--no-hedge` | `far` p99 and its requests. Fewer answers than `1 − Q` must be late, or a late one is what the quantile expects |
+| `remote_read.body_stall_percent` | `B reads --steps far --reads 512 --stop-one-in 50 --no-hedge --body-stall-percent N`, and without `--no-hedge` | `far` p99 and its requests. The hedge meets most answers that stop before this bound does |
+| `remote.demand_ceiling` | `B reads --steps far --threads 512 --line-mib 500 --demand-ceiling N` | `far` p50 and rate |
+| `remote.background_budget`, the class floors | `B reads --steps fill,beside --fills 256 --line-mib 500 --background-budget N` | `fill` rate, against `beside` p90 |
+| `remote.window_budget_mib` | `B reads --steps row --threads 64 --line-mib 500 --window-budget-mib N` | `row` rate |
+| The hydration streams | `B reads --steps fill --fills N --fill-kib 4096 --line-mib 500` | `fill` rate |
+| `remote.decoded_cache_mib` | `B disks --disk-mib 768 --decoded-cache-mib N` | `served-again` p50, and the blocks that came from the cache |
+| `remote_memory.device_queues`, `remote_block.device.queues` | `B devices --queues N` | `random` and `touch` rate by threads, against `start` p50 |
+| `remote_block.device.queue_depth`, `.max_io_bytes` | `B devices --queue-depth N --max-io-kib N` | `random` and `row` rate |
+| `remote.device_ring_threads`, `remote.device_io_threads` | `B devices --devices 64 --ring-threads N --io-threads N --delay-us 500` | `random` rate by threads |
+| `remote.memory_read_ahead_kib`, `remote.image_read_ahead_kib` | `B devices --read-ahead-kib N --delay-us 500` | `touch` p50 and rate |
+| `pool.ublk` counts and marks | `B devices --at-once N` | `start` and `stop` p50: what a device that no stock has costs a start. How many are wanted at once only a burst tells |
+
+No command decides the others. `remote_memory.playback_budget_mib` is decided by a restore of a guest larger than the budget. The deadlines
+(`remote_read.guest_read_deadline_secs`, `remote_block.device.worker_stall_secs`) and bounds (`remote.chain_index_mib`,
+`remote_block.lower_device.max_devices`) are limits that a sound host never meets: no speed follows from them.
 
 ### Guest and VMM
 

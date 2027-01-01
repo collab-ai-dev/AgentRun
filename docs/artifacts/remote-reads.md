@@ -396,12 +396,13 @@ with every 50th request 1.5 s late, p99 1,532.7 ms without and 74.3 ms with, for
 
 ## Stalled bodies
 
-A request whose body delivered no byte for `remote_read.body_stall_percent` (50) of the request's
-timeout is given up as retryable; the connection closes, so the origin stops sending, and the request
-goes whole to the next attempt. A stall bound under 1 s gives nothing up; 0 gives nothing up; above 100
-is refused. A give-up spends a token that completed requests earn (five in a hundred, eight held); a
-stall with no token waits for its attempt's deadline. **Measured**: with every 50th body stopping, p99 was 5,042.3 ms giving
-nothing up and 2,574.1 ms giving up at half the 5 s attempt timeout; with the p95 hedge as well, about 116 ms (M-74).
+A request whose body delivered no byte for `remote_read.body_stall_percent` (50) of the request's timeout is given up
+as retryable; the connection closes, so the origin stops sending, and the request goes whole to the next attempt. A
+stall bound under 1 s gives nothing up, and a request has a little less than its attempt: with attempts of 5 s a
+percent up to 20 gives nothing up, as 0 does. Above 100 is refused. A give-up spends a token that completed requests
+earn (five in a hundred, eight held); a stall with no token waits for its attempt's deadline. **Measured**: with every
+50th body stopping, p99 was 5,042.3 ms giving nothing up and 2,574.1 ms giving up at half the 5 s attempt timeout;
+with the p95 hedge as well, about 116 ms (M-74).
 
 ## Retries
 

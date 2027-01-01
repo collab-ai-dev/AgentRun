@@ -6,6 +6,7 @@
 //! - `reads`: the read engine over an origin that answers after a set delay.
 //! - `memory`: threads that read a memory chain through the pager.
 //! - `disks`: a VM's writable disk laid out and opened, a sealed delta encoded, an image decoded.
+//! - `devices`: block devices that a process serves, started, read and stopped.
 //!
 //! Each prints one JSON report, whose figures `scripts/bench-compare.py` compares. What a part
 //! reads is checked against what was written. With its defaults a part runs for some seconds.
@@ -15,11 +16,15 @@
 #![deny(unsafe_code)]
 
 mod cell;
+mod devices;
 mod disks;
+#[cfg(target_os = "linux")]
+mod mapping;
 mod memory;
 mod processes;
 mod reads;
 mod slots;
+mod stopping;
 
 use std::process::ExitCode;
 
@@ -51,6 +56,8 @@ enum Part {
     Memory(memory::Args),
     /// Lays out, opens, encodes and decodes disks.
     Disks(disks::Args),
+    /// Starts, reads and stops block devices that this process serves.
+    Devices(devices::Args),
 }
 
 impl Part {
@@ -61,6 +68,7 @@ impl Part {
             Part::Reads(_) => "reads",
             Part::Memory(_) => "memory",
             Part::Disks(_) => "disks",
+            Part::Devices(_) => "devices",
         }
     }
 
@@ -71,6 +79,7 @@ impl Part {
             Part::Reads(args) => reads::run(args),
             Part::Memory(args) => memory::run(args),
             Part::Disks(args) => disks::run(args),
+            Part::Devices(args) => devices::run(args),
         }
     }
 }

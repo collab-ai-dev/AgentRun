@@ -162,9 +162,13 @@ agentrun-node-channel.workspace = true
 agentrun-node-config.workspace = true
 agentrun-placement-actor.workspace = true
 agentrun-owner-ingress.workspace = true
+# The start's parts: the first-byte times of their own origin.
+agentrun-origin.workspace = true
 # The start's parts: the pager over a chain, a sealed delta's layer, and the read engine.
 agentrun-pager.workspace = true
 agentrun-publication.workspace = true
+# The start's parts: the cache of decoded blocks that every served disk reads through.
+agentrun-remote.workspace = true
 agentrun-remote-reads.workspace = true
 # The density bench tells a node's empty VMMs from guests by their run directories.
 agentrun-vmm-driver.workspace = true
@@ -223,10 +227,12 @@ tokio-util.workspace = true
 tonic.workspace = true
 tower.workspace = true
 
-# The start's parts: userfaultfd, the memory that it pages, and the names of network namespaces.
+# The start's parts: userfaultfd, the devices that the remote process serves, the memory that is
+# paged, and the names of network namespaces.
 [target.'cfg(target_os = "linux")'.dependencies]
 agentrun-uffd-sys.workspace = true
-rustix = { workspace = true, features = ["mm", "mount", "param", "process", "time"] }
+agentrun-ublk.workspace = true
+rustix = { workspace = true, features = ["fs", "mm", "mount", "param", "process", "time"] }
 
 # The acceptance scenarios: every process of a node and a cell composed in one process, with the
 # SDK and the CLI as clients (a tools crate may depend on any crate).
@@ -251,7 +257,6 @@ agentrun-metrics.workspace = true
 agentrun-mount-server = { workspace = true, features = ["test-support"] }
 agentrun-node.workspace = true
 agentrun-node-store = { workspace = true, features = ["test-support"] }
-agentrun-origin.workspace = true
 agentrun-placement-wire.workspace = true
 agentrun-scheduling.workspace = true
 agentrun-secret-file.workspace = true

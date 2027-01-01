@@ -18,10 +18,11 @@ A change that doubles the requests of a restore, or holds a lock longer, passes 
 
 ## Current behavior
 
-- `crates/tools/bench` measures codecs, checksums, lifecycle levels and whole populations. It has no bench of one step of the remote process.
+- `agentrun-bench-start-parts` has the remote process's steps: `reads` for windows, hedges, budgets and fills over an origin with a set delay and line, or over one that stops amid some answers, `disks` for the decoded cache, `devices` for a device's start, reads and stop. `docs/implementation/benchmarks.md`, "Defaults of the remote process", names the command behind each default, and the few that none decides. No default was judged with them yet: that takes a release build on a host that runs nothing else.
 - `scripts/fetch-counters.py` turns two scrapes into a table by hand. No scenario compares one with a stored count.
 - `scripts/trace-latency.sh` follows faults and device reads. Nothing sums waits by lock.
 - A test holds a restore to its requests, its bytes and its devices, for one alone and three at once (`a_restore_asks_its_origin_for_what_it_always_did_and_for_no_byte_twice` in `crates/runtime/remote/src/driver/mod.test.rs`). Threads, and a held read that allocates nothing, are not counted.
+- The bursts of restores and of applications (`r2.cold-restores`, `r1.burst.1000`) describe a guest that hangs, long before they give it up and again 2 s later (`crates/tools/bench/tests/acceptance/hung.rs`): the state and kernel stack of its VMM's threads, the end of the VMM's log, and what the remote process has open for it. The levels bench, which knows a node by its address alone, does not.
 
 ## Proposed solution
 
@@ -40,8 +41,8 @@ Whole populations alone: their noise hides a step, and they need a host that has
 
 ## Acceptance criteria
 
-- [ ] A commit that makes each restore fetch its root twice fails a job.
-- [ ] A VMM stopped by a signal in a burst is described before it is torn down.
+- [x] A commit that makes each restore fetch its root twice fails a job. With a fetch that asks its source twice the test fails for one restore already.
+- [x] A VMM stopped by a signal in a burst is described before it is torn down (`further.34-guest-that-hangs`, on both VMMs).
 - [ ] Each row "Remote process" of the settings' table names a command that prints the figure behind its default.
 
 ## References

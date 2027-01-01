@@ -57,62 +57,7 @@ mod linux {
 
     use super::Args;
     use crate::cell::{Cell, Named, fail, together};
-
-    /// An anonymous mapping, kept as a number: every access goes through the methods below.
-    struct Mapping {
-        addr: usize,
-        len: usize,
-    }
-
-    impl Mapping {
-        #[allow(unsafe_code)]
-        fn new(len: usize) -> Result<Self> {
-            // SAFETY: a new anonymous private mapping at an address the kernel picks; nothing
-            // else refers to it, and only `drop` unmaps it.
-            let addr = unsafe {
-                rustix::mm::mmap_anonymous(
-                    std::ptr::null_mut(),
-                    len,
-                    rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE,
-                    rustix::mm::MapFlags::PRIVATE,
-                )
-            }
-            .named("the memory")?;
-            Ok(Mapping {
-                addr: addr as usize,
-                len,
-            })
-        }
-
-        /// Copies page `page` into `out`. A missing page holds the thread in the kernel until the
-        /// pager installs it.
-        #[allow(unsafe_code)]
-        fn read_page(&self, page: u64, out: &mut [u8; PAGE_SIZE as usize]) -> Result<()> {
-            let at = (page * PAGE_SIZE) as usize;
-            if at + out.len() > self.len {
-                return fail("a page", format!("{page} is past the memory"));
-            }
-            // SAFETY: the page lies inside the live mapping (checked above), which is readable,
-            // and `out` is another allocation of one page.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    (self.addr + at) as *const u8,
-                    out.as_mut_ptr(),
-                    out.len(),
-                );
-            }
-            Ok(())
-        }
-    }
-
-    impl Drop for Mapping {
-        #[allow(unsafe_code)]
-        fn drop(&mut self) {
-            // SAFETY: the mapping that `new` made, unmapped once; nothing holds a reference into
-            // it.
-            let _ = unsafe { rustix::mm::munmap(self.addr as *mut std::ffi::c_void, self.len) };
-        }
-    }
+    use crate::mapping::Mapping;
 
     /// The data of each generation, in memory, each fetch of which takes its time.
     struct Objects {
@@ -219,7 +164,7 @@ mod linux {
             .named("the runtime")?;
         let mut cells = Vec::new();
         for &threads in &args.threads {
-            let mapping = Mapping::new((pages * PAGE_SIZE) as usize)?;
+            let mapping = Mapping::anonymous((pages * PAGE_SIZE) as usize)?;
             let pager = serve(args, &memory, &mapping, pages)?;
             let serving = runtime.spawn(async move { pager.serve(None, false, pending()).await });
             let spans = pages.div_ceil(args.span_pages) as usize;
@@ -251,12 +196,8 @@ mod linux {
     ) -> Result<Arc<Pager<Userfaultfd>>> {
         let uffd = Userfaultfd::open(UFFD_USER_MODE_ONLY).named("userfaultfd")?;
         uffd.api(UFFD_FEATURE_EVENT_REMOVE).named("userfaultfd")?;
-        uffd.register(
-            mapping.addr as u64,
-            mapping.len as u64,
-            UFFDIO_REGISTER_MODE_MISSING,
-        )
-        .named("the memory's registration")?;
+        uffd.register(mapping.addr(), mapping.len(), UFFDIO_REGISTER_MODE_MISSING)
+            .named("the memory's registration")?;
         uffd.set_nonblocking().named("userfaultfd")?;
         let mut by_name = HashMap::new();
         let mut fetches = Vec::new();
@@ -268,8 +209,8 @@ mod linux {
             });
         }
         let region = serde_json::json!([{
-            "base_host_virt_addr": mapping.addr,
-            "size": mapping.len,
+            "base_host_virt_addr": mapping.addr(),
+            "size": mapping.len(),
             "offset": 0,
             "page_size_kib": 4096,
         }]);

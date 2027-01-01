@@ -25,6 +25,9 @@ pub struct Cell {
     /// The bytes of one, where it moves any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// The requests that all of them together sent to an origin, where they have one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requests: Option<u64>,
 }
 
 impl Cell {
@@ -38,12 +41,19 @@ impl Cell {
             micros: Summary::of(&micros),
             per_second: (!all.is_zero()).then(|| each.len() as f64 / all.as_secs_f64()),
             bytes: None,
+            requests: None,
         }
     }
 
     /// The same cell, each of whose steps moves `bytes`.
     pub fn moving(mut self, bytes: u64) -> Self {
         self.bytes = Some(bytes);
+        self
+    }
+
+    /// The same cell, whose steps together sent `requests` to their origin.
+    pub fn asking(mut self, requests: u64) -> Self {
+        self.requests = Some(requests);
         self
     }
 }
@@ -61,6 +71,17 @@ impl Figures for Cell {
             self.micros.map(|micros| micros.p90),
             "us",
         );
+        // Of fewer, the 99th of a hundred is the slowest of all.
+        if self.done > 100 {
+            metrics.lower(
+                format!("{name}/p99"),
+                self.micros.map(|micros| micros.p99),
+                "us",
+            );
+        }
+        if let Some(requests) = self.requests {
+            metrics.lower(format!("{name}/requests"), Some(requests as f64), "");
+        }
         match self.bytes {
             Some(bytes) => metrics.higher(
                 format!("{name}/rate"),

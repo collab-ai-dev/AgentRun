@@ -28,7 +28,16 @@ fn a_cell_names_its_figures_by_step_and_threads() {
         .figures(&mut metrics);
     assert_eq!(metrics.get("take/2/p50").unwrap().value, 10.0);
     assert_eq!(metrics.get("take/2/p90").unwrap().value, 30.0);
+    assert!(metrics.get("take/2/p99").is_none());
     assert_eq!(metrics.get("take/2/rate").unwrap().value, 2_000.0);
     let rate = metrics.get("read/1/rate").unwrap();
     assert_eq!((rate.value, rate.unit), (1.0, "MiB/s"));
+}
+
+#[test]
+fn a_cell_of_many_times_names_its_slow_ones() {
+    let each: Vec<Duration> = (1..=200).map(Duration::from_micros).collect();
+    let mut metrics = Metrics::default();
+    Cell::of("take", 1, &each, Duration::from_millis(1)).figures(&mut metrics);
+    assert_eq!(metrics.get("take/1/p99").unwrap().value, 198.0);
 }
