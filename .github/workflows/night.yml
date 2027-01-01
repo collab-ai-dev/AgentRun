@@ -117,8 +117,13 @@ jobs:
           crates=$(grep -l '^proptest' crates/*/*/Cargo.toml | xargs grep -hm1 '^name = ' | sed 's/^name = "\(.*\)"/-p \1/' | tr '\n' ' ')
           targets=$(grep -l '^proptest!' crates/*/*/tests/*.rs | sed 's|.*/\(.*\)\.rs$|--test \1|' | sort -u | tr '\n' ' ')
           [[ -n "$crates" && -n "$targets" ]]
+          # A runner without memory ends with its log lost. In a bound of its own, the program that takes too much
+          # is ended alone: the log names it, and the others run on.
+          bound=(sudo systemd-run --quiet --scope --collect -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue
+            "--uid=$(id -u)" "--gid=$(id -g)"
+            env "PATH=$PATH" "HOME=$HOME" "PROPTEST_CASES=$PROPTEST_CASES" "CARGO_INCREMENTAL=$CARGO_INCREMENTAL")
           # shellcheck disable=SC2086
-          cargo test --locked $crates --lib $targets --no-fail-fast
+          "${bound[@]}" cargo test --locked $crates --lib $targets --no-fail-fast
         shell: bash
 
   store:

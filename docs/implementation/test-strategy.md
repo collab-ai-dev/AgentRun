@@ -67,7 +67,8 @@ A stand-in registers as the cell's node, so it needs Docker and no KVM; it is no
 `scripts/seed-sweep.py`, the property tests with 5,120 cases each, and the store's tests on PostgreSQL 14 and 17, since
 only 17 and later bound a transaction by themselves. The seeds move each night, since a fixed range finds nothing after its first pass. A seed that breaks an invariant turns the
 night red; the run's artifact holds a page for it with the invariant, the command that replays it and the end of its trace, and the seed
-becomes a test beside the fix. What the budget left out is reported as not run. No job runs a guest: the drills run on a Linux/KVM host by
+becomes a test beside the fix. The property tests run in a bound of 12 GiB of memory: a program that takes more is ended alone and named in
+the log, where a runner without memory would lose its log. What the budget left out is reported as not run. No job runs a guest: the drills run on a Linux/KVM host by
 hand, with the regression runner.
 
 A CI runner lacks what a node has, a VMM binary for one. `scripts/runner-skips.tsv` lists the skips of the privileged suites that it may have;
