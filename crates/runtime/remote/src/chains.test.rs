@@ -186,6 +186,7 @@ fn a_disk_chain_opens_over_its_bootstrap_read_in_one_ask_and_reads_its_sources_a
         let (document, reader, _room) = super::open_disk_kept_with(
             &text,
             None,
+            None,
             &ChainIndexes::default(),
             |wanted| {
                 asks.lock().push(wanted.len());
@@ -215,6 +216,103 @@ fn a_disk_chain_opens_over_its_bootstrap_read_in_one_ask_and_reads_its_sources_a
         let mut buf = vec![0u8; 4096];
         reader.read(0, &mut buf, &mut scratch).unwrap();
         assert!(!log.lock().is_empty());
+    }
+}
+
+/// A disk in memory that a chain's layers lie on.
+#[derive(Debug)]
+struct HeldDisk(Vec<u8>);
+
+impl agentrun_layer_codec::HeldDisk for HeldDisk {
+    fn size(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::result::Result<(), agentrun_error::BoxError> {
+        (self.0.as_slice())
+            .read_exact_at(offset, buf)
+            .map_err(agentrun_error::BoxError::new)
+    }
+
+    fn read_now(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> std::result::Result<bool, agentrun_error::BoxError> {
+        self.read_at(offset, buf).map(|()| true)
+    }
+}
+
+#[test]
+fn a_disk_chain_over_its_lowest_layers_asks_nothing_of_them() {
+    const SIZE: usize = 4 << 20;
+    let (plain, objects) = crate::testkit::disk_chain(SIZE as u64, &[]);
+    let lowest = objects[0].0;
+    let (text, held) = with_bootstrap(&plain, objects, false);
+    let asked = parking_lot::Mutex::new(Vec::new());
+    let open = |lowest| {
+        asked.lock().clear();
+        super::open_disk_kept_with(
+            &text,
+            lowest,
+            None,
+            &ChainIndexes::default(),
+            |wanted| {
+                asked.lock().extend(wanted.iter().map(|one| one.0.name));
+                Ok(wanted
+                    .iter()
+                    .map(|(object, offset, length)| {
+                        held[&object.name][*offset as usize..*offset as usize + *length].to_vec()
+                    })
+                    .collect())
+            },
+            |object: ObjectRef| {
+                asked.lock().push(object.name);
+                held[&object.name].clone()
+            },
+        )
+        .unwrap()
+    };
+    let read = |reader: &agentrun_layer_codec::ChainReader<_>| {
+        let mut disk = vec![0xffu8; SIZE];
+        (reader.read(0, &mut disk, &mut ReadScratch::new())).unwrap();
+        disk
+    };
+    let (document, whole, _room) = open(None);
+    assert_eq!(document.lowers.len(), 2);
+    assert!(asked.lock().contains(&lowest));
+    let expected = read(&whole);
+
+    let mut below = vec![0u8; SIZE];
+    below[..64 << 10].fill(0x11);
+    below[1 << 20..(1 << 20) + (64 << 10)].fill(0x22);
+    let on = |bytes: Vec<u8>, layers| {
+        Some(super::LowestLayers {
+            disk: Arc::new(HeldDisk(bytes)),
+            layers,
+        })
+    };
+    let (document, over, _room) = open(on(below.clone(), 1));
+    assert_eq!(document.lowers.len(), 1);
+    assert!(!asked.lock().is_empty() && !asked.lock().contains(&lowest));
+    assert!(read(&over) == expected);
+
+    // The whole chain is one image: nothing is asked at all.
+    let (document, over, _room) = open(on(expected.clone(), 2));
+    assert!(document.lowers.is_empty() && document.bootstrap.is_empty());
+    assert!(asked.lock().is_empty());
+    assert!(read(&over) == expected);
+
+    // What is not the disk of its lowest layers is left aside.
+    let short = below[..SIZE - 4096].to_vec();
+    for unfit in [on(short, 1), on(below.clone(), 0), on(below, 3)] {
+        let (document, whole, _room) = open(unfit);
+        assert_eq!(document.lowers.len(), 2);
+        assert!(read(&whole) == expected);
     }
 }
 
@@ -386,6 +484,7 @@ fn a_chain_read_that_waits_holds_no_pool_thread() {
     };
     let (_, reader, room) = super::open_disk_kept_with(
         &text,
+        None,
         None,
         &ChainIndexes::default(),
         |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
@@ -629,6 +728,7 @@ fn a_chain_read_whose_run_is_not_in_the_cache_answers_from_the_bytes_its_warm_de
         let (_, reader, room) = super::open_disk_kept_with(
             &text,
             None,
+            None,
             &ChainIndexes::default(),
             |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
             |object| Blocking {
@@ -847,6 +947,7 @@ fn a_ring_thread_s_look_at_a_chain_read_opens_no_entry_and_waits_on_nothing() {
     let (_, reader, room) = super::open_disk_kept_with(
         &text,
         None,
+        None,
         &ChainIndexes::default(),
         |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
         |object| broker.byte_source(object, ReadKind::Guest),
@@ -956,6 +1057,7 @@ fn a_chain_read_whose_fetch_fails_or_hangs_fails_by_its_deadline_and_takes_no_pe
     let blocking = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (_, reader, room) = super::open_disk_kept_with(
         &text,
+        None,
         None,
         &ChainIndexes::default(),
         |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
@@ -1074,6 +1176,7 @@ fn a_chain_read_s_last_resort_waits_for_a_waiting_read_permit_holding_no_thread(
     };
     let (_, reader, room) = super::open_disk_kept_with(
         &text,
+        None,
         None,
         &ChainIndexes::default(),
         |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),

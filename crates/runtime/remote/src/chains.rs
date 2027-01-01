@@ -12,7 +12,7 @@
 //! is held and the bytes its warms waited for, holding no thread while it waits.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -20,7 +20,7 @@ use agentrun_artifact_format::{
     DiskChainDocument, Generation, GenerationData, MemoryChainDocument, ObjectName,
 };
 use agentrun_error::BoxError;
-use agentrun_layer_codec::{ByteSource, ChainReader, ReadScratch};
+use agentrun_layer_codec::{ByteSource, ChainReader, HeldDisk, ReadScratch};
 use agentrun_pager::{DecodedGeneration, GenerationChain, PageFetch};
 use agentrun_remote_reads::{Delivered, ObjectRef, RangeBroker};
 use agentrun_ublk::{Detached, Handed};
@@ -30,7 +30,7 @@ use tokio::runtime::Handle;
 use crate::error::{BackingSnafu, FormatSnafu, LayerSnafu, PagerSnafu, RemoteError, Result};
 use crate::generations::Generations;
 use crate::indexes::{ChainIndexes, IndexRoom};
-use crate::metrics::{METRICS, WaitingKind};
+use crate::metrics::{HeldBaseOutcome, METRICS, WaitingKind};
 use crate::rooms::ReadRooms;
 
 /// The most bytes of a bitmap or a frame index read whole.
@@ -196,25 +196,64 @@ pub fn open_disk_kept<S: ByteSource>(
         .iter()
         .map(|layer| source(ObjectRef::new(layer.name, layer.encoded_size)))
         .collect();
-    let (reader, room) = open_reader(&document, sources, cache, room)?;
+    let (reader, room) = open_reader(&document, sources, None, cache, room)?;
     Ok((document, reader, room))
 }
 
-/// Opens the reader of `document`; of `room`, which was taken for the open, it keeps what its
-/// index takes.
+/// Opens the reader of `document`, whose layers lie on `base` where there is one; of `room`, which
+/// was taken for the open, it keeps what its index takes.
 fn open_reader<S: ByteSource>(
     document: &DiskChainDocument,
     sources: Vec<S>,
+    base: Option<Arc<dyn HeldDisk>>,
     cache: Option<&Arc<dyn agentrun_layer_codec::DecodedBlocks>>,
     room: IndexRoom,
 ) -> Result<(ChainReader<S>, IndexRoom)> {
-    let opened = match cache {
-        Some(cache) => ChainReader::open_kept(document, sources, Arc::clone(cache)),
-        None => ChainReader::open(document, sources),
+    let opened = ChainReader::open_over(document, sources, base).context(LayerSnafu)?;
+    let reader = match cache {
+        Some(cache) => opened.keeping(document, cache),
+        None => opened,
     };
-    let reader = opened.context(LayerSnafu)?;
     let room = room.opened(reader.index_bytes() as u64);
     Ok((reader, room))
+}
+
+/// A disk on this node that the lowest layers of a chain assemble to.
+#[derive(Clone, Debug)]
+pub struct LowestLayers {
+    pub disk: Arc<dyn HeldDisk>,
+    /// How many layers it stands for.
+    pub layers: usize,
+}
+
+impl LowestLayers {
+    /// Takes the layers that it stands for out of `document`, with what the document says an open
+    /// reads of them, and answers the disk that the others lie on. One that is no disk of the
+    /// chain's size, or stands for layers that the chain does not have, leaves the document whole.
+    fn taken_out_of(self, document: &mut DiskChainDocument) -> Option<Arc<dyn HeldDisk>> {
+        let fits = self.layers > 0
+            && self.layers <= document.lowers.len()
+            && self.disk.size() == document.virtual_size;
+        let outcome = match fits {
+            true => HeldBaseOutcome::Used,
+            false => HeldBaseOutcome::Unfit,
+        };
+        METRICS.held_bases_total.with(outcome).inc();
+        if !fits {
+            tracing::warn!(
+                disk = ?self.disk,
+                layers = self.layers,
+                chain_layers = document.lowers.len(),
+                chain_bytes = document.virtual_size,
+                "a held image is not the disk of its chain's lowest layers: the whole chain is read"
+            );
+            return None;
+        }
+        document.lowers.drain(..self.layers);
+        let left: HashSet<ObjectName> = document.lowers.iter().map(|layer| layer.name).collect();
+        (document.bootstrap).retain(|extent| left.contains(&extent.object));
+        Some(self.disk)
+    }
 }
 
 /// An extent of an object a chain's open reads: the object, the offset and the length.
@@ -226,15 +265,20 @@ pub type Wanted = (ObjectRef, u64, usize);
 /// the blocks it decodes in `cache` where one is given. The bootstrap is let go once the chain
 /// is open: its reads after go to the sources `source` makes. A chain whose index finds no room
 /// in `indexes` is refused before anything is asked of `fetch`.
+///
+/// Where `lowest` is the disk that the chain's lowest layers assemble to, the others are read over
+/// it: nothing is asked of those layers, and the document answered is that of the others.
 pub fn open_disk_kept_with<S: ByteSource>(
     text: &str,
+    lowest: Option<LowestLayers>,
     cache: Option<&Arc<dyn agentrun_layer_codec::DecodedBlocks>>,
     indexes: &ChainIndexes,
     fetch: impl FnOnce(&[Wanted]) -> Result<Vec<Vec<u8>>>,
     source: impl Fn(ObjectRef) -> S,
 ) -> Result<OpenedDisk<Bootstrapped<S>>> {
     let frozen = DiskChainDocument::decode(text.as_bytes()).context(FormatSnafu)?;
-    let document = frozen.document().clone();
+    let mut document = frozen.into_parts().0;
+    let base = lowest.and_then(|lowest| lowest.taken_out_of(&mut document));
     let room = indexes.to_open(&document)?;
     let sizes: HashMap<ObjectName, u64> = document
         .lowers
@@ -294,7 +338,7 @@ pub fn open_disk_kept_with<S: ByteSource>(
             bootstrap: Arc::clone(&bootstrap),
         })
         .collect();
-    let opened = open_reader(&document, sources, cache, room);
+    let opened = open_reader(&document, sources, base, cache, room);
     bootstrap.let_go();
     let (reader, room) = opened?;
     Ok((document, reader, room))

@@ -1196,10 +1196,9 @@ impl LocalAssembly {
 
     /// The same assembly serving published closures it does not hold whole from `backings`.
     pub fn with_backings(mut self, backings: Arc<dyn ServedBackings>) -> Self {
-        self.served = Some(Arc::new(ServedRuns::new(
-            backings,
-            self.settings.served_memory,
-        )));
+        let runs = ServedRuns::new(backings, self.settings.served_memory)
+            .over_images_in(self.settings.shard_dirs());
+        self.served = Some(Arc::new(runs));
         self
     }
 

@@ -18,7 +18,9 @@ The indexes of all layers are fetched and merged, and each read of a template's 
 
 ## Current behavior
 
-The order for a disk backing has a field for such a base (`held_base`, `crates/runtime/node-channel/src/records/backing.rs`); the node always sends none and the remote process does not read it. Bases that several disks share are served from one device, so the decode is done once for each base and node.
+When this was filed, the order for a disk backing had a field for such a base, which the node never sent and the remote process did not read. Bases that several disks share are served from one device, so the decode is done once for each base and node.
+
+Since then the node names the longest run of lowest layers whose image it holds (`held_base`, `crates/runtime/node-channel/src/records/backing.rs`), and the remote process opens the disk over that file. An image that does not open or has another size lets the whole chain be opened, counted in `agentrun_remote_held_bases_total`. The image of a served disk's lowest layers stays on the node while the disk is served.
 
 ## Proposed solution
 
@@ -26,12 +28,12 @@ The reader takes the lower layers as a file: where no upper layer owns a block i
 
 ## Alternatives considered
 
-Leave it: the shared base device and its decoded cache cover restores of one template, and the gain is not measured. Take the field out then.
+Leave it: the shared base device and its decoded cache cover restores of one template, and the gain is not measured.
 
 ## Acceptance criteria
 
 - [ ] It is measured how much of a restore's first reads such a base would answer.
-- [ ] If built: a chain over its base reads as the whole chain, a zeroed run above the base hides it, and nothing of the lower layers is fetched.
+- [x] If built: a chain over its base reads as the whole chain, a zeroed run above the base hides it, and nothing of the lower layers is fetched.
 
 ## References
 

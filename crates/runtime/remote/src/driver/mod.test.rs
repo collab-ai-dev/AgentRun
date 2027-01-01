@@ -1953,6 +1953,61 @@ fn open_disk(
     )
 }
 
+/// The node holds the template's image decoded: a disk over the template is read from it and from
+/// its own layer, whose origin is asked nothing of the template's. Where the file is gone by the
+/// open, the chain is read whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disk_over_a_held_image_reads_nothing_of_the_layers_below_it() {
+    const SIZE: usize = 4 << 20;
+    let (text, objects) = crate::testkit::disk_chain(SIZE as u64, &[(0, 128 << 10)]);
+    let (lowest, bytes) = objects[0].clone();
+    let mut image = vec![0u8; SIZE];
+    image[..64 << 10].fill(0x11);
+    image[1 << 20..(1 << 20) + (64 << 10)].fill(0x22);
+    let mut expected = image.clone();
+    expected[8 << 10..12 << 10].fill(0x33);
+    expected[32 << 10..36 << 10].fill(0);
+    for held in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let source = crate::testkit::MemorySource::with(objects.clone());
+        let (driver, served) = driver_over(
+            dir.path(),
+            Arc::new(Kernel::default()),
+            DriverSettings::default(),
+            vec![Arc::clone(&source) as Arc<dyn agentrun_remote_reads::RemoteSource>],
+        );
+        let driver = Arc::new(driver);
+        let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
+        spec.manifest = text.clone();
+        let file = dir.path().join("template.img");
+        spec.held_base = Some(crate::records::backing::HeldBase {
+            image: file.clone(),
+            layers: 1,
+        });
+        if held {
+            std::fs::write(&file, &image).unwrap();
+            source.take_away(&lowest).unwrap();
+        }
+        let first = open_images(&driver, dir.path(), &spec, 1).0.unwrap();
+        // A later open joins the device, whatever it knows of an image.
+        spec.held_base = None;
+        let second = open_images(&driver, dir.path(), &spec, 2).0.unwrap();
+        let (_, members) = only(&driver.disks);
+        assert_eq!(members, [1, 2]);
+        let backing = Arc::clone(served.lock().values().next().unwrap());
+        let read = off_runtime(move || {
+            let mut disk = vec![0xffu8; SIZE];
+            backing.read_at(0, &mut disk).map(|()| disk)
+        });
+        assert!(read.unwrap() == expected, "held: {held}");
+        if held {
+            source.give_back(lowest, bytes::Bytes::from(bytes.clone()));
+        }
+        second.close().unwrap();
+        first.close().unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn executions_over_one_disk_chain_share_one_base_until_the_last_leaves() {
     let dir = tempfile::tempdir().unwrap();

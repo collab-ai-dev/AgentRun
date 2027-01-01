@@ -81,6 +81,20 @@ pub trait ByteSource {
     fn format_checked(&self) {}
 }
 
+/// A whole disk held in one piece on this node, which the layers of a chain lie on. Nothing
+/// writes it while it is read.
+pub trait HeldDisk: std::fmt::Debug + Send + Sync {
+    /// The disk's size.
+    fn size(&self) -> u64;
+
+    /// Fills `buf` with the bytes at `offset`; a read past the end is an error.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BoxError>;
+
+    /// Fills `buf` with the bytes at `offset` where that waits on nothing; answers whether it
+    /// did. On `false` the bytes of `buf` are unspecified.
+    fn read_now(&self, offset: u64, buf: &mut [u8]) -> Result<bool, BoxError>;
+}
+
 impl<T: ByteSource + ?Sized> ByteSource for &T {
     type Error = T::Error;
 

@@ -248,8 +248,8 @@ Where the node does not hold a chain whole, the base is a **served** read-only d
 process ([node/ublk-devices.md](../ublk-devices.md)):
 
 1. The control process freezes the chain manifest, grants each layer by name, and sends the remote
-process a root backing specification: the source, the undecoded overlay images, and the document of
-the images' recorded first reads where the checkpoint has one.
+process a root backing specification: the source, the undecoded overlay images, the decoded image of the chain's
+lowest layers where the node holds one, and the document of the images' recorded first reads where the checkpoint has one.
 
 2. The remote process joins the shared immutable device of that chain and source, which opens and
 checks the chain before it presents the device. The device is keyed by the source, the chain's
@@ -265,6 +265,16 @@ shape is reused only after its previous members are gone.
 device incarnation while the VM lives, and longer while a publication of a cut above it encodes: a
 sandbox killed meanwhile closes its memory backing at once and its root backing with the
 publication's pin. A capture into a hold keeps the device record, which retains no device.
+
+**A device reads a template that the node holds from the template's file.** The image is found as a
+[laid-out disk](#laying-out-a-published-disk) finds it: by the assembly digest of the chain's lowest *n* layers, the most
+layers first, at the disk's size. The device then opens the layers above it alone. Where one of them owns a block, or a
+zero, it is read from there; everything else is read from the file, and nothing of the lowest layers is fetched, indexed
+or decoded (test `a_disk_over_a_held_image_reads_nothing_of_the_layers_below_it`). The bytes are the same either way, so
+the image is no part of the device's key, and an open that knows of no image joins a device that reads one. A
+replacement of the remote process opens the file again. A file that is gone by then, or is of another size, costs only
+the saving: the whole chain is opened under the same grants, and `agentrun_remote_held_bases_total{outcome}` counts it.
+The disk guard keeps the image while a run or a checkpoint of the node stands on such a disk.
 
 A guest read consults the local deltas first. An inherited read goes to the device's queue. The
 device reads, in order, the hydration store, the sparse cache, the publication store, configured

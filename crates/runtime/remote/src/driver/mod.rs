@@ -64,7 +64,8 @@ use crate::backing::{
     BackingDriver, ExpectedVmm, Liveness, OpenContext, PresentedDevice, ServedBacking,
 };
 use crate::chains::{
-    Bootstrapped, ChainBacking, WaitingReads, Wanted, open_disk_kept_with, open_memory_with,
+    Bootstrapped, ChainBacking, LowestLayers, WaitingReads, Wanted, open_disk_kept_with,
+    open_memory_with,
 };
 use crate::error::{ReadSnafu, RemoteError, Result};
 use crate::fill::FillSources;
@@ -629,10 +630,13 @@ impl<P: DevicePlane> DeviceDriver<P> {
         })
     }
 
-    /// Opens the disk chain `manifest` under `grants`, its reads that wait counted as `kind`.
+    /// Opens the disk chain `manifest` under `grants`, over the disk that `lowest` holds of its
+    /// lowest layers where there is one, its reads that wait counted as `kind`. The document
+    /// answered is that of the layers it reads.
     fn open_chain(
         &self,
         manifest: &str,
+        lowest: Option<LowestLayers>,
         grants: &[Grant],
         broker: &RangeBroker,
         kind: crate::metrics::WaitingKind,
@@ -640,6 +644,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let copies = copies(grants);
         let (document, reader, room) = open_disk_kept_with(
             manifest,
+            lowest,
             self.decoded.as_ref(),
             &self.sources.indexes,
             |wanted| read_granted_at_once(broker, &copies, wanted),
@@ -677,15 +682,33 @@ impl<P: DevicePlane> DeviceDriver<P> {
         )
     }
 
-    /// Opens what the shared base of `spec`'s disk serves: its chain, its reads recorded in units
-    /// of the disk's logical block.
+    /// Opens what the shared base of `spec`'s disk serves: its chain, over the decoded image of its
+    /// lowest layers that `spec` names, its reads recorded in units of the disk's logical block.
     fn open_base(
         &self,
         spec: &RootfsBackingSpec,
         broker: &RangeBroker,
     ) -> Result<(images::FoundedImage, Box<dyn BlockBacking>, DeviceReads)> {
         let kind = WaitingKind::Disk;
-        let (document, backing) = self.open_chain(&spec.manifest, &spec.grants, broker, kind)?;
+        let lowest = spec.held_base.as_ref().and_then(images::lowest_layers);
+        let (document, backing) =
+            self.open_chain(&spec.manifest, lowest, &spec.grants, broker, kind)?;
+        if let Some(held) = &spec.held_base
+            && tracing::enabled!(tracing::Level::DEBUG)
+        {
+            let first_reads = document.prefetch.iter();
+            let (read, below) = first_reads.fold((0, 0), |(read, below), extent| {
+                let held = backing.reader().unmapped(extent.offset, extent.length);
+                (read + extent.length, below + held)
+            });
+            tracing::debug!(
+                layers = held.layers,
+                layers_read = document.lowers.len(),
+                first_read_bytes = read,
+                first_read_bytes_below = below,
+                "a disk is opened whose chain's lowest layers are held as one image"
+            );
+        }
         let map: Arc<dyn crate::hot::DiskMap> = Arc::clone(backing.reader()) as _;
         let block_bytes = read_block_bytes(document.logical_block_size);
         let record = Arc::new(ReadRecord::new(backing.size().div_ceil(block_bytes)));
@@ -850,7 +873,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let Some(path) = &lower.decoded else {
             let kind = WaitingKind::Image;
             let (document, backing) =
-                self.open_chain(&lower.manifest, &lower.grants, broker, kind)?;
+                self.open_chain(&lower.manifest, None, &lower.grants, broker, kind)?;
             let map: Arc<dyn crate::hot::DiskMap> = Arc::clone(backing.reader()) as _;
             let map = Some(map);
             return Ok((images::FoundedImage { document, map }, Box::new(backing)));

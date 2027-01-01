@@ -535,6 +535,7 @@ fn a_cold_restore_stands_on_the_remote_process_devices() {
             owner_path: PathBuf::new(),
             lowers: Vec::new(),
             image_reads: None,
+            held_base: None,
             device_root: None,
         })
         .unwrap();

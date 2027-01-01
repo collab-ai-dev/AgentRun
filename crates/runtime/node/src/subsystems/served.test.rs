@@ -190,6 +190,67 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
     assert_eq!(backings.closed.lock().len(), 2);
 }
 
+/// A node that runs a template holds its image decoded: a disk over the template reads that file,
+/// and is known by its whole chain all the same.
+#[test]
+fn a_disk_is_opened_over_the_held_image_of_its_lowest_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    )
+    .over_images_in(vec![dir.path().join("first"), dir.path().join("second")]);
+    let template = crate::testing::image_chain(b"template");
+    let mut document = agentrun_artifact_format::DiskChainDocument::decode(template.as_bytes())
+        .unwrap()
+        .into_parts()
+        .0;
+    let mut written = document.lowers[0].clone();
+    written.name = agentrun_artifact_format::ObjectName::Content(ObjectDigest::of_bytes(b"run"));
+    document.lowers.push(written);
+    let whole = *document.assembly_digest().as_bytes();
+    let frozen = document.freeze().unwrap();
+    let manifest = String::from_utf8(frozen.bytes().to_vec()).unwrap();
+    let mut closure = closure();
+    closure.disks[0].chain = ServedChain {
+        document: ObjectDigest::of_bytes(manifest.as_bytes()),
+        manifest,
+    };
+    let image = decoded_of(&dir.path().join("second"), &template);
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    let held = agentrun_node_channel::records::backing::HeldBase {
+        image: image.clone(),
+        layers: 1,
+    };
+    for (generation, size, held) in [
+        (1, None, None),
+        (2, Some(4096), None),
+        (3, Some(1 << 30), Some(held)),
+    ] {
+        if let Some(size) = size {
+            let file = std::fs::File::create(&image).unwrap();
+            file.set_len(size).unwrap();
+        }
+        let vm_dir = dir.path().join(format!("vm-{generation}"));
+        std::fs::create_dir(&vm_dir).unwrap();
+        let vm = VmDir::at(&vm_dir);
+        let disk = &closure.disks[0];
+        let generation = ExecutionGeneration(generation);
+        let (base, _) = runs
+            .open_disk(&vm, sandbox(), generation, &closure, disk, None)
+            .unwrap();
+        let root = backings.roots.lock().last().unwrap().clone();
+        assert_eq!(root.held_base, held, "an image of {size:?} bytes");
+        assert_eq!(root.manifest, disk.chain.manifest);
+        let descriptor = DeviceDescriptor::decode(&std::fs::read(vm.file(&base)).unwrap()).unwrap();
+        assert_eq!(descriptor.content, whole);
+    }
+}
+
 /// A close that fails is owed: each later round asks again for that very backing, until the remote
 /// process answers.
 #[test]

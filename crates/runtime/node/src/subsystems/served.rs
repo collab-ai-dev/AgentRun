@@ -19,7 +19,7 @@ use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::{
-    DevicePart, ImageReadsRef, LowerSpec, MemoryBackingSpec, MemoryDeviceSpec, Playback,
+    DevicePart, HeldBase, ImageReadsRef, LowerSpec, MemoryBackingSpec, MemoryDeviceSpec, Playback,
     RootfsBackingSpec,
 };
 use ahash::AHashMap;
@@ -27,6 +27,7 @@ use parking_lot::Mutex;
 
 use crate::subsystems::assembly::{RunningClosure, ServedClosure, ServedDisk};
 use crate::subsystems::backings::{BackingHold, BackingKind, ServedBackings};
+use crate::subsystems::chain_documents;
 
 /// How a restore opens its memory. Its device's shape is the one that the remote process keeps
 /// started ahead, from the same settings: a restore that asked for another would start its own.
@@ -320,6 +321,8 @@ impl Drop for KeptRoot {
 pub(crate) struct ServedRuns {
     backings: Arc<dyn ServedBackings>,
     memory: MemoryOpen,
+    /// The data directories whose decoded stores may hold the image under a disk.
+    decoded_in: Vec<PathBuf>,
     runs: Mutex<AHashMap<(SandboxId, u64), ServedRun>>,
     by_backend: Mutex<AHashMap<BackendId, (SandboxId, u64)>>,
     /// The closes that failed, each by the backing's number: asked again until one is answered.
@@ -331,10 +334,18 @@ impl ServedRuns {
         ServedRuns {
             backings,
             memory,
+            decoded_in: Vec::new(),
             runs: Mutex::new(AHashMap::new()),
             by_backend: Mutex::new(AHashMap::new()),
             owed: Mutex::new(AHashMap::new()),
         }
+    }
+
+    /// The same runs, each disk read over the image of its lowest layers that the decoded store of
+    /// one of `dirs` holds.
+    pub(crate) fn over_images_in(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.decoded_in = dirs;
+        self
     }
 
     /// Whether backings serve now.
@@ -481,6 +492,7 @@ impl ServedRuns {
             owner_path: PathBuf::new(),
             lowers: images.lowers.clone(),
             image_reads: images.image_reads.clone(),
+            held_base: None,
             device_root: None,
         })?;
         let nodes = served.lowers.clone();
@@ -617,11 +629,20 @@ impl ServedRuns {
             .collect()
     }
 
+    /// The decoded image on this node of the most of the lowest layers of `document`.
+    fn held_base(&self, document: &DiskChainDocument) -> Option<HeldBase> {
+        let (image, layers) = chain_documents::template_base(&self.decoded_in, document)?;
+        let layers = u32::try_from(layers).ok()?;
+        Some(HeldBase { image, layers })
+    }
+
     /// Opens the root backing of `disk` for the run of `sandbox` at `generation`, beside the
     /// devices of the overlay images `images` names, binds its device into `vm` as the drive's
     /// base and answers the base for the drive's writer, with each image's device node in the
     /// order of `images`. The descriptor names the assembly of the chain the device serves; a
-    /// manifest that does not decode as a disk chain names its own digest.
+    /// manifest that does not decode as a disk chain names its own digest. Where the node holds the
+    /// image of the chain's lowest layers decoded, as it does for a template it runs, the device
+    /// reads that file and nothing of those layers.
     pub(crate) fn open_disk(
         &self,
         vm: &VmDir,
@@ -632,6 +653,11 @@ impl ServedRuns {
         images: Option<&ImagesToServe>,
     ) -> Result<(String, Vec<PathBuf>), BoxError> {
         self.hold_from_open(sandbox, generation);
+        let document = DiskChainDocument::decode(disk.chain.manifest.as_bytes()).ok();
+        let held_base = document
+            .as_deref()
+            .and_then(|document| self.held_base(document));
+        let held_layers = held_base.as_ref().map_or(0, |held| held.layers);
         let asked = std::time::Instant::now();
         let served = self.backings.open_root(RootfsBackingSpec {
             version: RecordVersion::CURRENT,
@@ -649,13 +675,14 @@ impl ServedRuns {
                 .map(|images| images.lowers.clone())
                 .unwrap_or_default(),
             image_reads: images.and_then(|images| images.image_reads.clone()),
+            held_base,
             device_root: None,
         })?;
         let opened = asked.elapsed();
         let nodes = served.lowers.clone();
-        let content = DiskChainDocument::decode(disk.chain.manifest.as_bytes())
-            .map(|document| *document.assembly_digest().as_bytes())
-            .unwrap_or(*disk.chain.document.as_bytes());
+        let content = (document.as_ref()).map_or(*disk.chain.document.as_bytes(), |document| {
+            *document.assembly_digest().as_bytes()
+        });
         let bound = bind_device(
             vm,
             disk.drive,
@@ -671,6 +698,7 @@ impl ServedRuns {
             target: "perf",
             %sandbox,
             manifest_bytes = disk.chain.manifest.len(),
+            held_layers,
             open_us = u64::try_from(opened.as_micros()).unwrap_or(u64::MAX),
             bind_us = u64::try_from(asked.elapsed().saturating_sub(opened).as_micros())
                 .unwrap_or(u64::MAX),

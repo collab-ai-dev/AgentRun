@@ -373,6 +373,7 @@ pub fn root_spec(system: &Path, execution: u64, incarnation: &str) -> RootfsBack
         owner_path: dir.join("owner.json"),
         lowers: Vec::new(),
         image_reads: None,
+        held_base: None,
         device_root: None,
     }
 }

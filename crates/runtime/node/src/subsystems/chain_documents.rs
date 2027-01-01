@@ -364,17 +364,17 @@ pub fn template_base<P: AsRef<Path>>(
     let whole = |path: &Path| {
         fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == document.virtual_size)
     };
-    let mut lowest = document.clone();
-    (1..=document.lowers.len()).rev().find_map(|count| {
-        lowest.lowers.truncate(count);
-        let assembly = lowest.assembly_digest();
-        let path = (data_dirs.iter())
-            .map(|dir| decoded_image(dir.as_ref(), assembly.as_bytes()))
-            .find(|path| whole(path))?;
-        // Told of before the look that counts: the disk guard takes it no more.
-        crate::entry::image_uses::uses(&path);
-        whole(&path).then_some((path, count))
-    })
+    let assemblies = document.lowest_assemblies();
+    (assemblies.iter().enumerate())
+        .rev()
+        .find_map(|(below, assembly)| {
+            let path = (data_dirs.iter())
+                .map(|dir| decoded_image(dir.as_ref(), assembly.as_bytes()))
+                .find(|path| whole(path))?;
+            // Told of before the look that counts: the disk guard takes it no more.
+            crate::entry::image_uses::uses(&path);
+            whole(&path).then_some((path, below + 1))
+        })
 }
 
 /// The document of the chain of `assembly` the map of `data_dir` holds, checked: none where the

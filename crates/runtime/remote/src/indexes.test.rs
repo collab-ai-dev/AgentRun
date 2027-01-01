@@ -17,6 +17,7 @@ fn a_chain_above_the_whole_room_is_refused_for_good_before_anything_is_asked() {
     let refused = crate::chains::open_disk_kept_with(
         &text,
         None,
+        None,
         &indexes,
         |_| panic!("the bootstrap was asked for"),
         |_| -> Vec<u8> { panic!("a layer was asked for") },

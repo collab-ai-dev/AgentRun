@@ -58,6 +58,7 @@ fn root_spec(system: &Path) -> RootfsBackingSpec {
         owner_path: dir.join("owner.json"),
         lowers: Vec::new(),
         image_reads: None,
+        held_base: None,
         device_root: None,
     }
 }

@@ -16,6 +16,18 @@ pub enum WaitingKind {
     Image,
 }
 
+/// What became of the decoded image that a disk's order names under its chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, LabelSet)]
+#[label(name = "outcome")]
+pub enum HeldBaseOutcome {
+    /// The chain is read over it.
+    Used,
+    /// Its file did not open.
+    Gone,
+    /// It is no disk of the chain's size, or stands for more layers than the chain has.
+    Unfit,
+}
+
 /// The remote process's families.
 #[derive(Collection)]
 #[metrics(prefix = "agentrun_remote_")]
@@ -191,6 +203,11 @@ pub struct RemoteMetrics {
     pub disk_chain_index_bound_bytes: Gauge,
     /// Opens of disk chains that found no room for their index.
     pub disk_chains_refused_total: Counter,
+    /// Chains of disks opened whose order names a decoded image of their lowest layers, by what
+    /// became of it.
+    pub held_bases_total: Counter<HeldBaseOutcome, { HeldBaseOutcome::CARDINALITY }>,
+    /// Bytes that disks read from such images.
+    pub held_base_read_bytes_total: Counter,
     /// Requests that the shared devices answered.
     pub device_requests_total: Counter<WaitingKind, { WaitingKind::CARDINALITY }>,
     /// Those of them that waited on a fetch.

@@ -34,7 +34,7 @@ pub use lsmt::{
     FLAG_DATA, FLAG_HEADER, FLAG_SEALED, LSMT_RECORD_SIZE, LSMT_SLOT, LayerEncoder, LayerSummary,
     LsmtLayer, LsmtRecord, MAPPING_BYTES, MAX_MAPPING_SECTORS, SECTOR, SegmentMapping,
 };
-pub use source::{ByteSource, SliceError, Window, WindowError};
+pub use source::{ByteSource, HeldDisk, SliceError, Window, WindowError};
 pub use tar::{PAX_SIZE_FROM, TAR_BLOCK, tar_headers, tar_trailer};
 pub use zfile::{
     BlockCompressor, CODEC_LZ4, CODEC_ZSTD, FLAG_DIGEST, FLAG_HEADER_AUTHORITATIVE,
