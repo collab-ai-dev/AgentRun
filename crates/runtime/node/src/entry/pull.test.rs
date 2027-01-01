@@ -720,6 +720,100 @@ fn a_restore_over_a_template_held_whole_maps_its_decoded_files() {
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
 }
 
+/// Has the origin hold a copy of each layer of `document`; answers each layer's name and copy.
+fn copied(node: &FakeNode, document: &[u8]) -> Vec<(String, String)> {
+    let chain = (agentrun_artifact_format::DiskChainDocument::decode(document).unwrap())
+        .into_parts()
+        .0;
+    let mut objects = node.remote.objects.lock();
+    (chain.lowers.iter())
+        .map(|layer| {
+            let (name, copy) = (layer.name.to_string(), agentrun_identity::CopyId::new_v7());
+            let file = objects[&name].clone();
+            objects.insert(format!("objects/{name}.{copy}"), file);
+            (name, copy.to_string())
+        })
+        .collect()
+}
+
+/// A node that serves what it holds boots a template that it pulled whole on the device of the
+/// disk's chain, under the copies that the pull named.
+#[test]
+fn a_boot_of_a_template_held_whole_stands_on_its_device_where_the_node_serves_what_it_holds() {
+    for serves in [true, false] {
+        let node = FakeNode::served_with(|settings| settings.serve_held_images = serves);
+        let (disk, _) = node.publish_chain(1 << 30, 1, false);
+        let document = agentrun_artifact_format::DiskChainDocument::decode(&disk.document).unwrap();
+        let assembly = document.assembly_digest();
+        let mut pull = node.template_pull(
+            PULLED,
+            ORIGIN,
+            TemplateDisk::Chain {
+                document: disk.document.clone(),
+            },
+        );
+        let copies = copied(&node, &disk.document);
+        pull.copies.extend(copies.clone());
+        let engine = node.engine();
+        engine.pull_wanted(&pull, Duration::from_secs(10)).unwrap();
+        assert!(engine.holds_template(PULLED));
+        let options = crate::StartOptions::default();
+        let served = engine.core.served_held_template(PULLED, &options);
+        assert_eq!(served.is_some(), serves);
+        let Some(closure) = served else {
+            continue;
+        };
+        assert_eq!(closure.source, pull.source);
+        let named: Vec<(String, String)> = (closure.grants.iter())
+            .map(|grant| (grant.blob.clone(), grant.copy.to_string()))
+            .collect();
+        assert_eq!(named, copies);
+        let text = &closure.disks[0].chain.manifest;
+        let told = agentrun_artifact_format::DiskChainDocument::decode(text.as_bytes()).unwrap();
+        assert_eq!(told.assembly_digest(), assembly);
+    }
+}
+
+/// Such a boot opens one root backing. Where the remote process opens none, it boots from the
+/// template's files all the same.
+#[test]
+fn a_boot_over_a_template_held_whole_uses_its_files_where_no_device_opens() {
+    let node = FakeNode::served_with(|settings| settings.serve_held_images = true);
+    let (drive, size) = node.template_drive();
+    let (disk, _) = node.publish_chain(size, drive, false);
+    let mut pull = node.template_pull(
+        PULLED,
+        ORIGIN,
+        TemplateDisk::Chain {
+            document: disk.document.clone(),
+        },
+    );
+    pull.copies.extend(copied(&node, &disk.document));
+    let engine = node.engine();
+    engine.pull_wanted(&pull, Duration::from_secs(10)).unwrap();
+
+    let served = crate::testing::sandbox();
+    engine
+        .create(node.template_request(served, PULLED))
+        .unwrap();
+    assert_eq!(node.backings.roots.lock().len(), 1);
+    let stands_on_device = |sandbox| {
+        let alias = agentrun_chains::device_alias(drive);
+        std::fs::symlink_metadata(node.run_dir_of(sandbox).join(alias)).is_ok()
+    };
+    assert!(stands_on_device(served));
+
+    node.backings.refuse_roots.store(true, Ordering::SeqCst);
+    let held = crate::testing::sandbox();
+    let created = engine.create(node.template_request(held, PULLED)).unwrap();
+    assert_eq!(
+        created.sandbox.state(),
+        agentrun_node_store::NodeState::Running
+    );
+    assert_eq!(node.backings.roots.lock().len(), 1);
+    assert!(!stands_on_device(held));
+}
+
 /// The head of a root is the head of its disk's chain and of every image under it: a template
 /// held at its head is told its disk's chain too, first as the root reads it, so its head job
 /// is filled and the node states the template's head.
@@ -807,7 +901,7 @@ fn a_template_held_at_its_head_holds_its_record_tools_and_chains_and_decodes_not
     .unwrap();
     assert_eq!(reopened.template_heads(), heads);
     // Pulled whole, it is held whole only.
-    local.install_pulled(&pull.template, None).unwrap();
+    local.install_pulled(&pull.template, None, None).unwrap();
     assert!(engine.holds_template(PULLED));
     assert!(local.template_heads().is_empty());
     assert!(

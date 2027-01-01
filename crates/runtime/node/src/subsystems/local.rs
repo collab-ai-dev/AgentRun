@@ -194,6 +194,10 @@ pub struct TemplateRecord {
     pub agent_wire: u32,
     /// The guest's network profile.
     pub network_adapter_profile_version: u32,
+    /// What its chains are read by, for a boot that stands on the devices that serve them though
+    /// the node holds the files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chains: Option<TemplateHead>,
 }
 
 impl TemplateRecord {
@@ -236,6 +240,7 @@ impl TemplateRecord {
             after_restore: template.hooks.after_restore,
             agent_wire: template.agent_wire,
             network_adapter_profile_version: template.network_adapter_profile_version,
+            chains: None,
         }
     }
 }
@@ -260,6 +265,9 @@ pub struct TemplateHead {
     pub images: Vec<String>,
     /// The copy at the origin of each object, by object name.
     pub copies: std::collections::BTreeMap<String, String>,
+    /// Its objects lie whole on this node, where the remote process reads them: none has a copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub here: bool,
 }
 
 /// What the writable disk of a template held at its head stands on.
@@ -4565,8 +4573,12 @@ impl StartAssembly for LocalAssembly {
         &self,
         template: &ResolvedTemplate,
         disk_base: Option<&Path>,
+        chains: Option<TemplateHead>,
     ) -> Result<(), BoxError> {
-        self.install_template(TemplateRecord::pulled(template, disk_base))
+        self.install_template(TemplateRecord {
+            chains,
+            ..TemplateRecord::pulled(template, disk_base)
+        })
     }
 
     fn install_template_head(
@@ -4694,6 +4706,10 @@ impl StartAssembly for LocalAssembly {
             let held = heads.get(reference)?;
             Some((held.template.resolved(), held.head.clone()))
         })
+    }
+
+    fn template_chains(&self, reference: &str) -> Option<TemplateHead> {
+        self.template(reference).ok()?.chains.clone()
     }
 
     fn holds_template_head(&self, reference: &str) -> bool {

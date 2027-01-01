@@ -48,7 +48,7 @@ use crate::entry::rootfs_result::CutResult;
 use crate::entry::{Command, Mutation, check_accepts, live_row};
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu};
 use crate::ledger::Need;
-use crate::subsystems::chain_documents;
+use crate::subsystems::chain_documents::{self, LayerCopies};
 
 /// The kind of cut a persistent root-disk checkpoint writes.
 pub(crate) const ROOTFS_CHECKPOINT: &str = "rootfs_checkpoint";
@@ -236,6 +236,22 @@ pub(crate) fn told_base(
         }
         ParentKind::SealedDelta => Err(EngineError::invalid("a chain whose base is a delta")),
     }
+}
+
+/// Whether a disk over the told chain `document` may name the chain's layers and not hold them: the
+/// node's durable origin has a copy of each, by which another node reads it, or the node has none
+/// that the disk goes to.
+fn names_its_layers<D: Driver + 'static>(
+    core: &Core<D>,
+    document: &Frozen<DiskChainDocument>,
+) -> bool {
+    let Some(origin) = core.settings.durable_origin.as_deref() else {
+        return true;
+    };
+    let assembly = document.assembly_digest();
+    let data_dir = &core.settings.data_dir;
+    let copies = chain_documents::layer_copies(data_dir, assembly.as_bytes(), document, origin);
+    matches!(copies, LayerCopies::Known(_))
 }
 
 /// The served device's descriptor at `path`.
@@ -770,7 +786,8 @@ impl<D: Driver + 'static> Engine<D> {
         })?;
         let (kind, base) = chain.base();
         let base = base.to_owned();
-        let told = told_base(&core.settings.data_dir, dir, &chain)?;
+        let told = told_base(&core.settings.data_dir, dir, &chain)?
+            .filter(|told| kind != ParentKind::RawFile || names_its_layers(core, &told.document));
         let held = match (told, kind) {
             (Some(told), _) => {
                 let name = document_name(&base);

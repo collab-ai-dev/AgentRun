@@ -5,8 +5,8 @@
 //! The node records a chain when it decodes one it pulled from the durable origin into the
 //! decoded store, and when a restore stands a disk on a device the remote process serves. A
 //! capture over such a chain reads its document back to reference the chain's layers by name
-//! instead of encoding them again. Only a chain whose layers the durable origin holds is
-//! recorded: a template the node registers from a local directory is not.
+//! instead of encoding them again. A template that the node registers from a local directory is
+//! recorded only where the node serves it and has no durable origin, which would lack its layers.
 //!
 //! The origin holds an object under copies, and a reader asks for one of them. So beside a
 //! document stands, for each origin that the node was told it from, the copy of each of its

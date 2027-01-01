@@ -15,18 +15,20 @@ A template that the node's own file declares starts as a delta over a decoded im
 ## Current behavior
 
 - The first boot of a registered template that the node does not hold stands on served devices: the disk's chain under its writer, and each image that is not decoded here (`lay_out_served_boot`, `crates/runtime/node/src/subsystems/local.rs`).
-- A template that the node holds boots over its files.
-- The remote process reads the hydration and publication stores, peers and the durable origin. The objects of a declared template are in none of them.
+- A template that the node holds boots so too where `remote_block.serve_held_images` is set. Its record names its chains (`TemplateRecord.chains`), which a pull and a registration write. Where no device opens, the boot uses the files.
+- The remote process reads the objects of a template that the node file declares beside its manifest (`Composition.template_dirs`).
+- On a node with a durable origin such a template boots from its files: the origin has none of its layers, which a disk over the device would name.
+- A startup build boots from the template's files. `remote_block.serve_overlay_startup_builds = true` is refused.
 
 ## Proposed solution
 
-The remote process reads a declared template's objects where they lie, as an origin that is complete on the node. The record of a template held whole keeps its chains and their objects, as the record of a template held at its head does. Both then let `serve_held_images` be taken.
+Run the two drills on a host with KVM.
 
 ## Acceptance criteria
 
 - [ ] The three root steps of `scripts/cloudhv-acceptance.sh --served-root` and the boot of `scripts/capture-trim-acceptance.sh --served` run.
-- [ ] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
+- [x] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
 
 ## References
 
-- `scripts/unported-steps.tsv` and the `acc_unported` calls of the steps, which say what each lacks.
+- `docs/node/disks/roots.md`, section "A boot over served devices"

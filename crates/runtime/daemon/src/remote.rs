@@ -371,6 +371,7 @@ pub fn composition(
         pid,
         start_time,
         hydration_dirs: hydration_dirs(configuration, settings),
+        template_dirs: configuration.template.object_dirs(),
         artifact_root: configuration.artifact_root(),
         sparse_cache_dir: sparse_cache_dir(configuration),
         origin: configuration

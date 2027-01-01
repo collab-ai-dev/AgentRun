@@ -466,7 +466,7 @@ impl<D: Driver + 'static> Engine<D> {
         self.check_origin(&pull.origin).ok()?;
         pull.images
             .iter()
-            .map(|document| served_image(document, &pull.copies))
+            .map(|document| served_image(document, Some(&pull.copies)))
             .collect()
     }
 
@@ -505,16 +505,7 @@ impl<D: Driver + 'static> Engine<D> {
         // The chains first: a startup checkpoint's lay-out finds its image records' chains.
         // The disk's chain leads them, as it leads the root: untold, the root's own image
         // would have no head for a job to fill, and the template would never state its head.
-        let (kind, disk) = match &pull.disk {
-            TemplateDisk::Chain { document } => (HeadDisk::Chain, Some(document)),
-            TemplateDisk::Holes => (HeadDisk::Holes, None),
-            TemplateDisk::Image(_) => (HeadDisk::Image, None),
-        };
-        let mut images = Vec::with_capacity(pull.images.len() + 1);
-        for document in disk.into_iter().chain(&pull.images) {
-            let assembly = chain_documents::tell(&core.settings.data_dir, document, held_at(pull))?;
-            images.push(chain_documents::assembly_text(&assembly));
-        }
+        let head = told_chains(&core.settings.data_dir, pull)?;
         hold_pool(
             core.remote.as_ref(),
             &core.settings.data_dir,
@@ -524,15 +515,7 @@ impl<D: Driver + 'static> Engine<D> {
             &FetchPurpose::later_starts(),
         )?;
         core.assembly
-            .install_template_head(
-                &pull.template,
-                crate::subsystems::TemplateHead {
-                    source: pull.source.clone(),
-                    disk: kind,
-                    images,
-                    copies: pull.copies.clone(),
-                },
-            )
+            .install_template_head(&pull.template, head)
             .map_err(|error| {
                 fault(
                     &pull.origin,
@@ -718,8 +701,13 @@ impl<D: Driver + 'static> Engine<D> {
             });
         }
         let template = located(&pull.template, &held)?;
+        let chains = told_chains(&core.settings.data_dir, pull)
+            .inspect_err(|error| {
+                tracing::warn!(template = %template.reference, %error, "the chains of a pulled template are not told");
+            })
+            .ok();
         core.assembly
-            .install_pulled(&template, held.disk.as_deref())
+            .install_pulled(&template, held.disk.as_deref(), chains)
             .map_err(|error| {
                 fault(
                     &pull.origin,
@@ -1048,11 +1036,40 @@ impl<D: Driver + 'static> Core<D> {
             return None;
         }
         let (template, head) = self.assembly.template_head(reference)?;
+        let closure = self.served_closure_of(reference, head)?;
+        Some(ServedTemplate { template, closure })
+    }
+
+    /// What a boot of the template `reference`, which the node holds whole, stands on where it
+    /// serves what it holds: none where it does not, where the boot needs the files all the same,
+    /// or where the template's disk has no chain.
+    pub(crate) fn served_held_template(
+        &self,
+        reference: &str,
+        options: &super::StartOptions,
+    ) -> Option<ServedClosure> {
+        let serves = self.settings.serve_held_images
+            && options.stands_on_devices()
+            && self.assembly.offers_remote();
+        let head = serves
+            .then(|| self.assembly.template_chains(reference))
+            .flatten()?;
+        self.served_closure_of(reference, head)
+            .filter(|closure| !closure.disks.is_empty())
+    }
+
+    /// The chains that `head` names, as the remote process serves them.
+    fn served_closure_of(
+        &self,
+        reference: &str,
+        head: crate::subsystems::TemplateHead,
+    ) -> Option<ServedClosure> {
         let mut chains = Vec::with_capacity(head.images.len());
         for text in &head.images {
             let assembly = chain_documents::assembly_bytes(text)?;
             let told = chain_documents::told(&self.settings.data_dir, &assembly)?;
-            chains.push(served_image(told.bytes(), &head.copies)?);
+            let copies = (!head.here).then_some(&head.copies);
+            chains.push(served_image(told.bytes(), copies)?);
         }
         let disk = match head.disk {
             HeadDisk::Image => return None,
@@ -1080,8 +1097,31 @@ impl<D: Driver + 'static> Core<D> {
                 },
             });
         }
-        Some(ServedTemplate { template, closure })
+        Some(closure)
     }
+}
+
+/// The chains of the template of `pull`, told to the node of `data_dir`: its disk's leads them, as
+/// it leads the root.
+fn told_chains(data_dir: &Path, pull: &TemplatePull) -> Result<crate::subsystems::TemplateHead> {
+    let (kind, disk) = match &pull.disk {
+        TemplateDisk::Chain { document } => (HeadDisk::Chain, Some(document)),
+        TemplateDisk::Holes => (HeadDisk::Holes, None),
+        TemplateDisk::Image(_) => (HeadDisk::Image, None),
+    };
+    let images = (disk.into_iter().chain(&pull.images))
+        .map(|document| {
+            let assembly = chain_documents::tell(data_dir, document, held_at(pull))?;
+            Ok(chain_documents::assembly_text(&assembly))
+        })
+        .collect::<Result<_>>()?;
+    Ok(crate::subsystems::TemplateHead {
+        source: pull.source.clone(),
+        disk: kind,
+        images,
+        copies: pull.copies.clone(),
+        here: false,
+    })
 }
 
 /// Where the origin of `pull` holds what the template names.
@@ -1096,9 +1136,13 @@ fn held_at(pull: &TemplatePull) -> chain_documents::HeldAt<'_> {
 /// none where the chain does not decode or a layer has no known copy.
 fn served_image(
     document: &[u8],
-    copies: &BTreeMap<String, String>,
+    copies: Option<&BTreeMap<String, String>>,
 ) -> Option<crate::subsystems::ServedImage> {
     let manifest = String::from_utf8(document.to_vec()).ok()?;
+    let Some(copies) = copies else {
+        let grants = Vec::new();
+        return Some(crate::subsystems::ServedImage { manifest, grants });
+    };
     let chain = DiskChainDocument::decode(document).ok()?.into_parts().0;
     let grants = chain
         .lowers

@@ -483,6 +483,7 @@ async fn the_inventory_names_the_origin_the_restore_format_and_the_peer_key_and_
         after_restore: false,
         agent_wire: 1,
         network_adapter_profile_version: 1,
+        chains: None,
     };
     std::fs::write(
         templates.path().join("base.json"),

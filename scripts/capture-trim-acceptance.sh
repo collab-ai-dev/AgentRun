@@ -13,8 +13,8 @@
 # Byte counts are counts; every time is a bound on a host other nodes may share (host.txt says
 # what else ran). Every step is a PASS or FAIL line of <report>/summary.txt and the last line is
 # its RESULT; counts.tsv (or served.tsv) holds a row per capture. A failed step never stops the
-# run; only a missing precondition does. With --served, a node that boots the template on no
-# served root counts that one step as unported and measures nothing.
+# run; only a missing precondition does. With --served, a boot of the template
+# on no served root fails, and nothing is measured.
 set -uo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.." || exit 1
@@ -247,6 +247,10 @@ acc_overlay_origin "${node_toml}" "${template_root}" "${mount_dir}" "${bin}" \
 if (( served )); then
   # Each cut is exported within seconds of its pause, so the drill reads the layer it wrote.
   acc_toml_set "${node_toml}" remote_block maintenance_interval_secs 2
+  # A boot stands on the device that serves the disk's chain. The remote process reads the
+  # template's objects in the directory of a template that the node file declares.
+  acc_toml_set "${node_toml}" remote_block serve_held_images true
+  acc_overlay_tables "${node_toml}" declared || acc_die "cannot declare the overlay root"
 fi
 acc_toml_valid "${node_toml}" || acc_die "the node file does not parse"
 if ! "${bin}/agentrund" --config "${node_toml}" --check > "${report_dir}/check.log" 2>&1; then
@@ -592,13 +596,12 @@ if (( served )); then
   devices="$(served_devices)"
   if (( devices == 0 )); then
     # A count taken over a local root would be read as a served disk's.
-    acc_unported "a boot of the template on a served root" \
-      "the node boots a template only over images it holds decoded, as a delta over a file: no root backing was opened for the boot"
+    acc_fail "a boot of the template on a served root: no root backing was opened"
     succeeds "delete ${sandbox}" tenant delete "${sandbox}"
     host_state end
-    exit 0
+    exit 1
   fi
-  acc_note "the template is served through ${devices} device(s)"
+  acc_pass "a boot of the template on a served root (${devices} device(s))"
   served_record boot-first 0
   served_record boot-again 0
   download=$(( 512 * mib ))

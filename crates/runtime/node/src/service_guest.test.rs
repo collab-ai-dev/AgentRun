@@ -53,6 +53,7 @@ fn node_with(os: GuestOs, tune: impl FnOnce(&mut crate::EngineSettings)) -> Fake
         after_restore: false,
         agent_wire: 1,
         network_adapter_profile_version: 1,
+        chains: None,
     };
     node.local
         .as_ref()

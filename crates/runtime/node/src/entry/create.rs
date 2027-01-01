@@ -1069,8 +1069,16 @@ impl<D: Driver + 'static> Engine<D> {
         let operation = request
             .placement_operation_id
             .unwrap_or_else(OperationId::new_create);
+        // Whether the template's files are here too, for a boot that stands on devices all the same.
+        let mut whole = false;
         let (template, served) = match core.assembly.resolve_template(reference) {
-            Ok(template) => (template, None),
+            Ok(template) => {
+                whole = true;
+                let served = (warm.is_none())
+                    .then(|| core.served_held_template(reference, options))
+                    .flatten();
+                (template, served)
+            }
             Err(error) => {
                 // Held at its head, it boots over the devices that serve it.
                 let served = (warm.is_none() && self.boots_template(reference, options))
@@ -1379,8 +1387,18 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let laid_out = if let Some(closure) = &served {
             crate::METRICS.served_boots_total.inc();
-            core.assembly
-                .lay_out_served_boot(sandbox, generation, closure, spec, process.id())
+            let files = whole.then(|| spec.clone());
+            let laid =
+                core.assembly
+                    .lay_out_served_boot(sandbox, generation, closure, spec, process.id());
+            match (laid, files) {
+                (Err(error), Some(spec)) => {
+                    tracing::warn!(%sandbox, template = %template.reference, %error, "a boot found no device that serves its template: it uses the files");
+                    core.assembly
+                        .lay_out_boot(sandbox, generation, &template, spec, process.id())
+                }
+                (laid, _) => laid,
+            }
         } else if root_origin.is_some() || origin.is_some() {
             core.assembly.lay_out_boot_from(
                 sandbox,

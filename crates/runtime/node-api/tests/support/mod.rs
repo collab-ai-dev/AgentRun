@@ -1146,6 +1146,7 @@ impl StartAssembly for FakeAssembly {
         &self,
         template: &ResolvedTemplate,
         disk_base: Option<&Path>,
+        _chains: Option<agentrun_node::subsystems::TemplateHead>,
     ) -> Result<(), BoxError> {
         let mut held = self.held.lock();
         held.retain(|(kept, _)| kept.reference != template.reference);

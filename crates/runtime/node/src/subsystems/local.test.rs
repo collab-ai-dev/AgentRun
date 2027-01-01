@@ -44,6 +44,7 @@ fn fixture() -> Fixture {
             after_restore: true,
             agent_wire: 1,
             network_adapter_profile_version: 1,
+            chains: None,
         })
         .unwrap();
     Fixture { dir, assembly }
@@ -2552,6 +2553,7 @@ fn sharded() -> (Fixture, std::sync::Arc<crate::testing::FakeDisk>) {
                 after_restore: true,
                 agent_wire: 1,
                 network_adapter_profile_version: 1,
+                chains: None,
             })
             .unwrap();
     }

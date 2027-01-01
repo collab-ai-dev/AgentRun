@@ -741,6 +741,32 @@ fn a_capture_over_a_pulled_template_references_its_layers_and_uploads_only_its_o
     assert!(!hold.exists(), "the hold goes once the head is installed");
 }
 
+/// A disk over a template whose layers the node knows no copy of at its durable origin does not name
+/// them: no other node would read them. It holds the template's image, and the head has its content.
+#[test]
+fn a_capture_over_a_template_of_no_known_copy_holds_its_image() {
+    let node = FakeNode::local_with(|settings| {
+        settings.durable_origin = Some("origin-1".to_owned());
+    });
+    let (drive, size) = node.template_drive();
+    let (disk, _) = node.publish_chain(size, drive, false);
+    let document = disk.document.clone();
+    let pull = node.template_pull(PULLED, "origin-1", crate::TemplateDisk::Chain { document });
+    let id = sandbox();
+    node.engine()
+        .create_pulling(node.template_request(id, PULLED), pull)
+        .unwrap();
+    write_laid_out(&node, id, drive, 300, 1);
+    let first = mutation();
+    node.engine().checkpoint_rootfs(id, first).unwrap();
+    let row = captured(&node, first.operation_id);
+    assert!(
+        matches!(&row.capture.base, Some(HeldBase::File { .. })),
+        "{:?}",
+        row.capture.base
+    );
+}
+
 #[test]
 fn a_root_served_from_a_device_is_captured_over_the_chain_it_serves() {
     let node = FakeNode::served();

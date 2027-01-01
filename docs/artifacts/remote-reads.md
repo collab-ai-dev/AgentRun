@@ -459,8 +459,9 @@ read path ([control-plane/facts.md](../control-plane/facts.md#peer-discovery)):
 complete object of; a publication teaches it its encoded objects under each chain's document) and
 its **interests** (below) as node-local records. It states the inventory
 200 ms after a change, at most every 2 s, and every 30 s with no change. What it states and what its provider serves
-come from one list of directories: the hydration store, the publication store and `<data>/published`, where imports from
-peers are installed. It looks for the manifests and roots every second and for the documents every 10 s, in a task of its own,
+come from one list of directories: the hydration store, the publication store, `<data>/published`, where imports from
+peers are installed, and the directory of each template that the node file declares (`manifest_path`), whose objects alone are
+taken from there. It looks for the manifests and roots every second and for the documents every 10 s, in a task of its own,
 reading the first bytes of each new file; directories in which no name came or went are not looked through again for a minute.
 A node that holds more than a statement names states 1,024 of each list, and the next statement moves on
 by half of them.

@@ -63,6 +63,8 @@ pub struct Composition {
     pub start_time: u64,
     /// The hydration store's directories, resolved.
     pub hydration_dirs: Vec<PathBuf>,
+    /// The directories that hold the objects of the templates that the node file declares.
+    pub template_dirs: Vec<PathBuf>,
     /// The artifact root (`artifact_storage.root`), which holds the publication store.
     pub artifact_root: PathBuf,
     /// The sparse chunk cache's directory, which every broker and fill of the process reads and
@@ -247,7 +249,8 @@ pub async fn compose<P: DevicePlane + 'static>(
             || settings.unit.system_dir.join(IMPORTS_DIR),
             |dir| dir.join(IMPORTS_DIR),
         );
-    let held = HeldDirs::new(&composition.hydration_dirs, store.root(), &imports_root);
+    let held = HeldDirs::new(&composition.hydration_dirs, store.root(), &imports_root)
+        .with_templates(&composition.template_dirs);
     let cache = agentrun_remote_reads::SparseCache::new(&composition.sparse_cache_dir);
     let cache: Option<Arc<dyn agentrun_remote_reads::ChunkStore>> = Some(Arc::new(cache));
     let fill_sources = FillSources {

@@ -430,8 +430,9 @@ sparse_cache_max_bytes = 0
 playback_budget_mib = 0
 playback = "on"
 realizations = ["served", "assembled"]
-# A node serves no boot over a device yet: `true` is refused for both.
+# A startup build uses the template's files: `true` is refused.
 serve_overlay_startup_builds = false
+# Boot on the device that serves the disk's chain a template whose files the node holds too.
 serve_held_images = false
 lower_dax = "auto"
 max_pending_cuts = 4

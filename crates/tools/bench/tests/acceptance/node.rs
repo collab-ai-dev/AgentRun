@@ -793,6 +793,7 @@ pub fn template_record(dir: &Path, reference: &str) -> Result<TemplateRecord, St
         after_restore: true,
         agent_wire: 1,
         network_adapter_profile_version: 1,
+        chains: None,
     })
 }
 

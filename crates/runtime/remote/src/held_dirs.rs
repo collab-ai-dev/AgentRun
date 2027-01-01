@@ -39,6 +39,17 @@ impl HeldDirs {
             roots: of_stores(ROOTS_DIR),
         }
     }
+
+    /// These, and the objects of the templates that the node file declares, which lie whole in
+    /// `template_dirs`.
+    pub fn with_templates(mut self, template_dirs: &[PathBuf]) -> Self {
+        for dir in template_dirs {
+            if !self.objects.contains(dir) {
+                self.objects.push(dir.clone());
+            }
+        }
+        self
+    }
 }
 
 #[cfg(test)]

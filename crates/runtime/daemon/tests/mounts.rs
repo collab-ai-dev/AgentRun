@@ -67,6 +67,7 @@ fn configuration(root: &Path) -> NodeConfiguration {
             after_restore: false,
             agent_wire: 1,
             network_adapter_profile_version: 1,
+            chains: None,
         })
         .unwrap();
     configuration

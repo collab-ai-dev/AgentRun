@@ -2069,8 +2069,8 @@ impl<D: Driver + 'static> Core<D> {
     }
 
     /// The directories that hold the objects of the node's memory chains: its publication
-    /// store's, where an encode writes, the published store a fetch fills, and the remote
-    /// process's hydration stores.
+    /// store's, where an encode writes, the published store a fetch fills, the remote
+    /// process's hydration stores, and where the templates that the node file declares lie.
     pub(crate) fn chain_object_dirs(&self) -> Vec<std::path::PathBuf> {
         let artifacts = self
             .settings
@@ -2081,7 +2081,7 @@ impl<D: Driver + 'static> Core<D> {
             artifacts.join("published").join("objects"),
             self.settings.data_dir.join("published").join("objects"),
         ];
-        for dir in &self.settings.hydration_dirs {
+        for dir in (self.settings.hydration_dirs.iter()).chain(&self.settings.template_dirs) {
             if !dirs.contains(dir) {
                 dirs.push(dir.clone());
             }

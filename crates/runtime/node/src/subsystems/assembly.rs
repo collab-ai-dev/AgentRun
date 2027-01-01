@@ -720,11 +720,13 @@ pub trait StartAssembly: Send + Sync {
     }
 
     /// Holds a template the node pulled: its VM and wire as `template` names them, its
-    /// writable disk over `disk_base` (holes where none), read again after a restart.
+    /// writable disk over `disk_base` (holes where none), read again after a restart. `chains` is
+    /// what a boot that stands on served devices all the same reads, where the node knows it.
     fn install_pulled(
         &self,
         _template: &ResolvedTemplate,
         _disk_base: Option<&Path>,
+        _chains: Option<super::local::TemplateHead>,
     ) -> Result<(), BoxError> {
         Err(BoxError::new(crate::error::EngineError::Unsupported {
             what: "a pulled template on a node that holds no template".to_owned(),
@@ -782,6 +784,12 @@ pub trait StartAssembly: Send + Sync {
         &self,
         _reference: &str,
     ) -> Option<(ResolvedTemplate, super::local::TemplateHead)> {
+        None
+    }
+
+    /// What the chains of the template `reference`, held whole, are read by; none where its record
+    /// does not say it.
+    fn template_chains(&self, _reference: &str) -> Option<super::local::TemplateHead> {
         None
     }
 

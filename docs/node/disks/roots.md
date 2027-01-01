@@ -75,8 +75,8 @@ whose every object is complete on the node, opens the chain through a broker tha
 complete local objects, decodes the mapped runs into a staging file (at most 120 s per chunk),
 publishes it read-only under its assembly digest (no read-back, no sync), and records it. A finished
 fill or a pull of a held template wakes the pass. A later boot of that image lays a delta over the
-file and starts no backing. No setting turns this off: `remote_block.serve_held_images = true`, which
-would keep every start on a served root, is refused.
+file and starts no backing, but for what `remote_block.serve_held_images` says
+([below](#a-boot-over-served-devices)).
 
 ### A boot over served devices
 
@@ -90,6 +90,15 @@ of holes has no chain, and its writer stands on holes. The hydration loop pulls 
 - The boot waits for the whole pull where it needs the files: it builds warm stock, a disk of it keeps versions, or the template's
   disk is a flat image; and where a restore would wait too (no devices served now, or a layer of no known copy).
 - A start whose allowed root realizations exclude `served` is refused, as before: the node does not hold the template.
+
+**A template that the node holds** boots this way too where `remote_block.serve_held_images` is set. Only its disk's chain is served:
+the images that the node holds decoded are attached as files. The remote process reads the objects where they lie, which for a
+template of the node file is the directory of its manifest (`manifest_path`).
+
+- The boot uses the template's files where the start allows no served root, a disk of it keeps versions, warm stock is built, or no
+  device opens (the remote process is down, or the host has no room for its devices). So does a startup build.
+- On a node with a durable origin, a template of the node file boots from its files: a disk over the device goes to the origin with
+  the template's layers by name alone, and the origin has none of these.
 
 **No copy shares extents.** Every file copy of the node (an import, a publication, an export, a
 handoff's image) copies data extents through `splice` or a buffer; it never clones and never calls

@@ -4125,6 +4125,7 @@ impl StartAssembly for FakeAssembly {
         &self,
         template: &ResolvedTemplate,
         disk_base: Option<&Path>,
+        _chains: Option<crate::subsystems::TemplateHead>,
     ) -> Result<(), BoxError> {
         self.pulled
             .lock()
@@ -5729,6 +5730,7 @@ impl FakeNode {
                     after_restore: hooks.after_restore,
                     agent_wire: 1,
                     network_adapter_profile_version: 1,
+                    chains: None,
                 })
                 .unwrap();
             let assembly = if served {

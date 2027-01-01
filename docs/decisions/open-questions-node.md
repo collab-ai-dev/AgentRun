@@ -116,15 +116,12 @@ the node does not hold answers `dropped: false`.
 artifact that cannot be read now to `artifact_unavailable`, while the node answered both as capacity. **Meanwhile**: a create answers
 `artifact_unavailable` as it is; a remote process or a backing that failed stays a create's host fault (`capacity_unavailable`).
 
-### A boot over a served root
+### A startup build over a served root
 
 [node/disks/roots.md](../node/disks/roots.md#a-boot-over-served-devices) serves the boot of a registered template that the node does
-not hold. [node/disks/README.md](../node/disks/README.md) names `remote_block.serve_held_images`, which keeps every boot on a served
-root. **Meanwhile**: the node refuses `true` for it and for `serve_overlay_startup_builds`. A template that it holds boots over its files;
-so does one that its own file declares, which has no durable origin to be served from. **What it
-takes**: the remote process reads the objects of a template that the node file declares (a `complete-local` origin, since
-today it reads the hydration and publication stores, peers and the durable origin), and the record of a template held whole keeps its
-chains and where their objects are, as the record of its head does.
+not hold, and of one that it holds where `remote_block.serve_held_images` is set. **Meanwhile**: a startup build boots from the
+template's files, and the node refuses `true` for `serve_overlay_startup_builds`. **What it takes**: a startup checkpoint whose disk
+names the chain that a device served, and restores of it that open that device.
 
 ### A sentry start of a node-configured template
 
@@ -631,7 +628,7 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   that drops the guest's caches before the capture would make the drive record something, but every restore would then read it
   back. A build that boots over a served root (the node holds no realization of the template's disk, or
   `remote_block.serve_overlay_startup_builds` is on, which the node refuses while no boot is served,
-  [above](#a-boot-over-a-served-root)) keeps its served drive with its hold above it, and its capture carries the
+  [above](#a-startup-build-over-a-served-root)) keeps its served drive with its hold above it, and its capture carries the
   boot's record as any cut does (below). Nothing records the images' first reads
   ([open-questions.md](open-questions.md#first-reads-of-overlay-images)). **Reading taken** on a cut: the seal of a capture of a
   run over exactly one served drive flushes the root's record and keeps it in the checkpoint's hold beside the deltas
@@ -764,7 +761,8 @@ that digest to a chain document. **Reading taken**:
   document's canonical bytes. An entry is written once (staged, renamed, not synced) and checked on read (it decodes and is of
   that assembly). It is written where the node is told a chain whose layers the durable origin holds: a pull that decodes a
   chain into the decoded store, and a restore that stands a disk on a device the remote process serves. A template registered
-  from a local directory is not recorded, since the origin does not hold its layers. A lost entry costs a capture its
+  from a local directory is recorded only where the node serves it and has no durable origin, which would lack its layers. A capture
+  over a file names the chain's layers only where the node knows a copy of each at its origin. A lost entry costs a capture its
   reference, never its correctness. A pull also records, by origin, the copy of each layer (`<assembly>.copies`), without which no
   other node could read a layer that a publication only names. A served restore's descriptor names the assembly digest of the chain, as the design says;
   the code named the document's digest before.

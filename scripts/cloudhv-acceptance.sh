@@ -12,8 +12,9 @@
 #   4. a best-effort sandbox's disk is held to its class's ceiling, at boot and at a restore;
 #   5. a paused sandbox resumes with what its guest wrote before the pause;
 #   6. a killed sandbox leaves no VMM and no run directory.
-# With --served-root the root is also proved a local writer over a read-only device, where the node
-# puts it on one: a root it kept on a file leaves the device's steps unported. With
+# With --served-root every boot of the template stands on the device that serves its disk's chain,
+# and the root is also proved a local writer over a read-only device. The startup snapshot and its
+# restores stand on the template's files. With
 # --virtiofsd the external vhost-user-fs steps of scripts/cloudhv-fs-lib.sh run too.
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT. A
@@ -44,7 +45,7 @@ usage: scripts/cloudhv-acceptance.sh --image FILE --mount DIR [options]
   --dns-resolver ADDR:PORT    a resolver reachable over UDP and TCP ($AGENTRUN_DNS_RESOLVER)
   --tools IMAGE               a prebuilt tools drive, IMAGE.manifest beside it; by default the
                               drill builds its own with the host's busybox
-  --served-root               every start of the template on a served root (cloudhv-served)
+  --served-root               every boot of the template on a served root (cloudhv-served)
   --virtiofsd BINARY          also run the external vhost-user-fs steps with this provider
   --size SIZE                 scratch filesystem size (8G)
   --port-base PORT            first of three loopback ports (2790 + 1000 x the slot)
@@ -132,8 +133,8 @@ ls_oom=500  be_oom=900
 # The best-effort class's disk ceiling, the class drill's own: per vCPU, with its burst. A write
 # that is timed under it lasts this long past the burst.
 be_disk_mib_per_sec=8  be_burst_secs=1  be_write_secs=3
-# Why a root stands on no device under --served-root.
-no_served_root="the node starts a template of its own file only over images it holds decoded, as a delta over a file: no root backing was opened"
+# The guest's drive that holds its root's writable disk.
+root_drive=1
 boot_args="console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet"
 
 host_tools=(curl openssl python3 fuser ss mount df)
@@ -321,6 +322,7 @@ printf '\n[[auth.tenants]]\nname = "accept01"\ntoken_file = "%s"\n' "${secrets}/
 # A Linux guest starts only on an overlay root: the input image becomes one.
 ACC_TEMPLATE_BACKEND=cloud-hv acc_overlay_template "${node_toml}" acceptance "${mount_dir}/rootfs.ext4" \
   "${mount_dir}" "${bin}" || acc_die "cannot make the acceptance overlay template"
+(( ! served_root )) || acc_toml_set "${node_toml}" remote_block serve_held_images true
 acc_toml_valid "${node_toml}" || acc_die "the node file does not parse"
 if ! "${bin}/agentrund" --config "${node_toml}" --check > "${report_dir}/check.log" 2>&1; then
   acc_die "agentrund refuses the configuration: $(tail -n 2 "${report_dir}/check.log" | tr '\n' ' ')"
@@ -445,28 +447,22 @@ expect_guest() {
 }
 
 # expect_served <label> <sandbox> <owner manifest> <vmm pid>: a local writer over a read-only
-# device, whatever serves its base. A root the node laid over a file, with no root backing opened on
-# the scratch, has no device to judge: the three steps of the device are unported, and the writer,
-# the block size and a writable block descriptor are judged all the same.
+# device, whatever serves its base. The VM's directory names the device under the root beside the
+# writer: a descriptor, and the link that it names.
 expect_served() {
-  local label="$1" id="$2" owner="$3" pid="$4" kind device writer fd target flags ro=0 on_file=0
+  local label="$1" id="$2" owner="$3" pid="$4" dir device writer fd target flags ro=0
   local -a written=()
-  kind="$(acc_json "${owner}" spec root backing kind)"
-  if [[ "${kind}" == local_chain ]] \
-    && [[ -z "$(find "${mount_dir}" -path '*/root-backings/*' -name worker.spec.json -print -quit 2>/dev/null)" ]]; then
-    on_file=1
-    acc_unported "${label}: the root is a local writer over a device" "${no_served_root}"
-    acc_unported "${label}: the root names its device" "${no_served_root}"
-  else
-    acc_expect "${label}: the root is a local writer over a device" device_under_writer "${kind}"
-    device="$(acc_json "${owner}" spec root backing device 2>/dev/null)"
-    if [[ -n "${device}" && "${device}" != None ]]; then
-      acc_pass "${label}: the root names its device (${device})"
-    else
-      acc_fail "${label}: the owner manifest names no device under the root"
-    fi
-  fi
   writer="$(acc_json "${owner}" spec root backing writer 2>/dev/null)"
+  dir="$(dirname "$(readlink -f "${writer:-/nowhere/none}")")"
+  device="drive-${root_drive}.device"
+  acc_expect "${label}: the root is a local writer over a device" "${device}" \
+    "$(find "${dir}" -maxdepth 1 -name 'drive-*.device' -printf '%f\n' 2>/dev/null)"
+  device="$(readlink -f "${dir}/${device}")"
+  if [[ -b "${device}" ]]; then
+    acc_pass "${label}: the root names its device (${device})"
+  else
+    acc_fail "${label}: what the VM's directory names under the root is no block device: ${device:-nothing}"
+  fi
   if [[ -n "${writer}" && -f "$(readlink -f "${writer}")" ]]; then
     acc_pass "${label}: the guest writes a local delta, a regular file (${writer})"
   else
@@ -484,8 +480,6 @@ expect_served() {
   done
   if (( ro > 0 && ${#written[@]} == 0 )); then
     acc_pass "${label}: every block descriptor the VMM holds is O_RDONLY (${ro})"
-  elif (( on_file && ro == 0 && ${#written[@]} == 0 )); then
-    acc_unported "${label}: every block descriptor the VMM holds is O_RDONLY" "${no_served_root}"
   else
     acc_fail "${label}: block descriptors the VMM holds: ${ro} read-only, others: ${written[*]:-none}"
   fi
@@ -556,7 +550,9 @@ expect_vmm() {
     await_leaf "${leaf}/cpu.weight" "$(( 100 * vcpus ))"
     acc_expect "${label}: the VMM is weighted by its ${vcpus} vCPUs" "$(( 100 * vcpus ))" "${chv_leaf_value}"
   fi
-  if (( served_root )); then
+  # The startup snapshot stands on the template's files, and so do its restores. A resume may find
+  # its disk laid out here by now.
+  if (( served_root )) && [[ "${label}" == *" boot" ]]; then
     expect_served "${label}" "${id}" "${owner}" "${pid}"
   fi
 }
