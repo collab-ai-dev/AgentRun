@@ -78,6 +78,8 @@ pub struct KernelConfig {
     /// that a process outside the sentry excludes the tenants and they exclude it. A launcher
     /// whose tenant files nothing outside its sentry locks turns it off.
     pub guest_record_locks: bool,
+    /// What the start leaves open of the guest's sockets.
+    pub features: net::Features,
 }
 
 /// The kernel object.
@@ -156,7 +158,7 @@ impl Kernel {
             ptrace: ptrace::KernelPart::new(&host)?,
             io: io::KernelPart::new(&host, config.guest_record_locks)?,
             pseudo: pseudo::KernelPart::new(&host)?,
-            net: net::KernelPart::new(&host)?,
+            net: net::KernelPart::new(&host, config.features)?,
             ipc: ipc::KernelPart::new(&host)?,
             host,
             log: config.log,

@@ -38,7 +38,7 @@ fn the_table_has_115_rows_each_pair_once() {
 #[test]
 fn the_filter_lists_are_ascending_and_hold_the_sentrys_own() {
     for call in [Call::Get, Call::Set] {
-        let lists = filter_pairs(call);
+        let lists = filter_pairs(call, &Features::default());
         let levels: Vec<i32> = lists.iter().map(|(l, _)| *l).collect();
         assert_eq!(levels, vec![0, 1, 6, 17, 41, 270]);
         for (_, names) in &lists {

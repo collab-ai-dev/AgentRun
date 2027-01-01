@@ -20,6 +20,7 @@ fn each_kind_keeps_its_index_and_name() {
             (7, "route-change"),
             (8, "route-group"),
             (9, "fast-open"),
+            (10, "closed-feature"),
         ]
     );
 }

@@ -42,6 +42,8 @@ fn the_command_line_keeps_its_order() {
         confine: Path::new("/run/agentrun-sentry/9/root"),
         bind_point: 6,
         barrier: false,
+        closed: ClosedSockets::default(),
+        network_namespaces: None,
         userns: None,
         file_rules: true,
         tenant_user: None,
@@ -55,6 +57,12 @@ fn the_command_line_keeps_its_order() {
     let user = TenantUser::new(1000, 100, &[100]);
     let every = Launch {
         barrier: true,
+        closed: ClosedSockets {
+            multicast: true,
+            urgent_data: true,
+            ..ClosedSockets::default()
+        },
+        network_namespaces: Some(2),
         userns: Some(8),
         file_rules: false,
         tenant_user: Some(&user),
@@ -65,7 +73,8 @@ fn the_command_line_keeps_its_order() {
     assert_eq!(
         args.join(" "),
         "--log-fd 3 --aspace-fd 4 --control-fd 5 --confine /run/agentrun-sentry/9/root \
-         --bind-point-fd 6 --no-guest-record-locks --indirect-branch-barrier --userns-fd 8 \
+         --bind-point-fd 6 --no-guest-record-locks --indirect-branch-barrier \
+         --close multicast,urgent_data --network-namespaces-max 2 --userns-fd 8 \
          --no-landlock-file-rules \
          --tenant-user 1000:100:100 --bind-fd 7 /"
     );

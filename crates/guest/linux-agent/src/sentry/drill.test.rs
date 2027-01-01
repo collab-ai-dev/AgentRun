@@ -151,6 +151,8 @@ pub(super) fn drill(binary: PathBuf, tenant_root: bool) -> Drill {
     };
     let settings = SentrySettings {
         barrier: false,
+        closed: Default::default(),
+        network_namespaces: None,
         userns: false,
         file_rules: true,
         tenant_root,

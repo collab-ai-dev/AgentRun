@@ -251,8 +251,8 @@ impl Host for FakeHost {
         Ok(File::open("/dev/null").unwrap().into())
     }
 
-    fn branch_barrier(&self) -> bool {
-        false
+    fn command_line(&self) -> String {
+        String::new()
     }
 
     fn open_console(

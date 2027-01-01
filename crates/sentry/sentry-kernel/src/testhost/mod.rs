@@ -1054,16 +1054,27 @@ impl World {
 
     /// A kernel with a dispatch table of the test's over `host`.
     pub fn with(host: TestHost, calls: CallTable) -> World {
-        World::built(host, calls, true)
+        World::built(host, calls, true, Default::default())
     }
 
     /// A kernel whose record locks stay in its own table, as a launcher that starts the sentry
     /// with no record locks of the guest kernel asks.
     pub fn without_guest_record_locks() -> World {
-        World::built(TestHost::new(), CallTable::build(), false)
+        let host = TestHost::new();
+        World::built(host, CallTable::build(), false, Default::default())
     }
 
-    fn built(host: TestHost, calls: CallTable, guest_record_locks: bool) -> World {
+    /// A kernel whose start closes some of what its sockets have.
+    pub fn with_features(features: crate::net::Features) -> World {
+        World::built(TestHost::new(), CallTable::build(), true, features)
+    }
+
+    fn built(
+        host: TestHost,
+        calls: CallTable,
+        guest_record_locks: bool,
+        features: crate::net::Features,
+    ) -> World {
         let host = Arc::new(host);
         let log = Arc::new(RecordingLog::default());
         let kernel = Kernel::with_calls(
@@ -1071,6 +1082,7 @@ impl World {
             KernelConfig {
                 log: Arc::clone(&log) as Arc<dyn LogSink>,
                 guest_record_locks,
+                features,
             },
             calls,
         )

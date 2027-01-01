@@ -294,6 +294,8 @@ fn fixture(tenant_root: bool, failures: u32) -> Fixture {
         Box::new(host),
         SentrySettings {
             barrier: false,
+            closed: Default::default(),
+            network_namespaces: None,
             userns: false,
             file_rules: true,
             tenant_root,
@@ -712,12 +714,15 @@ fn the_settings_follow_the_command_line() {
         user_namespace: false,
         landlock_file_rules: true,
         tenant_root: false,
+        network_namespaces: Some(0),
         ..SentryArguments::default()
     };
     assert_eq!(
         SentrySettings::of(&arguments),
         SentrySettings {
             barrier: true,
+            closed: Default::default(),
+            network_namespaces: Some(0),
             userns: false,
             file_rules: true,
             tenant_root: false,

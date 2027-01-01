@@ -1076,6 +1076,7 @@ fn fuzz(seconds: u64, seed: u64, child_time: Duration) -> (u64, u64) {
         KernelConfig {
             log: Arc::new(Silent),
             guest_record_locks: true,
+            features: Default::default(),
         },
     )
     .unwrap();

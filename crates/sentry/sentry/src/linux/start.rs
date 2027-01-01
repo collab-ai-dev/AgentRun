@@ -282,7 +282,10 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
     // 7. The maker: the launcher's, or the sentry's own broker.
     let maker = match o.netns_factory_fd {
         Some(fd) => Some(fd),
-        None => Some(super::broker::start_broker(o.userns_fd).map_err(fail("the broker"))?),
+        None => Some(
+            super::broker::start_broker(o.userns_fd, o.features.network_namespaces)
+                .map_err(fail("the broker"))?,
+        ),
     };
     // 8. The cgroup and the sysfs trees, while the guest's root is reachable.
     let cgroup = super::platform::open_cgroup();
@@ -491,6 +494,7 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
         KernelConfig {
             log: log.clone() as Arc<dyn LogSink>,
             guest_record_locks: !o.no_guest_record_locks,
+            features: o.features,
         },
     )
     .map_err(fail("the kernel"))?;
@@ -516,6 +520,7 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
     let program = filter::sentry::program(
         text.ok_or_else(|| start("the sentry's text range is not in its maps"))?,
         vdso,
+        &o.features,
         filter::sentry::REFUSE,
     )
     .map_err(|e| start(format!("the filter does not fit: {e:?}")))?;

@@ -9578,6 +9578,11 @@ components:
         tenant_root: {type: boolean, default: true}
         randomize_kstack_offset: {type: boolean, default: false}
         init_on_alloc: {type: boolean, default: false}
+        multicast: {type: boolean, default: true}
+        urgent_data: {type: boolean, default: true}
+        congestion_control: {type: boolean, default: true}
+        socket_timestamps: {type: boolean, default: true}
+        network_namespaces_max: {type: integer, format: int32, minimum: 0, maximum: 64, default: 64}
     TemplateStart:
       type: object
       additionalProperties: false

@@ -11,7 +11,7 @@
 
 ### Detection and the tenant tree
 
-The guest is a sentry guest when `/proc/cmdline` holds the word `aspace=on`. The agent reads four more words of the node's, each as a
+The guest is a sentry guest when `/proc/cmdline` holds the word `aspace=on`. The agent reads six more words of the node's, each as a
 whole word of the line ([The node](#the-node)):
 
 | Word | The agent |
@@ -20,6 +20,8 @@ whole word of the line ([The node](#the-node)):
 | `agentrun_sentry_userns=on` | Starts each sentry in a user namespace of the tenant's own range ([The user namespace](#the-user-namespace)) |
 | `agentrun_sentry_file_rules=off` | Starts each sentry with `--no-landlock-file-rules` |
 | `agentrun_sentry_tenant_root=off` | Gives the tenant one user and no root ([The tenant with no root](#the-tenant-with-no-root)) |
+| `agentrun_sentry_closed=<names>` | Starts each sentry with `--close <names>`; a name that it does not know fails the boot |
+| `agentrun_sentry_network_namespaces=<0 to 64>` | Starts each sentry with `--network-namespaces-max` |
 
 The sentry binary is `/run/agentrun-tools/bin/agentrun-sentry` when the agent runs from the tools drive, else `/usr/bin/agentrun-sentry`
 of the image. A sentry guest's own root is an empty read-only tmpfs; the guest's init mounts the template's root at
@@ -112,7 +114,7 @@ Make `<n>/stage`.
 inheritable, and these arguments in order: `--log-fd`, `--aspace-fd`, `--control-fd`, `--confine <n>/root`, `--bind-point-fd`,
 `--no-guest-record-locks` (always: the sentry is the only process that locks a tenant file, so a record lock of the guest kernel would
 exclude nobody and cost a guest call, [io-and-pseudo-files.md](io-and-pseudo-files.md#record-locks-and-flock)), then
-`--indirect-branch-barrier`, `--userns-fd`, `--no-landlock-file-rules` and `--tenant-user` where they apply, then `--bind-fd <root> /`.
+`--indirect-branch-barrier`, `--close`, `--network-namespaces-max`, `--userns-fd`, `--no-landlock-file-rules` and `--tenant-user` where they apply, then `--bind-fd <root> /`.
 No watchdog thread (the owner's choice: an idle sentry under the agent wakes for nothing): the agent asks `Health` at each look of a
 diagnostics lease (each period of 1 to 60 s, and at each event, whether or not the look takes a sample) and in each drain's agent
 part, so the check runs only while someone records; its bound is the default 180 s.
@@ -297,6 +299,8 @@ A template's start carries `sentry` (boolean, default false) and `sentry_options
 | `tenant_root` | true | `agentrun_sentry_tenant_root=off` when false | False gives the tenant one user, the start's, which must not be root |
 | `randomize_kstack_offset` | false | `randomize_kstack_offset=on` | Each call of the guest kernel runs at one of 64 offsets of its stack; it costs each kernel entry, and a call of the sentry enters twice (M-165) |
 | `init_on_alloc` | false | `init_on_alloc=1` | The guest kernel zeroes each page and object it allocates; it costs each allocation, a fork's above all (M-165), and adds no written memory to a restored guest (M-166) |
+| `multicast`, `urgent_data`, `congestion_control`, `socket_timestamps` | true | `agentrun_sentry_closed=` with the names of those that are false | False closes the feature to the tenants ([network-and-ipc.md](network-and-ipc.md#what-a-start-closes)). On by default: a template that finds its peers by multicast must go on working, and its owner would not learn why it does not |
+| `network_namespaces_max` | 64 | `agentrun_sentry_network_namespaces=`, where the start names it | With 0 no network namespace is made, so a container engine in the guest has the host's network alone |
 
 Registration refuses `sentry_options` without `sentry: true`, and a barrier without mitigations. It does not check the start's user
 against `tenant_root`: the agent refuses a root execution in the guest. Every guest kernel zeroes its stack variables whatever the
@@ -322,9 +326,10 @@ backend without the sentry (logged). A drive's attestation with a sentry digest 
 4. Options default as the table above says; a barrier without mitigations is invalid. A start without the sentry that names options is
 invalid.
 
-**The boot line** of a sentry guest: the node drops the 32 arguments the sentry owns from its base line (`aspace=`,
+**The boot line** of a sentry guest: the node drops the 34 arguments the sentry owns from its base line (`aspace=`,
 `randomize_kstack_offset=`, `init_on_alloc=`, `agentrun_sentry_branch_barrier=`, `agentrun_sentry_userns=`,
-`agentrun_sentry_file_rules=`, `agentrun_sentry_tenant_root=`, `ia32_emulation=`, `oops=`, `transparent_hugepage=`,
+`agentrun_sentry_file_rules=`, `agentrun_sentry_tenant_root=`, `agentrun_sentry_closed=`,
+`agentrun_sentry_network_namespaces=`, `ia32_emulation=`, `oops=`, `transparent_hugepage=`,
 `transparent_hugepage_shmem=`, `transparent_hugepage_tmpfs=`, `mitigations=`, `nospectre_v1`,
 `nospectre_v2`, `spectre_v2=`, `spectre_v2_user=`, `spectre_bhi=`, `nopti`, `pti=`, `mds=`, `tsx_async_abort=`, `mmio_stale_data=`,
 `retbleed=`, `spec_store_bypass_disable=`, `nospec_store_bypass_disable`, `l1tf=`, `srbds=`, `gather_data_sampling=`,

@@ -45,6 +45,8 @@ sentry guest instead of refusing them, and any other guest keeps them as written
 | `agentrun_sentry_userns` | `on` where the start asks the sentry in a user namespace of the tenant's own; the boot fails without `aspace=on` | The init, which leaves the overlay to the tenant init; the tenant init, which mounts it over layers that carry the tenant's range; the network init, which sets the two sysctls of a tenant's range ([guest/boot-contract.md](../guest/boot-contract.md#boot-steps)); the agent, which starts each sentry in such a namespace |
 | `agentrun_sentry_file_rules` | `off` where the start turns Landlock's file rules off | The agent, which starts each sentry with `--no-landlock-file-rules` |
 | `agentrun_sentry_tenant_root` | `off` where the start gives the tenant no root | The agent: the tenant is the one user of its first execution, and the sentry starts with that execution, as that user |
+| `agentrun_sentry_closed` | Names with a comma between two, where the start closes some: `multicast`, `urgent_data`, `congestion_control`, `socket_timestamps`; the boot fails at another name | The agent and the OCI runtime, which start each sentry with `--close` |
+| `agentrun_sentry_network_namespaces` | 0 to 64, where the start says; the boot fails at anything else | The agent and the OCI runtime, which start each sentry with `--network-namespaces-max` |
 | `agentrun_net_v1_mtu` | The link MTU | Network init |
 | `agentrun_net_v1_gateway_mac` | The gateway's MAC, held as a permanent neighbour before the default route | Network init |
 | `agentrun_net_v1_ipv4` | `<guest>/<prefix>,<gateway>` | Network init |

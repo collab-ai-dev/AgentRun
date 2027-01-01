@@ -187,6 +187,8 @@ impl KernelHost {
             confine: &root,
             bind_point: bind_point.as_raw_fd(),
             barrier: plan.settings.barrier,
+            closed: plan.settings.closed,
+            network_namespaces: plan.settings.network_namespaces,
             userns: userns.as_ref().map(|fd| fd.as_raw_fd()),
             file_rules: plan.settings.file_rules,
             tenant_user: plan.tenant_user.as_ref(),

@@ -2,6 +2,7 @@
 //! `setsockopt`, `getsockopt` and the sentry's own filter are all built from it.
 
 use super::consts::{IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, SOL_NETLINK, SOL_SOCKET};
+use super::features::Features;
 
 /// One row: level, option, size of the value.
 pub type Row = (i32, i32, usize);
@@ -169,10 +170,14 @@ pub enum Call {
 }
 
 /// The sentry's filter's allowed pairs of a call, by level in ascending order, each level's
-/// options ascending: the table, plus `SO_PEERCRED` for `getsockopt`, which the sentry uses
-/// itself.
-pub fn filter_pairs(call: Call) -> Vec<(i32, Vec<i32>)> {
-    let mut rows: Vec<(i32, i32)> = TABLE.iter().map(|&(l, n, _)| (l, n)).collect();
+/// options ascending: what the start leaves open of the table, plus `SO_PEERCRED` for
+/// `getsockopt`, which the sentry uses itself.
+pub fn filter_pairs(call: Call, features: &Features) -> Vec<(i32, Vec<i32>)> {
+    let mut rows: Vec<(i32, i32)> = TABLE
+        .iter()
+        .map(|&(l, n, _)| (l, n))
+        .filter(|&(l, n)| features.closed(call, l, n).is_none())
+        .collect();
     if call == Call::Get {
         rows.push((SOL_SOCKET, 17));
     }

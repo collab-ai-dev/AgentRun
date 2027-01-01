@@ -6,7 +6,7 @@ const VDSO: Range = (0x7fff_f7fc_0000, 0x7fff_f7fc_2000);
 const IN: u64 = 0x5555_0020_0000;
 
 fn prog(vdso: Option<Range>) -> Vec<Insn> {
-    program(TEXT, vdso, KILL_PROCESS).unwrap()
+    program(TEXT, vdso, &Features::default(), KILL_PROCESS).unwrap()
 }
 
 fn verdict(p: &[Insn], nr: u32, ip: u64, args: [u64; 6]) -> u32 {
@@ -116,7 +116,9 @@ fn only_clock_gettime_in_the_vdso_answers_enosys() {
         (0xffff_f000, 0x1_0000_1000),
     ] {
         assert_eq!(
-            program(TEXT, Some(no_range), KILL_PROCESS).unwrap().len(),
+            program(TEXT, Some(no_range), &Features::default(), KILL_PROCESS)
+                .unwrap()
+                .len(),
             688
         );
     }
@@ -125,7 +127,7 @@ fn only_clock_gettime_in_the_vdso_answers_enosys() {
 #[test]
 fn a_text_across_a_window_and_one_ending_on_a_boundary() {
     let across = (0x1_ffff_0000, 0x2_0001_0000);
-    let p = program(across, None, KILL_PROCESS).unwrap();
+    let p = program(across, None, &Features::default(), KILL_PROCESS).unwrap();
     assert_eq!(p.len(), 690);
     assert!(jumps_land_inside(&p));
     for ip in [across.0, 0x1_ffff_ffff, 0x2_0000_0000, across.1 - 1] {
@@ -135,7 +137,7 @@ fn a_text_across_a_window_and_one_ending_on_a_boundary() {
         assert_eq!(verdict(&p, nr::READ, ip, [0; 6]), KILL_PROCESS, "{ip:#x}");
     }
     let ends = (0x1_ffff_0000, 0x2_0000_0000);
-    let q = program(ends, None, KILL_PROCESS).unwrap();
+    let q = program(ends, None, &Features::default(), KILL_PROCESS).unwrap();
     assert_eq!(q.len(), 688);
     assert_eq!(verdict(&q, nr::READ, 0x1_ffff_ffff, [0; 6]), ALLOW);
     assert_eq!(verdict(&q, nr::READ, 0x2_0000_0000, [0; 6]), KILL_PROCESS);
@@ -322,11 +324,11 @@ fn options_follow_the_one_table_with_the_own_read() {
         KILL_PROCESS
     );
     assert_eq!(verdict(&p, nr::SETSOCKOPT, IN, [0, 270, 1, 0, 0, 0]), ALLOW);
-    let sets: usize = filter_pairs(OptionCall::Set)
+    let sets: usize = filter_pairs(OptionCall::Set, &Features::default())
         .iter()
         .map(|(_, n)| n.len())
         .sum();
-    let gets: usize = filter_pairs(OptionCall::Get)
+    let gets: usize = filter_pairs(OptionCall::Get, &Features::default())
         .iter()
         .map(|(_, n)| n.len())
         .sum();
@@ -398,7 +400,59 @@ fn flags_of_pipes_eventfds_and_memory_files() {
 
 #[test]
 fn the_report_build_traps_instead() {
-    let p = program(TEXT, None, TRAP).unwrap();
+    let p = program(TEXT, None, &Features::default(), TRAP).unwrap();
     assert_eq!(verdict(&p, nr::EXECVE, IN, [0; 6]), TRAP);
     assert_eq!(verdict(&p, nr::READ, TEXT.1, [0; 6]), KILL_PROCESS);
+}
+
+#[test]
+fn what_a_start_closes_of_the_sockets_is_not_in_the_filter() {
+    let of = |features: Features| program(TEXT, None, &features, KILL_PROCESS).unwrap();
+    let open = Features::default();
+    let set = |p: &[Insn], level, name| verdict(p, nr::SETSOCKOPT, IN, [0, level, name, 0, 0, 0]);
+    let get = |p: &[Insn], level, name| verdict(p, nr::GETSOCKOPT, IN, [0, level, name, 0, 0, 0]);
+
+    let p = of(Features {
+        multicast: false,
+        ..open
+    });
+    for (level, name) in [(0, 35), (0, 46), (41, 20), (41, 42)] {
+        assert_eq!(set(&p, level, name), KILL_PROCESS, "{level} {name}");
+        assert_eq!(set(&prog(None), level, name), ALLOW, "{level} {name}");
+    }
+    // The time to live of what goes to a group is a field of the socket.
+    assert_eq!(set(&p, 0, 33), ALLOW);
+
+    let p = of(Features {
+        urgent_data: false,
+        ..open
+    });
+    let urgent = |p: &[Insn]| {
+        [
+            verdict(p, nr::SENDMSG, IN, [0, 0, 0x41, 0, 0, 0]),
+            verdict(p, nr::SENDTO, IN, [0, 0, 0, 0x41, 0, 0]),
+        ]
+    };
+    assert_eq!(urgent(&p), [KILL_PROCESS; 2]);
+    assert_eq!(urgent(&prog(None)), [ALLOW; 2]);
+    assert_eq!(verdict(&p, nr::IOCTL, IN, args1(0x8905)), ALLOW);
+
+    let p = of(Features {
+        congestion_control: false,
+        ..open
+    });
+    assert_eq!(set(&p, 6, 13), KILL_PROCESS);
+    assert_eq!(get(&p, 6, 13), ALLOW, "the sentry reads the one it has");
+
+    let p = of(Features {
+        socket_timestamps: false,
+        ..open
+    });
+    for name in [29, 35, 63, 64] {
+        assert_eq!(set(&p, 1, name), KILL_PROCESS);
+        assert_eq!(get(&p, 1, name), KILL_PROCESS);
+    }
+    assert_eq!(verdict(&p, nr::IOCTL, IN, args1(0x8906)), KILL_PROCESS);
+    assert_eq!(verdict(&p, nr::IOCTL, IN, args1(0x8905)), ALLOW);
+    assert!(jumps_land_inside(&p));
 }

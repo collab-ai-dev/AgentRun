@@ -46,7 +46,7 @@ use agentrun_agent_core::{
     SpawnedProcess,
 };
 use agentrun_guest_wire::AgentError;
-use agentrun_guest_wire::boot::SentryArguments;
+use agentrun_guest_wire::boot::{ClosedSockets, SentryArguments};
 use agentrun_guest_wire::operations::OutputStream;
 use agentrun_sentry_control::{ControlClient, Reply, Request};
 use parking_lot::Mutex;
@@ -74,6 +74,10 @@ const PAGE: u64 = agentrun_sentry_memory::PAGE_BYTES;
 pub struct SentrySettings {
     /// `--indirect-branch-barrier`.
     pub barrier: bool,
+    /// `--close`: what the start closes to the tenants of their sockets.
+    pub closed: ClosedSockets,
+    /// `--network-namespaces-max`, where the start says.
+    pub network_namespaces: Option<u32>,
     /// A user namespace of the tenant's own range.
     pub userns: bool,
     /// Landlock's file rules stay on.
@@ -87,6 +91,8 @@ impl SentrySettings {
     pub fn of(arguments: &SentryArguments) -> SentrySettings {
         SentrySettings {
             barrier: arguments.indirect_branch_barrier,
+            closed: arguments.closed,
+            network_namespaces: arguments.network_namespaces,
             userns: arguments.user_namespace,
             file_rules: arguments.landlock_file_rules,
             tenant_root: arguments.tenant_root,

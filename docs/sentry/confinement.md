@@ -35,6 +35,8 @@ an argument of its own, so a path may hold a colon.
 | `--watchdog S`, `--watchdog-action log \| abort` |  |
 | `--indirect-branch-barrier` | `prctl(PR_SET_SPECULATION_CTRL, PR_SPEC_INDIRECT_BRANCH, PR_SPEC_FORCE_DISABLE)` before the first thread and the first child; a kernel that refuses it (one booted with `mitigations=off` among them) stops the start |
 | `--no-guest-record-locks` | Keep the record locks of the tenants in the sentry's table alone: `F_SETLK` takes none on the real descriptor and `F_GETLK` asks the guest kernel for none, so no record lock costs a guest call and no lock is ever "busy outside" ([io-and-pseudo-files.md](io-and-pseudo-files.md#record-locks-and-flock)). For a launcher whose tenant files no process outside its one sentry locks. Without it the guest side is on |
+| `--close LIST` | Close to the tenants, of their sockets, what the list names with a comma between two: `multicast`, `urgent_data`, `congestion_control`, `socket_timestamps` ([network-and-ipc.md](network-and-ipc.md#what-a-start-closes)). Another name stops the start |
+| `--network-namespaces-max N` | The most network namespaces at once beside the first, 0 to 64 (64); the broker is started with the same number, and with 0 its filter has no `unshare` |
 | `--dump PID`, `--dump-control SOCKET`, `--dump-symbols FILE` | Run the dump tool ([Dumps](#dumps)) |
 | `--exec PROG ARGS...` | Run one program as the init process instead of serving only control; every later argument is the program's |
 | `--help` | Print the usage and end with status 0; nothing else of the process changes |
@@ -834,9 +836,9 @@ that the wire, the Prometheus text and every probe carry (`# HELP agentrun_sentr
 with label `le` = `255`, `511`, ..., `16777215`, `+Inf` (cumulative). Bucket `i` holds the dispatches of fewer than `2^(8+i)` cycles, so
 its bound is `2^(8+i) - 1`: a bound is inclusive, as Prometheus's `le` reads it. Then come
 `agentrun_sentry_dispatch_cycles_sum` and `agentrun_sentry_dispatch_cycles_count` with no labels; the histogram is always sent, zeros
-while timing is off. The ten `what` values of `refused_requests_total`: `socket-filter`, `reuseport-filter`, `huge-shm`, `huge-map`,
+while timing is off. The eleven `what` values of `refused_requests_total`: `socket-filter`, `reuseport-filter`, `huge-shm`, `huge-map`,
 `memfd-flag`, `received-socket`, `route-read`, `route-change`, `route-group`,
-`fast-open`.
+`fast-open`, `closed-feature`.
 
 The sentry reads its own usage through calls its filter allows: `openat2` of `/proc/self/status` and of `/proc/self/fd`, and
 `getdents64` on that descriptor (a directory library that opens the directory again with `openat` would end the sentry).

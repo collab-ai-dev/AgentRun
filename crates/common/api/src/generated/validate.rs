@@ -8724,6 +8724,23 @@ fn check_template_sentry_options(v: &Value, at: &At<'_>) -> R {
             "init_on_alloc" => {
                 refuse(!(x506.is_boolean()), at507, "not boolean")?;
             }
+            "multicast" => {
+                refuse(!(x506.is_boolean()), at507, "not boolean")?;
+            }
+            "urgent_data" => {
+                refuse(!(x506.is_boolean()), at507, "not boolean")?;
+            }
+            "congestion_control" => {
+                refuse(!(x506.is_boolean()), at507, "not boolean")?;
+            }
+            "socket_timestamps" => {
+                refuse(!(x506.is_boolean()), at507, "not boolean")?;
+            }
+            "network_namespaces_max" => {
+                refuse(!(is_integer(x506)), at507, "not integer")?;
+                refuse(below(x506, 0), at507, "below 0")?;
+                refuse(above(x506, 64), at507, "above 64")?;
+            }
             _ => {
                 return at507.fail("unknown field");
             }

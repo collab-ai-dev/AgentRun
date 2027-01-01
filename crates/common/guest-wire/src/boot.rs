@@ -53,7 +53,7 @@ pub const MAX_COMMAND_LINE_BYTES: usize = 2048;
 
 /// The arguments the sentry owns, which the template's start decides: an entry that ends with
 /// `=` matches each value; any other matches itself and itself with `=` and a value.
-pub const SENTRY_OWNED: [&str; 32] = [
+pub const SENTRY_OWNED: [&str; 34] = [
     "aspace=",
     "randomize_kstack_offset=",
     "init_on_alloc=",
@@ -61,6 +61,8 @@ pub const SENTRY_OWNED: [&str; 32] = [
     "agentrun_sentry_userns=",
     "agentrun_sentry_file_rules=",
     "agentrun_sentry_tenant_root=",
+    "agentrun_sentry_closed=",
+    "agentrun_sentry_network_namespaces=",
     "ia32_emulation=",
     "oops=",
     "transparent_hugepage=",
@@ -171,6 +173,52 @@ impl DiskAtime {
     }
 }
 
+/// What a start closes to the tenants of the sockets in the sentry. Each is open by default, and
+/// one that is closed answers as a kernel that was built without it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ClosedSockets {
+    /// Multicast groups: no join of one, no send and no connect to one.
+    pub multicast: bool,
+    /// The urgent data of a TCP stream.
+    pub urgent_data: bool,
+    /// Another congestion control than the one a TCP socket has.
+    pub congestion_control: bool,
+    /// The receive time of a socket's packets.
+    pub socket_timestamps: bool,
+}
+
+impl ClosedSockets {
+    /// Each with the name that the argument and the sentry's `--close` give it.
+    fn named(&mut self) -> [(&'static str, &mut bool); 4] {
+        [
+            ("multicast", &mut self.multicast),
+            ("urgent_data", &mut self.urgent_data),
+            ("congestion_control", &mut self.congestion_control),
+            ("socket_timestamps", &mut self.socket_timestamps),
+        ]
+    }
+
+    /// The names of what is closed, a comma between two; `None` where all is open.
+    pub fn list(mut self) -> Option<String> {
+        let closed = self.named().into_iter().filter(|(_, closed)| **closed);
+        let names: Vec<&str> = closed.map(|(name, _)| name).collect();
+        (!names.is_empty()).then(|| names.join(","))
+    }
+
+    /// What `list` names; `None` where it holds a name that is none of them.
+    pub fn of(list: &str) -> Option<ClosedSockets> {
+        let mut out = ClosedSockets::default();
+        for name in list.split(',') {
+            let (_, closed) = out.named().into_iter().find(|(n, _)| *n == name)?;
+            *closed = true;
+        }
+        Some(out)
+    }
+}
+
+/// The most network namespaces at once that a start may allow beside the guest's first.
+pub const SENTRY_NETWORK_NAMESPACES: u32 = 64;
+
 /// What a sentry guest's start asks of its kernel and its agent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct SentryArguments {
@@ -188,13 +236,18 @@ pub struct SentryArguments {
     pub randomize_kstack_offset: bool,
     /// `init_on_alloc=1`.
     pub init_on_alloc: bool,
+    /// `agentrun_sentry_closed=`, the names of what is closed.
+    pub closed: ClosedSockets,
+    /// `agentrun_sentry_network_namespaces=`: the most network namespaces at once beside the
+    /// first; `None` leaves it at [`SENTRY_NETWORK_NAMESPACES`].
+    pub network_namespaces: Option<u32>,
 }
 
 impl SentryArguments {
     /// The kernel arguments of a sentry guest, in the node's order: `aspace=on`,
     /// `ia32_emulation=off`, `oops=panic`, no transparent huge pages, `mitigations=off` unless the
     /// start keeps mitigations, then each option the start asks for.
-    pub fn words(&self) -> Vec<&'static str> {
+    pub fn words(&self) -> Vec<String> {
         let mut out = vec!["aspace=on", "ia32_emulation=off", "oops=panic"];
         out.extend(NO_HUGE_PAGES);
         if !self.cpu_mitigations {
@@ -214,6 +267,13 @@ impl SentryArguments {
             if on {
                 out.push(word);
             }
+        }
+        let mut out: Vec<String> = out.into_iter().map(String::from).collect();
+        if let Some(closed) = self.closed.list() {
+            out.push(format!("agentrun_sentry_closed={closed}"));
+        }
+        if let Some(most) = self.network_namespaces {
+            out.push(format!("agentrun_sentry_network_namespaces={most}"));
         }
         out
     }
@@ -373,7 +433,7 @@ impl BootArguments {
             out.push(format!("agentrun_dev_shm={mib}"));
         }
         if let Some(sentry) = &self.sentry {
-            out.extend(sentry.words().into_iter().map(String::from));
+            out.extend(sentry.words());
         }
         out.push(format!("agentrun_lower={}", self.lower));
         if !self.lower_devices.is_empty() {
@@ -529,6 +589,17 @@ impl BootArguments {
                 "agentrun_sentry_userns" => sentry.user_namespace = value == "on",
                 "agentrun_sentry_file_rules" => sentry.landlock_file_rules = value != "off",
                 "agentrun_sentry_tenant_root" => sentry.tenant_root = value != "off",
+                // A guest that guessed would leave open what its template closed.
+                "agentrun_sentry_closed" => {
+                    sentry.closed = ClosedSockets::of(value).ok_or_else(|| {
+                        boot_error_of(word, "a list of what the sentry can close")
+                    })?;
+                }
+                "agentrun_sentry_network_namespaces" => {
+                    let most = decimal::<u32>(value).filter(|n| *n <= SENTRY_NETWORK_NAMESPACES);
+                    sentry.network_namespaces =
+                        Some(most.ok_or_else(|| boot_error_of(word, "decimal, 0 to 64"))?);
+                }
                 "randomize_kstack_offset" => sentry.randomize_kstack_offset = value == "on",
                 "init_on_alloc" => sentry.init_on_alloc = value == "1",
                 _ if key.starts_with("agentrun_net_v1_") => {

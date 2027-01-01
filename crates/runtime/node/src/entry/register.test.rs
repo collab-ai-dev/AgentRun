@@ -517,6 +517,13 @@ fn a_sentry_start_is_checked_and_rewrites_the_base_line() {
         .is_err(),
         "a barrier needs mitigations"
     );
+    assert!(
+        sentry_of(Some(&serde_json::json!({
+            "argv": ["x"], "sentry": true, "sentry_options": {"network_namespaces_max": 65}
+        })))
+        .is_err(),
+        "the sentry makes 64 at most"
+    );
     let defaults = sentry_of(Some(&serde_json::json!({"argv": ["x"], "sentry": true})))
         .unwrap()
         .unwrap();
@@ -531,14 +538,16 @@ fn a_sentry_start_is_checked_and_rewrites_the_base_line() {
         "sentry_options": {
             "cpu_mitigations": true, "indirect_branch_barrier": true, "user_namespace": true,
             "landlock_file_rules": false, "tenant_root": false,
-            "randomize_kstack_offset": true, "init_on_alloc": true
+            "randomize_kstack_offset": true, "init_on_alloc": true,
+            "multicast": false, "urgent_data": false, "congestion_control": true,
+            "network_namespaces_max": 4
         }
     })))
     .unwrap()
     .unwrap();
     assert_eq!(
         sentry_boot_line("console=off", &every).unwrap(),
-        "console=off aspace=on ia32_emulation=off oops=panic transparent_hugepage=never transparent_hugepage_shmem=never transparent_hugepage_tmpfs=never agentrun_sentry_branch_barrier=on agentrun_sentry_userns=on agentrun_sentry_file_rules=off agentrun_sentry_tenant_root=off randomize_kstack_offset=on init_on_alloc=1"
+        "console=off aspace=on ia32_emulation=off oops=panic transparent_hugepage=never transparent_hugepage_shmem=never transparent_hugepage_tmpfs=never agentrun_sentry_branch_barrier=on agentrun_sentry_userns=on agentrun_sentry_file_rules=off agentrun_sentry_tenant_root=off randomize_kstack_offset=on init_on_alloc=1 agentrun_sentry_closed=multicast,urgent_data agentrun_sentry_network_namespaces=4"
     );
     // A base that names an argument the node renders is refused.
     assert!(sentry_boot_line("aspace=on", &defaults).is_err());

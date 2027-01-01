@@ -25,6 +25,7 @@ pub mod calls;
 pub mod cmsg;
 pub mod consts;
 pub mod create;
+pub mod features;
 pub mod netlink;
 pub mod netns;
 pub mod options;
@@ -37,6 +38,7 @@ pub mod wire;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+pub use features::Features;
 pub use netns::NetNamespace;
 pub use socket::{Identity, Socket, Timeout, UnixHalf};
 
@@ -86,12 +88,14 @@ pub struct KernelPart {
     pub passcred_ends: Arc<AtomicU32>,
     /// The counter of the autobinds of made namespaces.
     pub autobind: AtomicU32,
-    /// The made network namespaces each user holds.
+    /// The made network namespaces: how many, and each user's.
     pub places: Arc<netns::Places>,
+    /// What the start leaves open of the guest's sockets.
+    pub features: Features,
 }
 
 impl KernelPart {
-    pub fn new(_host: &Arc<dyn Host>) -> SysResult<KernelPart> {
+    pub fn new(_host: &Arc<dyn Host>, features: Features) -> SysResult<KernelPart> {
         Ok(KernelPart {
             first: NetNamespace::first(),
             listeners: Arc::new(unix::Registry::default()),
@@ -100,7 +104,8 @@ impl KernelPart {
             look: AtomicBool::new(false),
             passcred_ends: Arc::new(AtomicU32::new(0)),
             autobind: AtomicU32::new(0),
-            places: Arc::default(),
+            places: Arc::new(netns::Places::new(features.network_namespaces)),
+            features,
         })
     }
 }
@@ -143,11 +148,15 @@ pub fn leave_namespace(thread: &Thread) -> Option<Arc<NetNamespace>> {
 }
 
 /// A new network namespace through the maker: its helper's channel, or the maker's errno
-/// (`ENOSPC` past 64 helpers, `ENOMEM` when the maker is gone). `user` is the maker's user where
+/// (`ENOSPC` past its helpers, `ENOMEM` when the maker is gone), and `ENOSPC` past as many as the
+/// start allows at once: `EINVAL` where it allows none. `user` is the maker's user where
 /// it has no `CAP_SYS_ADMIN` over the sandbox: it holds a part of the helpers and no more
 /// (`ENOSPC`). Before the answer that there is no place, one look over the files in flight: a
 /// message that nobody can receive may hold a namespace.
 pub fn new_namespace(kernel: &Kernel, user: Option<u32>) -> SysResult<Arc<NetNamespace>> {
+    if kernel.net.places.most() == 0 {
+        return Err(Errno::EINVAL);
+    }
     let made = make_namespace(kernel, user);
     if made.as_ref().err() != Some(&Errno::ENOSPC) || kernel.net.flight.lock().is_empty() {
         return made;
@@ -159,10 +168,10 @@ pub fn new_namespace(kernel: &Kernel, user: Option<u32>) -> SysResult<Arc<NetNam
 /// One try to make a network namespace.
 fn make_namespace(kernel: &Kernel, user: Option<u32>) -> SysResult<Arc<NetNamespace>> {
     let host = kernel.host();
-    let place = user.map(|u| kernel.net.places.take(u)).transpose()?;
+    let place = kernel.net.places.take(user)?;
     let channel = host.net_netns_make()?;
     let channel = HostFd::new(channel, Arc::clone(host));
-    Ok(NetNamespace::made(channel, place))
+    Ok(NetNamespace::made(channel, Some(place)))
 }
 
 /// A message the sentry sends to the guest.

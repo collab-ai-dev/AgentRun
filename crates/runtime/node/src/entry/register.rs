@@ -25,7 +25,7 @@ use agentrun_artifact_format::{
     RootRole,
 };
 use agentrun_domain::{BootShape, SandboxClass, SandboxLimits, Size};
-use agentrun_guest_wire::boot::SentryArguments;
+use agentrun_guest_wire::boot::{ClosedSockets, SENTRY_NETWORK_NAMESPACES, SentryArguments};
 use agentrun_identity::{ContentDigest, ObjectDigest};
 use agentrun_node_store::{BodyCodec, TemplateRow, WriterUse};
 use agentrun_vmm_driver::validate::check_description;
@@ -474,6 +474,10 @@ pub fn sentry_of(start: Option<&serde_json::Value>) -> Result<Option<SentryArgum
 pub fn sentry_arguments(
     options: &agentrun_internal_api::models::TemplateSentryOptions,
 ) -> Result<SentryArguments> {
+    let network_namespaces = options.network_namespaces_max;
+    if network_namespaces.is_some_and(|n| n > SENTRY_NETWORK_NAMESPACES) {
+        return Err(invalid("network_namespaces_max is 0 to 64"));
+    }
     let arguments = SentryArguments {
         cpu_mitigations: options.cpu_mitigations.unwrap_or(false),
         indirect_branch_barrier: options.indirect_branch_barrier.unwrap_or(false),
@@ -482,6 +486,13 @@ pub fn sentry_arguments(
         tenant_root: options.tenant_root.unwrap_or(true),
         randomize_kstack_offset: options.randomize_kstack_offset.unwrap_or(false),
         init_on_alloc: options.init_on_alloc.unwrap_or(false),
+        closed: ClosedSockets {
+            multicast: options.multicast == Some(false),
+            urgent_data: options.urgent_data == Some(false),
+            congestion_control: options.congestion_control == Some(false),
+            socket_timestamps: options.socket_timestamps == Some(false),
+        },
+        network_namespaces,
     };
     if arguments.indirect_branch_barrier && !arguments.cpu_mitigations {
         return Err(invalid(
@@ -496,7 +507,8 @@ pub fn sentry_arguments(
 pub fn sentry_boot_line(base: &str, sentry: &SentryArguments) -> Result<String> {
     let mut words: Vec<&str> = agentrun_guest_wire::boot::base_command_line(base, true)
         .map_err(|error| invalid(format!("the node's base command line: {error}")))?;
-    words.extend(sentry.words());
+    let own = sentry.words();
+    words.extend(own.iter().map(String::as_str));
     Ok(words.join(" "))
 }
 
