@@ -2,16 +2,16 @@
 # With a 50-VM population on one egress worker, the next VM gets another worker and no existing
 # execution changes owner.
 #
-#   egress-worker-capacity.sh CLI ENDPOINT TOKEN_FILE INSPECTOR NODE_DATA_DIR RUNTIME_DIR NET_UID OUTPUT
+#   egress-worker-capacity.sh CLI ENDPOINT TOKEN_FILE NODE_DATA_DIR RUNTIME_DIR OUTPUT
 #
-# INSPECTOR reads one worker's admissions from its management socket and prints one JSON line.
-# OUTPUT gets the owners before and after and the sandbox created, which is deleted at the end
-# whatever the verdict. Judged by its exit status; starts no node.
+# Each worker tells its admissions on the socket of its metrics. OUTPUT gets the owners before and
+# after and the sandbox created, which is deleted at the end whatever the verdict. Judged by its exit
+# status; starts no node.
 set -euo pipefail
 export LC_ALL=C
 
-if (( $# != 8 )); then
-  echo "usage: egress-worker-capacity.sh CLI ENDPOINT TOKEN_FILE INSPECTOR NODE_DATA_DIR RUNTIME_DIR NET_UID OUTPUT" >&2
+if (( $# != 6 )); then
+  echo "usage: egress-worker-capacity.sh CLI ENDPOINT TOKEN_FILE NODE_DATA_DIR RUNTIME_DIR OUTPUT" >&2
   exit 2
 fi
 
@@ -24,7 +24,7 @@ import subprocess
 import sys
 import time
 
-cli, endpoint, token_file, inspector, data_dir, runtime_dir, net_uid, output = sys.argv[1:9]
+cli, endpoint, token_file, data_dir, runtime_dir, output = sys.argv[1:7]
 SANDBOX = re.compile(r"ar1-[0-9a-z]{8}-[0-9a-z]{25}-[0-9a-z]{8}")
 
 
@@ -32,11 +32,9 @@ def inventory():
     rows = []
     for record in sorted(glob.glob(os.path.join(data_dir, "egress-workers", "groups", "*.json"))):
         name = os.path.basename(record)[: -len(".json")].replace("-", "")
-        socket_path = os.path.join(runtime_dir, "net", "e", name, "management.sock")
-        try:
-            done = subprocess.run([inspector, socket_path, net_uid], capture_output=True, text=True, timeout=10)
-        except subprocess.TimeoutExpired:
-            continue
+        socket_path = os.path.join(runtime_dir, "net", "e", name, "management.metrics")
+        done = subprocess.run(["curl", "--max-time", "5", "-sS", "--fail", "--unix-socket", socket_path,
+                               "http://localhost/admissions"], capture_output=True, text=True)
         lines = done.stdout.strip().splitlines()
         # A worker that does not answer is skipped: a newly replenished spare may still be
         # starting, and a missing owner fails below.

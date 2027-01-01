@@ -35,6 +35,7 @@ use crate::metrics::METRICS;
 use crate::places::{Counted, WorkerPlaces};
 use crate::policies::Policies;
 use crate::ports::{MAX_TUPLES, MAX_TUPLES_PER_SANDBOX};
+use crate::roster::Roster;
 use crate::settings::WorkerSettings;
 
 /// How long the end of a retired admission takes at most, as a rule: past it a log line says so.
@@ -223,6 +224,8 @@ pub struct Worker<B> {
     binder: B,
     policies: Policies,
     served: HashMap<AdmissionKey, Served>,
+    /// What others than the control process are told of it.
+    roster: Roster,
     /// The keys of replaced admissions, each naming the one that serves in its place.
     aliases: HashMap<AdmissionKey, AdmissionKey>,
     /// What still runs for the admissions retired, by key.
@@ -255,6 +258,7 @@ impl<B: Binder> Worker<B> {
         Worker {
             flows: WorkerPlaces::new(Counted::Flows, settings.max_flows, settings.max_executions),
             tuples: WorkerPlaces::new(Counted::Tuples, MAX_TUPLES, settings.max_executions),
+            roster: Roster::new(&identity, &settings),
             settings,
             identity,
             denials,
@@ -281,6 +285,17 @@ impl<B: Binder> Worker<B> {
     /// The admissions served.
     pub fn served(&self) -> usize {
         self.served.len()
+    }
+
+    /// The admissions served, for a reader that is not the control process.
+    pub fn roster(&self) -> Roster {
+        self.roster.clone()
+    }
+
+    /// Tells what is served now, after an admission came or went.
+    fn tell(&self) {
+        METRICS.admissions.set(self.served.len() as i64);
+        (self.roster).set(self.served.values().map(|served| &served.admission));
     }
 
     /// The served admission of `key`, an alias of a policy transfer included.
@@ -579,7 +594,7 @@ impl<B: Binder> Worker<B> {
                 bound,
             },
         );
-        METRICS.admissions.set(self.served.len() as i64);
+        self.tell();
         wire::from_net::Message::Admitted(wire::Admitted { key, exports })
     }
 
@@ -648,7 +663,7 @@ impl<B: Binder> Worker<B> {
         self.aliases
             .retain(|alias, named| alias != key && *named != target);
         self.exports.write().remove_table(key);
-        METRICS.admissions.set(self.served.len() as i64);
+        self.tell();
     }
 
     fn usage(&self, ask: &wire::UsageAsk) -> wire::UsageAnswer {

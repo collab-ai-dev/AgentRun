@@ -493,6 +493,14 @@ an idle spare is a process of about 10 to 20 MiB, 3 threads and 16 descriptors. 
 not measured. Each worker serves metrics on a private Unix socket beside its management socket, of the same name with
 the extension `metrics` (`management.metrics`).
 
+**What a worker serves now** it tells there too, as `GET /admissions`: `{"worker": {"id", "version", "max_executions"}, "pid",
+"admissions": [{"sandbox", "epoch", "generation"}]}`. The management socket takes one connection at a time, the control
+process's, so nothing else may ask there. The worker's account and root alone open the socket:
+
+```sh
+curl --unix-socket RUN_DIR/net/e/GROUP/management.metrics http://localhost/admissions
+```
+
 ## The worker executable and its unit
 
 1. **Source executable.**

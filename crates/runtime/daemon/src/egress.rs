@@ -2,8 +2,8 @@
 //! child of the worker supervisor, run as a transient systemd service under the network account.
 //! It serves one group's admissions from `agentrun-egress` on a current-thread runtime with at
 //! most six blocking threads, binds its management socket and, beside it, its metrics socket
-//! ([`metrics_socket`], mode 0600), sends `READY=1`, and feeds its watchdog while its runtime
-//! turns.
+//! ([`metrics_socket`], mode 0600), which also tells what the worker serves (`GET /admissions`),
+//! sends `READY=1`, and feeds its watchdog while its runtime turns.
 //!
 //! [`WorkerUnit`] is the transient unit the supervisor starts a group as (`systemd-run` with the
 //! worker's properties), and [`WorkerLauncher`] the way it starts and stops one. The engine's
@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use agentrun_egress::{
-    AuditLog, HubBinder, Resolver, Worker, WorkerIdentity, WorkerSettings, read_denials,
+    AuditLog, HubBinder, Resolver, Roster, Worker, WorkerIdentity, WorkerSettings, read_denials,
     version_digest,
 };
 use agentrun_identity::Uuid;
@@ -159,15 +159,23 @@ pub fn metrics_socket(socket: &Path) -> PathBuf {
     socket.with_extension("metrics")
 }
 
-/// Binds `GET /metrics` at the private socket `path` and serves it until its token is cancelled.
-/// None where the socket cannot bind: a worker's admissions never wait on its metrics.
-async fn serve_metrics(path: &Path) -> Option<(CancellationToken, tokio::task::JoinHandle<()>)> {
+/// Binds `GET /metrics`, and `GET /admissions` of `roster`, at the private socket `path` and serves
+/// them until the token is cancelled. None where the socket cannot bind: a worker's admissions
+/// never wait on its metrics.
+async fn serve_metrics(
+    path: &Path,
+    roster: Roster,
+) -> Option<(CancellationToken, tokio::task::JoinHandle<()>)> {
     REGISTRY.register_collection(&agentrun_egress::METRICS);
     REGISTRY.register(&agentrun_telemetry::LOG_EVENTS_DROPPED);
     let address = agentrun_telemetry::MetricsAddress::Unix(path.to_path_buf());
     let access = agentrun_telemetry::MetricsAccess::default();
     match agentrun_telemetry::MetricsListener::bind(address, &access, &REGISTRY).await {
         Ok(listener) => {
+            let listener = listener.with_routes(axum::Router::new().route(
+                "/admissions",
+                axum::routing::get(move || async move { axum::Json(roster.serving()) }),
+            ));
             let stop = CancellationToken::new();
             let served = tokio::spawn(listener.serve(stop.clone().cancelled_owned()));
             Some((stop, served))
@@ -256,7 +264,7 @@ pub fn run(
 
         progress.enter("bind the management socket");
         let management = bind_management(socket)?;
-        let metrics = serve_metrics(&metrics_socket(socket)).await;
+        let metrics = serve_metrics(&metrics_socket(socket), worker.roster()).await;
 
         progress.enter("send READY=1");
         manager.ready(&format!("group {worker_name} serves"));

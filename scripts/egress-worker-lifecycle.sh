@@ -13,7 +13,8 @@
 # implies it), which owns the node and its slot. It sets no shell options of its own and uses
 # that script's variables (mount_dir, bin, node_config, report_dir, secrets, endpoint,
 # witness_v4, witness_v6, witness_port, witness_ns, hub, audit_file, worker_binary, load_only)
-# and functions (tenant, create_guest, succeeds, egress, expect_bound).
+# and functions (tenant, create_guest, succeeds, egress, expect_bound, worker_versions,
+# await_worker_version).
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   echo "egress-worker-lifecycle.sh is sourced by native-egress-acceptance.sh, not run" >&2
   exit 2
@@ -23,31 +24,19 @@ export LC_ALL=C
 retired_worker_id=""
 retired_worker_unit=""
 
-# Every step reads the workers' admissions through agentrun-bench-egress-inspect, which prints
-# one JSON line for a worker:
+# The admissions of every worker whose group has a record, as each tells them on the socket of its
+# metrics, one JSON line for a worker:
 #   {"worker": {"id": "<group id>", "version": "<64 hex>", "max_executions": 50},
-#    "pid": 1234, "admissions": [{"sandbox": "ar1-...", "epoch": 1, "generation": 2}]}
-# Each entry point returns when this reported the probe missing.
-worker_inventory_unported() { # <step>
-  [[ -x "${bin}/agentrun-bench-egress-inspect" ]] && return 1
-  acc_unported "$1" "agentrun-bench builds no agentrun-bench-egress-inspect, which reads an egress worker's admissions from its management socket"
-}
-
-worker_net_uid() {
-  acc_toml_get "${node_config}" network.native net_uid ""
-}
-
-# The admissions of every worker whose group has a record; a worker that does not answer is
-# skipped.
+#    "pid": 1234, "admissions": [{"sandbox": "ar1-...", "epoch": "...", "generation": 2}]}
+# A worker that does not answer is skipped.
 worker_inventory() { # <output>
-  local output="$1" record name line uid
-  uid="$(worker_net_uid)"
+  local output="$1" record name line
   : > "${output}"
   for record in "${mount_dir}"/node/egress-workers/groups/*.json; do
     [[ -e "${record}" ]] || continue
     name="$(basename "${record}" .json)"
-    if line="$("${bin}/agentrun-bench-egress-inspect" "${mount_dir}/run/net/e/${name//-/}/management.sock" \
-      "${uid}" 2>> "${report_dir}/worker-inspect.log")" && [[ -n "${line}" ]]; then
+    if line="$(curl --max-time 5 -sS --fail --unix-socket "${mount_dir}/run/net/e/${name//-/}/management.metrics" \
+      http://localhost/admissions 2>> "${report_dir}/worker-inspect.log")" && [[ -n "${line}" ]]; then
       printf '%s\n' "${line}" >> "${output}"
     fi
   done
@@ -79,21 +68,6 @@ PY
 worker_owner() { # <inventory> <sandbox>
   python3 -c "${worker_owner_program}" "$1" "$2"
 }
-
-IFS= read -r -d '' worker_versions_program <<'PY' || true
-import json
-import sys
-
-path, version = sys.argv[1], sys.argv[2]
-for line in open(path):
-    try:
-        row = json.loads(line)
-    except ValueError:
-        continue
-    if row.get("worker", {}).get("version") not in (None, version):
-        print("changed")
-        break
-PY
 
 # A program started detached in a guest, the way the egress drill starts its continuity probe.
 IFS= read -r -d '' worker_detach_program <<'PY' || true
@@ -223,12 +197,7 @@ worker_refused_candidate() {
 # Crash recovery and version replacement. It leaves the sandbox alive on its original group.
 worker_lifecycle() { # <existing sandbox>
   local guest="$1" before owner id version pid unit recovered_pid fallback fallback_owner new_guest
-  local new_owner changed verdict
-  if worker_inventory_unported "egress worker crash recovery and version replacement"; then
-    worker_refused_candidate
-    return 0
-  fi
-
+  local new_owner versions verdict
   worker_inventory "${report_dir}/workers-before.jsonl"
   if ! before="$(worker_owner "${report_dir}/workers-before.jsonl" "${guest}")"; then
     acc_fail "guest has no unique egress owner"
@@ -279,17 +248,13 @@ worker_lifecycle() { # <existing sandbox>
     acc_fail "failed candidate exhausted healthy prepared capacity"
   fi
 
-  # A candidate that works: bytes appended to an ELF file change its digest, not its behaviour.
+  # A candidate that works: bytes appended to an ELF file change its digest, not its behaviour. It
+  # takes executions once as many of its workers are heard as the node keeps spare.
+  versions="$(worker_versions)"
   cp --reflink=auto "${worker_binary}" "${worker_binary}.candidate"
   printf '\nworker acceptance candidate\n' >> "${worker_binary}.candidate"
   mv -f "${worker_binary}.candidate" "${worker_binary}"
-  for _ in $(seq 120); do
-    worker_inventory "${report_dir}/workers-candidate.jsonl"
-    changed="$(python3 -c "${worker_versions_program}" "${report_dir}/workers-candidate.jsonl" "${version}")"
-    [[ "${changed}" == changed ]] && break
-    sleep 0.5
-  done
-  sleep 2
+  await_worker_version $(( versions + 1 )) "the replaced executable"
   if ! new_guest="$(create_guest)"; then
     acc_fail "new guest did not start after worker version replacement"
     return 0
@@ -323,15 +288,15 @@ worker_lifecycle() { # <existing sandbox>
   retired_worker_unit="${unit}"
 }
 
-# Called after the old guest is killed: the old worker exits after its last execution ends.
+# Called after the old guest is killed: the old worker exits after its last execution ends. The node
+# keeps the workers of a replaced version for 60 s, as its way back.
 worker_retirement() {
   local record attempt
-  worker_inventory_unported "old worker exits after its last execution ends" && return 0
   [[ -n "${retired_worker_id}" ]] || return 0
   record="${mount_dir}/node/egress-workers/groups/${retired_worker_id}.json"
-  for attempt in $(seq 100); do
+  for attempt in $(seq 180); do
     [[ -e "${record}" ]] || break
-    sleep 0.2
+    sleep 0.5
   done
   if [[ ! -e "${record}" ]] && ! systemctl is-active --quiet "${retired_worker_unit}"; then
     acc_pass "old worker exits after its last execution ends"
@@ -366,8 +331,7 @@ PY
 
 # An idle diagnostic population, not an exclusive-host benchmark.
 worker_resource_population() {
-  local available guests=() id inventory verdict round output profile net_uid trace=0 index
-  worker_inventory_unported "the 50-guest worker resource population" && return 0
+  local available guests=() id inventory verdict round output profile trace=0 index
 
   available="$(awk '$1 == "MemAvailable:" { print $2 }' /proc/meminfo)"
   if (( ${available:-0} < 32 * 1024 * 1024 )); then
@@ -479,10 +443,8 @@ worker_resource_population() {
   ip netns exec "${witness_ns}" cat /proc/net/snmp > "${report_dir}/witness-snmp.txt" 2>&1
   ip netns exec "${witness_ns}" cat /proc/net/snmp6 > "${report_dir}/witness-snmp6.txt" 2>&1
 
-  net_uid="$(worker_net_uid)"
   if scripts/egress-worker-capacity.sh "${bin}/agentrun" "${endpoint}" "${secrets}/tenant-token" \
-    "${bin}/agentrun-bench-egress-inspect" "${mount_dir}/node" "${mount_dir}/run" "${net_uid}" \
-    "${report_dir}/workers-capacity.json" > "${report_dir}/workers-capacity.log" 2>&1; then
+    "${mount_dir}/node" "${mount_dir}/run" "${report_dir}/workers-capacity.json" > "${report_dir}/workers-capacity.log" 2>&1; then
     acc_pass "the 51st VM takes another worker without moving existing owners"
   else
     acc_fail "worker group capacity boundary"

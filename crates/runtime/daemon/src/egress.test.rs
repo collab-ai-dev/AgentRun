@@ -231,28 +231,34 @@ fn a_worker_binds_its_socket_is_ready_and_stops() {
         &std::fs::metadata(&metrics).unwrap().permissions(),
     );
     assert_eq!(mode & 0o777, 0o600);
-    let scraped = scrape(&metrics);
+    let scraped = ask(&metrics, "/metrics");
     assert!(scraped.starts_with("HTTP/1.1 200"), "{scraped}");
     assert!(scraped.contains("agentrun_egress_admissions"), "{scraped}");
     assert!(
         scraped.contains("agentrun_log_events_dropped_total"),
         "{scraped}"
     );
+    // So is what the worker serves, to others than the one that holds its management socket.
+    let serving = ask(&metrics, "/admissions");
+    let (_, serving) = serving.split_once("\r\n\r\n").unwrap();
+    let serving: serde_json::Value = serde_json::from_str(serving).unwrap();
+    assert_eq!(serving["worker"]["id"], ID);
+    assert_eq!(serving["pid"], std::process::id());
+    assert_eq!(serving["admissions"], serde_json::json!([]));
     stop.cancel();
     wait_for(&socket, "STOPPING=1");
     running.join().unwrap().unwrap();
 }
 
-/// `GET /metrics` over the Unix socket `path`: the whole answer, head and body.
-fn scrape(path: &Path) -> String {
+/// `GET` of `target` over the Unix socket `path`: the whole answer, head and body.
+fn ask(path: &Path, target: &str) -> String {
     use std::io::{Read as _, Write as _};
     let mut stream = std::os::unix::net::UnixStream::connect(path).unwrap();
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .unwrap();
-    stream
-        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .unwrap();
+    let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
     answer

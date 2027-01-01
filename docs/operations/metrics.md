@@ -127,7 +127,8 @@ edge is more than twice the one before.
 ## Egress workers
 
 Each worker answers for itself, on the socket beside its management socket; what the control process knows of all of them is
-in its native network families. No label comes from a guest or names a tenant.
+in its native network families. No label comes from a guest or names a tenant. Which sandboxes a worker serves it tells on the
+same socket, as `GET /admissions` ([node/network/egress-workers.md](../node/network/egress-workers.md#resource-limits)).
 
 | Family | Meaning |
 |---|---|
