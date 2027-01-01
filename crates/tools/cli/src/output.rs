@@ -436,6 +436,7 @@ impl Output {
                 "exit_code": output.exit_code,
                 "setup_error": output.setup_error,
                 "oom_killed": output.oom_killed,
+                "cpu_time_us": output.cpu_time.map(|used| used.as_micros() as u64),
                 "stdout": String::from_utf8_lossy(&output.stdout),
                 "stderr": String::from_utf8_lossy(&output.stderr),
             }),

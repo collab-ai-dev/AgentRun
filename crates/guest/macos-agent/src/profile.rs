@@ -5,7 +5,7 @@
 //! reaches. Every refusal is typed, so a caller never infers support from the system's name. What a
 //! sandbox's lifecycle refuses of this guest is not the agent's to say.
 
-use agentrun_agent_core::{LaunchKind, LaunchSpec};
+use agentrun_agent_core::{LaunchKind, LaunchSpec, WholeTree};
 use agentrun_guest_wire::operations::{AgentRequest, Confinement, RunAs};
 use agentrun_guest_wire::{AgentError, AgentErrorCode};
 
@@ -139,7 +139,8 @@ impl ProfileAdmission {
     }
 
     /// Refuses a process the profile does not start: a PTY, a named POSIX user (a command runs as
-    /// root, outside the user's session), or a confinement.
+    /// root, outside the user's session), a confinement, or one that is to be held together with
+    /// everything it starts.
     pub fn check_launch(spec: &LaunchSpec) -> Result<(), AgentError> {
         if let LaunchKind::Pty { .. } = spec.kind {
             return Err(agentrun_agent_core::unsupported(
@@ -149,6 +150,11 @@ impl ProfileAdmission {
         if let Some(RunAs::User(_)) = &spec.run_as {
             return Err(agentrun_agent_core::unsupported(
                 "a macOS guest runs a command as root; it takes no named POSIX user",
+            ));
+        }
+        if spec.whole_tree == WholeTree::Required {
+            return Err(agentrun_agent_core::unsupported(
+                "a macOS guest cannot hold a command together with everything it starts",
             ));
         }
         match &spec.confinement {

@@ -53,8 +53,8 @@ use parking_lot::Mutex;
 
 use self::args::TenantUser;
 use self::launch::{
-    SentryProcess, check_confinement, check_tenant, find_program, other_user, refusal_of,
-    spawn_request, tree_is_file, tree_read,
+    SentryProcess, check_confinement, check_tenant, check_tree, find_program, other_user,
+    refusal_of, spawn_request, tree_is_file, tree_read,
 };
 use self::link::{Leader, Link, MemoryEnd, ReplyReceiver, SENTRY_ENDED};
 use self::ring::LogRing;
@@ -584,6 +584,7 @@ impl AgentSentry {
     /// birth thread.
     pub fn ask_start(&self, spec: &LaunchSpec) -> Result<Asked, SpawnError> {
         check_confinement(spec.confinement.as_ref()).map_err(refused)?;
+        check_tree(spec.whole_tree).map_err(refused)?;
         let tree = &self.inner.tree;
         let read = |path: &str| {
             tree_read(tree, path)

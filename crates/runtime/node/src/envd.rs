@@ -329,6 +329,7 @@ pub fn launch_request() -> ExecRequest {
             }),
             restart: Some(RestartPolicy::Never),
         }),
+        whole_tree: None,
         oom_score_adj: Some(ENVD_OOM_SCORE_ADJ),
         output_window: None,
     }

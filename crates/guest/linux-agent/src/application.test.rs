@@ -279,6 +279,7 @@ fn declared(restart: Option<RestartPolicy>) -> StartApplicationRequest {
                 }),
                 restart,
             }),
+            whole_tree: None,
             oom_score_adj: None,
             output_window: None,
         },

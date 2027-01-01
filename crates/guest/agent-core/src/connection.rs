@@ -47,7 +47,9 @@ use crate::error::{conflict, exhausted, indeterminate, internal, invalid, not_fo
 use crate::frames::{HostMessage, decode_host, encode_guest, stream_of};
 use crate::hooks::check_set;
 use crate::operations::check;
-use crate::platform::{GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation, UploadOpen};
+use crate::platform::{
+    GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation, UploadOpen, WholeTree,
+};
 use crate::process::{
     Attach, Attached, Drain, Found, InputResult, Process, feed, forward, pump, tell_exit, wait_exit,
 };
@@ -1360,8 +1362,7 @@ async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result
         run_as: request.run_as.clone(),
         confinement: request.confinement.clone(),
         oom_score_adj: request.oom_score_adj,
-        // Its next run needs the ports and the locks of this one.
-        whole_tree: request.supervision.is_some(),
+        whole_tree: tree_of(&request),
     };
     shared.rest.starting(request.name.as_deref());
     // The restart of a supervised execution waits for no program that its leader left running.
@@ -1382,6 +1383,16 @@ async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result
         input_credit: Some(found.input_credit),
     });
     Ok(Handled::attached(answer, found.attached, Some(reference)))
+}
+
+/// How an execution is held together with what it starts. The next run of a supervised one needs
+/// the ports and the locks of the run before, and starts without that all the same.
+pub(crate) fn tree_of(request: &ExecRequest) -> WholeTree {
+    match (request.whole_tree, &request.supervision) {
+        (Some(true), _) => WholeTree::Required,
+        (_, Some(_)) => WholeTree::Preferred,
+        _ => WholeTree::Unasked,
+    }
 }
 
 async fn create_session<P: GuestPlatform>(
@@ -1415,7 +1426,7 @@ async fn create_session<P: GuestPlatform>(
         run_as: request.run_as,
         confinement: request.confinement,
         oom_score_adj: None,
-        whole_tree: false,
+        whole_tree: WholeTree::Unasked,
     };
     let process = launch(shared, reference, None, spec, Drain::Bounded).await?;
     let found = job.context.attach(&process, &[], window_of(&job.request));

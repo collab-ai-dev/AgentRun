@@ -1169,6 +1169,13 @@ pub struct ExecRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub supervision: Option<Supervision>,
+    /// True holds the execution together with everything it starts: a kill ends all of it, also a program that began a session of its own, and the exit states the CPU time it used. A guest that cannot hold it together refuses the start. Absent or false, a kill reaches the execution's process group.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub whole_tree: Option<bool>,
     /// The process's OOM score adjustment, written as it starts. Absent leaves what it inherits, which is 0. The node gives a negative value to a daemon of its own in the guest; a process's children inherit it.
     #[serde(
         default,
@@ -1211,6 +1218,13 @@ pub struct ExecResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub sentry_end: Option<SentryEnd>,
+    /// The CPU time in microseconds that the execution and everything it started used until this end, in processes that ended as well. Stated where a Linux guest holds them together (`whole_tree`, and a supervised execution).
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cpu_time_us: Option<u64>,
 }
 
 /// The `exit` member of [`GuestFrame`].

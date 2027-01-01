@@ -12,6 +12,7 @@ fn ended(end: Option<SentryEnd>) -> ExecResult {
         setup_error: None,
         oom_killed: None,
         sentry_end: end,
+        cpu_time_us: None,
     }
 }
 

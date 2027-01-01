@@ -18,6 +18,7 @@ fn exec(argv: &[&str]) -> ExecRequest {
         confinement: None,
         name: None,
         supervision: None,
+        whole_tree: None,
         oom_score_adj: None,
         output_window: None,
     }
@@ -85,6 +86,8 @@ fn an_execution_runs_as_the_service_unconfined() {
     request.run_as = Some(RunAs::Root(RunAsRoot {}));
     request.confinement = Some(Confinement::None(NoConfinement {}));
     request.name = Some("server".to_string());
+    // Every execution is a job object, which ends with everything in it.
+    request.whole_tree = Some(true);
     assert!(check_exec(&request).is_ok());
 
     let mut user = request.clone();

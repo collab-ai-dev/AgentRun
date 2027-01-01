@@ -280,6 +280,7 @@ impl Agent {
                                 setup_error: None,
                                 oom_killed: None,
                                 sentry_end: None,
+                                cpu_time_us: None,
                             },
                         }),
                     );
@@ -533,6 +534,7 @@ impl Agent {
                             setup_error: None,
                             oom_killed: None,
                             sentry_end: None,
+                            cpu_time_us: None,
                         },
                     }),
                 );

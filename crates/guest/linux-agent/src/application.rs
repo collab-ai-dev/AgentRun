@@ -1171,6 +1171,7 @@ fn beside(command: &ExecRequest) -> ExecRequest {
         confinement: command.confinement.clone(),
         name: None,
         supervision: None,
+        whole_tree: None,
         oom_score_adj: None,
         output_window: None,
     }
@@ -1242,7 +1243,7 @@ impl AppHost for LinuxAppHost {
         env: BTreeMap<String, String>,
         what: LaunchFor,
     ) -> BoxFuture<Result<Launched, AgentError>> {
-        use agentrun_agent_core::{LaunchKind, LaunchSpec, Signal};
+        use agentrun_agent_core::{LaunchKind, LaunchSpec, Signal, WholeTree};
         use agentrun_guest_wire::operations::OutputStream;
         use tokio::io::AsyncReadExt as _;
         let spec = LaunchSpec {
@@ -1253,7 +1254,10 @@ impl AppHost for LinuxAppHost {
             run_as: command.run_as,
             confinement: command.confinement,
             oom_score_adj: command.oom_score_adj,
-            whole_tree: what == LaunchFor::Run,
+            whole_tree: match what {
+                LaunchFor::Run => WholeTree::Preferred,
+                _ => WholeTree::Unasked,
+            },
         };
         let started = crate::spawn::start(&self.births, &self.launcher, self.sentry.as_ref(), spec);
         Box::pin(async move {

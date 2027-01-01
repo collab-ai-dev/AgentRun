@@ -361,7 +361,7 @@ async fn start<P: GuestPlatform>(
         run_as: request.run_as.clone(),
         confinement: request.confinement.clone(),
         oom_score_adj: request.oom_score_adj,
-        whole_tree: true,
+        whole_tree: crate::connection::tree_of(request),
     };
     shared.rest.starting(Some(name));
     let drain = crate::process::Drain::Bounded;

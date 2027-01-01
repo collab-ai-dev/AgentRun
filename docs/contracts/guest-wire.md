@@ -226,7 +226,7 @@ process's do too.
 ### Control frames
 
 A `request_id` is a u64 the sender picks, unique among its requests in flight on the connection. `Error` is `{request_id?, code, message, retryable}`, `code` one of `invalid_request`, `not_found`, `conflict`, `permission_denied`, `resource_exhausted`, `unsupported`, `indeterminate`,
-`internal`. A process's end is `Exit {result: {execution_id (≥ 1), exit_code (-1 to 4,294,967,295), setup_error?, oom_killed?}}`, after all its
+`internal`. A process's end is `Exit {result: {execution_id (≥ 1), exit_code (-1 to 4,294,967,295), setup_error?, oom_killed?, sentry_end?, cpu_time_us?}}`, after all its
 output. Every control frame and every operation's request and answer are [schemas/agent-operations.schema.json](schemas/agent-operations.schema.json)
 (JSON Schema 2020-12): `HostFrame` and `GuestFrame` are tagged by `op`, an operation by `operation` with its `payload`; bytes in a JSON frame are
 standard base64. This page's rules and [guest/linux-agent.md](../guest/linux-agent.md) give their meaning.

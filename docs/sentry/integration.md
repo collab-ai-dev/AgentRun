@@ -160,6 +160,7 @@ before its leader is registered waits in a table of early exits.
 | `hardened` or `sandbox` | Refused: `this guest runs every process inside its sentry; no other confinement applies` |
 | `kernel` in a guest without the sentry | Refused as unsupported: `this guest was not built with the sentry` |
 | A workspace | Refused: `this guest runs every process inside its sentry; no workspace applies` |
+| `whole_tree` | Refused: the sentry signals a group or a session, and counts no CPU time of one command's own |
 | Identity | The request's user and groups (root: 0, 0, none); in a tenant with no root, refused as above unless it is the one user |
 | Program | `argv[0]` with a `/` as it is; else searched within the tree in `PATH` of the environment (its last entry), else the agent's own `PATH`, else `/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`; the first regular file wins, and none fails the start (`ENOENT`) |
 | Environment | The agent's own variables overlaid by the request's |

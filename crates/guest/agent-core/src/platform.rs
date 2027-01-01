@@ -89,9 +89,20 @@ pub struct LaunchSpec {
     pub confinement: Option<Confinement>,
     /// Its OOM score adjustment.
     pub oom_score_adj: Option<i32>,
-    /// Whether a kill reaches everything it started, also a program that began a session of its
-    /// own, where the platform can hold them together.
-    pub whole_tree: bool,
+    /// Whether it is held together with everything it starts.
+    pub whole_tree: WholeTree,
+}
+
+/// Whether a process is held together with everything it starts: a kill then reaches all of it,
+/// also a program that began a session of its own, and its CPU time is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WholeTree {
+    /// A kill reaches its group, or its session.
+    Unasked,
+    /// Where the platform can.
+    Preferred,
+    /// A start that cannot is refused.
+    Required,
 }
 
 /// A signal the core sends a process's group or session.
@@ -169,6 +180,12 @@ pub trait ProcessControl: Send + Sync + 'static {
     fn oom_killed(&self, ended: &ExitInfo) -> bool {
         let _ = ended;
         false
+    }
+
+    /// The CPU time that a whole tree used, in processes that ended as well; none where the
+    /// platform does not count it. Asked before the leader is reaped.
+    fn cpu_time(&self) -> Option<Duration> {
+        None
     }
 
     /// How the sentry ended that the process ran in, where that ended the process. Asked once the

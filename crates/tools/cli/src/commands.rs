@@ -448,6 +448,7 @@ async fn exec(
             exit_code: result.exit_code,
             setup_error: result.setup_error,
             oom_killed: result.oom_killed.unwrap_or(false),
+            cpu_time: result.cpu_time_us.map(std::time::Duration::from_micros),
             stdout: stdout_bytes,
             stderr: stderr_bytes,
             ..agentrun_sdk::data_plane::ExecOutput::default()

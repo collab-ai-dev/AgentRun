@@ -115,6 +115,14 @@ impl RunTree {
         std::fs::write(self.dir.join("cgroup.kill"), "1")
     }
 
+    /// The CPU time of the command's processes, of those that ended as well. The kernel counts it
+    /// without a controller.
+    pub fn cpu_time(&self) -> Option<Duration> {
+        let stat = std::fs::read_to_string(self.dir.join("cpu.stat")).ok()?;
+        let used = (stat.lines()).find_map(|line| line.strip_prefix("usage_usec "))?;
+        used.parse().ok().map(Duration::from_micros)
+    }
+
     /// The command's cgroup, to wait for its end without holding the command.
     pub fn place(&self) -> PathBuf {
         self.dir.clone()

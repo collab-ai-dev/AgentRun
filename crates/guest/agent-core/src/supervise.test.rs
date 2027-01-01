@@ -27,6 +27,7 @@ fn request(name: Option<&str>, liveness: bool, network: Option<SandboxNetwork>) 
             }),
             restart: Some(RestartPolicy::Always),
         }),
+        whole_tree: None,
         oom_score_adj: None,
         output_window: None,
     }
@@ -51,6 +52,27 @@ fn entry(over: bool) -> Arc<Entry> {
             ..State::default()
         }),
     })
+}
+
+#[test]
+fn a_command_is_held_together_where_it_asks_and_a_supervised_one_where_the_guest_can() {
+    use crate::connection::tree_of;
+    use crate::platform::WholeTree;
+
+    let mut supervised = request(Some("app"), false, None);
+    assert_eq!(tree_of(&supervised), WholeTree::Preferred);
+    supervised.whole_tree = Some(true);
+    assert_eq!(tree_of(&supervised), WholeTree::Required);
+    let mut plain = request(None, false, None);
+    plain.supervision = None;
+    for (asked, tree) in [
+        (None, WholeTree::Unasked),
+        (Some(false), WholeTree::Unasked),
+        (Some(true), WholeTree::Required),
+    ] {
+        plain.whole_tree = asked;
+        assert_eq!(tree_of(&plain), tree);
+    }
 }
 
 #[test]

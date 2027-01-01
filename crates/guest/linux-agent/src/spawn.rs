@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_agent_core::{
     BoxFuture, ExitInfo, LaunchKind, LaunchSpec, ProcessControl, ProcessInput, ProcessOutput,
-    Signal, SpawnError, SpawnedProcess, WriteTries,
+    Signal, SpawnError, SpawnedProcess, WholeTree, WriteTries,
 };
 use agentrun_guest_wire::operations::{Confinement, OutputStream};
 use parking_lot::{Condvar, Mutex};
@@ -333,6 +333,9 @@ pub struct Launcher {
 /// The refusal of a start that failed before a child existed.
 fn spawn_refusal(error: &std::io::Error, program: &str) -> SpawnError {
     use std::io::ErrorKind;
+    if error.raw_os_error() == Some(NOT_ENTERED) {
+        return not_held("the command could not enter its cgroup");
+    }
     let refusal = match error.kind() {
         // The OS error is kept: the start of a child also enters its directory and runs the
         // hook, whose failures carry the same kinds as a missing or forbidden program.
@@ -368,17 +371,25 @@ struct Ids {
 struct Hook {
     /// The file through which the child enters its command's cgroup.
     door: Option<OwnedFd>,
+    /// A child that cannot enter does not run.
+    must_enter: bool,
     pty: bool,
     oom_score_adj: Option<Vec<u8>>,
     ids: Option<Ids>,
 }
 
+/// What a child that could not enter its command's cgroup answers: only a number comes back from
+/// it, and no step of a start fails with this one.
+const NOT_ENTERED: i32 = libc::EOWNERDEAD;
+
 impl Hook {
     /// Runs in the child between fork and exec: system calls only.
     fn run(&self) -> std::io::Result<()> {
         if let Some(door) = &self.door {
-            // A command that cannot enter runs all the same: a kill reaches its group.
-            let _ = rustix::io::write(door, b"0");
+            let entered = rustix::io::write(door, b"0");
+            if self.must_enter && entered.is_err() {
+                return Err(std::io::Error::from_raw_os_error(NOT_ENTERED));
+            }
         }
         if self.pty {
             rustix::process::setsid()?;
@@ -496,9 +507,10 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
         }
     });
     command.current_dir(&cwd);
-    let (tree, door) = tree_of(launcher, &spec).unzip();
+    let (tree, door) = tree_of(launcher, &spec)?.unzip();
     let hook = Hook {
         door,
+        must_enter: spec.whole_tree == WholeTree::Required,
         pty: matches!(spec.kind, LaunchKind::Pty { .. }),
         oom_score_adj: spec.oom_score_adj.map(|adj| adj.to_string().into_bytes()),
         ids: (launcher.privileged && !identity.is_root()).then(|| Ids {
@@ -568,18 +580,35 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
 }
 
 /// The cgroup of a command whose end reaches everything it started, and the way into it. Where
-/// none can be made the command runs without one.
-fn tree_of(launcher: &Launcher, spec: &LaunchSpec) -> Option<(RunTree, OwnedFd)> {
-    let trees = launcher.trees.as_ref().filter(|_| spec.whole_tree)?;
+/// none can be made the command runs without one, unless it must have one.
+fn tree_of(
+    launcher: &Launcher,
+    spec: &LaunchSpec,
+) -> Result<Option<(RunTree, OwnedFd)>, SpawnError> {
+    let is_required = spec.whole_tree == WholeTree::Required;
+    let trees = match &launcher.trees {
+        _ if spec.whole_tree == WholeTree::Unasked => return Ok(None),
+        Some(trees) => trees,
+        None if is_required => return Err(not_held("its agent is not the guest's first process")),
+        None => return Ok(None),
+    };
     match trees.make() {
-        Ok(made) => Some(made),
+        Ok(made) => Ok(Some(made)),
+        Err(error) if is_required => Err(not_held(&format!("no cgroup can be made: {error}"))),
         Err(error) => {
             crate::log::line(&format!(
                 "a command has no cgroup of its own, and a kill reaches its group alone: {error}"
             ));
-            None
+            Ok(None)
         }
     }
+}
+
+/// The refusal of a command that had to be held together with what it starts.
+fn not_held(why: &str) -> SpawnError {
+    SpawnError::refused(agentrun_agent_core::unsupported(format!(
+        "this guest cannot hold a command together with everything it starts: {why}"
+    )))
 }
 
 /// A child that nobody drives yet. One that nobody comes to drive is ended with its group and
@@ -926,6 +955,10 @@ impl ProcessControl for LinuxProcess {
         }
         self.oom.catch_up();
         self.oom.killed_since(self.pid, self.born)
+    }
+
+    fn cpu_time(&self) -> Option<Duration> {
+        self.tree.lock().as_ref().and_then(RunTree::cpu_time)
     }
 
     fn reap(&self) {

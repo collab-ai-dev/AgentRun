@@ -5514,6 +5514,9 @@ fn check_exec_request(v: &Value, at: &At<'_>) -> R {
             "supervision" => {
                 check_supervision(x363, at364)?;
             }
+            "whole_tree" => {
+                refuse(!(x363.is_boolean()), at364, "not boolean")?;
+            }
             "oom_score_adj" => {
                 refuse(!(is_integer(x363)), at364, "not integer")?;
                 refuse(below(x363, -1000), at364, "below -1000")?;
@@ -5555,6 +5558,10 @@ fn check_exec_result(v: &Value, at: &At<'_>) -> R {
             }
             "sentry_end" => {
                 check_sentry_end(x371, at372)?;
+            }
+            "cpu_time_us" => {
+                refuse(!(is_integer(x371)), at372, "not integer")?;
+                refuse(below(x371, 0), at372, "below 0")?;
             }
             _ => {
                 return at372.fail("unknown field");

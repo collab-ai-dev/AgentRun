@@ -2433,6 +2433,10 @@
     "supervision": {
      "$ref": "#/$defs/Supervision"
     },
+    "whole_tree": {
+     "type": "boolean",
+     "description": "True holds the execution together with everything it starts: a kill ends all of it, also a program that began a session of its own, and the exit states the CPU time it used. A guest that cannot hold it together refuses the start. Absent or false, a kill reaches the execution's process group."
+    },
     "oom_score_adj": {
      "type": "integer",
      "minimum": -1000,
@@ -2475,6 +2479,12 @@
     },
     "sentry_end": {
      "$ref": "#/$defs/SentryEnd"
+    },
+    "cpu_time_us": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 18446744073709551615,
+     "description": "The CPU time in microseconds that the execution and everything it started used until this end, in processes that ended as well. Stated where a Linux guest holds them together (`whole_tree`, and a supervised execution)."
     }
    }
   },

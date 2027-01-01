@@ -32,7 +32,7 @@ fn spec(argv: &[&str], kind: LaunchKind) -> LaunchSpec {
         run_as: None,
         confinement: None,
         oom_score_adj: None,
-        whole_tree: false,
+        whole_tree: WholeTree::Unasked,
     }
 }
 

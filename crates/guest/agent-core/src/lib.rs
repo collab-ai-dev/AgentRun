@@ -53,7 +53,7 @@ pub use operations::APPLICATION_NAME;
 pub use platform::{
     BoxFuture, DownloadSource, ExitInfo, FileChange, FileWatcher, GuestPlatform, LaunchKind,
     LaunchSpec, PlatformOperation, ProcessControl, ProcessInput, ProcessOutput, ReadyEvidence,
-    Signal, SpawnError, SpawnedProcess, UploadOpen, UploadSink,
+    Signal, SpawnError, SpawnedProcess, UploadOpen, UploadSink, WholeTree,
 };
 pub use rest::{DaemonGroup, REST_AFTER, Rest, Talk};
 pub use room::WriteTries;

@@ -4,6 +4,7 @@ use std::io::Write as _;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
+use agentrun_agent_core::WholeTree;
 use agentrun_agent_core::sentries::{self, Cursors};
 use agentrun_guest_wire::operations::{
     GetDiagnosticsRequest, GetSentryDumpsRequest, RunAs, RunAsRoot, RunAsUser, SentryEndKind,
@@ -330,7 +331,7 @@ fn spec(kind: LaunchKind, argv: &[&str], run_as: Option<RunAs>) -> LaunchSpec {
         run_as,
         confinement: None,
         oom_score_adj: None,
-        whole_tree: false,
+        whole_tree: WholeTree::Unasked,
     }
 }
 

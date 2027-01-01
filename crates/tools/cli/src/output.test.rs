@@ -405,12 +405,14 @@ fn data_plane_results() {
         exit_code: 3,
         setup_error: None,
         oom_killed: false,
+        cpu_time: Some(std::time::Duration::from_micros(1250)),
         stdout: b"out\n".to_vec(),
         stderr: b"err\n".to_vec(),
         ..ExecOutput::default()
     });
     assert_eq!(output.json()["stdout"], "out\n");
     assert_eq!(output.json()["exit_code"], 3);
+    assert_eq!(output.json()["cpu_time_us"], 1250);
     assert_eq!(output.render(Format::Text), "out\nerr\n");
     let binding = NetworkBindingStatus {
         phase: models::NetworkBindingPhase::Applied,

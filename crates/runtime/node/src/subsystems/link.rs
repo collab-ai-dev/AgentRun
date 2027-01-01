@@ -1390,6 +1390,7 @@ impl GuestAgent for LinkedGuest {
                     confinement: None,
                     name: None,
                     supervision: None,
+                    whole_tree: None,
                     oom_score_adj: None,
                     output_window: None,
                 };
