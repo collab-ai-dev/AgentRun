@@ -7178,6 +7178,7 @@ components:
         start: {$ref: "#/components/schemas/TemplateStart"}
         memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
         tools: {$ref: "#/components/schemas/TemplateTools"}
+        network: {$ref: "#/components/schemas/NodeNetworkInput", description: "The network of the guest that the node boots for a checkpoint of the version. Absent for a checkpoint of the source, which runs already."}
     NodePeerEndpoint:
       type: object
       additionalProperties: false

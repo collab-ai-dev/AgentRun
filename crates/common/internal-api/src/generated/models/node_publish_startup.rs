@@ -18,6 +18,8 @@ pub struct NodePublishStartup {
     pub memory_compression: Option<models::MemoryCompression>,
     #[serde(rename = "tools", skip_serializing_if = "Option::is_none")]
     pub tools: Option<models::TemplateTools>,
+    #[serde(rename = "network", skip_serializing_if = "Option::is_none")]
+    pub network: Option<models::NodeNetworkInput>,
 }
 
 impl NodePublishStartup {
@@ -33,6 +35,7 @@ impl NodePublishStartup {
             start: None,
             memory_compression: None,
             tools: None,
+            network: None,
         }
     }
 }

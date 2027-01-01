@@ -31,8 +31,8 @@ use agentrun_domain::{SandboxClass, SandboxLimits};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::{
-    CreateRequest, Engine, Mutation, PublishTools, SnapshotRequest, StartOptions, StartSource,
-    TemplateOrder,
+    CreateRequest, Engine, Mutation, NetworkBinding, PublishTools, SnapshotRequest, StartOptions,
+    StartSource, TemplateOrder,
 };
 use agentrun_vmm_driver::Driver;
 use parking_lot::Mutex;
@@ -179,7 +179,8 @@ impl Publications {
     }
 
     /// Starts the publication `request` asks of `sandbox`, or answers the one its operation
-    /// started.
+    /// started. The guest that it boots for the version is bound to `network`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start<D: Driver + 'static>(
         self: &Arc<Self>,
         engine: Engine<D>,
@@ -188,6 +189,7 @@ impl Publications {
         sandbox: SandboxId,
         mutation: Mutation,
         request: internal::NodeTemplatePublishRequest,
+        network: Option<NetworkBinding>,
     ) -> Result<Started> {
         let operation = mutation.operation_id.uuid();
         if !self.admit(operation)? {
@@ -206,6 +208,7 @@ impl Publications {
                     sandbox,
                     mutation,
                     &request,
+                    network,
                     deadline,
                 );
                 let recorded = match &outcome {
@@ -267,6 +270,7 @@ fn publish<D: Driver + 'static>(
     sandbox: SandboxId,
     mutation: Mutation,
     request: &internal::NodeTemplatePublishRequest,
+    network: Option<NetworkBinding>,
     deadline: Instant,
 ) -> Result<internal::NodeTemplatePublished> {
     let Some(startup) = request.startup.as_ref() else {
@@ -352,7 +356,10 @@ fn publish<D: Driver + 'static>(
         startup.start.as_ref(),
         deadline.saturating_duration_since(Instant::now()),
     );
-    let options = build_options(startup.start.as_ref())?;
+    let options = StartOptions {
+        network,
+        ..build_options(startup.start.as_ref())?
+    };
     let prime = crate::prepare::prime_of(options.start.as_ref())?;
     let work = agentrun_node::build_work(options.start.as_ref(), prime.as_ref());
     let create = CreateRequest {

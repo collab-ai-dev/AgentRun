@@ -280,8 +280,9 @@ the operation with `publication_failed`, and the name keeps its newest version. 
 checkpoint is of no other: one that publishes unchanged content every night adds a version every night, which its owner deletes.
 
 A publication registers its version with a startup checkpoint for the publishing node's class: `memory: none` boots the version on the
-publishing node with its start and cuts it once the application is ready and the commands of its `prime` ran (600 s for the boot, and the
-readiness timeout and the time limits the start declares; no recorder runs); `memory: source` captures the source with its disk in one pause. A version whose
+publishing node with its start, under the network that a startup build's guest has, and cuts it once the application is ready and the
+commands of its `prime` ran (600 s for the boot, and the readiness timeout and the time limits the start declares; the first reads are
+recorded as those of a startup build); `memory: source` captures the source with its disk in one pause. A version whose
 checkpoint carries its source's memory has no other; a prepare of it, a `boot` of it and warm stock of it are refused.
 
 **With `memory: source` whoever may create from the version reads the source's disk block for block**, and a filesystem that deletes a

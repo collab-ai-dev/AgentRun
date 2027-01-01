@@ -275,7 +275,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0170](bug/0170-a-control-process-killed-leaves-its-running-guests-without-egress.md) | bug | A control process that is killed leaves its running guests without egress: only a graceful stop records their slots | closed | p1 | M8 |
 | [0180](performance/0180-a-firecracker-restore-with-a-network-waits-2-7-ms-for-its-vmm-process.md) | performance | A Firecracker restore with a network spends 2.7 ms taking its VMM process, and the driver reports no process pool claim: its snapshot level runs 25 % behind sandbox-lab's | open | p2 | M8 |
 | [0181](test-infra/0181-v18-unknown-transfer-commit-fails-under-whole-workspace-load.md) | test-infra | v18.unknown-transfer-commit fails once under a whole-workspace test run: the migration never held the source's VM | open | p3 | none |
-| [0182](bug/0182-further-11-and-12-fail-on-real-backends.md) | bug | further.11's publication never ends and further.12's applications stay running, never ready, on both real backends | in-progress | p2 | M8 |
+| [0182](bug/0182-further-11-and-12-fail-on-real-backends.md) | bug | further.11's publication never ends and further.12's applications stay running, never ready, on both real backends | closed | p2 | M8 |
 | [0183](bug/0183-a-take-whose-caller-leaves-is-never-killed-on-real-backends.md) | bug | A take whose caller leaves after the take's commit is never killed on a real backend: the taken sandbox stays running past 70 s | open | p2 | M8 |
 | [0184](performance/0184-the-path-walk-copied-a-path-several-times-a-call.md) | performance | The path walk copied a path several times a call | in-progress | p2 | S9 |
 | [0185](bug/0185-a-terminal-s-stat-by-descriptor-named-a-device-its-path-does-not.md) | bug | A terminal's stat by descriptor named a device its path does not | closed | p2 | S10 |
@@ -409,3 +409,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0318](test-infra/0318-the-linux-suites-do-not-look-inside-a-hub-for-leftovers.md) | test-infra | The Linux suites do not look inside a hub for leftovers, and no test guards the order of a restore's memory slots and events | open | p3 | none |
 | [0319](feature/0319-a-plain-command-cannot-ask-for-a-cgroup-of-its-own.md) | feature | A plain command cannot ask for a cgroup of its own, and no CPU time of a command is told | closed | p3 | none |
 | [0320](feature/0320-no-plan-gives-a-guest-to-the-page-fault-handler.md) | feature | No plan gives a guest to the page fault handler | open | p3 | none |
+| [0321](bug/0321-a-published-versions-startup-checkpoint-has-no-network.md) | bug | The startup checkpoint of a version published from a sandbox has no NIC, so no start with a network restores it | closed | p1 | none |

@@ -17152,6 +17152,9 @@ fn check_node_publish_startup(v: &Value, at: &At<'_>) -> R {
             "tools" => {
                 check_template_tools(x879, at880)?;
             }
+            "network" => {
+                check_node_network_input(x879, at880)?;
+            }
             _ => {
                 return at880.fail("unknown field");
             }
