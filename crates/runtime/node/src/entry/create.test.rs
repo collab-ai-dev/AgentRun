@@ -1014,8 +1014,8 @@ fn a_run_is_admitted_under_its_sandbox_s_limits_of_flows_and_no_resize_changes_t
     node.engine().resume(id, mutation()).unwrap();
     assert_eq!(admitted(), [own, None, own]);
     let standing = crate::standing_bindings(&node.engine().core.store);
-    let rate = standing.iter().find(|run| run.sandbox == id).unwrap();
-    assert_eq!(rate.new_flows_per_sec, Some(5));
+    let of = standing.iter().find(|run| run.sandbox == id).unwrap();
+    assert_eq!(of.flows, own);
 
     let resize = |limits| crate::ResizeRequest {
         mutation: mutation(),

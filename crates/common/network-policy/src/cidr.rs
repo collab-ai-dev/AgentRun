@@ -314,6 +314,14 @@ fn split(family: Family, mut first: u128, last: u128, out: &mut Vec<Cidr>) {
     }
 }
 
+/// The networks of `cidrs` that share an address with `cidr`: one that holds it, or those that lie
+/// in it. `cidrs` is sorted and disjoint, as [`aggregate`] gives them.
+pub(crate) fn sharing(cidrs: &[Cidr], cidr: Cidr) -> &[Cidr] {
+    let from = cidrs.partition_point(|one| (one.family, one.last()) < (cidr.family, cidr.bits));
+    let to = cidrs.partition_point(|one| (one.family, one.bits) <= (cidr.family, cidr.last()));
+    cidrs.get(from..to).unwrap_or_default()
+}
+
 /// Whether `address`, in its canonical form, lies in one of `cidrs`. `cidrs` is sorted and
 /// disjoint, as [`aggregate`] gives them.
 pub(crate) fn contains_any(cidrs: &[Cidr], address: IpAddr) -> bool {

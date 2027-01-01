@@ -123,7 +123,8 @@ generation's listener; translate pings of the gateway to the listener address.
 translates their source by generation, so identical guest tuples of two slots stay apart.
 
 7. `forward`: drop everything. **No TAP can forward to another TAP**, to the uplink or to the host: what a guest sends
-ends in the hub or in its worker's sockets.
+ends in the hub or in its worker's sockets. The one exception is the operator's own list of
+[trusted direct routes](#trusted-direct-routes), empty by default.
 
 8. `toguest` (postrouting): give a packet for a guest its connection's mark, by which the steer device finds the TAP, and
 drop it where that generation's gate is not open.
@@ -353,7 +354,7 @@ listener ports differ.
 
    6. IPv6 profiles only. Let `S` = `iifname T ip6 saddr :: ip6 daddr ff02::2 ip6 hoplimit 255 icmpv6 type nd-router-solicit`; then `S add @solicitations { iif limit rate over 1/second burst 4 packets } drop`, followed by `S accept`.
 
-- **forward:** no rule; the policy drops.
+- **forward:** no rule; the policy drops. The rules of a node with direct routes are [below](#the-rules-of-the-direct-routes).
 
 - **output**
 
@@ -374,6 +375,37 @@ listener ports differ.
    1. `oifname "steer0" ct mark != 0 meta mark set ct mark`
 
    2. `oifname "steer0" meta mark != @guest_open drop`
+
+#### The rules of the direct routes
+
+The start adds them where `network.native.trusted_direct` names anything, and removes the three chains where it does not. The
+maps `direct_0` to `direct_7` (`type mark : mark`; as many as the selectors need, 32 to each) hold a generation's
+permissions; `direct_open` (`type mark; size 65535; flags dynamic`) counts its open flows.
+
+- **interception,** after the rates of new flows: `meta l4proto tcp jump direct`. A flow that is admitted there meets no rule that
+  would send it to the worker; any other goes on to them.
+
+- **forward**
+
+   1. `iifname "hup" oifname "steer0" ct direction reply ct state established,related accept`
+
+   2. `iifname T oifname "hup" meta l4proto tcp ct direction original jump direct`
+
+- **direct** (regular)
+
+   1. per family, where a selector holds one: `ip daddr { <the node's own addresses> } return`
+
+   2. per selector: `ip daddr <network> meta l4proto tcp th dport { <ports> } meta mark map @direct_<n> & <bit> != 0 goto direct_flow`
+
+- **direct_flow** (regular)
+
+   1. `ct state new add @direct_open { meta mark ct count over <limit> } update @refused { iifname } counter name refused_direct drop`
+
+   2. `accept`
+
+- **direct_source** (nat postrouting, srcnat), per family: `oifname "hup" meta nfproto ipv4 meta l4proto tcp snat ip to ct mark map @snat4 fully-random`
+
+The bind adds the generation's words, a retirement destroys them and its element of `direct_open`.
 
 **The steer table.** `add table netdev ar_steer`, then:
 
@@ -433,7 +465,7 @@ its cost does not grow with the policies in use. It holds what is so for every s
 |---|---|
 | `input` | Send every packet from the uplink to `from_hub`; drop a packet from or to the transit pools that arrives on any other interface but `lo` |
 | `from_hub` | For a packet from the hub to the node itself: accept established or related state and IPv6 neighbour discovery; drop the rest |
-| `forward` | Drop what comes from the uplink or would leave by it: the workers carry all that a guest sends |
+| `forward` | Drop what comes from the uplink or would leave by it: the workers carry all that a guest sends, but what goes by a [trusted direct route](#trusted-direct-routes) |
 | `output` | Return every packet without a mark of the node's range; drop what an egress worker sends to the deny set, and count it |
 
 **A tenant's rules are its egress worker's to judge.** Every TCP and UDP flow and every ping of a guest ends in its worker,
@@ -497,6 +529,26 @@ or this one, whole, and a worker that serves on through a restart is never witho
    1. `iifname W drop`
 
    2. `oifname W drop`
+
+   Of a node with direct routes instead:
+
+   1. `iifname W jump direct`
+
+   2. `oifname W ct direction reply ct state established,related accept`
+
+   3. `oifname W drop`
+
+- **direct** (regular, of a node with direct routes)
+
+   1. per transit pool: `ip saddr != <pool> drop`
+
+   2. `ct state established accept`: the hub judged the packet
+
+   3. per selector: `ip daddr <network> meta l4proto tcp th dport { <ports> } accept`
+
+   4. `drop`
+
+- **leaves** (nat postrouting, srcnat, of a node with direct routes), per transit pool: `oifname != W ip saddr <pool> masquerade fully-random`
 
 - **output**
 
@@ -883,19 +935,56 @@ without another DNS lookup. A live update keeps the DNS servers; a node refuses 
 
 ## Trusted direct routes
 
-An operator may want selected TCP to pass by the workers, through kernel forwarding with fully random SNAT: it avoids
-proxy sockets, pipes and copies, and keeps conntrack and SNAT costs. **No such route is built, and a node whose
-`network.native.trusted_direct` names anything does not start.** What a route must hold to when it is built:
+An operator may name TCP that passes by the workers: the kernel forwards it from the guest's TAP through the hub and out of
+the host, with no proxy socket, pipe or copy. `network.native.trusted_direct` lists the **selectors**, each a network with its
+ports: `10.20.0.0/16:443,9000-9003`, `[fd12::/48]:443`. Without one (the default) nothing of a guest is forwarded anywhere, and
+the tables hold no rule of this section.
 
-- **It grants no permission.** A selector (TCP to a network on named ports, at most 256 of them with 4,096 ports in all)
-carries a sandbox's flows only where the sandbox's policy permits every address and port of it, computed when the policy is
-bound; a sandbox whose policy permits a part of a selector goes through its worker.
+**What a selector may be.** At most 256 selectors with 4,096 ports in all. A start is refused for one without ports, for one that
+overlaps the deny set, a NAT64 prefix, the node's own pools or its guest link, and for one that holds port 53: a name is
+always the worker's to answer.
 
-- **Every packet a guest sends is judged**, not the first alone: a live update that takes the permission away, or a gate that
-closes, ends the guest's side of an open connection at its next packet.
+**It grants no permission.** A selector carries a sandbox's flows only where the sandbox's policy permits **every** address and
+port of it, which the control process computes as it binds the policy. All else goes through the worker, which judges it as
+it judges any flow:
 
-- Only a `packet`-profile sandbox uses one; HTTP/TLS inspection, domain rules and audit stay on the workers. Selectors that
-overlap a NAT64 prefix or the deny set, and UDP selectors, are refused.
+| Flow | Way |
+|---|---|
+| Of a sandbox whose policy permits a part of the selector, or denies one address of it | Worker |
+| Of a profile that inspects, of a policy with domain rules or with an audit level | Worker |
+| Of a sandbox with a limit of its own for open flows (`limits.flows.open`), which its worker counts | Worker |
+| To an address of the node itself, as the host held them at the control process's start | Worker, which refuses it |
+| Of a policy too large to compare within a fixed number of steps | Worker |
+| All else to a selector | Direct |
 
-- The policy table's `forward` chain and the hub's admit the marked flows alone, and masquerade them with fully random
-ports, which reduces, and does not remove, the race of two clones that send from one port.
+**Every packet a guest sends is judged**, not the first alone. The permissions of a generation are one bit for each selector, in the
+hub's maps `direct_0` to `direct_7` keyed by the generation mark, and each selector is a rule of the chain `direct`, which the
+hub's `forward` chain asks for each packet of a guest's TAP. Of two selectors that overlap, each is asked by itself. So a
+permission that goes, or a gate that closes, ends the guest's side of an open flow at its next packet, and the flow stands still until
+the guest gives it up.
+
+**A live update** narrows before it widens: the transaction that moves the hub's gate leaves the generation the routes that both
+policies permit, and the one after the commit gives it those of the new policy. An update that is given up brings back those of
+the policy that stands.
+
+**Translation.** The hub gives a flow its generation's transit address (`direct_source`) and the host an address of its own way out
+(`leaves`), both on ports of the kernel's own choice (`fully-random`): a port that a guest chose may be that of a flow the
+host still knows of the guest that had the transit address before. Random ports make the race of two clones that send from one
+port rare and do not remove it.
+
+**Limits.** The rate of new flows holds for a direct flow as for any other. One generation holds at most
+`network.native.workers.max_flows_per_sandbox` open direct flows, beside as many at its worker; the packets that would have
+opened one more are counted in `refused_direct`. The kernel counts them with its connection limit (`nft_connlimit`).
+
+**A start** writes the chains and empties the maps that they read in one transaction, and its seal gives each run that lives what its policy
+permits by the list of this start. Between the two a direct flow stands still, and goes on where its permission is the same. A list
+that no longer names a selector leaves no permission of it, and the host's table, written anew, no way out.
+
+**Where the host ends forwarding.** A start reads the host's forwarding settings and the other tables' forward chains. Where
+one of them would end what a guest sends past its worker, the node has no direct route until its next start, says so in the
+log, and every flow goes by its worker: a flow sent the direct way would end without a word. `--doctor` warns of the same.
+
+**The end of a flow's entries.** The host's own conntrack table holds an entry for each direct flow. The sweep that deletes a
+generation's entries in the hub deletes those of the host they led to ([topology.md](topology.md#the-sweep)).
+
+What a direct route saves against a worker has not been measured.

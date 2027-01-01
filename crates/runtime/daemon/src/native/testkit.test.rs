@@ -83,6 +83,8 @@ pub(crate) struct KernelState {
     pub elements: BTreeMap<(String, String, Vec<u8>), Option<String>>,
     /// The hub's set elements, by set and key.
     pub hub_elements: BTreeSet<(String, Vec<u8>)>,
+    /// What the hub's maps give, by map and key.
+    pub hub_data: BTreeMap<(String, Vec<u8>), Vec<u8>>,
     /// The guests' own rates of new flows, by set and generation mark.
     pub own_rates: BTreeMap<(String, Vec<u8>), u32>,
     next_index: u32,
@@ -144,8 +146,12 @@ impl KernelState {
                 Command::AddElements { set, items, .. } => {
                     for item in items {
                         match item {
-                            Item::Key { key, .. } => {
-                                self.hub_elements.insert((set.clone(), key.bytes.clone()));
+                            Item::Key { key, data, .. } => {
+                                let at = (set.clone(), key.bytes.clone());
+                                self.hub_elements.insert(at.clone());
+                                if let Some(data) = data {
+                                    self.hub_data.insert(at, data.bytes.clone());
+                                }
                             }
                             // One that is there keeps its rate.
                             Item::Limited { key, rate, .. } => {
@@ -160,13 +166,16 @@ impl KernelState {
                 Command::DestroyElements { set, items, .. } => {
                     for item in items {
                         if let Item::Key { key, .. } = item {
-                            self.hub_elements.remove(&(set.clone(), key.bytes.clone()));
-                            self.own_rates.remove(&(set.clone(), key.bytes.clone()));
+                            let at = (set.clone(), key.bytes.clone());
+                            self.hub_elements.remove(&at);
+                            self.hub_data.remove(&at);
+                            self.own_rates.remove(&at);
                         }
                     }
                 }
                 Command::FlushSet { name, .. } => {
                     self.hub_elements.retain(|(set, _)| set != name);
+                    self.hub_data.retain(|(set, _), _| set != name);
                     self.own_rates.retain(|(set, _), _| set != name);
                 }
                 _ => {}
@@ -395,6 +404,7 @@ impl HubKernel for FakeKernel {
         Ok(Purged {
             deleted: 0,
             sockets: 0,
+            onward: Vec::new(),
             refused: state.stuck.iter().copied().map(stuck).collect(),
         })
     }
@@ -446,6 +456,17 @@ impl HubKernel for FakeKernel {
 
 /// A native node file's settings over `root`, its stock `low`..`high` with `inline` permits.
 pub(crate) fn settings(root: &std::path::Path, low: u32, high: u32, inline: u32) -> NativeSettings {
+    settings_with(root, low, high, inline, &[]).unwrap()
+}
+
+/// The same for a node whose direct routes are `trusted`.
+pub(crate) fn settings_with(
+    root: &std::path::Path,
+    low: u32,
+    high: u32,
+    inline: u32,
+    trusted: &[&str],
+) -> crate::error::Result<NativeSettings> {
     let mut configuration = NodeConfiguration::default();
     configuration.node.system_dir = root.join("system");
     configuration.node.run_dir = root.join("run");
@@ -456,11 +477,12 @@ pub(crate) fn settings(root: &std::path::Path, low: u32, high: u32, inline: u32)
     configuration.pool.slot.refill_workers = 2;
     configuration.pool.slot.inline_builds = inline;
     configuration.admission.max_network_slots = 64;
+    configuration.network.native.trusted_direct =
+        trusted.iter().map(|one| one.to_string()).collect();
     std::fs::create_dir_all(&configuration.node.system_dir).unwrap();
     NativeSettings::of(
         &configuration,
         NodeId::parse("node1").unwrap(),
         (0x8000_0000, 0x8000_0000),
     )
-    .unwrap()
 }

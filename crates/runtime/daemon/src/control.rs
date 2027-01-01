@@ -1562,13 +1562,12 @@ impl<B: Backend> ControlProcess<B> {
             // It waits for the start of another node of this host, and for the kernel.
             tokio::task::spawn_blocking(move || {
                 let host = crate::native::NativeHost::claim(&configuration, &node_id, marks)?;
-                if let Some(host) = &host {
+                if host.is_some() {
                     // Said and not set: a host's settings are the setup's, and a node with few
                     // guests loses nothing by them.
                     let state = crate::setup::HostState::of_this_host();
                     let unmet = crate::setup::unmet(&configuration, &state);
-                    let dropped = crate::native::dropped_forwards(host.names());
-                    for line in unmet.iter().chain(&dropped) {
+                    for line in &unmet {
                         tracing::warn!("{line}");
                     }
                 }

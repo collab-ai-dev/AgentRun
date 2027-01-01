@@ -20,6 +20,15 @@ fn settings(v6: bool) -> HubSettings {
         ipv6: v6.then(|| GuestLink::of(Cidr::parse("fd42:7362:6e62:ffff::/126").unwrap()).unwrap()),
         marks: MarkRange::DEFAULT,
         limits: HubLimits::default(),
+        direct: DirectSelectors::default(),
+        node_addresses: Vec::new(),
+    }
+}
+
+fn inspects(inspected: bool) -> Binding {
+    Binding {
+        inspected,
+        ..Binding::default()
     }
 }
 
@@ -178,15 +187,17 @@ fn gates_bindings_and_the_seal() {
          destroy element inet ar_hub own_datagrams { 0x00100001 }\n"
     );
     assert_eq!(
-        tables.bind(generation, true).render(),
+        tables.bind(generation, inspects(true)).render(),
         "add element inet ar_hub intercept_inspected { 0x00100001 }\n"
     );
-    // No key goes and comes back in one transaction: an unchanged profile's stays.
-    for inspected in [false, true] {
-        assert!(tables.rebind(generation, inspected, inspected).is_empty());
+    // An unchanged profile's element stays.
+    for same in [false, true].map(inspects) {
+        assert!(tables.rebind(generation, same, same).is_empty());
     }
     assert_eq!(
-        tables.rebind(generation, false, true).render(),
+        tables
+            .rebind(generation, inspects(false), inspects(true))
+            .render(),
         "destroy element inet ar_hub intercept_dns { 0x00100001 }\n\
          add element inet ar_hub intercept_inspected { 0x00100001 }\n"
     );
@@ -195,7 +206,7 @@ fn gates_bindings_and_the_seal() {
     let live = |new_flows_per_sec| LiveBinding {
         admission,
         generation,
-        inspected: false,
+        binding: inspects(false),
         new_flows_per_sec,
     };
     let seal = tables.seal(&[slot(2)], &[live(None)]).render();
@@ -239,6 +250,106 @@ fn gates_bindings_and_the_seal() {
     }
 }
 
+/// Tables of a node with 33 selectors, and what a policy permits that allows the networks `cidrs`.
+fn with_selectors(cidrs: &str) -> (HubTables, DirectRoutes) {
+    use agentrun_network_policy::{CanonicalPolicy, Composition, DenySet};
+
+    let open = DenySet::new(&[Cidr::parse("10.0.0.0/8").unwrap()], &[], &[]).unwrap();
+    let parsed = (0..33).map(|at| format!("10.1.{at}.0/24:443").parse().unwrap());
+    let direct = DirectSelectors::new(parsed.collect(), &open, &[]).unwrap();
+    let text = format!(
+        r#"{{"allow": {{"mode": "rules", "rules": [{{"transport": "tcp", "cidrs": [{cidrs}]}}]}}, "deny": []}}"#
+    );
+    let policy = CanonicalPolicy::from_json(text.as_bytes()).unwrap();
+    let composition = Composition::new(vec![policy.into()], None, None, None).unwrap();
+    let routes = composition.direct_routes(&direct);
+    let tables = HubTables::new(HubSettings {
+        direct,
+        node_addresses: ["10.1.3.1", "10.2.0.1", "fd12::1"]
+            .map(|address| address.parse().unwrap())
+            .into(),
+        ..settings(true)
+    });
+    (tables, routes)
+}
+
+#[test]
+fn a_node_with_selectors_forwards_to_them_and_one_without_has_no_trace_of_it() {
+    let (tables, _) = with_selectors(r#""10.1.0.0/24""#);
+    let text = tables.install().render();
+    let t = format!("at{}*", names().tag());
+    let places: Vec<usize> = [
+        "add map inet ar_hub direct_0 { type mark : mark; }".to_owned(),
+        "flush map inet ar_hub direct_0".to_owned(),
+        "add set inet ar_hub direct_open { type mark; size 65535; flags dynamic; }".to_owned(),
+        "add chain inet ar_hub direct_source { type nat hook postrouting priority 100; policy accept; }".to_owned(),
+        // After the rates of new flows, and before what sends a flow to its worker.
+        "add rule inet ar_hub interception meta l4proto != tcp ct mark != @own_datagrams".to_owned(),
+        "add rule inet ar_hub interception meta l4proto tcp jump direct".to_owned(),
+        format!("add rule inet ar_hub forward iifname \"{UPLINK_HUB}\" oifname \"{STEER}\" ct direction reply ct state established,related accept"),
+        format!("add rule inet ar_hub forward iifname \"{t}\" oifname \"{UPLINK_HUB}\" meta l4proto tcp ct direction original jump direct"),
+        format!("add rule inet ar_hub direct_source oifname \"{UPLINK_HUB}\" meta nfproto ipv4 meta l4proto tcp snat ip to ct mark map @snat4 fully-random"),
+        // The node's own address in a selector's network, and no other of its.
+        "add rule inet ar_hub direct meta nfproto ipv4 ip daddr 10.1.3.1 return\n".to_owned(),
+        "add rule inet ar_hub direct meta nfproto ipv4 ip daddr 10.1.32.0/24 meta l4proto tcp th dport 443 meta mark map @direct_1 & 0x00000001 ".to_owned(),
+        "add rule inet ar_hub interception meta mark @intercept_inspected jump inspected".to_owned(),
+    ]
+    .iter()
+    .map(|line| text.find(line.as_str()).unwrap_or_else(|| panic!("missing: {line}\n{text}")))
+    .collect();
+    assert!(places.is_sorted(), "{places:?}\n{text}");
+    assert!(!text.contains("direct_2"));
+    assert!(!text.contains("delete chain"));
+    assert!(tables.install().encode().len() > 100);
+
+    // What an earlier start with selectors left goes: no rule is written, and the chains go.
+    let text = HubTables::new(settings(true)).install().render();
+    for chain in ["direct", "direct_flow", "direct_source"] {
+        assert!(!text.contains(&format!("add rule inet ar_hub {chain} ")));
+        assert!(text.contains(&format!("delete chain inet ar_hub {chain}\n")));
+    }
+    assert!(!text.contains("direct_0") && !text.contains("direct_open"));
+}
+
+#[test]
+fn permissions_come_with_a_binding_and_go_with_its_generation() {
+    let (tables, direct) = with_selectors(r#""10.1.1.0/24", "10.1.2.0/24""#);
+    let (_, other) = with_selectors(r#""10.1.32.0/24""#);
+    let generation = slot(1).generation.mark();
+    let binding = Binding {
+        inspected: true,
+        direct,
+    };
+    let bind = tables.bind(generation, binding).render();
+    assert_eq!(
+        bind,
+        "add element inet ar_hub intercept_inspected { 0x00100001 }\n\
+         add element inet ar_hub direct_0 { 0x00100001 : 0x00000006 }\n"
+    );
+    // Whatever the kernel holds of the generation goes first.
+    let permit = "destroy element inet ar_hub direct_0 { 0x00100001 }\n\
+                  destroy element inet ar_hub direct_1 { 0x00100001 }\n\
+                  add element inet ar_hub direct_1 { 0x00100001 : 0x00000001 }\n";
+    assert_eq!(tables.permit(generation, &other).render(), permit);
+    let next = Binding {
+        inspected: true,
+        direct: other,
+    };
+    assert_eq!(tables.rebind(generation, binding, next).render(), permit);
+    let live = LiveBinding {
+        admission: MarkRange::DEFAULT.mark(5).unwrap(),
+        generation,
+        binding,
+        new_flows_per_sec: None,
+    };
+    assert!(tables.seal(&[slot(1)], &[live]).render().contains(&bind));
+    let destroy = tables.destroy_slot(&slot(1)).render();
+    for set in ["direct_0", "direct_1", "direct_open"] {
+        let gone = format!("destroy element inet ar_hub {set} {{ 0x00100001 }}\n");
+        assert!(destroy.contains(&gone), "{destroy}");
+    }
+}
+
 #[test]
 fn a_seal_joins_the_slots_of_a_map_into_few_messages() {
     let tables = HubTables::new(settings(true));
@@ -264,7 +375,7 @@ fn a_seal_joins_the_slots_of_a_map_into_few_messages() {
         .map(|slot| LiveBinding {
             admission: MarkRange::DEFAULT.mark(u64::from(slot.index) + 1).unwrap(),
             generation: slot.generation.mark(),
-            inspected: true,
+            binding: inspects(true),
             new_flows_per_sec: Some(5),
         })
         .collect();

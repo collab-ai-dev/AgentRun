@@ -42,27 +42,28 @@ fn wait_for(mut done: impl FnMut() -> bool) {
 fn a_first_look_sets_the_base_and_later_ones_count_what_was_refused_since() {
     let dir = tempfile::tempdir().unwrap();
     let (watch, kernel, shared, slots) = watched(dir.path());
-    let look = |tcp, datagrams| HubLook {
+    let look = |tcp, datagrams, direct| HubLook {
         refused_tcp: tcp,
         refused_datagrams: datagrams,
+        refused_direct: direct,
         ..HubLook::default()
     };
-    kernel.state.lock().look = look(1_000, 50);
+    kernel.state.lock().look = look(1_000, 50, 0);
     watch.look(&shared, &slots);
-    assert_eq!(watch.0.lock().refused, Some((1_000, 50)));
+    assert_eq!(watch.0.lock().refused, Some([1_000, 50, 0]));
     assert!(
         watch.0.lock().told.is_none(),
         "an earlier process told them"
     );
-    kernel.state.lock().look = look(1_003, 50);
+    kernel.state.lock().look = look(1_003, 50, 0);
     watch.look(&shared, &slots);
     let told = watch.0.lock().told;
     assert!(told.is_some());
     // Within the minute nothing is said again; what was refused is counted.
-    kernel.state.lock().look = look(1_010, 60);
+    kernel.state.lock().look = look(1_010, 60, 7);
     watch.look(&shared, &slots);
     assert_eq!(watch.0.lock().told, told);
-    assert_eq!(watch.0.lock().refused, Some((1_010, 60)));
+    assert_eq!(watch.0.lock().refused, Some([1_010, 60, 7]));
     // A look that fails says so once and keeps the base.
     kernel.state.lock().fail_looks = 2;
     watch.look(&shared, &slots);

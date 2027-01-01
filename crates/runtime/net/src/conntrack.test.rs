@@ -82,6 +82,81 @@ fn a_dumped_entry_parses_and_its_delete_names_it_again() {
     assert!(parse_ct_entry(&[7, 0, 0, 0]).is_none());
 }
 
+/// A dumped entry of `protocol` from the first of the addresses, whose answers go from the second
+/// to the third.
+fn answered(protocol: u8, source: &str, server: &str, own: &str) -> Option<CtEntry> {
+    let bytes = |text: &str| match ip(text) {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    };
+    let (family, from, to) = match ip(source) {
+        IpAddr::V4(_) => (2, 1, 2),
+        IpAddr::V6(_) => (10, 3, 4),
+    };
+    let mut attrs = Attrs::new();
+    for (direction, from_address, to_address, ports) in [
+        (1, source, server, (4_000, 443)),
+        (2, server, own, (443, 51_000)),
+    ] {
+        attrs.begin(direction).begin(1);
+        attrs.bytes(from, &bytes(from_address));
+        attrs.bytes(to, &bytes(to_address)).end();
+        attrs.begin(2).u8(1, protocol);
+        attrs.be16(2, ports.0).be16(3, ports.1).end();
+        if direction == 1 {
+            attrs.be16(3, 9);
+        }
+        attrs.end();
+    }
+    let mut payload = vec![family, 0, 0, 0];
+    payload.extend_from_slice(&attrs.into_bytes());
+    parse_ct_entry(&payload)
+}
+
+#[test]
+fn a_connection_that_left_from_another_address_names_the_next_namespace_s_entry() {
+    for (guest, server, transit) in [
+        ("169.254.0.21", "10.1.0.2", "10.240.0.3"),
+        ("fd42:7362:6e62:ffff::1", "fd12::2", "fd42:7362:6e61::3"),
+    ] {
+        let entry = answered(6, guest, server, transit).unwrap();
+        assert_eq!(entry.source, ip(guest));
+        let onward = entry.onward.unwrap();
+        // The entry the delete names is of a flow from the transit address, in no zone.
+        let delete = ct_delete_onward(&onward, 7);
+        let parsed = split(&delete).unwrap();
+        assert_eq!(parsed[0].kind, (1 << 8) | IPCTNL_MSG_CT_DELETE);
+        let named = parse_ct_entry(parsed[0].payload).unwrap();
+        assert_eq!(
+            (named.source, named.zones),
+            (ip(transit), CtZones::default())
+        );
+        let whole = answered(6, transit, server, transit).unwrap();
+        let without_zone = |tuple: &[u8]| {
+            let top = attrs(tuple).unwrap();
+            let parts = attrs(top[0].value).unwrap();
+            let parts = parts.iter().filter(|part| part.kind != CTA_TUPLE_ZONE);
+            parts
+                .map(|part| (part.kind, part.value.to_vec()))
+                .collect::<Vec<_>>()
+        };
+        let (mut named, mut whole) = (without_zone(&named.tuple), without_zone(&whole.tuple));
+        // All but the guest's port, which the kernel chose again.
+        for ports in [&mut named, &mut whole] {
+            ports[1].1[12..14].fill(0);
+        }
+        assert_eq!(named, whole);
+        // A flow its worker took answers the guest's own address, and a datagram is no such flow.
+        assert!(answered(6, guest, server, guest).unwrap().onward.is_none());
+        assert!(
+            answered(17, guest, server, transit)
+                .unwrap()
+                .onward
+                .is_none()
+        );
+    }
+}
+
 #[test]
 fn an_entry_is_found_by_any_of_its_zones_and_never_by_none() {
     let zones = CtZones {

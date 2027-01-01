@@ -4,13 +4,14 @@
 
 use std::net::IpAddr;
 
-use agentrun_network_policy::{Cidr, Family};
+use agentrun_network_policy::{Cidr, Family, PortRange};
 
 use crate::deny::AddressRange;
 use crate::nft::expr::{
-    CT_ORIGINAL, CmpOp, CtKey, Expr, MetaKey, PayloadBase, REG_1, SetRef, Verdict,
+    CT_ORIGINAL, CmpOp, CtKey, Expr, MetaKey, NAT_MAP_IPS, NAT_RANDOM_FULLY, NFPROTO_IPV4,
+    NFPROTO_IPV6, NatKind, PayloadBase, REG_1, SetRef, Verdict,
 };
-use crate::nft::model::{AnonymousSet, DataType, Item, Rule};
+use crate::nft::model::{AnonymousSet, DataType, Item, Rule, Value};
 
 /// `IPPROTO_ICMP`.
 pub const PROTO_ICMP: u8 = 1;
@@ -262,6 +263,65 @@ impl RuleBuilder {
         .cmp(op, value.to_ne_bytes().to_vec())
     }
 
+    /// `meta mark map @<map> & <bit> != 0`: the packet's mark is in the map, with the bit set.
+    pub fn mark_mapped_to(self, map: &str, bit: u32) -> Self {
+        self.word(format!("meta mark map @{map} & {bit:#010x} != {:#010x}", 0))
+            .load_meta(MetaKey::Mark)
+            .expr(Expr::Lookup {
+                set: SetRef::Named(map.into()),
+                sreg: REG_1,
+                dreg: Some(REG_1),
+                invert: false,
+            })
+            .expr(Expr::Bitwise {
+                sreg: REG_1,
+                dreg: REG_1,
+                mask: bit.to_ne_bytes().to_vec(),
+                xor: vec![0; 4],
+            })
+            .cmp(CmpOp::Neq, vec![0; 4])
+    }
+
+    /// `snat ip to ct mark map @snat4` or `snat ip6 to ct mark map @snat6`: from the transit
+    /// address of the connection's generation, where `random` on a port of the kernel's choice.
+    pub fn snat_by_ct_mark(self, family: Family, random: bool) -> Self {
+        let (keyword, nfproto, map) = match family {
+            Family::V4 => ("ip", NFPROTO_IPV4, "snat4"),
+            Family::V6 => ("ip6", NFPROTO_IPV6, "snat6"),
+        };
+        let (word, random) = match random {
+            true => (" fully-random", NAT_RANDOM_FULLY),
+            false => ("", 0),
+        };
+        self.word(format!("snat {keyword} to ct mark map @{map}{word}"))
+            .expr(Expr::Ct {
+                key: CtKey::Mark,
+                direction: None,
+                dreg: REG_1,
+            })
+            .expr(Expr::Lookup {
+                set: SetRef::Named(map.into()),
+                sreg: REG_1,
+                dreg: Some(REG_1),
+                invert: false,
+            })
+            .expr(Expr::Nat {
+                kind: NatKind::Snat,
+                family: nfproto,
+                addr: Some(REG_1),
+                proto: None,
+                flags: NAT_MAP_IPS | random,
+            })
+    }
+
+    /// `masquerade fully-random`: from the address of the way out, on a port of the kernel's
+    /// choice.
+    pub fn masquerade_fully_random(self) -> Self {
+        self.word("masquerade fully-random").expr(Expr::Masquerade {
+            flags: NAT_RANDOM_FULLY,
+        })
+    }
+
     /// `meta skuid <uid>`.
     pub fn skuid(self, uid: u32) -> Self {
         self.word(format!("meta skuid {uid}"))
@@ -447,6 +507,45 @@ impl RuleBuilder {
             .cmp(CmpOp::Eq, port.to_be_bytes().to_vec())
     }
 
+    /// `tcp dport <port>` or `tcp dport { <ports> }`, with the match of the protocol before it.
+    pub fn destination_ports(self, ports: &[PortRange]) -> Self {
+        let mut builder = self.l4proto(PROTO_TCP, true);
+        if let [one] = ports
+            && one.first() == one.last()
+        {
+            return builder.destination_port(one.first());
+        }
+        let text = |range: &PortRange| match range.first() == range.last() {
+            true => range.first().to_string(),
+            false => format!("{}-{}", range.first(), range.last()),
+        };
+        let texts: Vec<String> = ports.iter().map(text).collect();
+        let items = ports.iter().zip(&texts).map(|(range, text)| Item::Range {
+            first: range.first().to_be_bytes().to_vec(),
+            end: (range.last().checked_add(1)).map(|end| end.to_be_bytes().to_vec()),
+            text: text.clone(),
+        });
+        let index = builder.anonymous(AnonymousSet {
+            key: vec![DataType::InetService],
+            interval: true,
+            items: items.collect(),
+        });
+        builder
+            .word(format!("th dport {{ {} }}", texts.join(", ")))
+            .expr(Expr::Payload {
+                base: PayloadBase::Transport,
+                offset: 2,
+                len: 2,
+                dreg: REG_1,
+            })
+            .expr(Expr::Lookup {
+                set: SetRef::Anonymous(index),
+                sreg: REG_1,
+                dreg: None,
+                invert: false,
+            })
+    }
+
     /// `icmp type …` or `icmpv6 type …`: a comparison for one type, an anonymous set for
     /// several. With `dependency`, preceded by the protocol match nft adds.
     pub fn icmp_types(mut self, v6: bool, types: &[(u8, &str)], dependency: bool) -> Self {
@@ -477,7 +576,7 @@ impl RuleBuilder {
             interval: false,
             items: types
                 .iter()
-                .map(|(value, name)| Item::key(crate::nft::model::Value::new(vec![*value], *name)))
+                .map(|(value, name)| Item::key(Value::new(vec![*value], *name)))
                 .collect(),
         });
         self.word(format!("{keyword} {{ {} }}", names.join(", ")))
@@ -515,12 +614,7 @@ impl RuleBuilder {
             interval: false,
             items: list
                 .iter()
-                .map(|address| {
-                    Item::key(crate::nft::model::Value::new(
-                        address_bytes(*address),
-                        address.to_string(),
-                    ))
-                })
+                .map(|address| Item::key(Value::new(address_bytes(*address), address.to_string())))
                 .collect(),
         });
         self.word(format!("{label} != {{ {} }}", texts.join(", ")))
@@ -555,6 +649,18 @@ impl RuleBuilder {
                 over: true,
             })),
         })
+    }
+
+    /// `add @<set> { meta mark ct count over <most> }`: past so many open connections of one mark.
+    pub fn flows_over(self, set: &str, most: u32) -> Self {
+        self.word(format!("add @{set} {{ meta mark ct count over {most} }}"))
+            .load_meta(MetaKey::Mark)
+            .expr(Expr::Dynset {
+                set: set.into(),
+                sreg_key: REG_1,
+                update: false,
+                expr: Some(Box::new(Expr::ConnectionsOver { most })),
+            })
     }
 
     /// `limit rate over <rate>/second burst <burst> packets`: one rate for all that comes here.

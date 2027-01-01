@@ -138,7 +138,7 @@ impl<'de> Deserialize<'de> for PortRange {
 }
 
 /// Merges overlapping and adjacent ranges, sorted by first and last port.
-fn merge_ports(mut ports: Vec<PortRange>) -> Vec<PortRange> {
+pub(crate) fn merge_ports(mut ports: Vec<PortRange>) -> Vec<PortRange> {
     ports.sort_unstable();
     let mut merged: Vec<PortRange> = Vec::with_capacity(ports.len());
     for range in ports {

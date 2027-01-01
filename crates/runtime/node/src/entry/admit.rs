@@ -1040,8 +1040,8 @@ pub struct StandingBinding {
     pub mark: u32,
     /// The effective policy digest it is admitted under.
     pub policy_digest: String,
-    /// The new flows a second of the sandbox's own, where it has them.
-    pub new_flows_per_sec: Option<u32>,
+    /// The limits of flows of the sandbox's own, where it has any.
+    pub flows: Option<FlowLimits>,
 }
 
 /// The bindings the runs of an earlier process left standing in `store`: each open admission of
@@ -1078,7 +1078,7 @@ fn standing_binding(
         generation: row.generation,
         mark,
         policy_digest,
-        new_flows_per_sec: (entry.record.limits().flows()).and_then(|flows| flows.new_per_sec()),
+        flows: entry.record.limits().flows(),
     })
 }
 

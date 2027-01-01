@@ -10,6 +10,8 @@
 //!   or parsed from a document.
 //! - [`DenySet`] is what no guest reaches whatever its policy allows, judged on a
 //!   [`Destination`] in its canonical form under the node's [`Nat64Prefix`]es.
+//! - [`DirectSelectors`] are the destinations a node forwards past its workers, and
+//!   [`Composition::direct_routes`] tells which of them a composition permits whole.
 //!
 //! Nothing here performs I/O.
 
@@ -19,6 +21,7 @@ mod canonical;
 mod cidr;
 mod composition;
 mod deny;
+mod direct;
 mod document;
 mod domain;
 mod egress;
@@ -33,6 +36,10 @@ pub use composition::Composition;
 pub use deny::{
     AddressRange, DenySet, Destination, FORWARD_SOURCE, MULTICAST_RANGES, NODE_RANGES, Nat64Prefix,
     PRIVATE_RANGES, bits as address_bits, merge as merge_ranges, overlaps, parse_list,
+};
+pub use direct::{
+    DIRECT_WORDS, DirectRoutes, DirectSelector, DirectSelectors, MAX_DIRECT_PORTS,
+    MAX_DIRECT_SELECTORS,
 };
 pub use document::{
     Allow, AllowMode, Audit, MAX_DOCUMENT_BYTES, MAX_RULES, PolicyDocument, Verdict,

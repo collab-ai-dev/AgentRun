@@ -181,9 +181,9 @@ fn pools_and_links_are_cidrs_of_their_family_and_size() {
         ("network.native.guest_ipv6_cidr", |n| {
             n.guest_ipv6_cidr = "fd42::/64".into()
         }),
-        // No route of the kind is built: a list that would do nothing stops the start.
+        // A selector names its ports.
         ("network.native.trusted_direct", |n| {
-            n.trusted_direct = vec!["10.1.0.0/16".into()]
+            n.trusted_direct = vec!["10.1.0.0/16:443".into(), "10.1.0.0/16".into()]
         }),
     ];
     for (key, set) in cases {

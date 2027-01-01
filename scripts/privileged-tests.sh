@@ -58,6 +58,7 @@ runner="target.${host}.runner=[$(IFS=,; echo "${words[*]}")]"
 suites=(
     "agentrun-net|--test kernel|"
     "agentrun-net|--test hub_start|"
+    "agentrun-net|--test direct|"
     "agentrun-ublk|--test device|"
     "agentrun-ublk|--test broken_ring|"
     "agentrun-ublk|--test block_slots|"

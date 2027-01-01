@@ -30,7 +30,7 @@ use agentrun_net::{
     HubLimits, HubPlan, HubSettings, HubTables, Ipam, IpamSettings, LISTENER4, LISTENER6,
     MarkRange, SlotElements, Sysctl, TapSettings,
 };
-use agentrun_network_policy::{CanonicalPolicy, Cidr, DenySet};
+use agentrun_network_policy::{CanonicalPolicy, Cidr, DenySet, DirectSelectors};
 use agentrun_node_channel::net::v1 as wire;
 
 /// The far host's addresses. Its router answers for every other one.
@@ -678,6 +678,8 @@ pub fn with_limits(
         ipv6: Some(ipv6),
         marks: MarkRange::DEFAULT,
         limits,
+        direct: DirectSelectors::default(),
+        node_addresses: Vec::new(),
     });
     let (hub_names, tap_settings) = (names.clone(), plan.tap());
     let records = tempfile::tempdir().unwrap();
@@ -715,9 +717,13 @@ pub fn with_limits(
                 let admitted = MarkRange::DEFAULT
                     .mark(generation.zone.get().into())
                     .unwrap();
+                let binding = agentrun_net::Binding {
+                    inspected: wanted.inspected,
+                    ..Default::default()
+                };
                 for (rule, what) in [
                     (tables.build(&elements), "a build"),
-                    (tables.bind(mark, wanted.inspected), "a bind"),
+                    (tables.bind(mark, binding), "a bind"),
                     (tables.open(admitted, mark, None), "the gates"),
                 ] {
                     apply_alone(&mut rules, &rule, what).unwrap();

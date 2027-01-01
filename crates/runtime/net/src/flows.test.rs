@@ -16,6 +16,7 @@ fn entry(zone: u16, tcp_state: Option<u8>, mark: u32) -> CtEntry {
         tcp_state,
         id: None,
         tuple: vec![0],
+        onward: None,
     }
 }
 

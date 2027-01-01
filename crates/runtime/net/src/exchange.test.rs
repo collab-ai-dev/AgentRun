@@ -707,9 +707,9 @@ fn deletes_go_many_to_a_datagram_and_a_refused_one_keeps_none_of_the_others() {
             90 => ENOENT,
             _ => 0,
         });
-        let refused = sweep_hub_conntrack(&mut NetlinkQuery::over(kernel.socket()), &pass).unwrap();
+        let swept = sweep_hub_conntrack(&mut NetlinkQuery::over(kernel.socket()), &pass).unwrap();
         assert_eq!(
-            refused,
+            swept.refused,
             [Refusal {
                 zone: zone(64),
                 errno: 16

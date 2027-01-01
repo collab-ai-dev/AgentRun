@@ -30,6 +30,8 @@ rustix = { workspace = true, features = ["net", "process", "thread", "mount", "f
 tracing.workspace = true
 
 [dev-dependencies]
+# The kernel tests wait for what a guest is sent.
+rustix = { workspace = true, features = ["event"] }
 # The kernel tests bind the transparent listener a worker binds.
 socket2.workspace = true
 tempfile.workspace = true

@@ -119,6 +119,8 @@ pub enum RefusedFlow {
     Tcp,
     /// A flow of any other protocol.
     Datagrams,
+    /// A TCP connection past the direct ones the guest holds open.
+    Direct,
 }
 
 /// Why a slot is destroyed.
@@ -362,7 +364,8 @@ pub struct NetMetrics {
     native_conntrack_entries: Gauge<ConnectionTable, { ConnectionTable::CARDINALITY }>,
     /// The most entries each table holds; 0 where nothing bounds it.
     native_conntrack_maximum: Gauge,
-    /// Packets that would have opened a flow past their guest's rate.
+    /// Packets that would have opened a flow past their guest's rate, or past the direct flows it
+    /// may hold open.
     native_flows_refused_total: Counter<RefusedFlow, { RefusedFlow::CARDINALITY }>,
     /// Packets of egress workers to destinations the node denies, dropped by the kernel behind the
     /// worker's own verdict.
@@ -473,13 +476,8 @@ impl NetMetrics {
     }
 
     /// Counts the flows refused since the last look.
-    pub fn refused_flows(&self, tcp: u64, datagrams: u64) {
-        self.native_flows_refused_total
-            .with(RefusedFlow::Tcp)
-            .add(tcp);
-        self.native_flows_refused_total
-            .with(RefusedFlow::Datagrams)
-            .add(datagrams);
+    pub fn refused_flows(&self, flow: RefusedFlow, packets: u64) {
+        self.native_flows_refused_total.with(flow).add(packets);
     }
 
     /// Counts the egress workers' packets to denied destinations that the kernel dropped since the

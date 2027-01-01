@@ -19,12 +19,12 @@ use agentrun_net::sys::{
     purge_hub, remove_routes, routes_beside, set_elements,
 };
 use agentrun_net::{
-    BatchError, BatchSender as _, Claim, DeviceRoute, FragmentLimits, GuestLink, HostNames,
-    HubLimits, HubPlan, HubSettings, HubTables, IfName, Ipam, IpamSettings, LISTENER4, LinkSetup,
-    LinkView, LiveBinding, MarkRange, NewDummy, Purge, SlotElements, SlotGeneration, UPLINK_HUB,
-    claim_install, host_gate, prove_network, seal_host_gates,
+    BatchError, BatchSender as _, Binding, Claim, DeviceRoute, FragmentLimits, GuestLink,
+    HostNames, HubLimits, HubPlan, HubSettings, HubTables, IfName, Ipam, IpamSettings, LISTENER4,
+    LinkSetup, LinkView, LiveBinding, MarkRange, NewDummy, Purge, SlotElements, SlotGeneration,
+    UPLINK_HUB, claim_install, host_gate, prove_network, seal_host_gates,
 };
-use agentrun_network_policy::Cidr;
+use agentrun_network_policy::{Cidr, DirectSelectors};
 use agentrun_rtnl::{AddressRequest, NetlinkSocket};
 
 /// A host of a test's own: a namespace in place of the host's, and the names of one node in it.
@@ -76,6 +76,8 @@ fn host(of: &str) -> Option<Host> {
             ipv6,
             marks: MarkRange::DEFAULT,
             limits: HubLimits::default(),
+            direct: DirectSelectors::default(),
+            node_addresses: Vec::new(),
         }),
         generations: (0..2)
             .map(|_| ipam.allocate(Instant::now()).unwrap())
@@ -230,7 +232,7 @@ fn a_start_leaves_no_gate_and_no_listener_of_a_run_that_ended() {
             let live = LiveBinding {
                 admission: marks[0],
                 generation: lives.mark(),
-                inspected: false,
+                binding: Binding::default(),
                 new_flows_per_sec: None,
             };
             let seal = host.tables.seal(&[slot], &[live]);

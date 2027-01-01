@@ -178,6 +178,9 @@ pub const NAT_PROTO_SPECIFIED: u32 = 2;
 /// `NF_NAT_RANGE_PROTO_RANDOM_FULLY`.
 pub const NAT_RANDOM_FULLY: u32 = 16;
 
+/// `NFT_CONNLIMIT_F_INV`: the rule goes on past the count, and not up to it.
+const CONNECTIONS_OVER: u32 = 1;
+
 /// `NFPROTO_IPV4`.
 pub const NFPROTO_IPV4: u8 = 2;
 /// `NFPROTO_IPV6`.
@@ -244,6 +247,8 @@ pub enum Expr {
         proto: Option<Reg>,
         flags: u32,
     },
+    /// Gives a packet that leaves the address of its way out.
+    Masquerade { flags: u32 },
     /// Diverts to a local socket.
     Tproxy {
         family: u8,
@@ -257,6 +262,8 @@ pub enum Expr {
         burst: u32,
         over: bool,
     },
+    /// A count of open connections: the packet's own is counted, and the rule goes on past `most`.
+    ConnectionsOver { most: u32 },
     /// Adds the key in a register to a dynamic set, evaluating `expr` on the element. An
     /// `update` also gives an element that is there its whole timeout again.
     Dynset {
@@ -285,6 +292,8 @@ impl Expr {
             Expr::Immediate { .. } | Expr::Verdict(_) => "immediate",
             Expr::Ct { .. } | Expr::CtSet { .. } => "ct",
             Expr::Nat { .. } => "nat",
+            Expr::Masquerade { .. } => "masq",
+            Expr::ConnectionsOver { .. } => "connlimit",
             Expr::Tproxy { .. } => "tproxy",
             Expr::Limit { .. } => "limit",
             Expr::Dynset { .. } => "dynset",
@@ -450,6 +459,12 @@ impl Expr {
                 if *flags != 0 {
                     attrs.be32(7, *flags);
                 }
+            }
+            Expr::Masquerade { flags } => {
+                attrs.be32(1, *flags);
+            }
+            Expr::ConnectionsOver { most } => {
+                attrs.be32(1, *most).be32(2, CONNECTIONS_OVER);
             }
             Expr::Tproxy { family, addr, port } => {
                 attrs.be32(1, u32::from(*family));

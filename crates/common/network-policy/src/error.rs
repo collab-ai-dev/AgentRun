@@ -165,6 +165,13 @@ pub enum PolicyError {
         #[snafu(implicit)]
         location: Location,
     },
+
+    #[snafu(display("a trusted direct selector is invalid: {reason}"))]
+    InvalidDirectSelector {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
 }
 
 impl ErrorExt for PolicyError {
@@ -180,7 +187,7 @@ impl ErrorExt for PolicyError {
                 StatusCode::Public(PublicCode::UnsupportedCombination.answer())
             }
             // The operator's lists are the node's own configuration.
-            PolicyError::InvalidDenySet { .. } => {
+            PolicyError::InvalidDenySet { .. } | PolicyError::InvalidDirectSelector { .. } => {
                 StatusCode::Internal(InternalCode::InvalidRequest)
             }
             PolicyError::DocumentTooLarge { .. }

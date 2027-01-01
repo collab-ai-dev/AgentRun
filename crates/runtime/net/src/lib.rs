@@ -7,6 +7,7 @@ pub mod channel;
 mod conntrack;
 mod deny;
 mod digest;
+mod direct;
 mod epoch;
 mod error;
 mod evidence;
@@ -41,15 +42,16 @@ pub use admission::{
 };
 pub use conntrack::{
     CtEntry, CtZones, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_GET, IPCTNL_MSG_CT_GET_STATS,
-    IPCTNL_MSG_CT_NEW, IPPROTO_TCP, IPPROTO_UDP, SOCK_DESTROY, SOCK_DIAG_BY_FAMILY, SockEntry,
-    TableFill, ct_delete_request, ct_dump_request, ct_stats_request, parse_ct_entry,
-    parse_ct_stats, parse_sock_entry, parse_sock_entry_of, sock_destroy_request, sock_dump_request,
-    sock_dump_request_of,
+    IPCTNL_MSG_CT_NEW, IPPROTO_TCP, IPPROTO_UDP, OnwardFlow, SOCK_DESTROY, SOCK_DIAG_BY_FAMILY,
+    SockEntry, TableFill, ct_delete_onward, ct_delete_request, ct_dump_request, ct_stats_request,
+    parse_ct_entry, parse_ct_stats, parse_sock_entry, parse_sock_entry_of, sock_destroy_request,
+    sock_dump_request, sock_dump_request_of,
 };
 pub use deny::{deny_set_from_files, read_list};
 pub use digest::{
     DnsServers, MAX_DNS_SERVERS, NO_DNS_SERVERS, composition_digest, digest_hex, effective_digest,
 };
+pub use direct::REFUSED_DIRECT;
 pub use epoch::{DiagSockets, EpochProof, EpochSockets, Leftover, host_marks, sweep_epoch};
 pub use error::{NetError, Result};
 pub use evidence::{
@@ -62,8 +64,8 @@ pub use flows::{
     trim_hub,
 };
 pub use hub::{
-    GATEWAY_MAC, GUEST_MAC, GuestLink, HUB_TABLE, HubLimits, HubSettings, HubTables, LISTENER4,
-    LISTENER6, LiveBinding, STEER_TABLE, SlotElements, UPLINK_HUB_MAC, UPLINK_ROOT_MAC,
+    Binding, GATEWAY_MAC, GUEST_MAC, GuestLink, HUB_TABLE, HubLimits, HubSettings, HubTables,
+    LISTENER4, LISTENER6, LiveBinding, STEER_TABLE, SlotElements, UPLINK_HUB_MAC, UPLINK_ROOT_MAC,
     claim_install, host_gate, link_local, seal_host_gates,
 };
 pub use ipam::{
@@ -115,7 +117,7 @@ pub use stock::{
 };
 pub use sweep::{
     Halved, Purge, Purged, Refusal, SWEEP_AGE, SWEEP_APART, SWEEP_BATCH, SWEEP_RETRY,
-    SWEEP_RETRY_MOST, SweepPass, in_halves, pass_due,
+    SWEEP_RETRY_MOST, SweepPass, SweptHub, in_halves, pass_due,
 };
 pub use tables::{
     DroppingChain, chain_dump_request, parse_dropping_chain, parse_table, rule_dump_request,

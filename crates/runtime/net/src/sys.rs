@@ -233,7 +233,7 @@ mod linux {
         earlier_addresses, earlier_routes, judge_routes, parse_address, parse_route,
         route_dump_request,
     };
-    use crate::sweep::{Purge, Purged, Refusal, SweepPass};
+    use crate::sweep::{Purge, Purged, SweepPass, SweptHub};
     use crate::tables::{
         DroppingChain, chain_dump_request, parse_dropping_chain, parse_table, rule_dump_request,
         rule_names, table_dump_request,
@@ -540,16 +540,16 @@ mod linux {
     }
 
     /// A sweep pass, over the hub's sockets `diag` and `conntrack`: the TCP
-    /// sockets on the pass's listener ports, then the conntrack entries of its zones. Answers
-    /// what the kernel refused.
+    /// sockets on the pass's listener ports, then the conntrack entries of its zones.
     pub fn sweep_hub(
         diag: &mut NetlinkQuery,
         conntrack: &mut NetlinkQuery,
         pass: &SweepPass,
-    ) -> Result<Vec<Refusal>> {
+    ) -> Result<SweptHub> {
         let mut refused = sweep_hub_sockets(diag, pass)?;
-        refused.extend(sweep_hub_conntrack(conntrack, pass)?);
-        Ok(refused)
+        let swept = sweep_hub_conntrack(conntrack, pass)?;
+        refused.extend(swept.refused);
+        Ok(SweptHub { refused, ..swept })
     }
 
     /// Whether this kernel destroys a socket when asked (`CONFIG_INET_DIAG_DESTROY`): asked for
@@ -621,6 +621,7 @@ mod linux {
         sockets.refused.extend(entries.refused);
         Ok(Purged {
             deleted: entries.deleted,
+            onward: entries.onward,
             ..sockets
         })
     }
@@ -1110,6 +1111,12 @@ mod linux {
     /// Every `inet` table of the calling thread's namespace, with its comment.
     pub fn host_tables() -> Result<Vec<(String, Option<String>)>> {
         NetlinkQuery::over(netfilter()?).dump(table_dump_request, parse_table)
+    }
+
+    /// The addresses of the calling thread's namespace, of the families its kernel runs.
+    pub fn addresses() -> Result<Vec<std::net::IpAddr>> {
+        let found = dump_families(kernel_has_ipv6(), address_dump_request, parse_address)?;
+        Ok(found.into_iter().map(|held| held.address).collect())
     }
 
     /// The chains of the calling thread's namespace that drop what is forwarded, each of a table

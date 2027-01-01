@@ -4,10 +4,11 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use agentrun_network_policy::{Cidr, Family};
+use agentrun_network_policy::{Cidr, DirectRoutes, DirectSelectors, Family};
 use snafu::ensure;
 
 use crate::deny::AddressRange;
+use crate::direct;
 use crate::error::{InvalidSettingSnafu, Result};
 use crate::ipam::SlotGeneration;
 use crate::marks::{AdmissionMark, GenerationMark, LOCAL_DELIVERY, MarkRange};
@@ -124,6 +125,9 @@ pub struct HubLimits {
     pub flows_per_second: u64,
     /// The burst of each of the two.
     pub flow_burst: u32,
+    /// The direct flows a guest holds open at once; none counts them, which takes the kernel's
+    /// `nft_connlimit`.
+    pub direct_flows: Option<u32>,
     /// Echo requests a second a TAP may send to any address but its gateway's: each wakes the
     /// guest's egress worker.
     pub echoes_per_second: u64,
@@ -142,6 +146,7 @@ impl Default for HubLimits {
             error_burst: 20,
             flows_per_second: 500,
             flow_burst: 2_000,
+            direct_flows: Some(1_024),
             echoes_per_second: 10,
             echo_burst: 20,
             all_echoes_per_second: 1_000,
@@ -162,6 +167,11 @@ pub struct HubSettings {
     pub marks: MarkRange,
     /// The limits.
     pub limits: HubLimits,
+    /// The destinations a guest reaches past its worker, where its policy permits them whole.
+    pub direct: DirectSelectors,
+    /// The node's own addresses, which a guest reaches through its worker alone: what comes of
+    /// the hub's uplink to the node itself is dropped.
+    pub node_addresses: Vec<IpAddr>,
 }
 
 /// A slot's part of the hub's elements.
@@ -189,6 +199,15 @@ const OWN_RATES: [&str; 2] = ["own_tcp", "own_datagrams"];
 /// The seconds of a rate of new flows that may come at once.
 const FLOW_BURST_SECS: u32 = 4;
 
+/// What a generation is bound to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Binding {
+    /// Whether its flows are inspected.
+    pub inspected: bool,
+    /// The selectors it reaches past its worker.
+    pub direct: DirectRoutes,
+}
+
 /// A live binding, as the seal at start writes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiveBinding {
@@ -196,8 +215,8 @@ pub struct LiveBinding {
     pub admission: AdmissionMark,
     /// The generation of the slot its run holds.
     pub generation: GenerationMark,
-    /// Whether it is inspected.
-    pub inspected: bool,
+    /// What it is bound to.
+    pub binding: Binding,
     /// The new flows a second of its sandbox's own, where it has them.
     pub new_flows_per_sec: Option<u32>,
 }
@@ -261,7 +280,8 @@ impl HubTables {
     }
 
     /// The install, one transaction: chains are added then flushed; sets and maps are only
-    /// added, so their elements survive; the trusted-route sets are flushed and refilled.
+    /// added, so their elements survive. The permissions of the direct routes do not: a bit stands
+    /// for a place in this start's list, and the seal writes them again.
     pub fn install(&self) -> Transaction {
         let mut tx = Transaction::new();
         let hub = self.hub.clone();
@@ -350,6 +370,7 @@ impl HubTables {
                 name: name.into(),
             });
         }
+        tx.append(self.direct_sets());
         let chains: [(&str, Option<ChainSpec>); 14] = [
             (
                 "bounds",
@@ -399,11 +420,80 @@ impl HubTables {
                 name: name.into(),
             });
         }
+        tx.append(self.direct_chains());
         for command in self.rules() {
             tx.push(command);
         }
         tx.append(self.install_steer());
         tx
+    }
+
+    /// The permissions of the direct routes, empty, and what counts their flows.
+    fn direct_sets(&self) -> Transaction {
+        let table = &self.hub;
+        let mut commands = Vec::new();
+        for name in direct::words(&self.settings.direct) {
+            commands.push(Command::AddSet {
+                table: table.clone(),
+                set: direct::word_map(name),
+            });
+            commands.push(Command::FlushSet {
+                table: table.clone(),
+                name: (*name).into(),
+                map: true,
+            });
+        }
+        if self.counts_direct_flows() {
+            let text = format!("type mark; size {DYNAMIC_SIZE}; flags dynamic;");
+            commands.push(Command::AddSet {
+                table: table.clone(),
+                set: SetDecl {
+                    dynamic: Some((DYNAMIC_SIZE, None)),
+                    ..SetDecl::set(direct::OPEN_DIRECT, &[DataType::Mark], &text)
+                },
+            });
+            commands.push(Command::AddCounter {
+                table: table.clone(),
+                name: direct::REFUSED_DIRECT.into(),
+            });
+        }
+        transaction(commands)
+    }
+
+    /// The chains of the direct routes, without the rules of an earlier start; where the node has
+    /// no such route now, they go.
+    fn direct_chains(&self) -> Transaction {
+        let source = BaseChain::new(ChainType::Nat, Hook::Postrouting, 100, false);
+        let plain = direct::HUB_CHAINS.map(|name| (name, None));
+        let chains = || {
+            plain
+                .iter()
+                .cloned()
+                .chain([(direct::SOURCE, Some(source.clone()))])
+        };
+        let mut commands = Vec::new();
+        for (name, base) in chains() {
+            commands.push(Command::AddChain {
+                table: self.hub.clone(),
+                name: name.into(),
+                base,
+            });
+            commands.push(Command::FlushChain {
+                table: self.hub.clone(),
+                name: name.into(),
+            });
+        }
+        if self.settings.direct.is_empty() {
+            commands.extend(chains().map(|(name, _)| Command::DeleteChain {
+                table: self.hub.clone(),
+                name: name.into(),
+            }));
+        }
+        transaction(commands)
+    }
+
+    fn counts_direct_flows(&self) -> bool {
+        !self.settings.direct.is_empty() && self.settings.limits.direct_flows.is_some()
     }
 
     fn install_steer(&self) -> Transaction {
@@ -744,7 +834,7 @@ impl HubTables {
                         .address_in(
                             AddressSource::PacketDestination,
                             family,
-                            &[host(listener)],
+                            &[AddressRange::one(listener)],
                             true,
                         )
                         .verdict(Verdict::Drop)
@@ -764,7 +854,12 @@ impl HubTables {
         for (family, link) in self.families() {
             let to = |address| {
                 let destination = AddressSource::PacketDestination;
-                RuleBuilder::new().address_in(destination, family, &[host(address)], true)
+                RuleBuilder::new().address_in(
+                    destination,
+                    family,
+                    &[AddressRange::one(address)],
+                    true,
+                )
             };
             let gateway = to(link.gateway).verdict(Verdict::Return);
             out.push(self.rule("guest_icmp", gateway.build()));
@@ -834,6 +929,9 @@ impl HubTables {
                 self.settings.limits.flow_burst,
             );
             out.push(self.rule("interception", refuse(of_node)));
+        }
+        if !self.settings.direct.is_empty() {
+            out.extend(self.direct_rules());
         }
         out.push(
             self.rule(
@@ -936,7 +1034,8 @@ impl HubTables {
             );
             out.push(self.rule("input", solicitation(&t).verdict(Verdict::Accept).build()));
         }
-        // forward: nothing passes. A guest's packets end here or in its worker's sockets.
+        // forward: nothing passes but what the direct routes do. Every other packet of a guest ends
+        // here or in its worker's sockets.
         // output
         if self.settings.ipv6.is_some() {
             out.push(
@@ -1074,6 +1173,28 @@ impl HubTables {
         out
     }
 
+    /// The rules of the direct routes. The first is one of `interception`, after the rates of new
+    /// flows and before what sends a flow to its worker.
+    fn direct_rules(&self) -> Vec<Command> {
+        let settings = &self.settings;
+        let mut out = vec![self.rule("interception", direct::past_the_worker())];
+        for rule in direct::hub_forward(&self.taps()) {
+            out.push(self.rule("forward", rule));
+        }
+        for (family, _) in self.families() {
+            out.push(self.rule(direct::SOURCE, direct::hub_source(family)));
+        }
+        let to_the_node = direct::except(&settings.direct, &settings.node_addresses);
+        out.extend(to_the_node.map(|rule| self.rule(direct::DIRECT, rule)));
+        let chained = direct::hub_rules(&settings.direct, settings.limits.direct_flows);
+        out.extend(
+            chained
+                .into_iter()
+                .map(|(chain, rule)| self.rule(chain, rule)),
+        );
+        out
+    }
+
     /// The build of a slot: its TAP's mark and zone, its generation's translations, listener
     /// port and steer entry.
     pub fn build_slot(&self, slot: &SlotElements) -> Vec<Command> {
@@ -1145,26 +1266,60 @@ impl HubTables {
         transaction(self.build_slot(slot))
     }
 
-    /// A binding's interception element: `intercept_inspected` for an inspecting binding,
-    /// `intercept_dns` otherwise.
-    pub fn bind(&self, generation: GenerationMark, inspected: bool) -> Transaction {
-        transaction(vec![Command::AddElements {
+    /// A binding's elements: its interception, `intercept_inspected` for an inspecting binding and
+    /// `intercept_dns` otherwise, and its permissions of the direct routes.
+    pub fn bind(&self, generation: GenerationMark, binding: Binding) -> Transaction {
+        let mut commands = vec![Command::AddElements {
             table: self.hub.clone(),
-            set: interception_of(inspected).into(),
+            set: interception_of(binding.inspected).into(),
             items: vec![Item::key(Value::mark(generation.get()))],
-        }])
+        }];
+        commands.extend(self.permitted(generation, &binding.direct));
+        transaction(commands)
     }
 
     /// The binding of a generation that is bound already: its element moves to the other set where
     /// the new binding inspects and the old one did not, or the other way round, and stays else.
-    pub fn rebind(&self, generation: GenerationMark, from: bool, to: bool) -> Transaction {
-        if from == to {
-            return Transaction::new();
+    pub fn rebind(&self, generation: GenerationMark, from: Binding, to: Binding) -> Transaction {
+        let mut moved = Transaction::new();
+        if from.inspected != to.inspected {
+            let mark = Value::mark(generation.get());
+            moved.push(self.destroy(interception_of(from.inspected), mark.clone()));
+            moved.push(Command::AddElements {
+                table: self.hub.clone(),
+                set: interception_of(to.inspected).into(),
+                items: vec![Item::key(mark)],
+            });
         }
-        let old = self.destroy(interception_of(from), Value::mark(generation.get()));
-        let mut moved = transaction(vec![old]);
-        moved.append(self.bind(generation, to));
+        moved.append(self.permit(generation, &to.direct));
         moved
+    }
+
+    /// Gives a generation the permissions `routes` and no other, whatever it has: an open flow of
+    /// one that goes ends at the guest's next packet.
+    pub fn permit(&self, generation: GenerationMark, routes: &DirectRoutes) -> Transaction {
+        let mut commands = self.forbid(generation);
+        commands.extend(self.permitted(generation, routes));
+        transaction(commands)
+    }
+
+    fn permitted(&self, generation: GenerationMark, routes: &DirectRoutes) -> Vec<Command> {
+        let words = direct::permissions(&self.settings.direct, routes);
+        let add = |(set, word): (&str, u32)| Command::AddElements {
+            table: self.hub.clone(),
+            set: set.into(),
+            items: vec![Item::entry(
+                Value::mark(generation.get()),
+                Value::mark(word),
+            )],
+        };
+        words.filter(|(_, word)| *word != 0).map(add).collect()
+    }
+
+    fn forbid(&self, generation: GenerationMark) -> Vec<Command> {
+        let words = direct::words(&self.settings.direct).iter();
+        let mark = || Value::mark(generation.get());
+        words.map(|set| self.destroy(set, mark())).collect()
     }
 
     fn destroy(&self, set: &str, key: Value) -> Command {
@@ -1192,6 +1347,10 @@ impl HubTables {
         }
         if generation.transit_v6.is_some() {
             out.push(self.destroy("snat6", mark.clone()));
+        }
+        out.extend(self.forbid(generation.mark()));
+        if self.counts_direct_flows() {
+            out.push(self.destroy(direct::OPEN_DIRECT, mark.clone()));
         }
         out.push(Command::DestroyElements {
             table: self.steer.clone(),
@@ -1327,10 +1486,7 @@ impl HubTables {
         }
         let builds = slots.iter().flat_map(|slot| self.build_slot(slot));
         let binds = bound.iter().flat_map(|live| {
-            let mut commands = self
-                .bind(live.generation, live.inspected)
-                .commands()
-                .to_vec();
+            let mut commands = self.bind(live.generation, live.binding).commands().to_vec();
             let open = self.open(live.admission, live.generation, live.new_flows_per_sec);
             commands.extend_from_slice(open.commands());
             commands
@@ -1507,15 +1663,6 @@ fn listener(family: Family) -> IpAddr {
     }
 }
 
-fn host(address: IpAddr) -> AddressRange {
-    let (family, bits) = crate::deny::bits(address);
-    AddressRange {
-        family,
-        first: bits,
-        last: bits,
-    }
-}
-
 fn tproxy_rule(family: Family, set: &str) -> Rule {
     let (keyword, nfproto, listener_text) = match family {
         Family::V4 => ("ip", NFPROTO_IPV4, LISTENER4.to_string()),
@@ -1613,7 +1760,7 @@ fn echo_rule(family: Family, gateway: IpAddr) -> Rule {
         .address_in(
             AddressSource::PacketDestination,
             family,
-            &[host(gateway)],
+            &[AddressRange::one(gateway)],
             true,
         )
         .icmp_types(v6, &[echo_request(v6)], true)
@@ -1635,34 +1782,16 @@ fn echo_rule(family: Family, gateway: IpAddr) -> Rule {
 /// What the hub's own stack takes of a guest comes from its generation's transit address, by which
 /// a reply finds the guest.
 fn local_source_rule(taps: &str, family: Family) -> Rule {
-    let (keyword, nfproto, map, icmp) = match family {
-        Family::V4 => ("ip", NFPROTO_IPV4, "snat4", PROTO_ICMP),
-        Family::V6 => ("ip6", NFPROTO_IPV6, "snat6", PROTO_ICMPV6),
+    let icmp = match family {
+        Family::V4 => PROTO_ICMP,
+        Family::V6 => PROTO_ICMPV6,
     };
     RuleBuilder::new()
         .iifname(taps, true)
         .nfproto(family)
         .l4proto_in(&[PROTO_UDP, icmp], true)
         .mark_is(LOCAL_DELIVERY)
-        .word(format!("snat {keyword} to ct mark map @{map}"))
-        .expr(Expr::Ct {
-            key: CtKey::Mark,
-            direction: None,
-            dreg: REG_1,
-        })
-        .expr(Expr::Lookup {
-            set: SetRef::Named(map.into()),
-            sreg: REG_1,
-            dreg: Some(REG_1),
-            invert: false,
-        })
-        .expr(Expr::Nat {
-            kind: NatKind::Snat,
-            family: nfproto,
-            addr: Some(REG_1),
-            proto: None,
-            flags: NAT_MAP_IPS,
-        })
+        .snat_by_ct_mark(family, false)
         .build()
 }
 

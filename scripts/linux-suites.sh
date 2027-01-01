@@ -190,6 +190,7 @@ fi
 named_suites=(
     "native network|-p agentrun-net --test kernel|--test-threads 4"
     "native network start|-p agentrun-net --test hub_start|--test-threads 4"
+    "native direct routes|-p agentrun-net --test direct|--test-threads 4"
     "native admission|-p agentrun-egress --test interception|--test-threads 2"
     "native flow transfer|-p agentrun-daemon --test connections a_live_update|--test-threads 1"
     "guest network init|-p agentrun-linux-agent --lib net::|--test-threads 1"

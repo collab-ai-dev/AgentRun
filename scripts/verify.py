@@ -864,7 +864,6 @@ SETTINGS_NOT_READ = {
     "pager_recovery": "no node starts a pager yet",
     "serve_held_images": "the check of the file refuses true",
     "serve_overlay_startup_builds": "the check of the file refuses true",
-    "trusted_direct": "the check of the file refuses any",
     "firmware_state": "the check of the file takes one value",
     "allow_shared_mount_server": "the check of the file is what asks for it",
 }
