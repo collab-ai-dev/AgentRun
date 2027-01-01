@@ -10,7 +10,7 @@ milestone: none
 
 ## Summary
 
-A guest that is restored over a filled part or a part's device gets a table of the runs to map. The table depends on sealed files alone, yet every restore of a checkpoint derives it anew, block by block, and writes it into its VM's directory.
+A guest that is restored over a filled part or a part's device gets a table of the runs to map. The table depends on sealed files alone, yet every restore of a checkpoint derived it anew, block by block. Since then the control process keeps the tables that it derived, and a burst derives one. What is left is to measure the step.
 
 ## Motivation
 
@@ -18,13 +18,13 @@ A burst of restores of one checkpoint computes one answer once for each guest, o
 
 ## Current behavior
 
-- `stand_on_part` (`crates/runtime/node/src/subsystems/local.rs`) derives the table with `runs::of_chain` and writes it for each VM; `stand_on_part_device` does so too.
+- `write_run_table` (`crates/runtime/node/src/subsystems/local.rs`) has the table of `RunTables` (`crates/runtime/node/src/subsystems/run_tables.rs`), by the place of each layer's pages, and writes it into each VM's directory. The first restore derives it, and those beside it wait for that one.
 - `spans_of` (`crates/runtime/node/src/subsystems/runs.rs`) asks the layers for the owner of each block of the memory, one block after another.
 - The time of the step in this node was not measured alone.
 
 ## Proposed solution
 
-Write the table of a filled part beside the part when it is installed, sealed, and link it into each VM's directory; keep the table of a part's device for as long as a run stands on that device. The table names a page by its place in the file under it, so a filled copy and a device of the same part never share one.
+Measure the step in a burst with the node's own phases. Where the write of the table into each VM's directory counts, link one sealed file instead.
 
 ## Alternatives considered
 
@@ -32,8 +32,8 @@ Write the table of a filled part beside the part when it is installed, sealed, a
 
 ## Acceptance criteria
 
-- [ ] A burst of restores of one checkpoint derives its table once.
-- [ ] A table is never used over another form of the part than the one it was made for, shown by a test.
+- [x] A burst of restores of one checkpoint derives its table once.
+- [x] A table is never used over another form of the part than the one it was made for, shown by a test.
 - [ ] The step's time before and after, for a guest of 1 GiB or more.
 
 ## References

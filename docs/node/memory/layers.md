@@ -91,6 +91,14 @@ passes that bound. It keeps at most 65,536 runs of one file; a file with more is
 derivation over it seeks it again ([D-47](../../decisions/register.md#deviations-from-sandbox-lab)).
 A device base counts as all data.
 
+A restore over a part derives its table with no knowledge of the base's holes, so that the table is
+a function of the layers alone. The control process keeps such tables, keyed by the chain's layers,
+newest first: a file by its device, inode, length and modification time, the device of a part by the
+part's chain and generations. A filled copy of a part and the part's device hold a page in different
+places, so they share no table. Of the restores of one moment the first derives the table and the
+others wait for it. It keeps at most 16 MiB of tables and forgets them all when a new one passes
+that bound. Each VM's directory has the table in a file of its own.
+
 A run of a local layer maps the layer at `payload_offset(size) + first`. A run of a remote part maps
 the part's device at the page's place in the packing. A capture whose table would pass the run cap
 of its size fails ([capture.md](capture.md#run-cap-and-joins)). A node of a build with a lower cap

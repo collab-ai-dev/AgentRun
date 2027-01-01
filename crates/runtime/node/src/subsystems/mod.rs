@@ -26,6 +26,7 @@ mod published;
 mod read_roots;
 mod remote;
 mod rounds;
+mod run_tables;
 mod runs;
 pub(crate) mod served;
 
