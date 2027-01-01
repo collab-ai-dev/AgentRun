@@ -95,19 +95,26 @@ fn a_halted_engine_refuses_every_call() {
 
 /// A catalog of one file, `name`, whose template states `cpuid(0x7,0,ebx)` bit `bit` as `value`.
 fn catalog(name: &str, bit: u32, value: char) -> CpuTemplateCatalog {
-    let bitmap: String = (0..32u32)
-        .rev()
-        .map(|b| if b == bit { value } else { 'x' })
-        .collect();
-    CpuTemplateCatalog::read(&[agentrun_vmm_driver::cpu_template::CatalogFile {
-        name: name.to_string(),
-        bytes: format!(
-            r#"{{"cpuid_modifiers":[{{"leaf":"0x7","subleaf":"0x0","flags":1,
-                "modifiers":[{{"register":"ebx","bitmap":"0b{bitmap}"}}]}}]}}"#
-        )
-        .into_bytes(),
-    }])
-    .unwrap()
+    catalog_of(&[(name, bit, value)])
+}
+
+/// A catalog of templates that each state one bit of `cpuid(0x7,0,ebx)`.
+fn catalog_of(templates: &[(&str, u32, char)]) -> CpuTemplateCatalog {
+    let file = |&(name, bit, value): &(&str, u32, char)| {
+        let bitmap: String = (0..32u32)
+            .rev()
+            .map(|b| if b == bit { value } else { 'x' })
+            .collect();
+        agentrun_vmm_driver::cpu_template::CatalogFile {
+            name: name.to_string(),
+            bytes: format!(
+                r#"{{"cpuid_modifiers":[{{"leaf":"0x7","subleaf":"0x0","flags":1,
+                    "modifiers":[{{"register":"ebx","bitmap":"0b{bitmap}"}}]}}]}}"#
+            )
+            .into_bytes(),
+        }
+    };
+    CpuTemplateCatalog::read(&templates.iter().map(file).collect::<Vec<_>>()).unwrap()
 }
 
 #[test]
@@ -125,6 +132,47 @@ fn a_catalog_reaches_the_driver_and_a_create_pins_its_template() {
     // The fake driver refuses a create of any template but the one it pinned.
     node.create();
     assert_eq!(engine.launches_admitted(), 1);
+}
+
+/// As on a node with a newer CPU than the one that saved the guest: it qualified the saved
+/// template and pins another.
+#[test]
+fn a_restore_keeps_the_template_of_its_checkpoint_and_a_cold_boot_takes_the_node_s() {
+    let (old, new) = (("hide-rdseed.json", 18, '0'), ("rdseed.json", 18, '1'));
+    let mut node = FakeNode::local();
+    node.cpu_catalog = Some(catalog_of(&[old]));
+    node.restart();
+    let was = node.engine().cpu_templates().pinned;
+    let id = node.create();
+    let pause = |filesystem_only| crate::PauseRequest {
+        mutation: mutation(),
+        filesystem_only,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    };
+    node.engine().pause(id, pause(false)).unwrap();
+    node.cpu_catalog = Some(catalog_of(&[old, new]));
+    node.restart();
+    let now = node.engine().cpu_templates().pinned;
+    assert_ne!(now, was);
+    assert!(node.engine().cpu_templates().qualifies(&was));
+    // The template the VMM was given, and the one the sandbox's record states.
+    let runs_under = |node: &FakeNode| {
+        let (backend, _) = node.host.live_of(id)[0];
+        let given = node.host.description(backend).unwrap().spec().cpu_template;
+        let view = node.engine().get(id).unwrap();
+        (given, view.entry().record.cpu_template.clone())
+    };
+    node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(runs_under(&node), (was, was.to_string()));
+    node.engine().pause(id, pause(true)).unwrap();
+    node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(runs_under(&node), (now, now.to_string()));
+    // What is saved of that run is the new one's.
+    node.engine().pause(id, pause(false)).unwrap();
+    node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(runs_under(&node), (now, now.to_string()));
 }
 
 #[test]

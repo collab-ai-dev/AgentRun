@@ -111,6 +111,7 @@ impl<D: Driver + 'static> Engine<D> {
         rolling.updated_at_ms = core.now_ms();
         rolling.record.execution_generation = generation;
         rolling.record.size = checkpoint.size;
+        rolling.record.cpu_template = checkpoint.cpu_template.clone();
         rolling.record.memory_base = checkpoint.memory_base;
         rolling.record.snapshot = Some(SnapshotRecord {
             artifact_id: request.artifact_id,

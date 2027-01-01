@@ -153,6 +153,10 @@ was written from what this host's `KVM_GET_SUPPORTED_CPUID` and Firecracker's `t
   VMM is given the pinned one's profile. If a node qualified several templates, a checkpoint taken under one
   that is not pinned there (taken on a node with a smaller catalog) would be restored under another profile. No
   run reaches this: every node of a cell has the same catalog, and a node pins one template.
+  Fixed since. Nodes with one catalog and unlike CPU models do reach it: each pins the best template its CPU
+  presents, and the cell sends a checkpoint to every node that qualified its template. Firecracker refused such a
+  restore (`the checkpoint's CPU template is not the VM's`). A restore now runs under the checkpoint's template; no
+  run on two CPU models has shown it.
 - Firecracker refuses every start when the control process inherits descriptor 3 ("descriptor 3 of the
   spawn block is taken"). `flock(1)` without `-o` passes its lock to the command it runs. The VM runs use
   `flock -o`. A service manager starts the process with descriptors 0 to 2 only.

@@ -295,7 +295,8 @@ qualified is removed. The driver makes the directory before it spawns any VMM, a
 what exists at its spawn.
 
 A CPU template is named by the SHA-256 of its canonical body. A checkpoint restores only on a node that
-qualified its CPU template.
+qualified its CPU template, and under that template, also where the node pins another. A cold boot over the disks of a
+pause runs under the node's pinned one, which the sandbox's record then states.
 
 ### Template content and containment
 

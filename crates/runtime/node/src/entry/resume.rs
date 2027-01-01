@@ -454,6 +454,10 @@ impl<D: Driver + 'static> Engine<D> {
         // A cold boot commits at its size: the charge rises at this commit.
         resuming.record.size = size;
         resuming.record.boot_shape = boot_shape;
+        if cold {
+            // It boots under this node's template, whichever its last run had.
+            resuming.record.cpu_template = core.cpu_templates.pinned.to_string();
+        }
         let restoring = advance(&operation, OperationPhase::Restoring);
         timeline.lap(PhaseLabel::Preflight);
         let resuming = match core.commit_admitted(
