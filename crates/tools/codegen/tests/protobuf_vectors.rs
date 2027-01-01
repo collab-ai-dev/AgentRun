@@ -40,7 +40,7 @@ fn peer_transport_vectors_check_through_the_schema() {
     let schema = Schema::new(&compile_schemas(&root()).unwrap()).unwrap();
     let mut report = ProtobufVectorReport::default();
     check_dir(&vectors(), "peer-transport", &schema, &mut report).unwrap();
-    assert_eq!(report.decoded, 2);
+    assert_eq!(report.decoded, 4);
     assert_eq!(report.refused, 3);
 }
 

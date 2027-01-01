@@ -144,11 +144,7 @@ fn child_at(program: PathBuf) -> ChildCommand {
 }
 
 fn fake_child(dir: &Path) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
-    let script = dir.join("agentrund");
-    std::fs::write(
-        &script,
-        r#"#!/bin/sh
+    let body = r#"
 out=""
 work=""
 while [ $# -gt 0 ]; do
@@ -165,11 +161,8 @@ cat > "$out"
 size=$(wc -c < "$out" | tr -d ' ')
 digest=$(shasum -a 256 "$out" 2>/dev/null || sha256sum "$out")
 printf '{"digest":"sha256:%s","size_bytes":%s}\n' "${digest%% *}" "$size"
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    script
+"#;
+    crate::testkit::fake_binary(dir, "agentrund", body)
 }
 
 #[test]
@@ -420,14 +413,8 @@ fn an_image_that_is_not_a_file_of_its_own_is_not_opened() {
 /// The daemon's variables hold its keys, and a child that never ends would hold a build's place.
 #[test]
 fn a_child_has_no_variable_of_this_process_and_ends_at_its_deadline() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
-    let script = |text: &str| {
-        let path = dir.path().join("agentrund");
-        std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        child_at(path)
-    };
+    let script = |text: &str| child_at(crate::testkit::fake_binary(dir.path(), "agentrund", text));
     let soon = || Instant::now() + Duration::from_secs(30);
     let nothing = |command: &mut Command| {
         command.stdin(Stdio::null());

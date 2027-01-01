@@ -165,3 +165,22 @@ fn a_runtime_is_named_by_all_it_is() {
     disk.physical_sector_bytes = 4_096;
     assert_ne!(other.capability(), names[3]);
 }
+
+/// A guest's saved state holds the services of its very firmware: another one does not restore it.
+#[test]
+fn a_saved_state_is_marked_with_all_its_runtime_is() {
+    assert_eq!(runtime(Os::Linux, false, None).state_mark(), None);
+    let windows = runtime(Os::Windows, true, None);
+    assert_eq!(
+        windows.state_mark().unwrap(),
+        "windows-1d532351eb6c59fedea4ff4f735347de"
+    );
+    let android = runtime(Os::Android, false, None).state_mark().unwrap();
+    assert_eq!(android, "android-6a8dcf1d2fd8a93f2d8ca9603b733be3");
+    let mut other = windows;
+    let Boot::Uefi { disk, .. } = &mut other.boot else {
+        unreachable!()
+    };
+    disk.physical_sector_bytes = 4_096;
+    assert_ne!(other.state_mark(), windows.state_mark());
+}

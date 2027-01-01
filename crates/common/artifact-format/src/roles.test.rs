@@ -166,6 +166,29 @@ fn a_whole_disk_has_the_sectors_its_runtime_presents() {
 }
 
 #[test]
+fn a_whole_disk_has_sectors_that_a_disk_can_have() {
+    let sectors = |logical_sector_bytes, physical_sector_bytes| {
+        FilesystemProfile::WholeDisk {
+            logical_sector_bytes,
+            physical_sector_bytes,
+        }
+        .validate()
+    };
+    for (logical, physical) in [(512, 512), (512, 4_096), (4_096, 4_096), (65_536, 65_536)] {
+        sectors(logical, physical).unwrap();
+    }
+    for (logical, physical) in [
+        (0, 0),
+        (256, 512),
+        (1_000, 4_096),
+        (4_096, 512),
+        (512, 131_072),
+    ] {
+        assert!(sectors(logical, physical).is_err(), "{logical}/{physical}");
+    }
+}
+
+#[test]
 fn an_overlay_upper_names_metadata_exactly_over_two_layers() {
     let one_with_metadata = RootRole::OverlayUpper {
         layers: vec![digest(b"a")],
