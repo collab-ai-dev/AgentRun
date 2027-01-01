@@ -33,6 +33,8 @@ usage: scripts/scratch-disk-acceptance.sh --image FILE --mount DIR [options]
   --probe-v6 [ADDR]:PORT    a reachable TCP endpoint for the node's probes ($AGENTRUN_PROBE_V6)
   --dns-resolver ADDR:PORT  a resolver reachable over UDP and TCP ($AGENTRUN_DNS_RESOLVER)
   --size SIZE               scratch filesystem size (16G)
+  --fill-mib MIB            what the guest writes to its scratch disk before a fork (256). Less where
+                            IMAGE lies in memory: the kernel counts that memory to the guest's VMM
   --port-base PORT          first of three loopback ports (2790 + 1000 x the slot)
   --report-dir DIR          summary, logs and configuration (mktemp -d /tmp/scratch-disk-acceptance.XXXXXX)
   --no-build                use the release binaries as they are
@@ -50,6 +52,7 @@ probe_v4="${AGENTRUN_PROBE_V4:-}"
 probe_v6="${AGENTRUN_PROBE_V6:-}"
 dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
 size="16G"
+fill_mib=256
 port_base=""
 report_dir=""
 build=1
@@ -66,6 +69,7 @@ while (( $# > 0 )); do
     --probe-v6) (( $# >= 2 )) || usage; probe_v6="$2"; shift 2 ;;
     --dns-resolver) (( $# >= 2 )) || usage; dns_resolver="$2"; shift 2 ;;
     --size) (( $# >= 2 )) || usage; size="$2"; shift 2 ;;
+    --fill-mib) [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]{0,3}$ ]] || usage; fill_mib="$2"; shift 2 ;;
     --port-base) (( $# >= 2 )) || usage; port_base="$2"; shift 2 ;;
     --report-dir) (( $# >= 2 )) || usage; report_dir="$2"; shift 2 ;;
     --no-build) build=0; shift ;;
@@ -428,14 +432,14 @@ expect_kept_disk "after a local pause" "${id}"
 acc_expect "after a local pause the scratch root" nobody:777 "$(in_guest "${id}" "stat -c '%U:%a' /scratch")"
 
 acc_note "a capture that may move leaves the disk out"
-succeeds "the guest writes 256 MiB to its scratch disk" \
-  tenant exec "${id}" -- sh -c 'dd if=/dev/urandom of=/scratch/fill bs=1M count=256 conv=fsync 2>/dev/null'
+succeeds "the guest writes ${fill_mib} MiB to its scratch disk" \
+  tenant exec "${id}" -- sh -c "dd if=/dev/urandom of=/scratch/fill bs=1M count=${fill_mib} conv=fsync 2>/dev/null"
 child=""
-if timed fork-256mib fork_once "${id}"; then
+if timed fork-filled fork_once "${id}"; then
   child="${forked}"
-  acc_pass "a fork after a 256 MiB write: ${child}"
+  acc_pass "a fork after a ${fill_mib} MiB write: ${child}"
 else
-  acc_fail "a fork after a 256 MiB write: $(tail -n 1 <<< "${fork_answer}")"
+  acc_fail "a fork after a ${fill_mib} MiB write: $(tail -n 1 <<< "${fork_answer}")"
 fi
 acc_expect "the fork source's checkpoint keeps the scratch disk" no "$(keeps "$(newest_snapshot)" "${scratch_drive}")"
 # The disk mounted again keeps what the guest made of its root.
