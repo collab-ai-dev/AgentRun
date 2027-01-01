@@ -358,10 +358,7 @@ impl<D: Driver + 'static> Engine<D> {
             return false;
         };
         match core.end_vm(operation, live) {
-            Ok(()) => {
-                core.ended_vmms.lock().insert(vm.backend_id);
-                true
-            }
+            Ok(()) => true,
             Err((_, error)) => {
                 tracing::warn!(%sandbox, backend = %vm.backend_id, %error, "a VMM that is to end does not");
                 false
@@ -458,17 +455,17 @@ impl<D: Driver + 'static> Engine<D> {
     ) {
         let core = &self.core;
         let named = self.named_vmms();
-        let ended = std::mem::take(&mut *core.ended_vmms.lock());
         for (backend, sandbox) in discovered {
-            let owned = ended.contains(backend)
-                || named.contains(backend)
+            let owned = named.contains(backend)
                 || core.unaccounted.lock().contains(backend)
                 || sandbox.is_some_and(|sandbox| {
                     (core.live.filed(&sandbox)).is_some_and(|(held, _)| held == *backend)
                         || core.gate.state(&sandbox) == Some(GateState::Unheld)
                 })
                 || core.live.with_launch(backend, |_| ()).is_some()
-                || core.with_book(|book| book.exiting(backend)).is_some();
+                || core.with_book(|book| book.exiting(backend)).is_some()
+                // Last: an exit that comes now is noted before what its VMM held goes.
+                || core.ended_vmms.lock().contains(backend);
             if !owned {
                 tracing::error!(%backend, ?sandbox, "the recovery left a VMM with no owner; it is unaccounted for");
                 core.unaccounted.lock().insert(*backend);

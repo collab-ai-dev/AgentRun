@@ -7,7 +7,7 @@ use agentrun_identity::{BackendId, SandboxId};
 use agentrun_node_store::NodeState;
 use agentrun_vmm_driver::discovery::UnownedReason;
 
-use crate::testing::{FakeFault, FakeNode, mutation, sandbox};
+use crate::testing::{FakeFault, FakeNode, crash_when, mutation, sandbox};
 use crate::{EngineError, FenceReason, GateState, KillOutcome, PauseRequest, Phase};
 
 /// More than any wait of a sandbox tried once or twice.
@@ -289,6 +289,29 @@ fn a_vmm_that_a_start_left_unnamed_is_ended() {
     let (report, _) = engine.start().unwrap();
     assert_eq!((report.nameless_ended, report.unaccounted), (1, 0));
     assert_eq!(vmms_of(&node, third), []);
+    engine.halt();
+}
+
+/// The start finds the VMM of a pause that a crash interrupted, and ends it with the pause. A VMM
+/// that nobody owns would keep every start waiting for the next sweep.
+#[test]
+fn a_pause_that_the_start_finishes_leaves_no_vmm_to_account_for() {
+    let mut node = FakeNode::new();
+    let id = node.create();
+    crash_when(
+        |point| point == crate::kp::Point::Named("P3"),
+        || {
+            let _ = node.engine().pause(id, pause());
+        },
+    );
+    node.crash();
+    let engine = node.open();
+    let (report, _) = engine.start().unwrap();
+    assert_eq!((report.sealed, report.unaccounted), (1, 0));
+    assert_eq!(engine.fence().reasons(), []);
+    assert_eq!(engine.get(id).unwrap().state(), NodeState::Paused);
+    let resumed = engine.resume(id, mutation()).unwrap();
+    assert_eq!(resumed.state(), NodeState::Running);
     engine.halt();
 }
 

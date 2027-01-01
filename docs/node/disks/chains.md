@@ -100,8 +100,8 @@ leaves room for ([Depth limit](#depth-limit)). A drive that cannot be moved keep
 A sealed writer that no engine holds and no other chain links may be **unsealed** instead: the header is written with `sealed = 0` and
 its CRC, and the map CRC table is zeroed; the complete map stays, which is a valid writer's map.
 
-**The node takes the writer's lock** (`flock`, exclusive) before it seals or folds a writer no engine
-holds, retrying for at most 1 s, backing off from 100 us to 10 ms: `io_uring` drops its file references
+**The node takes the writer's lock** (`flock`, exclusive) before it seals, folds or writes to a writer no engine
+holds (each step of an import opens its delta anew), retrying for at most 1 s, backing off from 100 us to 10 ms: `io_uring` drops its file references
 only after its last completion, and a child forked between `open` and `exec` holds the descriptor until it
 executes, so a lock taken at once right after a VMM exits can still be held. A switch locks the child
 writer when it opens it, so two engines never write one delta.

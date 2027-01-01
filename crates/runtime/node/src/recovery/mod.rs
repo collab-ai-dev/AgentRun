@@ -175,6 +175,7 @@ impl<D: Driver + 'static> Engine<D> {
         self.leave(deferred, &mut report);
         core.gate.end_inventory();
         *core.phase.lock() = Phase::Settling;
+        core.ended_vmms.lock().clear();
         // Every row is known now, and its VM filed: what each SDK daemon lacks is due.
         self.watch_envd_rows();
         self.name_archives();

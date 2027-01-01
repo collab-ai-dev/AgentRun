@@ -908,6 +908,45 @@ fn a_vmm_exit_released_before_the_seal_keeps_the_disk_for_the_seal() {
     assert_eq!(resumed.state(), NodeState::Running);
 }
 
+/// A child that the node forks for something else holds the files that were open at that moment,
+/// with their locks, until it executes. The next step of an import waits for it.
+#[test]
+fn an_import_goes_on_where_a_forked_child_still_holds_its_delta() {
+    let fixture = fixture();
+    let holes = fixture.dir.path().join("holes");
+    fs::File::create(&holes).unwrap().set_len(1 << 20).unwrap();
+    let dir = fixture.dir.path().join("merging");
+    fs::create_dir(&dir).unwrap();
+    std::os::unix::fs::symlink(&holes, dir.join(base_name(0))).unwrap();
+    let head = "import.d0.cow".to_owned();
+    let delta = agentrun_chains::Writer::create(
+        &dir,
+        &head,
+        agentrun_cow::delta::ParentKind::RawFile,
+        &base_name(0),
+        1 << 20,
+        agentrun_chains::WriterOptions::default(),
+    )
+    .unwrap();
+    let staged = crate::subsystems::StagedDelta {
+        dir,
+        head,
+        drive: 0,
+        size: 1 << 20,
+        base: (holes, 0),
+        names: Vec::new(),
+    };
+    let held = fs::File::open(&delta.path).unwrap();
+    held.lock().unwrap();
+    let child = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(held);
+    });
+    let mut engine = super::open_import(&staged).unwrap();
+    engine.write(0, &[7; 4096]).unwrap();
+    child.join().unwrap();
+}
+
 /// Writes `byte` into page `page` of the memory writer at `path` as a VMM's diff does (and its
 /// map byte, which a platform whose allocation does not record writes reads instead).
 fn write_memory_page(path: &std::path::Path, page: u64, byte: u8) {

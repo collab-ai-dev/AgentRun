@@ -137,11 +137,12 @@ the caller's; the stray reaper ends a take whose caller went away. The cancel re
 
 **V04 Source loss between selection and retention.** R1, M3 (device form: R2, M6).
 
-- Inputs: a restore of checkpoint C whose plan chose its flat memory image F (mapped with no device). Between the plan and the lease, the disk
-guard evicts F (`capacity.disk.evict_above` 0.85 crossed by a filler file).
+- Inputs: a restore of checkpoint C with a flat memory image F (mapped with no device). The disk guard evicts idle images
+(`capacity.disk.evict_above` 0.85 crossed by a filler file) (a) before the plan, (b) between the offer of F and its lease, (c) after the lease.
 
-- Expected: the start fails retryable `artifact_unavailable`; it does not fall back to the device form in that attempt; the lease and the
-eviction never both succeed.
+- Expected: (a) F is not offered, and the checkpoint's own memory serves the restore; (b) the restore plans again among what the node still
+holds, at most 3 times, and fails retryable `artifact_unavailable` where each image it chose went; (c) the guard leaves F until the VMM that
+maps it is gone. The lease and the eviction never both succeed.
 
 - Anchors: `node/memory/README.md#sources-of-a-restore`, `node/memory/README.md#invariants` (6), `node/memory/layers.md#build`.
 

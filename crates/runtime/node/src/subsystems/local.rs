@@ -722,24 +722,16 @@ fn fold_running(job: &FoldJob) {
 const PLAN_COPY_BLOCKS: u64 = 256;
 /// The owned zeros a plan marks at once: the most one request takes.
 const PLAN_ZERO_BLOCKS: u64 = (128 << 20) / agentrun_cow::delta::BLOCK;
-/// How long the node asks again for a writer an ended VMM's descriptors still hold.
-const WRITER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Opens an engine over the writer at `path`, which no VMM serves any more, asking for its lock
-/// again for at most [`WRITER_LOCK_WAIT`].
+/// Opens an engine over the writer at `path`, which no engine serves any more. Its lock may stay
+/// a moment behind the engine that had it: a ring drops its files after its last completion, and
+/// a child that this process forks holds them until it executes. It is asked for again meanwhile.
 fn open_unheld(path: &Path) -> Result<CowEngine, agentrun_cow::EngineError> {
-    let until = std::time::Instant::now() + WRITER_LOCK_WAIT;
-    let mut wait = std::time::Duration::from_micros(100);
-    loop {
-        match CowEngine::open(path, EngineOptions::default()) {
-            Ok(engine) => return Ok(engine),
-            Err(error) if std::time::Instant::now() >= until => return Err(error),
-            Err(_) => {
-                std::thread::sleep(wait);
-                wait = (wait * 2).min(std::time::Duration::from_millis(10));
-            }
-        }
-    }
+    let options = EngineOptions {
+        lock_wait: agentrun_chains::writer::LOCK_WAIT,
+        ..EngineOptions::default()
+    };
+    CowEngine::open(path, options)
 }
 
 fn boxed(error: EngineError) -> BoxError {
@@ -3515,9 +3507,9 @@ fn add_layers(staged: &mut StagedDelta, disk: &PublishedDisk) -> Result<(), BoxE
     Ok(())
 }
 
-/// The engine of the delta `staged`.
+/// The engine of the delta `staged`, which each step of an import opens anew.
 fn open_import(staged: &StagedDelta) -> Result<CowEngine, BoxError> {
-    CowEngine::open(&staged.dir.join(&staged.head), EngineOptions::default())
+    open_unheld(&staged.dir.join(&staged.head))
         .map_err(|error| import_error("open an import's delta")(BoxError::new(error)))
 }
 

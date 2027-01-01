@@ -2945,11 +2945,11 @@ fn resume_aside(
     std::thread::spawn(move || resume_once(api, &id, key))
 }
 
-/// V04: a resume of checkpoint C whose plan chose its flat memory image F. Between the plan and
-/// the lease, a filler fills the filesystem past `capacity.disk.evict_above` and the disk guard
-/// evicts F: the start fails retryable `artifact_unavailable` and restores nothing else in that
-/// attempt. In the other order, the lease first, the guard leaves the leased image; it evicts F
-/// only once the VMM that mapped it is gone. The lease and the eviction never both succeed.
+/// V04: the source of a resume and the disk guard, which evicts idle flat memory images once a
+/// filler fills the filesystem past `capacity.disk.evict_above`. An image that the guard took is
+/// not offered: the checkpoint's own memory serves the resume. An image that a resume planned is
+/// held from its plan on: the guard leaves it wherever the start stands, and evicts it only once
+/// the VMM that mapped it is gone. The lease and the eviction never both succeed.
 fn v04() -> Outcome {
     use agentrun_vmm_simulated::SIM_DISK_BYTES;
     crate::real::needs_sim(
@@ -2962,85 +2962,62 @@ fn v04() -> Outcome {
     let root = flat_root(&node);
     let filler = Some(SIM_DISK_BYTES / 100 * 90);
 
-    // The guard between the plan and the lease.
+    // The guard before the plan.
     let (id, chain, generations) = paused_with_chain(&node, &client, 0xa)?;
     let f = install_flat(&node, chain, generations)?;
     let before = restores(&node)?;
-    let between = host.break_at("describe_snapshot", Edge::Return, None);
-    let resume = resume_aside(&node, &id, "v04-plan-then-guard");
-    ensure!(
-        between.wait_held(Duration::from_secs(30)),
-        "the resume never came between its plan and its lease"
-    );
     host.fill_disk(filler);
     let before_guard = engine.flat_memory().view();
     let guarded = engine.guard_disk();
+    host.fill_disk(None);
     let evicted = evicted_beside_empty_bases(&before_guard, &engine.flat_memory().view());
     ensure!(
         evicted == [f] && !root.join(f.to_string()).exists(),
         "the disk guard did not evict F alone: {guarded:?}, took {evicted:?}"
     );
-    between.release();
-    let answer = resume
-        .join()
-        .map_err(|_| "the resume's thread panicked".to_owned())??;
-    ensure!(
-        answer.status == 503
-            && answer.code() == "artifact_unavailable"
-            && answer.body["retryable"] == json!(true),
-        "the resume whose image went answered {} {}",
-        answer.status,
-        answer.body
-    );
-    ensure!(
-        restores(&node)? == before,
-        "the attempt restored from another source"
-    );
-    let view = engine.flat_memory().view();
-    ensure!(
-        view.iter().all(|image| image.leases == 0) && without_empty_bases(view.clone()).is_empty(),
-        "a lease outlived the failed start: {view:?}"
-    );
-    node.block_on(async {
-        let read = client.get_sandbox(&id).await.ctx("get")?;
-        ensure!(
-            state(&read) == "paused",
-            "the failed resume left `{}`",
-            state(&read)
-        );
-        Ok(())
-    })?;
-    // The next attempt plans again: with F gone, the checkpoint's own memory serves it.
-    host.fill_disk(None);
-    let answer = resume_once(node.api, &id, "v04-next-attempt")?;
+    let answer = resume_once(node.api, &id, "v04-guard-then-plan")?;
     ensure!(
         answer.status == 200 && answer.body["state"] == json!("running"),
-        "the next attempt answered {} {}",
+        "the resume without its image answered {} {}",
         answer.status,
         answer.body
     );
     ensure!(
         restores(&node)? == before + 1,
-        "the next attempt did not restore once"
+        "the resume without its image did not restore once"
+    );
+    let view = engine.flat_memory().view();
+    ensure!(
+        view.iter().all(|image| image.leases == 0) && without_empty_bases(view.clone()).is_empty(),
+        "a lease of an image that is gone: {view:?}"
     );
 
-    // The lease before the guard: the guard leaves the leased image.
+    // The plan before the guard: the guard leaves the image, at the start's first look at the
+    // checkpoint and at its restore.
     let (id, chain, generations) = paused_with_chain(&node, &client, 0xb)?;
     let f = install_flat(&node, chain, generations)?;
+    let planned = host.break_at("describe_snapshot", Edge::Return, None);
     let leased = host.break_at("restore", Edge::Entry, None);
-    let resume = resume_aside(&node, &id, "v04-lease-then-guard");
-    ensure!(
-        leased.wait_held(Duration::from_secs(30)),
-        "the resume never reached its restore"
-    );
-    host.fill_disk(filler);
-    let before_guard = engine.flat_memory().view();
-    let guarded = engine.guard_disk();
-    let evicted = evicted_beside_empty_bases(&before_guard, &engine.flat_memory().view());
-    ensure!(
-        evicted.is_empty() && root.join(f.to_string()).exists(),
-        "the disk guard evicted a leased image: {guarded:?}, took {evicted:?}"
-    );
+    let resume = resume_aside(&node, &id, "v04-plan-then-guard");
+    for (point, held) in [("plan", &planned), ("restore", &leased)] {
+        ensure!(
+            held.wait_held(Duration::from_secs(30)),
+            "the resume never reached its {point}"
+        );
+        host.fill_disk(filler);
+        let before_guard = engine.flat_memory().view();
+        let guarded = engine.guard_disk();
+        let evicted = evicted_beside_empty_bases(&before_guard, &engine.flat_memory().view());
+        ensure!(
+            evicted.is_empty() && root.join(f.to_string()).exists(),
+            "the disk guard evicted the image of a resume at its {point}: {guarded:?}, took {evicted:?}"
+        );
+        if point == "plan" {
+            // A start is refused on a full disk; what is asked here is the guard.
+            host.fill_disk(None);
+            planned.release();
+        }
+    }
     leased.release();
     let answer = resume
         .join()

@@ -348,7 +348,7 @@ pub(crate) struct Core<D: Driver> {
     /// The chains of the memory bases that checkpoints were published over lately.
     pub(crate) memory_bases: crate::entry::memory_bases::MemoryBases,
     pub(crate) unaccounted: Mutex<AHashSet<BackendId>>,
-    /// The VMMs a running inventory ended: it owes no one an account of them.
+    /// The VMMs that ended while an inventory runs: it owes no one an account of them.
     pub(crate) ended_vmms: Mutex<AHashSet<BackendId>>,
     /// The admissions that are retired and whose record the next commit of their row writes.
     pub(crate) cut_admissions: Mutex<AHashMap<SandboxId, crate::entry::admit::CutAdmission>>,
@@ -1952,11 +1952,21 @@ impl<D: Driver + 'static> Core<D> {
     /// Releases what an exited VMM held: its launch ledger lease, its host memory reservation,
     /// what its start laid out, and the charge it kept while it exited.
     pub(crate) fn release_exit(&self, exit: &Exit) {
+        // Before what it held goes, by which a running inventory knows it.
+        self.note_ended(exit.backend_id);
         if let Some(launch) = self.live.exited(&exit.backend_id) {
             self.release_launch(exit.backend_id, launch);
         }
         self.with_book(|book| book.release_exited(exit.backend_id));
         self.live.is_released(&exit.backend_id);
+    }
+
+    /// Notes a VMM that ended, where an inventory runs and may have found it before.
+    fn note_ended(&self, backend: BackendId) {
+        let takes_inventory = *self.phase.lock() == Phase::Inventory;
+        if takes_inventory {
+            self.ended_vmms.lock().insert(backend);
+        }
     }
 
     /// Gives back what an exited VMM's launch held: its lease, its reservation, its layout.
@@ -2328,7 +2338,10 @@ impl<D: Driver + 'static> Core<D> {
             hooks,
         } = live;
         match self.driver.kill(operation, vm) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.note_ended(backend_id);
+                Ok(())
+            }
             Err(back) => {
                 let handle = back.vm.map(|vm| LiveVm {
                     vm,
@@ -2338,6 +2351,7 @@ impl<D: Driver + 'static> Core<D> {
                 });
                 if handle.is_none() {
                     // No VM remains to address.
+                    self.note_ended(backend_id);
                     return Ok(());
                 }
                 let error = crate::error::DriverSnafu { operation: "kill" }.into_error(back.error);
