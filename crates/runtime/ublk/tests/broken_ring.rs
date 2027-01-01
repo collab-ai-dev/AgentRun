@@ -64,6 +64,7 @@ fn a_broken_ring_costs_its_devices_and_no_later_one() {
         QueueThread::spawn(format!("ublk-ring-{n}"), Arc::clone(&pool))
     })
     .unwrap();
+    // The ring that the thread serves with; its spare one was opened after it.
     let ring = *rings_open().difference(&before).next().unwrap();
 
     let shape = DeviceShape {
@@ -141,6 +142,14 @@ fn a_broken_ring_costs_its_devices_and_no_later_one() {
         eprintln!("device {dev_id} of a broken ring: {report:?}, {took:?}");
         assert!(took < Duration::from_secs(5), "{report:?}");
         assert!(control.info(dev_id).is_err(), "the device is deleted");
+    }
+    let begun = Instant::now();
+    while !reader.is_finished() {
+        assert!(
+            begun.elapsed() < Duration::from_secs(20),
+            "a read of a deleted device is not answered"
+        );
+        std::thread::sleep(Duration::from_millis(5));
     }
     let answered = reader.join().unwrap();
     assert!(
