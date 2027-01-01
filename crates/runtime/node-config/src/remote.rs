@@ -53,6 +53,8 @@ pub struct RemoteSettings {
     pub background_budget: u32,
     /// Window bytes on the wire, in MiB.
     pub window_budget_mib: u64,
+    /// What the indexes of all open disk chains may take, in MiB.
+    pub chain_index_mib: u64,
     /// The decoded block cache, in MiB.
     pub decoded_cache_mib: u64,
     /// Ring threads of the device plane.
@@ -100,6 +102,7 @@ impl Default for RemoteSettings {
             demand_ceiling: 1_024,
             background_budget: 128,
             window_budget_mib: 512,
+            chain_index_mib: 1_024,
             decoded_cache_mib: 128,
             device_ring_threads: 64,
             device_io_threads: 64,
@@ -171,6 +174,7 @@ impl RemoteSettings {
                 u64::from(self.background_budget),
             ),
             ("remote.window_budget_mib", self.window_budget_mib),
+            ("remote.chain_index_mib", self.chain_index_mib),
             (
                 "remote.device_ring_threads",
                 u64::from(self.device_ring_threads),

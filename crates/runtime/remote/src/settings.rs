@@ -131,6 +131,7 @@ impl ProcessSettings {
             max_sandboxes: section.node.max_sandboxes,
             encode_threads: u64::from(section.snapshot.encode_threads),
             decoded_cache_mib: remote.decoded_cache_mib,
+            chain_index_mib: remote.chain_index_mib,
             window_budget_mib: remote.window_budget_mib,
             background_budget: u64::from(remote.background_budget),
             demand_ceiling: u64::from(remote.demand_ceiling),

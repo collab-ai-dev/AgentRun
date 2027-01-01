@@ -638,14 +638,15 @@ impl<P: DevicePlane> DeviceDriver<P> {
         kind: crate::metrics::WaitingKind,
     ) -> Result<(DiskChainDocument, ChainBacking<Bootstrapped<BrokerObject>>)> {
         let copies = copies(grants);
-        let (document, reader) = open_disk_kept_with(
+        let (document, reader, room) = open_disk_kept_with(
             manifest,
             self.decoded.as_ref(),
+            &self.sources.indexes,
             |wanted| read_granted_at_once(broker, &copies, wanted),
             |object| broker.byte_source(granted(object, &copies), ReadKind::Guest),
         )?;
         let waiting = self.waiting_reads(broker, layer_objects(&document, &copies), kind);
-        Ok((document, ChainBacking::waiting(reader, waiting)))
+        Ok((document, ChainBacking::waiting(reader, room, waiting)))
     }
 
     /// What lets a chain's device reads that wait on a fetch run as tasks of the device reads'

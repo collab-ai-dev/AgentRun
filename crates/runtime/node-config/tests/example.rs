@@ -243,6 +243,7 @@ floor_cut_percent = 50
 demand_ceiling = 1024
 background_budget = 128
 window_budget_mib = 512
+chain_index_mib = 1024
 decoded_cache_mib = 128
 device_ring_threads = 64
 device_io_threads = 64

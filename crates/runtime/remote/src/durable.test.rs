@@ -38,6 +38,7 @@ fn durable_from(
         Arc::new(StoreDirs::new(vec![root.join("hydrated")], 95)),
         None,
         FillSources {
+            indexes: Default::default(),
             engine: Arc::clone(&engine),
             cache: None,
             sources: vec![source],

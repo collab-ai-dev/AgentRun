@@ -110,6 +110,7 @@
 | `(engine) hold retry` | 20 us | `RETRY_NANOS = 20,000` | design goal, not measured | range holds | retry | [node/disks/operations.md](../node/disks/operations.md#range-concurrency) |
 | `(drive) seg_max` | 254 | `FIRECRACKER_MAX_QUEUE_SIZE - 2` | Evidence (sandbox-lab), M-81 | virtio-blk | — | [node/disks/operations.md](../node/disks/operations.md#requests) |
 | `(drive) discard and write-zeroes cap` | 128 MiB | `CH patch 0033, Firecracker limit` | design goal, not measured | virtio-blk | request refused | [node/disks/operations.md](../node/disks/operations.md#requests) |
+| `remote.chain_index_mib` | 1024 | `[remote] chain_index_mib = 1024` | design goal, not measured | remote process | start refused before a byte of the chain is read | [node/remote-process.md](../node/remote-process.md#memory-bound) |
 | `remote.decoded_cache_mib` | 128 | `[remote] decoded_cache_mib = 128` | Evidence (sandbox-lab), M-97: 94 % hits against 19 % at 16 MiB | remote process | S3-FIFO eviction; aged every 60 s, two ages idle | [node/disks/roots.md](../node/disks/roots.md#served-bases) |
 | `remote_read.guest_read_deadline_secs` | 30 | `[remote_read] guest_read_deadline_secs = 30` | design goal, not measured | served reads | guest I/O error | [node/disks/roots.md](../node/disks/roots.md#served-bases) |
 | `remote_block.device.worker_stall_secs` | 120 | `worker_stall_secs = 120` | design goal, not measured | keeper | VM ended | [node/disks/README.md](../node/disks/README.md#failure-behavior) |

@@ -6,6 +6,7 @@ use agentrun_remote_reads::{CompleteDirectory, Naming, ObjectRef};
 
 use super::{open_disk, open_disk_kept, open_memory, read_whole};
 use crate::flatten::LocalObject;
+use crate::indexes::ChainIndexes;
 use crate::testkit::memory_chain;
 
 #[test]
@@ -39,7 +40,13 @@ fn a_chain_whose_objects_are_absent_or_whose_document_is_broken_is_refused() {
     let dirs = Arc::new(vec![CompleteDirectory::new(dir.path(), Naming::Name)]);
     assert!(open_memory(&chain.text, |o| LocalObject::over(Arc::clone(&dirs), o)).is_err());
     assert!(open_memory("{}", |o| LocalObject::over(Arc::clone(&dirs), o)).is_err());
-    assert!(open_disk("{}", |o| LocalObject::over(Arc::clone(&dirs), o)).is_err());
+    assert!(
+        open_disk("{}", &ChainIndexes::default(), |o| LocalObject::over(
+            Arc::clone(&dirs),
+            o
+        ))
+        .is_err()
+    );
 }
 
 #[test]
@@ -53,8 +60,9 @@ fn a_chain_of_layers_stored_whole_keeps_no_block_and_reads_the_same() {
         bytes: held.get(&object.name).cloned().unwrap_or_default(),
         reads: Arc::clone(&reads),
     };
-    let (_, plain) = open_disk(&text, source).unwrap();
-    let (_, kept) = open_disk_kept(&text, Some(&blocks), source).unwrap();
+    let indexes = ChainIndexes::default();
+    let (_, plain, _) = open_disk(&text, &indexes, source).unwrap();
+    let (_, kept, _) = open_disk_kept(&text, Some(&blocks), &indexes, source).unwrap();
     let mut scratch = ReadScratch::new();
     let size = 256 << 10;
     let mut one = vec![0u8; size];
@@ -140,7 +148,7 @@ fn with_bootstrap(
 ) {
     let held: std::collections::HashMap<_, _> = objects.into_iter().collect();
     let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    open_disk(text, |object: ObjectRef| Logged {
+    open_disk(text, &ChainIndexes::default(), |object: ObjectRef| Logged {
         name: object.name,
         bytes: held.get(&object.name).cloned().unwrap_or_default(),
         log: Arc::clone(&log),
@@ -175,9 +183,10 @@ fn a_disk_chain_opens_over_its_bootstrap_read_in_one_ask_and_reads_its_sources_a
         let (text, held) = bootstrapped_chain(inline);
         let log = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let asks = parking_lot::Mutex::new(Vec::new());
-        let (document, reader) = super::open_disk_kept_with(
+        let (document, reader, _room) = super::open_disk_kept_with(
             &text,
             None,
+            &ChainIndexes::default(),
             |wanted| {
                 asks.lock().push(wanted.len());
                 Ok(wanted
@@ -375,9 +384,10 @@ fn a_chain_read_that_waits_holds_no_pool_thread() {
         )
         .unwrap()
     };
-    let (_, reader) = super::open_disk_kept_with(
+    let (_, reader, room) = super::open_disk_kept_with(
         &text,
         None,
+        &ChainIndexes::default(),
         |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
         |object| broker.byte_source(object, ReadKind::Guest),
     )
@@ -386,6 +396,7 @@ fn a_chain_read_that_waits_holds_no_pool_thread() {
     gate.send(false).unwrap();
     let backing = super::ChainBacking::waiting(
         reader,
+        room,
         super::WaitingReads {
             broker: broker.clone(),
             objects: vec![object],
@@ -615,9 +626,10 @@ fn a_chain_read_whose_run_is_not_in_the_cache_answers_from_the_bytes_its_warm_de
             .unwrap()
         };
         let blocking = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (_, reader) = super::open_disk_kept_with(
+        let (_, reader, room) = super::open_disk_kept_with(
             &text,
             None,
+            &ChainIndexes::default(),
             |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
             |object| Blocking {
                 inner: broker.byte_source(object, ReadKind::Guest),
@@ -627,6 +639,7 @@ fn a_chain_read_whose_run_is_not_in_the_cache_answers_from_the_bytes_its_warm_de
         .unwrap();
         let backing = super::ChainBacking::waiting(
             reader,
+            room,
             super::WaitingReads {
                 broker: broker.clone(),
                 objects: vec![object],
@@ -831,9 +844,10 @@ fn a_ring_thread_s_look_at_a_chain_read_opens_no_entry_and_waits_on_nothing() {
         waits: std::sync::atomic::AtomicUsize::new(0),
     });
     let broker = broker_over(Arc::clone(&cache) as Arc<dyn ChunkStore>);
-    let (_, reader) = super::open_disk_kept_with(
+    let (_, reader, room) = super::open_disk_kept_with(
         &text,
         None,
+        &ChainIndexes::default(),
         |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
         |object| broker.byte_source(object, ReadKind::Guest),
     )
@@ -847,6 +861,7 @@ fn a_ring_thread_s_look_at_a_chain_read_opens_no_entry_and_waits_on_nothing() {
         .unwrap();
     let backing = super::ChainBacking::waiting(
         reader,
+        room,
         super::WaitingReads {
             broker: broker.clone(),
             objects: vec![object],
@@ -939,9 +954,10 @@ fn a_chain_read_whose_fetch_fails_or_hangs_fails_by_its_deadline_and_takes_no_pe
         .unwrap()
     };
     let blocking = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (_, reader) = super::open_disk_kept_with(
+    let (_, reader, room) = super::open_disk_kept_with(
         &text,
         None,
+        &ChainIndexes::default(),
         |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
         |object| Blocking {
             inner: broker.byte_source(object, ReadKind::Guest),
@@ -951,6 +967,7 @@ fn a_chain_read_whose_fetch_fails_or_hangs_fails_by_its_deadline_and_takes_no_pe
     .unwrap();
     let backing = super::ChainBacking::waiting(
         reader,
+        room,
         super::WaitingReads {
             broker: broker.clone(),
             objects: vec![object],
@@ -1055,9 +1072,10 @@ fn a_chain_read_s_last_resort_waits_for_a_waiting_read_permit_holding_no_thread(
         )
         .unwrap()
     };
-    let (_, reader) = super::open_disk_kept_with(
+    let (_, reader, room) = super::open_disk_kept_with(
         &text,
         None,
+        &ChainIndexes::default(),
         |wanted| crate::driver::read_granted_at_once(&broker, &[], wanted),
         |object| broker.byte_source(object, ReadKind::Guest),
     )
@@ -1065,6 +1083,7 @@ fn a_chain_read_s_last_resort_waits_for_a_waiting_read_permit_holding_no_thread(
     // No layer object is named to warm through: the read goes to its last resort at once.
     let backing = super::ChainBacking::waiting(
         reader,
+        room,
         super::WaitingReads {
             broker: broker.clone(),
             objects: Vec::new(),

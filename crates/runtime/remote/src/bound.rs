@@ -65,6 +65,8 @@ pub struct BoundSettings {
     pub stack_bytes: u64,
     /// `remote.decoded_cache_mib`.
     pub decoded_cache_mib: u64,
+    /// `remote.chain_index_mib`.
+    pub chain_index_mib: u64,
     /// `remote.window_budget_mib`.
     pub window_budget_mib: u64,
     /// `remote.background_budget`.
@@ -91,6 +93,7 @@ impl Default for BoundSettings {
             prefault_threads_node: 32,
             stack_bytes: 2 * MIB,
             decoded_cache_mib: 128,
+            chain_index_mib: 1_024,
             window_budget_mib: 512,
             background_budget: 128,
             demand_ceiling: 1024,
@@ -105,6 +108,11 @@ impl BoundSettings {
         } else {
             self.device_ring_threads
         }
+    }
+
+    /// What the indexes of all open disk chains may take.
+    pub fn chain_index_bytes(&self) -> u64 {
+        self.chain_index_mib.saturating_mul(MIB)
     }
 
     /// The serving runtime's blocking threads by default: the sum of the permit classes they
@@ -311,6 +319,7 @@ impl MemoryBound {
                 "buffers of device reads that wait",
                 crate::rooms::DETACHED_READ_BYTES,
             ),
+            ("indexes of open disk chains", settings.chain_index_bytes()),
             (
                 "first windows of guests' requests in flight",
                 settings.demand_ceiling * 256 * KIB,

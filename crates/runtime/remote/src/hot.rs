@@ -30,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 use crate::chains::{open_disk, open_memory};
 use crate::driver::{copies, granted, layer_objects};
 use crate::error::{RemoteError, Result};
+use crate::indexes::ChainIndexes;
 use crate::records::backing::LogicalExtent;
 use crate::records::jobs::{HotJob, HotOutcome, HotRange, JobKind};
 
@@ -51,8 +52,8 @@ pub struct Resolved {
     pub cut_bytes: u64,
 }
 
-/// `job`'s plan, read through `broker`. Blocking.
-pub fn resolve(job: &HotJob, broker: &RangeBroker) -> Result<Resolved> {
+/// `job`'s plan, read through `broker`; a disk's chain is open in `indexes` meanwhile. Blocking.
+pub fn resolve(job: &HotJob, broker: &RangeBroker, indexes: &ChainIndexes) -> Result<Resolved> {
     match job {
         HotJob::Memory {
             manifest,
@@ -108,7 +109,7 @@ pub fn resolve(job: &HotJob, broker: &RangeBroker) -> Result<Resolved> {
             ..
         } => {
             let copies = copies(grants);
-            let (document, reader) = open_disk(manifest, |object| {
+            let (document, reader, _room) = open_disk(manifest, indexes, |object| {
                 broker.byte_source(granted(object, &copies), ReadKind::Fill)
             })?;
             let plan: Vec<(u64, u64)> = if hint.is_empty() {
@@ -276,14 +277,15 @@ pub async fn warm(
     broker: &RangeBroker,
     job: &HotJob,
     kind: JobKind,
+    indexes: &ChainIndexes,
     stop: &CancellationToken,
 ) -> HotOutcome {
     let source = match job {
         HotJob::Disk { source, .. } | HotJob::Memory { source, .. } => source.clone(),
     };
-    let resolving = broker.clone();
-    let owned = job.clone();
-    let resolved = match tokio::task::spawn_blocking(move || resolve(&owned, &resolving)).await {
+    let (resolving, owned, indexes) = (broker.clone(), job.clone(), indexes.clone());
+    let resolving = move || resolve(&owned, &resolving, &indexes);
+    let resolved = match tokio::task::spawn_blocking(resolving).await {
         Ok(Ok(resolved)) => resolved,
         Ok(Err(error)) => return failed(error.to_string()),
         Err(error) => return failed(error.to_string()),

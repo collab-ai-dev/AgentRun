@@ -134,6 +134,7 @@ fn stalling(
         Arc::new(StoreDirs::new(vec![dir.join("hydrated")], 95)),
         Some(Arc::new(StoreDirs::new(vec![dir.join("publication")], 95))),
         FillSources {
+            indexes: Default::default(),
             engine: Arc::clone(&engine),
             cache: None,
             sources: vec![Arc::clone(stalled) as Arc<dyn RemoteSource>],

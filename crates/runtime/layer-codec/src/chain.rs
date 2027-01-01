@@ -8,7 +8,7 @@ use crate::decoded::{DecodedBlocks, KeptBlocks};
 use crate::error::{Refusal, Result, refuse};
 use crate::lsmt::{LSMT_SLOT, LsmtLayer, MAPPING_BYTES, SECTOR, SegmentMapping};
 use crate::source::{ByteSource, Window, again, read_at, read_held_at, withdraw_at};
-use crate::zfile::{ReadScratch, ZFile};
+use crate::zfile::{self, ReadScratch, ZFile};
 
 const ZFILE_MAGIC: &[u8; 8] = b"ZFile\0\x01\0";
 
@@ -265,6 +265,44 @@ impl<S: ByteSource> OpenLayer<S> {
             None => read_held_at(&window, offset, buf),
         }
     }
+}
+
+/// What an open decodes with, beside the indexes themselves: the records and the frames that hold
+/// an index's ends.
+const OPEN_SCRATCH: u64 = 1 << 20;
+
+/// The most bytes that the open of the chain that `document` describes holds at once, known before
+/// a byte of its objects is read: the bootstrap, the jump tables, and the indexes with their
+/// merge. A merged view has at most two mappings for each that went into it, since each ends at
+/// most one that lay there before and begins its rest again; and the last merge holds the views
+/// that it reads beside the one that it makes.
+///
+/// A compressed layer counts as one of 4 KiB blocks: its document does not name its blocks, and
+/// one of smaller blocks takes up to eight times the jump tables' part.
+pub fn open_bytes(document: &DiskChainDocument) -> u64 {
+    let mut entries = 0u64;
+    let (mut held, mut read) = (0u64, 0u64);
+    for layer in &document.lowers {
+        entries = entries.saturating_add(layer.index_entries);
+        // A layer stored whole is as long as its layer file, and has no table.
+        if layer.payload.length != layer.layer_size {
+            let (kept, most) = zfile::table_bytes(layer.layer_size);
+            held = held.saturating_add(kept);
+            read = read.max(most);
+        }
+    }
+    let bootstrap =
+        (document.bootstrap.iter()).fold(0u64, |sum, one| sum.saturating_add(one.extent.length));
+    let mapping = std::mem::size_of::<SegmentMapping>() as u64;
+    [
+        bootstrap,
+        held,
+        read,
+        entries.saturating_mul(4 * mapping),
+        OPEN_SCRATCH,
+    ]
+    .into_iter()
+    .fold(0, u64::saturating_add)
 }
 
 /// Refuses a layer of another disk than its chain's: one of a smaller disk would leave the
@@ -636,23 +674,32 @@ impl<S: ByteSource> ChainReader<S> {
 /// Lays `views`, each ordered and disjoint, over one another, the first at the bottom. The two
 /// neighbours that are smallest together are merged first, so many small layers over a large one
 /// go over the large one once and not once each.
-fn merged(mut views: Vec<Vec<SegmentMapping>>) -> Vec<SegmentMapping> {
+///
+/// No view takes room for more than two mappings for each that went into it ([`open_bytes`]).
+fn merged(views: Vec<Vec<SegmentMapping>>) -> Vec<SegmentMapping> {
+    // Beside each view, the mappings of the layers that went into it.
+    let mut views: Vec<_> = (views.into_iter().map(|view| (view.len(), view))).collect();
     while views.len() > 1 {
-        let together = |at: &usize| views.iter().skip(*at).take(2).map(Vec::len).sum::<usize>();
+        let together = |at: &usize| {
+            let pair = views.iter().skip(*at).take(2);
+            pair.map(|(_, view)| view.len()).sum::<usize>()
+        };
         let at = (0..views.len() - 1).min_by_key(together).unwrap_or(0);
-        let upper = views.remove(at + 1);
-        if let Some(lower) = views.get_mut(at) {
-            *lower = overlay(lower, &upper);
+        let (above, upper) = views.remove(at + 1);
+        if let Some((entries, lower)) = views.get_mut(at) {
+            *entries += above;
+            *lower = overlay(lower, &upper, 2 * *entries);
         }
     }
-    let mut view = views.pop().unwrap_or_default();
+    let mut view = views.pop().unwrap_or_default().1;
     view.shrink_to_fit();
     view
 }
 
-/// Lays `new` (ordered, disjoint) over `old` (ordered, disjoint).
-fn overlay(old: &[SegmentMapping], new: &[SegmentMapping]) -> Vec<SegmentMapping> {
-    let mut out = Vec::with_capacity(old.len() + new.len());
+/// Lays `new` (ordered, disjoint) over `old` (ordered, disjoint): at most `most` mappings. Each of
+/// `new` splits at most one of `old`, so the room is taken once and never grows.
+fn overlay(old: &[SegmentMapping], new: &[SegmentMapping], most: usize) -> Vec<SegmentMapping> {
+    let mut out = Vec::with_capacity(most.min(old.len() + 2 * new.len()));
     let mut rest = old.iter().copied();
     let mut current = rest.next();
     for b in new.iter().copied() {

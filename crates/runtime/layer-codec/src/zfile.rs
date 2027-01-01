@@ -164,6 +164,19 @@ enum Deltas {
     U32(Vec<u32>),
 }
 
+/// The smallest block that a plan of a chain's memory counts with: an image tool has to be asked
+/// for a smaller one.
+const PLANNED_BLOCK: u32 = 4_096;
+
+/// The most bytes that a ZFile of `original` decoded bytes in blocks of 4 KiB or larger takes for
+/// its jump table: what it holds open, and what its open reads beside that.
+pub(crate) fn table_bytes(original: u64) -> (u64, u64) {
+    let read = original
+        .div_ceil(u64::from(PLANNED_BLOCK))
+        .saturating_mul(4);
+    (JumpTable::most_bytes(original), read)
+}
+
 impl JumpTable {
     fn build(table: &[u8], data_start: u64, block: u32, min_frame: u32) -> Result<Self> {
         let frame_max = max_frame(block);
@@ -220,6 +233,14 @@ impl JumpTable {
             Deltas::U16(d) => d.len() as u64,
             Deltas::U32(d) => d.len() as u64,
         }
+    }
+
+    /// The most bytes of the table of a file of `original` decoded bytes in blocks of
+    /// [`PLANNED_BLOCK`] or larger, held open: two for a block and an eight-byte base for each
+    /// eight blocks. Larger blocks take less, with the wider deltas that they need as well.
+    fn most_bytes(original: u64) -> u64 {
+        let blocks = original.div_ceil(u64::from(PLANNED_BLOCK));
+        blocks.saturating_mul(3).saturating_add(8)
     }
 
     fn heap_bytes(&self) -> usize {

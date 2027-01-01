@@ -42,6 +42,7 @@ fn fills(root: &std::path::Path, source: Arc<MemorySource>, verify_digest: bool)
         Arc::new(StoreDirs::new(vec![root.join("hydrated")], 95)),
         Some(Arc::new(StoreDirs::new(vec![root.join("publication")], 95))),
         FillSources {
+            indexes: Default::default(),
             engine: Engine::new(EngineSettings::default()),
             cache: Some(cache),
             sources: vec![source as Arc<dyn RemoteSource>],
@@ -387,6 +388,7 @@ async fn a_fill_s_first_read_of_a_manifest_no_peer_holds_is_an_interest() {
         Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
         None,
         FillSources {
+            indexes: Default::default(),
             engine: Arc::clone(&engine),
             cache: None,
             sources: vec![source as Arc<dyn RemoteSource>],
@@ -436,6 +438,7 @@ async fn a_fill_waits_for_the_restores_settling_its_object_before_it_fetches() {
         Arc::new(StoreDirs::new(vec![dir.path().join("hydrated")], 95)),
         None,
         FillSources {
+            indexes: Default::default(),
             engine: Arc::clone(&engine),
             cache: Some(cache),
             sources: vec![Arc::clone(&source) as Arc<dyn RemoteSource>],

@@ -187,6 +187,10 @@ pub struct RemoteMetrics {
     pub decoded_cache_duplicate_decodes_total: Counter,
     /// The bytes of the merged indexes and the jump tables of the disk chains open now.
     pub disk_chain_index_bytes: Gauge,
+    /// The most bytes that these may take together.
+    pub disk_chain_index_bound_bytes: Gauge,
+    /// Opens of disk chains that found no room for their index.
+    pub disk_chains_refused_total: Counter,
     /// Requests that the shared devices answered.
     pub device_requests_total: Counter<WaitingKind, { WaitingKind::CARDINALITY }>,
     /// Those of them that waited on a fetch.

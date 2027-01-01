@@ -55,6 +55,7 @@ fn the_memory_bound_is_a_sum_of_bounded_terms() {
             .unwrap()
     };
     assert_eq!(term("decoded block cache"), 128 * mib);
+    assert_eq!(term("indexes of open disk chains"), 1_024 * mib);
     assert_eq!(term("decode buffer pool"), 32 * mib);
     assert_eq!(term("spare user-copy buffers"), 64 * mib);
     assert_eq!(term("documents in flight"), 2_048 * mib);

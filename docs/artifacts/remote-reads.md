@@ -758,6 +758,7 @@ member, whatever source a request names.
 | `remote.demand_ceiling` | 1024 | Guest-blocking requests in flight |
 | `remote.background_budget` | 128 | Background requests in flight |
 | `remote.window_budget_mib` | 512 | Window bytes on the wire |
+| `remote.chain_index_mib` | 1024 | The indexes of all open disk chains ([the memory bound](../node/remote-process.md#memory-bound)) |
 | `remote.decoded_cache_mib` | 128 | Decoded block cache |
 
 ## Open work

@@ -862,6 +862,8 @@ pub fn state_memory(settings: &BoundSettings) -> Result<()> {
     let bound = MemoryBound::of(settings)?;
     let total = bound.total();
     (METRICS.memory_bound_bytes).set(i64::try_from(total).unwrap_or(i64::MAX));
+    (METRICS.disk_chain_index_bound_bytes)
+        .set(i64::try_from(settings.chain_index_bytes()).unwrap_or(i64::MAX));
     let terms = bound
         .terms
         .iter()
