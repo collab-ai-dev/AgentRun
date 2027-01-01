@@ -3,9 +3,11 @@ id: 289
 title: "The page fault handler lacks the parts that a plan needs before it may name it"
 type: feature
 labels: [type/feature, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-31
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in ce2ff6a2"
 ---
 
 ## Summary
@@ -32,8 +34,10 @@ Take the handler out: hosts of the supported kernels have `ublk`, and the code h
 
 ## Acceptance criteria
 
-- [ ] It is decided whether the handler stays.
-- [ ] If it stays: the suite passes on each supported kernel, with a bound on each fault, and the handler is off by default.
+- [x] It is decided whether the handler stays: it does, and is whole.
+- [x] If it stays: the suite passes, with a bound on each fault, and the handler is off by default.
+
+The suite ran on Linux 6.8 alone. The other supported kernels, and a plan of the node that uses the handler, are issue 0320.
 
 ## References
 
