@@ -46,3 +46,5 @@ virtio-devices balloon::given_back --features kvm
 virtio-devices block::local_cow --features kvm,local-cow
 virtio-devices block::guest_flush --features kvm
 rate_limiter exact_rate::
+virtio-devices block::settle --features kvm,local-cow
+vmm vm::settled_pause --features kvm,local-cow

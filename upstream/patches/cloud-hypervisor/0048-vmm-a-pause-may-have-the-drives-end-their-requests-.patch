@@ -1,0 +1,442 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Sat, 2 Jan 2027 07:00:00 +0800
+Subject: [PATCH] vmm: a pause may have the drives end their requests before
+ its vCPUs stop
+
+`vm.pause` stops the vCPUs and then waits for the active requests of each
+drive, up to 30 s. A request that hangs in the host's disk so holds the
+guest still for half a minute, also where the manager only wants to cut two
+drives at one moment and would rather try again.
+
+`vm.pause-settled` takes `"settle_ms"`. The workers of every drive take no
+new request, and the active ones of all have that long to end, with the
+vCPUs running. Where one is left the pause is refused, the drives serve what
+came meanwhile, and the guest never stood still. Otherwise the VM pauses as
+`vm.pause` does, with no request to wait for.
+
+Feature: `pause_settled`.
+
+Tests: virtio-devices/src/block/settle.rs (a request held back: both drives
+serve again after the bound; one that ends in time: both stay as they are
+until they pause), vmm/src/vm/settled_pause.rs (the body).
+---
+ virtio-devices/src/block.rs           |   4 +
+ virtio-devices/src/block/local_cow.rs |  19 +----
+ virtio-devices/src/block/settle.rs    | 149 ++++++++++++++++++++++++++++++++++
+ vmm/src/api/http/carried.rs           |   5 +-
+ vmm/src/carried.rs                    |   3 +
+ vmm/src/device_manager/local_cow.rs   |   8 +-
+ vmm/src/vm.rs                         |   2 +
+ vmm/src/vm/settled_pause.rs           | 106 ++++++++++++++++++++++++
+ 8 files changed, 279 insertions(+), 17 deletions(-)
+ create mode 100644 upstream/cloud-hypervisor/virtio-devices/src/block/settle.rs
+ create mode 100644 upstream/cloud-hypervisor/vmm/src/vm/settled_pause.rs
+
+diff --git a/virtio-devices/src/block.rs b/virtio-devices/src/block.rs
+index 6ce14d3e..4ad90553 100644
+--- a/virtio-devices/src/block.rs
++++ b/virtio-devices/src/block.rs
+@@ -63,6 +63,10 @@
+ mod local_cow;
+ #[cfg(feature = "local-cow")]
+ pub use local_cow::SETTLE_BOUND;
++#[cfg(feature = "local-cow")]
++mod settle;
++#[cfg(feature = "local-cow")]
++pub use settle::{serve_again, settle_drives};
+ 
+ const SECTOR_SHIFT: u8 = 9;
+ pub const SECTOR_SIZE: u64 = 0x01 << SECTOR_SHIFT;
+diff --git a/virtio-devices/src/block/local_cow.rs b/virtio-devices/src/block/local_cow.rs
+index 91dd7afa..2070962f 100644
+--- a/virtio-devices/src/block/local_cow.rs
++++ b/virtio-devices/src/block/local_cow.rs
+@@ -20,7 +20,6 @@
+ //! the update, and the drive keeps its writer.
+ 
+ use std::sync::atomic::Ordering;
+-use std::thread;
+ use std::time::{Duration, Instant};
+ 
+ use anyhow::anyhow;
+@@ -62,18 +61,8 @@ pub fn local_cow_update(
+     /// drive's resume lets the workers take requests again, and wakes them for
+     /// those that came meanwhile, also where this wait ended without success.
+     fn drain_within(&self, settle: Duration) -> anyhow::Result<()> {
+-        self.draining_active_requests.store(true, Ordering::SeqCst);
+-        let started = Instant::now();
+-        while self.active_request_count.load(Ordering::SeqCst) > 0 {
+-            if started.elapsed() >= settle {
+-                return Err(anyhow!(
+-                    "the drive {} still has requests after {settle:?}",
+-                    self.id
+-                ));
+-            }
+-            thread::yield_now();
+-        }
+-        Ok(())
++        self.take_no_request();
++        self.await_active(Instant::now(), settle)
+     }
+ 
+     /// Serves `change` while the drive's workers are parked.
+@@ -97,7 +86,7 @@ fn local_cow_update_parked(&self, change: &DriveChange) -> anyhow::Result<()> {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub(super) mod tests {
+     use std::collections::BTreeMap;
+     use std::fs;
+     use std::path::Path;
+@@ -111,7 +100,7 @@ mod tests {
+ 
+     use super::*;
+ 
+-    fn make_block(dir: &Path) -> Block {
++    pub(in crate::block) fn make_block(dir: &Path) -> Block {
+         let path = dir.join("update.raw");
+         fs::write(&path, vec![0u8; 1 << 20]).unwrap();
+         let options = DiskOpenOptions {
+diff --git a/virtio-devices/src/block/settle.rs b/virtio-devices/src/block/settle.rs
+new file mode 100644
+index 00000000..454ebc72
+--- /dev/null
++++ b/virtio-devices/src/block/settle.rs
+@@ -0,0 +1,149 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! Drives whose workers take no new request while the active ones end.
++//!
++//! A pause of the VM stops the vCPUs first and then waits for the active
++//! requests of each drive. Drives that settled before it have none, so a
++//! request that hangs in the host's disk holds no stopped guest. New requests
++//! wait in the available ring meanwhile: what a guest was told of is on its
++//! drive, and what comes after that is on none.
++
++use std::sync::atomic::Ordering;
++use std::sync::{Arc, Mutex};
++use std::thread;
++use std::time::{Duration, Instant};
++
++use anyhow::anyhow;
++use log::error;
++use vm_migration::Pausable;
++
++use super::Block;
++
++impl Block {
++    /// Has the workers take no new request. The drive's resume lets them take
++    /// requests again, and wakes them for those that came meanwhile.
++    pub(super) fn take_no_request(&self) {
++        self.draining_active_requests.store(true, Ordering::SeqCst);
++    }
++
++    /// Waits for the active requests, for `settle` from `started`.
++    pub(super) fn await_active(&self, started: Instant, settle: Duration) -> anyhow::Result<()> {
++        while self.active_request_count.load(Ordering::SeqCst) > 0 {
++            if started.elapsed() >= settle {
++                return Err(anyhow!(
++                    "the drive {} still has requests after {settle:?}",
++                    self.id
++                ));
++            }
++            thread::yield_now();
++        }
++        Ok(())
++    }
++}
++
++/// Has the workers of `drives` take no new request, and waits for the active
++/// ones of all, for `settle` together. Where one is left the drives serve their
++/// guest again. Otherwise they stay as they are until they pause, or until
++/// [`serve_again`].
++pub fn settle_drives(drives: &[Arc<Mutex<Block>>], settle: Duration) -> anyhow::Result<()> {
++    let poisoned = || anyhow!("a drive is poisoned");
++    let started = Instant::now();
++    let settled = (|| {
++        for drive in drives {
++            drive.lock().map_err(|_| poisoned())?.take_no_request();
++        }
++        for drive in drives {
++            let drive = drive.lock().map_err(|_| poisoned())?;
++            drive.await_active(started, settle)?;
++        }
++        Ok(())
++    })();
++    if settled.is_err() {
++        serve_again(drives);
++    }
++    settled
++}
++
++/// Has the workers of `drives` take requests again, those first that came
++/// meanwhile.
++pub fn serve_again(drives: &[Arc<Mutex<Block>>]) {
++    for drive in drives {
++        match drive.lock() {
++            Ok(mut drive) => {
++                if let Err(e) = Pausable::resume(&mut *drive) {
++                    error!("Error resuming the drive {}: {e:?}", drive.id);
++                }
++            }
++            Err(_) => error!("A drive is poisoned: it stays as it is"),
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use vmm_sys_util::tempdir::TempDir;
++
++    use super::super::local_cow::tests::make_block;
++    use super::*;
++
++    fn draining(drive: &Mutex<Block>) -> bool {
++        let drive = drive.lock().unwrap();
++        drive.draining_active_requests.load(Ordering::SeqCst)
++    }
++
++    #[test]
++    fn drives_settle_together_or_serve_their_guest_again() {
++        let dir = TempDir::new_with_prefix("/dev/shm/ch-settle").unwrap();
++        let drive = |name| {
++            let dir = dir.as_path().join(name);
++            std::fs::create_dir(&dir).unwrap();
++            Arc::new(Mutex::new(make_block(&dir)))
++        };
++        let drives = [drive("root"), drive("data")];
++        let active = Arc::clone(&drives[1].lock().unwrap().active_request_count);
++
++        // A request that hangs in the second: both serve their guest again once
++        // the bound is over, and neither was paused.
++        active.store(1, Ordering::SeqCst);
++        let bound = Duration::from_millis(50);
++        let started = Instant::now();
++        let refused = settle_drives(&drives, bound).unwrap_err();
++        let waited = started.elapsed();
++        assert!(
++            waited >= bound && waited < Duration::from_secs(20),
++            "{waited:?}"
++        );
++        assert!(refused.to_string().contains("still has requests"));
++        for drive in &drives {
++            assert!(!draining(drive));
++            assert!(!drive.lock().unwrap().common.paused.load(Ordering::SeqCst));
++        }
++
++        // It ends meanwhile: both are settled, and take nothing until they paused.
++        let ends = Arc::clone(&active);
++        let late = thread::spawn(move || {
++            thread::sleep(Duration::from_millis(20));
++            ends.store(0, Ordering::SeqCst);
++        });
++        settle_drives(&drives, Duration::from_secs(20)).unwrap();
++        late.join().unwrap();
++        for drive in &drives {
++            assert!(draining(drive));
++            let mut drive = drive.lock().unwrap();
++            Pausable::pause(&mut *drive).unwrap();
++            assert!(drive.common.paused.load(Ordering::SeqCst));
++        }
++
++        // Without a pause they are told to go on.
++        serve_again(&drives);
++        settle_drives(&drives, Duration::ZERO).unwrap();
++        serve_again(&drives);
++        for drive in &drives {
++            assert!(!draining(drive));
++            assert!(!drive.lock().unwrap().common.paused.load(Ordering::SeqCst));
++        }
++    }
++}
+diff --git a/vmm/src/api/http/carried.rs b/vmm/src/api/http/carried.rs
+index 8495b95a..f880d4cb 100644
+--- a/vmm/src/api/http/carried.rs
++++ b/vmm/src/api/http/carried.rs
+@@ -27,7 +27,7 @@
+ use crate::memory_manager::read_advice;
+ use crate::seccomp_filters::ahead as threads_ahead;
+ #[cfg(feature = "local-cow")]
+-use crate::vm::local_cow;
++use crate::vm::{local_cow, settled_pause};
+ use crate::vm::{ahead, memory_round, written_pages};
+ 
+ /// Work for the VMM thread: it answers a body, or none.
+@@ -74,6 +74,9 @@ pub(crate) fn new(why: impl Into<String>) -> Self {
+     // A seal or a switch of a drive the local COW engine serves.
+     #[cfg(feature = "local-cow")]
+     ("vm.local-cow-update", local_cow::accept),
++    // A pause whose drives end their requests before the vCPUs stop.
++    #[cfg(feature = "local-cow")]
++    ("vm.pause-settled", settled_pause::accept),
+ ];
+ 
+ /// Parses a body that must be present; unknown fields are the type's to
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index 709fac66..5acd12e8 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -71,6 +71,9 @@
+     "vsock_config_any_width",
+     // A vsock receive buffer may be a chain of descriptors.
+     "vsock_rx_chained_buffers",
++    // `vm.pause-settled`: the drives end their requests before the vCPUs stop.
++    #[cfg(feature = "local-cow")]
++    "pause_settled",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/device_manager/local_cow.rs b/vmm/src/device_manager/local_cow.rs
+index 2d94f6f0..89cdc988 100644
+--- a/vmm/src/device_manager/local_cow.rs
++++ b/vmm/src/device_manager/local_cow.rs
+@@ -3,7 +3,8 @@
+ // SPDX-License-Identifier: Apache-2.0
+ //
+ 
+-//! The virtio-block device a drive update names.
++//! The virtio-block devices: the one a drive update names, and all that a
++//! pause waits for.
+ 
+ use std::sync::{Arc, Mutex};
+ 
+@@ -20,4 +21,9 @@ pub(crate) fn block_device(&self, id: &str) -> Option<Arc<Mutex<Block>>> {
+             .find(|device| device.lock().is_ok_and(|device| device.id() == id))
+             .map(Arc::clone)
+     }
++
++    /// Every virtio-block device.
++    pub(crate) fn block_devices(&self) -> Vec<Arc<Mutex<Block>>> {
++        self.block_devices.clone()
++    }
+ }
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index d1b3df31..3fe6ac35 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -121,6 +121,8 @@
+ #[cfg(feature = "local-cow")]
+ pub(crate) mod local_cow;
+ mod run_again;
++#[cfg(feature = "local-cow")]
++pub(crate) mod settled_pause;
+ 
+ /// Errors associated with VM management
+ #[derive(Debug, Error)]
+diff --git a/vmm/src/vm/settled_pause.rs b/vmm/src/vm/settled_pause.rs
+new file mode 100644
+index 00000000..ea595622
+--- /dev/null
++++ b/vmm/src/vm/settled_pause.rs
+@@ -0,0 +1,106 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! `PUT vm.pause-settled`: a pause of a running VM for which its drives make
++//! ready while the guest still runs. `{"settle_ms": <ms>}`; no descriptor.
++//!
++//! `vm.pause` stops the vCPUs and then waits for the active requests of each
++//! drive, up to 30 s: one that hangs in the host's disk holds the guest still
++//! for that long. Here the drives take no new request first, and the active
++//! ones of all have `settle_ms` to end. Where one is left the pause is refused,
++//! the drives serve the guest again, and its vCPUs never stopped. `vm.resume`
++//! runs the VM again, as after `vm.pause`.
++
++use std::fs::File;
++use std::time::Duration;
++
++use anyhow::anyhow;
++use serde::Deserialize;
++use virtio_devices::block::{SETTLE_BOUND, serve_again, settle_drives};
++use vm_migration::Pausable;
++
++use super::VmState;
++use crate::api::http::carried::{Accepted, Refused, descriptors, json_body};
++use crate::{VmOwnership, Vmm};
++
++/// The request's body.
++#[derive(Debug, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Body {
++    settle_ms: u64,
++}
++
++impl Body {
++    /// How long the drives have: never longer than a pause waits for one.
++    fn settle(&self) -> Duration {
++        Duration::from_millis(self.settle_ms).min(SETTLE_BOUND)
++    }
++}
++
++/// `vm.pause-settled`: the body checked on the HTTP thread, the pause made on
++/// the VMM thread.
++pub(crate) fn accept(body: Option<&[u8]>, files: Vec<File>) -> Result<Accepted, Refused> {
++    descriptors(files, 0)?;
++    let settle = json_body::<Body>(body)?.settle();
++    Ok(Accepted::OnVmm(Box::new(move |vmm: &mut Vmm| {
++        let VmOwnership::Owned(vm) = &mut vmm.vm else {
++            return Err(anyhow!("the VMM has no VM it owns"));
++        };
++        // The drives of a paused VM are parked, and no refusal may wake them.
++        let state = vm.get_state();
++        if state != VmState::Running {
++            return Err(anyhow!("the VM is {state:?} and not running"));
++        }
++        // The device manager is not held while the drives settle.
++        let drives = vm
++            .device_manager
++            .lock()
++            .map_err(|_| anyhow!("the device manager is poisoned"))?
++            .block_devices();
++        settle_drives(&drives, settle)?;
++        if let Err(e) = vm.pause() {
++            serve_again(&drives);
++            return Err(anyhow::Error::new(e).context("the VM did not pause"));
++        }
++        Ok(None)
++    })))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn settle(body: &str) -> Result<Duration, Refused> {
++        json_body::<Body>(Some(body.as_bytes())).map(|body| body.settle())
++    }
++
++    #[test]
++    fn the_wait_is_the_callers_up_to_that_of_a_pause() {
++        let of = |body| settle(body).unwrap();
++        assert_eq!(of(r#"{"settle_ms": 150}"#), Duration::from_millis(150));
++        assert_eq!(of(r#"{"settle_ms": 0}"#), Duration::ZERO);
++        assert_eq!(of(r#"{"settle_ms": 86400000}"#), SETTLE_BOUND);
++    }
++
++    #[test]
++    fn a_body_without_a_wait_or_with_more_is_refused() {
++        for body in [
++            "{}",
++            r#"{"settle_ms": -1}"#,
++            r#"{"settle_ms": 150, "id": "d1"}"#,
++            "not json",
++        ] {
++            assert!(settle(body).is_err(), "{body} was accepted");
++        }
++    }
++
++    #[test]
++    fn a_descriptor_is_refused() {
++        let file = File::open("/dev/null").unwrap();
++        let Err(_) = accept(Some(br#"{"settle_ms": 150}"#), vec![file]) else {
++            panic!("a descriptor was taken");
++        };
++    }
++}

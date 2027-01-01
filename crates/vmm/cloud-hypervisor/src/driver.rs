@@ -62,8 +62,8 @@ use crate::advice::ReadAdvice;
 use crate::api::ApiClient;
 use crate::api::endpoint;
 use crate::api::model::{
-    CreateVmAheadBody, FsConfig, PciDeviceInfo, RemoveDeviceBody, ResizeBody, ThreadsAhead, VmInfo,
-    VmState, VmmPing,
+    CreateVmAheadBody, FsConfig, PauseSettled, PciDeviceInfo, RemoveDeviceBody, ResizeBody,
+    ThreadsAhead, VmInfo, VmState, VmmPing,
 };
 use crate::config::CloudHypervisorConfig;
 use crate::desktop::{DesktopDevices, POINTERS, framebuffer, make_display_dir};
@@ -1076,18 +1076,19 @@ impl Inner {
         error.into_driver(operation, disposition)
     }
 
-    /// A failed `vm.pause`: done only if `vm.info` reports Paused; `still_running` where it
-    /// reports running; else `gone` or `indeterminate`.
+    /// A failed pause: done only if `vm.info` reports Paused; `where_it_runs` where it reports
+    /// running; else `gone` or `indeterminate`.
     pub(crate) fn after_failed_pause(
         &self,
         vm: &ChVm,
         operation: &'static str,
         error: ChError,
+        where_it_runs: Disposition,
     ) -> Result<()> {
         match self.info(vm) {
             Ok(info) if info.state == VmState::Paused => Ok(()),
             Ok(info) if info.state == VmState::Running => {
-                Err(error.into_driver(operation, Disposition::StillRunning))
+                Err(error.into_driver(operation, where_it_runs))
             }
             _ if self.exited(vm) => Err(error.into_driver(operation, Disposition::Gone)),
             _ => Err(error.into_driver(operation, Disposition::Indeterminate)),
@@ -1116,7 +1117,25 @@ impl Inner {
         let deadline = Instant::now() + self.config.timeouts.pause_resume;
         match vm.api.put_empty(endpoint::PAUSE, &[], deadline) {
             Ok(_) => Ok(()),
-            Err(error) => self.after_failed_pause(vm, operation, error),
+            Err(error) => self.after_failed_pause(vm, operation, error, Disposition::StillRunning),
+        }
+    }
+
+    /// Pauses a running VM whose drives end their requests first, within `settle`. Where one of
+    /// them hangs the VMM refuses it: `not_applied`, and the guest never stood still.
+    pub(crate) fn pause_settled(
+        &self,
+        vm: &ChVm,
+        operation: &'static str,
+        settle: Duration,
+    ) -> Result<()> {
+        let body = PauseSettled {
+            settle_ms: u64::try_from(settle.as_millis()).unwrap_or(u64::MAX),
+        };
+        let deadline = Instant::now() + settle + self.config.timeouts.pause_resume;
+        match vm.api.put(endpoint::PAUSE_SETTLED, &body, &[], deadline) {
+            Ok(_) => Ok(()),
+            Err(error) => self.after_failed_pause(vm, operation, error, Disposition::NotApplied),
         }
     }
 

@@ -71,6 +71,9 @@ const FEATURES: &[&str] = &[
     "vsock_config_any_width",
     // A vsock receive buffer may be a chain of descriptors.
     "vsock_rx_chained_buffers",
+    // `vm.pause-settled`: the drives end their requests before the vCPUs stop.
+    #[cfg(feature = "local-cow")]
+    "pause_settled",
 ];
 
 /// The feature strings of the carried changes.

@@ -952,12 +952,13 @@ fn a_list_of_disks_is_cut_under_the_names_given_while_the_guest_runs() {
     assert_eq!(
         api.endpoints()[before..],
         [
-            "vm.pause",
+            "vm.pause-settled",
             "vm.local-cow-update",
             "vm.local-cow-update",
             "vm.resume"
         ]
     );
+    assert_eq!(body(&api, "vm.pause-settled")["settle_ms"], 150);
     assert_eq!(
         both.iter().map(|cut| cut.drive).collect::<Vec<_>>(),
         [1, data]
@@ -1010,6 +1011,39 @@ fn a_disk_whose_request_hangs_keeps_its_writer_and_the_guest_runs() {
     // serves: the old writer is not sealed, and every file of the move is kept.
     assert!(!is_sealed(&writer).unwrap());
     assert!(node.path("chain").join("w1.data.cow").exists());
+}
+
+#[test]
+fn a_guest_does_not_stand_still_for_two_disks_where_a_request_of_one_hangs() {
+    let node = node();
+    let (description, data) = with_versioned_disk(&node);
+    let vm = node.create(&description).unwrap();
+    let api = api(&node, &vm);
+    let both = [disk_cut(1, "w1.root.cow"), disk_cut(data, "w1.data.cow")];
+    let hangs = "the drive still has requests after 150ms";
+    api.script("vm.pause-settled", Reply::Status(500, hangs.into()));
+    let before = api.endpoints().len();
+    let error = node.driver.cut_disks(op(), &vm, &both).unwrap_err();
+    // The VMM says that the guest runs: no disk was cut, and nothing has to be run again.
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    assert!(format!("{error:?}").contains(hangs), "{error:?}");
+    assert_eq!(api.endpoints()[before..], ["vm.pause-settled", "vm.info"]);
+    assert_eq!(vm.phase(), VmPhase::Running);
+
+    // Where the VMM does not say how the guest is, it is told to run.
+    api.script("vm.pause-settled", Reply::Status(500, hangs.into()));
+    api.script("vm.info", Reply::Close);
+    let before = api.endpoints().len();
+    let error = node.driver.cut_disks(op(), &vm, &both).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate, "{error:?}");
+    assert_eq!(
+        api.endpoints()[before..],
+        ["vm.pause-settled", "vm.info", "vm.resume"]
+    );
+
+    // The names are as good as new.
+    let cuts = node.driver.cut_disks(op(), &vm, &both).unwrap();
+    assert_eq!(cuts.len(), 2);
 }
 
 #[test]

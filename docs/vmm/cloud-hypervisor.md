@@ -45,7 +45,7 @@ no thread.
 
 | Required features | Desktop features (macOS) |
 |---|---|
-| `mapped_memory_chain`, `direct_memory_snapshot`, `memory_layers`, `written_pages_from_dirty_log`, `cold_memory_layers`, `net_tx_rate_limit`, `vcpu_cgroup`, `virtio_mem_whole_region`, `rate_limit_update`, `tap_mac_refused`, `memory_read_advice`, `restore_memory_runs`, `restore_owned_net_queues`, `restore_clock_continues`, `vm_ahead`, `threads_ahead`, `restore_irq_routes_at_once`, `memory_rounds`, `cold_memory_rounds`, `memory_skip_zero`, `local_cow_update`, `local_cow_settle_bound`, `no_guest_flush` (the local COW engine is a build feature, `local-cow`, not a listed string) | `pci_bar_window_move`, `pci_bar_window_restore`, `display_framebuffer`, `virtio_input`, `virtio_early_queue_enable`, `vsock_config_any_width`, `vsock_rx_chained_buffers` |
+| `mapped_memory_chain`, `direct_memory_snapshot`, `memory_layers`, `written_pages_from_dirty_log`, `cold_memory_layers`, `net_tx_rate_limit`, `vcpu_cgroup`, `virtio_mem_whole_region`, `rate_limit_update`, `tap_mac_refused`, `memory_read_advice`, `restore_memory_runs`, `restore_owned_net_queues`, `restore_clock_continues`, `vm_ahead`, `threads_ahead`, `restore_irq_routes_at_once`, `memory_rounds`, `cold_memory_rounds`, `memory_skip_zero`, `local_cow_update`, `local_cow_settle_bound`, `no_guest_flush`, `pause_settled` (the local COW engine is a build feature, `local-cow`, not a listed string) | `pci_bar_window_move`, `pci_bar_window_restore`, `display_framebuffer`, `virtio_input`, `virtio_early_queue_enable`, `vsock_config_any_width`, `vsock_rx_chained_buffers` |
 
 ## The calls the node makes
 
@@ -54,7 +54,7 @@ no thread.
 | Stock | Spawn, with its own `vms/<backend id>` and its `capture/` in every delta root ([vmm/jail.md](jail.md#filesystem-ruleset)); wait for the API socket (15 s); `PUT vmm.create-vm-ahead {nested: false, smt: false}`; `PUT vmm.threads-ahead {vcpus: 1, block: 1 or 2, net: 1, net_ctl: 1, vsock: 1, rng: 1, balloon: 1 where one is wanted}` |
 | Boot | Raise `memory.max`; for a resizable VM write the `vcpus/` child's `cpu.max`, then `PUT vm.vcpu-cgroup` with its descriptor; lay out the root, tools and drives; `PUT vm.create` (`cpus` with the CPU profile file where a template applies, `kvm_hyperv` for Windows, `max_phys_bits`; `memory`; `payload`; `serial {mode: Null}`, `console {mode: Off}`; `vsock {cid: 3}`; `balloon {size: 0, deflate_on_oom: true, free_page_reporting: true}` where the launch has one and reporting is on; display and input for a desktop; `disks`: the root, the tools at its slot, the lowers and data disks, writable ones with `num_queues` and `queue_size: 128` and the optimal I/O size; `pmem`; `fs`); for each NIC `PUT vm.add-net` with its queue descriptor; `PUT vm.boot`; move the vsock and pointer sockets and remove the staging directory |
 | Restore | Raise `memory.max`; `PUT vm.vcpu-cgroup`; lay out the disks; stage `restore/` ([Restore request](#restore-request)) and make it readable by the VMMs' group; lay out the memory layers; in a burst `PUT vm.memory-read-advice {advice: random}`; `PUT vm.restore` ([Restore request](#restore-request); descriptors: the NIC queues, the run table, the layers newest first, the pagemap last; timeout the larger of 10 s and the memory at 64 MiB/s); move the sockets and redraw a desktop; `PUT vm.add-fs` for each filesystem mount. The guest runs at `PUT vm.resume` |
-| Pause, resume | `PUT vm.pause` (on failure `vm.info` must read Paused); `PUT vm.resume` |
+| Pause, resume | `PUT vm.pause`, or `PUT vm.pause-settled {settle_ms}` for a cut of two disks (on failure `vm.info` must read Paused); `PUT vm.resume` |
 | Snapshot | `PUT vm.pause`; `PUT vm.snapshot {destination_url, memory_layer_offset?, memory_zero_base?, memory_skip_zero?}` (`memory_skip_zero` only for an image) with the layer's (and the pagemap's) descriptors; `PUT vm.local-cow-update` (seal or switch); `PUT vm.written-pages {source: dirty_log}` where it applies; `PUT vm.resume` (the rest is built after). Rounds use `PUT vm.memory-round` |
 | Resize | `PUT vm.resize {desired_ram}` (boot memory plus the plugged size, in bytes), skipped where `vm.info` already asks for it; poll `GET vm.info`; `PUT vm.rate-limit {id (root, data disk or NIC), rate_limiter_config or {}}` |
 | Resize proofs (node start) | vCPU resize: no call (the binary's `vcpu_cgroup`, Linux 6.0, and a scratch leaf with a threaded `vcpus` child, [vmm/host-qualification.md](host-qualification.md#feature-matrix)). Memory: in a VMM spawned as a fixed VM's, `PUT vm.create` (1 vCPU, 128 MiB, `hotplug_method: VirtioMem`, `hotplug_size` 128 MiB, no disk, `memhp_default_state=online_movable`, a root the kernel waits for); `PUT vm.boot`; `PUT vm.resize {desired_ram: 256 MiB}` and `GET vm.info` polled every 5 ms until `memory_actual_size` holds the step (10 s for the boot and 5 s); `PUT vm.resize {desired_ram: 128 MiB}` and `vm.info` polled within 5 s; `SIGKILL` |
@@ -141,11 +141,13 @@ TAP the jail reuses for the next guest.
 | Discard | Discard and write-zeroes are capped at 128 MiB (262144 sectors); a whole-disk trim never holds a queue's thread |
 | Optimal I/O size | `DiskConfig.guest_optimal_io_size` (bytes) overrides the reported optimal I/O size; the node sets half the read-ahead it wants, so a guest kernel does not read ahead 8 MiB on a file-backed disk |
 | Seccomp | VMM thread: `flock`, `fstatfs`, the identity ioctls |
-| Features | `local_cow_update`, `local_cow_settle_bound` (the engine itself is a build feature, not a listed string) |
+| Settled pause | `PUT vm.pause-settled {"settle_ms": <ms>}` pauses a running VM whose drives make ready first: the workers of every drive take no new request, and the active ones of all have `settle_ms` together (at most 30,000) to end, with the vCPUs running. Where one is left the request fails, the drives serve what came meanwhile, and the vCPUs never stopped. Otherwise the VM pauses as by `vm.pause`, with no request to wait for. A VM that does not run is refused, and its drives stay as they are |
+| Features | `local_cow_update`, `local_cow_settle_bound`, `pause_settled` (the engine itself is a build feature, not a listed string) |
 
 The node cuts a running guest's disks with `local_cow.settle_wait_ms` (150) as the bound. One disk is cut with no stop of
-the guest. Two are cut between one `vm.pause` and one `vm.resume`, so that they are of one moment
-([node/disks/versions.md](../node/disks/versions.md)).
+the guest. Two are cut between one `vm.pause-settled`, which has the same bound, and one `vm.resume`, so that they are of
+one moment ([node/disks/versions.md](../node/disks/versions.md)). A capture pauses with `vm.pause` and its 30 s: its
+caller waits longer, and a refused capture costs more.
 
 ## No flush for the guest
 

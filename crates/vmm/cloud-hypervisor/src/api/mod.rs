@@ -28,6 +28,8 @@ pub mod endpoint {
     pub const RESTORE: &str = "vm.restore";
     /// `PUT`: pauses the vCPUs and the devices.
     pub const PAUSE: &str = "vm.pause";
+    /// `PUT`: has a running VM's drives end their requests, then pauses it.
+    pub const PAUSE_SETTLED: &str = "vm.pause-settled";
     /// `PUT`: resumes a paused VM.
     pub const RESUME: &str = "vm.resume";
     /// `GET`: the VM's state, configuration and devices.

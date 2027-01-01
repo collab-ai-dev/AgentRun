@@ -72,8 +72,8 @@ tell.
 and before the first cut, and runs them again after the last: between two cuts a guest could sync a write to the
 disk that is cut already and then write to the other, and the version would hold the later write without the
 earlier. One disk needs no stop, since the VMM seals it between two requests of the guest. The resume is tried
-three times and is made also where the stop itself answered an error, which may have stopped them all the same:
-the failure of a cut is worth less than a guest that stays stopped. After three failed resumes the guest is
+three times and is made also where the stop itself answered an error, which may have stopped them all the same
+(not where the VMM says that the guest runs): the failure of a cut is worth less than a guest that stays stopped. After three failed resumes the guest is
 suspended, and the call answers `indeterminate` with that said. The node keeps such a guest in a list in memory, and
 the sweep asks its VMM again every 10 s, under the sandbox's lock and on a thread of its own, until the guest runs.
 A guest that was paused or started again meanwhile leaves the list unasked: its memory may have been saved, and it
@@ -82,9 +82,10 @@ and the simulated backend take the resume from one shared function, so that all 
 times.
 
 A backend states `disk_versions` where it does this: Firecracker, Cloud Hypervisor (Linux guests), and the simulated
-backend, whose disks are the node's own chain files. The two VMMs differ in one point: the stop of a Cloud Hypervisor
-guest waits for the requests of all its devices, up to 30 s where one hangs in the host's disk, and the cut of two
-disks is refused then with the guest running again.
+backend, whose disks are the node's own chain files. A request that hangs in the host's disk refuses a cut of two
+disks on both VMMs. Cloud Hypervisor has the drives end their requests before it stops the vCPUs, within
+`local_cow.settle_wait_ms` together, so such a request never holds the guest still
+([vmm/cloud-hypervisor.md](../../vmm/cloud-hypervisor.md)).
 
 **The root of a guest that keeps versions of it keeps the syncs of its overlay.** Its create sets
 `root_keeps_versions` in the VM's description, the node writes `agentrun_root_syncs=1` on the kernel's command

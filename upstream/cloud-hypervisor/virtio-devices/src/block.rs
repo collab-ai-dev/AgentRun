@@ -63,6 +63,10 @@ mod request_limits;
 mod local_cow;
 #[cfg(feature = "local-cow")]
 pub use local_cow::SETTLE_BOUND;
+#[cfg(feature = "local-cow")]
+mod settle;
+#[cfg(feature = "local-cow")]
+pub use settle::{serve_again, settle_drives};
 
 const SECTOR_SHIFT: u8 = 9;
 pub const SECTOR_SIZE: u64 = 0x01 << SECTOR_SHIFT;
