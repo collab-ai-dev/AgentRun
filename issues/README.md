@@ -410,3 +410,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0319](feature/0319-a-plain-command-cannot-ask-for-a-cgroup-of-its-own.md) | feature | A plain command cannot ask for a cgroup of its own, and no CPU time of a command is told | closed | p3 | none |
 | [0320](feature/0320-no-plan-gives-a-guest-to-the-page-fault-handler.md) | feature | No plan gives a guest to the page fault handler | open | p3 | none |
 | [0321](bug/0321-a-published-versions-startup-checkpoint-has-no-network.md) | bug | The startup checkpoint of a version published from a sandbox has no NIC, so no start with a network restores it | closed | p1 | none |
+| [0322](bug/0322-the-remote-process-may-not-read-the-objects-of-declared-templates.md) | bug | With its ruleset on, the remote process may not read the objects of the templates that the node file declares | closed | p2 | none |

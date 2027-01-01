@@ -1,6 +1,6 @@
 use std::fs;
 
-use agentrun_node_config::{TicketKey, TlsSettings};
+use agentrun_node_config::{Backend, ConfiguredTemplate, RemoteRootfs, TicketKey, TlsSettings};
 use agentrun_tls::IdentityFiles;
 
 use super::*;
@@ -185,8 +185,23 @@ fn a_worker_keeps_its_own_directory_and_the_audit_file_s() {
 #[test]
 fn the_remote_process_keeps_the_node_s_directories_and_runs_nothing() {
     let mut host = Host::new();
+    let declared = host.at("templates/base");
+    fs::create_dir_all(&declared).unwrap();
+    let template = ConfiguredTemplate {
+        backend: Backend::Firecracker,
+        remote_rootfs: Some(RemoteRootfs {
+            manifest_path: declared.join("manifest.json"),
+        }),
+        mounts: Vec::new(),
+        scratch_disks: Vec::new(),
+        start: None,
+    };
+    let templates = &mut host.configuration.template.artifacts;
+    templates.insert("base".to_owned(), template);
     let settings = crate::remote::settings(&host.configuration);
     let Grants { plan, .. } = remote(6, &host.configuration, &settings).unwrap();
+    // The objects of a template that the node file declares are read where they lie.
+    assert_eq!(plan.granted(&declared.join("an-object")), READ);
     for dir in [
         "system/sparse-chunks/a",
         "data/hydrated/a",

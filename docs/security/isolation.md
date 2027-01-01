@@ -101,7 +101,7 @@ sockets (ABI 6), but the sockets where the service manager's own is abstract.
 |---|---|---|---|---|
 | Network | The directories of the node file, of the ticket keys, of the forwarding key and of its own TLS files; the run directory (a desktop's framebuffer); `/proc` and the system's memory and CPU facts | `<run_dir>/net` | Its own executable's directory, for a hot upgrade | Binds the data and metrics ports; dials nothing (it reaches a guest over that guest's Unix socket) |
 | Egress worker | `/proc` and the system's facts; it read its settings and the address denials before | Its own directory and the audit file's | Nothing | Open: it dials what its guests dial |
-| Remote | The directories of its keys, credentials and TLS files; the resolver's files; the host's trust store | The system, data and run directories, the sparse cache, the device marks, a filesystem origin; `/dev` and `/sys` | Nothing | Open |
+| Remote | The directories of its keys, credentials and TLS files, and of the templates that the node file declares; the resolver's files; the host's trust store | The system, data and run directories, the sparse cache, the device marks, a filesystem origin; `/dev` and `/sys` | Nothing | Open |
 
 A rule names the directory of a file that is read again, never the file: a rotation replaces the file, and a rule holds the one that was there. So a secret of
 another process that lies beneath such a directory stays in reach, unless the unit hides it (`InaccessiblePaths=`). The shipped drop-in hides each secret the example node file names.

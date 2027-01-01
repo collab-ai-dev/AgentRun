@@ -418,6 +418,8 @@ pub fn remote(
         }
     }
     rules.grant(kept, KEEP);
+    // The objects of the templates that the node file declares lie beside their manifests.
+    rules.grant(configuration.template.object_dirs(), READ);
     let tls = configuration.tls.iter();
     rules.grant_beside(
         tls.flat_map(|tls| [&tls.cert_file, &tls.key_file, &tls.ca_file])
