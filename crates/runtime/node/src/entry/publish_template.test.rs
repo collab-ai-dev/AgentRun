@@ -5,25 +5,26 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{
-    DiskChainDocument, FilesystemProfile, Manifest, RootRole, VersionImages,
+    DiskChainDocument, FilesystemProfile, Manifest, ObjectName, RootRole, VersionImages,
 };
 use agentrun_error::{BoxError, Disposition};
-use agentrun_identity::{ArtifactId, SandboxId};
+use agentrun_identity::{ArtifactId, ObjectDigest, SandboxId};
 use agentrun_image_builder::erofs::write_image;
 use agentrun_image_builder::{
     ContentStore, EncodeOptions, FileData, ImageRole, Metadata, Node, NodeKind, Recipe,
-    RemoteImage, StagingTree,
+    RemoteImage, StagingTree, StoredObject,
 };
 use agentrun_internal_api::models as internal;
 use agentrun_vmm_ir::HostPath;
 use parking_lot::Mutex;
 use tar::{EntryType, Header};
 
-use super::{GUEST_PENDING, LayerPlan, LayerReport, PublishTools, TemplateOrder};
+use super::{GUEST_PENDING, LayerPlan, LayerReport, Objects, PublishTools, TemplateOrder, Uploads};
 use crate::entry::registered::{
     RegisteredRoot, RegisteredTemplate, decoded_path, localize_overlay,
 };
@@ -1095,4 +1096,165 @@ fn a_compression_has_one_spelling_wherever_it_is_named() {
         serde_json::from_value::<internal::MemoryCompression>(value).unwrap_err();
         assert!(capture(text).is_err() && image(text).is_err(), "{text}");
     }
+}
+
+/// Tools whose origin takes no more than so many objects.
+struct FullOrigin {
+    inner: Tools,
+    left: AtomicUsize,
+    asked: AtomicUsize,
+}
+
+impl PublishTools for FullOrigin {
+    fn encode_layer(
+        &self,
+        plan: &LayerPlan,
+        out: &Path,
+        direct_out: &Path,
+        deadline: std::time::Instant,
+    ) -> Result<LayerReport, BoxError> {
+        self.inner.encode_layer(plan, out, direct_out, deadline)
+    }
+
+    fn build_disk(
+        &self,
+        stream: &Path,
+        out: &Path,
+        size: u64,
+        uuid: &[u8; 16],
+        time: i64,
+    ) -> Result<(), BoxError> {
+        self.inner.build_disk(stream, out, size, uuid, time)
+    }
+
+    fn store(&self, key: &str, path: &Path, size: u64, bound: Duration) -> Result<(), BoxError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let taken = self
+            .left
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+        if taken.is_err() {
+            return Err(BoxError::new(EngineError::invalid("the origin is full")));
+        }
+        self.inner.store(key, path, size, bound)
+    }
+}
+
+#[test]
+fn an_upload_that_fails_ends_the_publication_before_its_root() {
+    // The new layer, the image of metadata and the writable disk, each of two objects.
+    for taken in 0..6 {
+        let node = FakeNode::new();
+        let id = node.create();
+        let tools = FullOrigin {
+            inner: Tools::new(&node.dir.path().join("origin"), change()),
+            left: AtomicUsize::new(taken),
+            asked: AtomicUsize::new(0),
+        };
+        let failed = node.engine().publish_template(&order(&node, id), &tools);
+        // The reason is the upload's own, whoever noticed it first.
+        let error = failed.unwrap_err();
+        assert!(
+            format!("{error:?}").contains("the origin is full"),
+            "{error:?}"
+        );
+        // Nothing is asked of the origin after it; so the root, which names the other images and is
+        // the last two objects, is stored only where all the others are.
+        assert_eq!(tools.asked.load(Ordering::SeqCst), taken + 1);
+        assert_eq!(tools.inner.stored.lock().len(), taken);
+        let work = node.settings.data_dir.join("publications");
+        assert_eq!(fs::read_dir(work).unwrap().count(), 0, "{taken}");
+        assert_eq!(cut_rows(&node), 0);
+        assert_eq!(pins(&node), 0);
+    }
+}
+
+/// An object of `bytes` at `path`, as an encode leaves one.
+fn object(path: &Path, bytes: &[u8]) -> StoredObject {
+    fs::write(path, bytes).unwrap();
+    StoredObject {
+        name: ObjectName::Content(ObjectDigest::of_bytes(bytes)),
+        size: bytes.len() as u64,
+        media_type: "test".to_owned(),
+        path: path.to_path_buf(),
+    }
+}
+
+/// Tools whose uploads begin and end when the test says so.
+struct HeldUploads {
+    inner: Tools,
+    begun: Mutex<mpsc::Sender<()>>,
+    go: Mutex<mpsc::Receiver<()>>,
+}
+
+impl PublishTools for HeldUploads {
+    fn encode_layer(
+        &self,
+        _: &LayerPlan,
+        _: &Path,
+        _: &Path,
+        _: std::time::Instant,
+    ) -> Result<LayerReport, BoxError> {
+        unreachable!("the test encodes")
+    }
+
+    fn build_disk(&self, _: &Path, _: &Path, _: u64, _: &[u8; 16], _: i64) -> Result<(), BoxError> {
+        unreachable!("the test encodes")
+    }
+
+    fn store(&self, key: &str, path: &Path, size: u64, bound: Duration) -> Result<(), BoxError> {
+        self.begun.lock().send(()).unwrap();
+        self.go
+            .lock()
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap();
+        self.inner.store(key, path, size, bound)
+    }
+}
+
+#[test]
+fn the_next_image_is_encoded_while_one_is_uploaded() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let order = order(&node, id);
+    let dir = node.dir.path().join("images");
+    fs::create_dir(&dir).unwrap();
+    let image = |n: u8| -> Objects {
+        [
+            object(&dir.join(format!("layer-{n}")), &[n; 16]),
+            object(&dir.join(format!("chain-{n}")), &[n; 8]),
+        ]
+    };
+    let (begun, begins) = mpsc::channel();
+    let (go, wait) = mpsc::channel();
+    let tools = HeldUploads {
+        inner: Tools::new(&node.dir.path().join("origin"), Vec::new()),
+        begun: Mutex::new(begun),
+        go: Mutex::new(wait),
+    };
+    let begin = || begins.recv_timeout(Duration::from_secs(20)).unwrap();
+    let uploads = Uploads::new(&order, &tools);
+    let (uploads, ()) = uploads
+        .beside(|upload| {
+            upload(image(1))?;
+            // The first upload runs, and ends only after the second image is made.
+            begin();
+            let second = image(2);
+            assert!(dir.join("layer-1").exists());
+            go.send(()).unwrap();
+            begin();
+            go.send(()).unwrap();
+            // The first image is stored when the second is taken, and has left the disk.
+            upload(second)?;
+            assert!(!dir.join("layer-1").exists() && !dir.join("chain-1").exists());
+            begin();
+            go.send(()).unwrap();
+            go.send(()).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(tools.inner.stored.lock().len(), 4);
+    assert_eq!(uploads.copies().len(), 4);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
 }

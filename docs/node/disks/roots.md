@@ -59,7 +59,7 @@ of a checkpoint's portable state.
 | Store | Holds | Named by |
 |---|---|---|
 | Image pool (`<artifact_root>/tools`) | The tools drives and other content-addressed flat images | SHA-256 of the bytes, checked at import |
-| Decoded store (`decoded/` of each data directory) | Flat files decoded from disk chains the node holds whole, for one host incarnation. An image is decoded by at most 8 threads: its caller's, and helpers from a quarter of the host's CPUs that all decodes share. Every image of a template is decoded in the template's home ([Data directories](#data-directories)). The node holds one decode of an assembly, in one shard: a decode that finds another shard published the assembly first takes that file and removes its own | The chain's assembly digest ([artifacts/formats.md](../../artifacts/formats.md#assembly-digest)) |
+| Decoded store (`decoded/` of each data directory) | Flat files decoded from disk chains the node holds whole, for one host incarnation. An image is decoded by at most 8 threads: its caller's, and helpers from a quarter of the host's CPUs that all decodes share with the copies that lay a disk out or import one. Every image of a template is decoded in the template's home ([Data directories](#data-directories)). The node holds one decode of an assembly, in one shard: a decode that finds another shard published the assembly first takes that file and removes its own | The chain's assembly digest ([artifacts/formats.md](../../artifacts/formats.md#assembly-digest)) |
 | Assembled images (`materialized/bases/` of each data directory) | Images assembled from the durable origin, for one host boot | Their digest |
 
 At start the node removes, on a thread of its own, the decoded disks that an artifact root still holds

@@ -170,3 +170,88 @@ fn a_node_with_no_room_for_a_file_begins_none() {
     assert!(error.unwrap_err().to_string().contains("no room"));
     assert!(!dir.join("import.d1.cow").exists());
 }
+
+#[test]
+fn stretches_shared_among_threads_make_the_disk_that_they_describe() {
+    const SIZE: u64 = 24 << 20;
+    let root = tempfile::tempdir().unwrap();
+    let holes = root.path().join("holes");
+    let file = fs::File::create(&holes).unwrap();
+    file.set_len(SIZE).unwrap();
+    let dir = root.path().join("disk");
+    fs::create_dir(&dir).unwrap();
+    let base_name = agentrun_chains::names::VERSIONED_BASE;
+    std::os::unix::fs::symlink(&holes, dir.join(base_name)).unwrap();
+
+    // Data, zeros and nothing, in stretches that begin and end at any sector.
+    let byte = |at: u64| (at / SECTOR % 251 + 1) as u8;
+    let mut expected = vec![0u8; SIZE as usize];
+    let mut stretches: Vec<Stretch<bool>> = Vec::new();
+    let mut at = 0;
+    for n in 1u64.. {
+        let sectors = 1 + n * 89 % 701 + if n % 17 == 0 { 5_000 } else { 0 };
+        let end = (at + sectors * SECTOR).min(SIZE);
+        match n % 4 {
+            0 => {}
+            1 => stretches.push((at..end, true)),
+            _ => {
+                stretches.push((at..end, false));
+                for at in at..end {
+                    expected[at as usize] = byte(at);
+                }
+            }
+        }
+        at = end;
+        if at == SIZE {
+            break;
+        }
+    }
+    let options = WriterOptions {
+        allocate_ahead: 0,
+        ..WriterOptions::default()
+    };
+    let name = "import.d1.cow";
+    let writer = Writer::create_import(&dir, name, base_name, SIZE, options).unwrap();
+    let mut engine = CowEngine::open(&writer.path, EngineOptions::default()).unwrap();
+    let read = |at: u64, bytes: &mut [u8], _: &mut ReadScratch| {
+        for (byte_of, at) in bytes.iter_mut().zip(at..) {
+            *byte_of = byte(at);
+        }
+        Ok(())
+    };
+    copy_stretches(stretches.into_iter(), &mut engine, read).unwrap();
+    // Nobody else is at the file any more, or the seal would be refused.
+    engine.flush().unwrap();
+    engine.seal().unwrap();
+    drop(engine);
+    let chain = DiskChain::from_head(&dir, name).unwrap();
+    let reader = FileChain::open(&chain, &holes).unwrap();
+    let mut bytes = vec![1u8; SIZE as usize];
+    reader.read(0, &mut bytes).unwrap();
+    assert!(bytes == expected);
+}
+
+#[test]
+fn a_read_that_fails_ends_the_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let holes = root.path().join("holes");
+    let size = 16 * CHUNK;
+    fs::File::create(&holes).unwrap().set_len(size).unwrap();
+    let base_name = agentrun_chains::names::VERSIONED_BASE;
+    std::os::unix::fs::symlink(&holes, root.path().join(base_name)).unwrap();
+    let name = "import.d1.cow";
+    let options = WriterOptions::default();
+    let writer = Writer::create_import(root.path(), name, base_name, size, options).unwrap();
+    let mut engine = CowEngine::open(&writer.path, EngineOptions::default()).unwrap();
+    let all = std::iter::once((0..size, false));
+    let failed = copy_stretches(all, &mut engine, |at, _, _| match at / CHUNK {
+        3 => Err(EngineError::invalid("this layer is broken")),
+        _ => Ok(()),
+    });
+    assert!(
+        failed
+            .unwrap_err()
+            .to_string()
+            .contains("this layer is broken")
+    );
+}

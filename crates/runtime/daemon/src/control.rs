@@ -535,6 +535,16 @@ pub fn thread_bound(
             ("launch release", 32),
             ("guests asked at the settling", 16),
             ("handoff publications", 16),
+            (
+                "helpers with images",
+                count(agentrun_node::image_helpers(
+                    usize::try_from(cpus).unwrap_or(usize::MAX),
+                )),
+            ),
+            (
+                "uploads of template publications",
+                count(agentrun_node::PUBLICATIONS_AT_ONCE),
+            ),
             // Each capture or move waits for its guest or its target on one thread more, which a
             // kill leaves behind; the last few are the captures of builds and of the sweep.
             (

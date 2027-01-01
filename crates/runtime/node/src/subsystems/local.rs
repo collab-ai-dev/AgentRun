@@ -3520,7 +3520,8 @@ fn add_layers(staged: &mut StagedDelta, disk: &PublishedDisk) -> Result<(), BoxE
         .map(|path| FileSource::open(path).map_err(BoxError::new))
         .collect::<Result<Vec<_>, BoxError>>()
         .map_err(import_error("open a layer"))?;
-    let reader = ChainReader::open_kept(&above, sources, PassBlocks::for_a_pass())
+    let blocks = PassBlocks::for_a_pass_of(crate::subsystems::shared_work::THREADS);
+    let reader = ChainReader::open_kept(&above, sources, blocks)
         .map_err(|error| import_error("open a chain")(BoxError::new(error)))?;
     let mut engine = open_import(staged)?;
     crate::subsystems::disk_import::copy_layers(&reader, &mut engine, staged.size)?;

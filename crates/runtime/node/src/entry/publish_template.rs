@@ -21,7 +21,9 @@
 //! - **The images**: the next layer (or the top layer folded with the change over a version of
 //!   four), the image of metadata over every layer, checked against them, and the writable disk
 //!   built from the direct stream, each encoded as a remote image and uploaded under a copy of
-//!   its own, each before what names it. A layer the version keeps keeps its manifest and copy.
+//!   its own, each before what names it. While one image is uploaded the next is encoded, and the
+//!   writable disk, which names the others, is uploaded once all of them are stored. A layer the
+//!   version keeps keeps its manifest and copy.
 //!
 //! A publication runs in memory: only its outcome is journaled, as a `template_publish`
 //! operation of the source sandbox. A node that restarts forgets it, and a publication asked
@@ -30,6 +32,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{DiskChainDocument, Manifest, RootRole};
@@ -39,7 +42,7 @@ use agentrun_error::{BoxError, Disposition};
 use agentrun_identity::{ArtifactId, CopyId, ExecutionGeneration, OperationId, SandboxId};
 use agentrun_image_builder::{
     ContentStore, EncodeOptions, EncodedImage, ImageRole, NextLayer, NextVersion,
-    ObjectCompression, Recipe, RemoteImage,
+    ObjectCompression, Recipe, RemoteImage, StoredObject,
 };
 use agentrun_internal_api::models as internal;
 use agentrun_node_store::{BodyCodec, RootfsCutRow, WriterUse};
@@ -484,6 +487,11 @@ impl<D: Driver + 'static> Engine<D> {
             ..EncodeOptions::default()
         };
         let mut uploads = Uploads::new(order, tools);
+        for (layer, digest) in next.layers.iter().zip(&source.layers) {
+            if let NextLayer::Kept(_) = layer {
+                uploads.keep(&manifest_by_digest(&order.source, digest)?)?;
+            }
+        }
         let mut layer_digests = Vec::with_capacity(next.layers.len());
         let mut lower_manifests: Vec<serde_json::Value> = Vec::new();
         let mut published_images = Vec::new();
@@ -498,57 +506,73 @@ impl<D: Driver + 'static> Engine<D> {
                         .map_err(builder("read an image's metadata extents"))?,
                 ),
             };
+            // A directory of its own: two images may hold the same objects, and an upload removes
+            // what it stored.
+            let out = objects.join(path.file_name().unwrap_or_default());
+            std::fs::create_dir(&out).map_err(io("create an image's directory", &out))?;
             RemoteImage::encode(
                 path,
                 role,
                 profile,
                 metadata,
                 order.version,
-                &objects,
+                &out,
                 &encode_options,
             )
             .map_err(builder("encode an image"))
         };
-        for (index, layer) in next.layers.iter().enumerate() {
-            match layer {
-                NextLayer::Kept(_) => {
-                    let digest = source.layers[index];
-                    let manifest = manifest_by_digest(&order.source, &digest)?;
-                    uploads.keep(&manifest)?;
-                    lower_manifests.push(manifest.clone());
-                    // A kept layer's objects are its source's, written under whatever its own
-                    // publication asked: this one states no compression for it.
-                    published_images.push(published_image(
-                        internal::PublishedImageRole::Lower,
-                        &digest.to_string(),
-                        internal::TemplateFilesystem::Erofs,
-                        None,
-                    ));
-                    layer_digests.push(digest);
-                }
-                NextLayer::Built(image) => {
-                    let encoded = encode(&image.path, RootRole::OverlayLower)?;
-                    uploads.put(&encoded)?;
-                    let digest = encoded.manifest.digest();
-                    lower_manifests.push(manifest_json(&encoded)?);
-                    published_images.push(published_image(
-                        internal::PublishedImageRole::Lower,
-                        &digest.to_string(),
-                        internal::TemplateFilesystem::Erofs,
-                        Some(order.compression),
-                    ));
-                    layer_digests.push(digest);
-                    built.push((image.path.as_path(), encoded));
+        let (mut uploads, (metadata, root)) = uploads.beside(|upload| {
+            for (index, layer) in next.layers.iter().enumerate() {
+                match layer {
+                    NextLayer::Kept(_) => {
+                        let digest = source.layers[index];
+                        lower_manifests.push(manifest_by_digest(&order.source, &digest)?);
+                        // A kept layer's objects are its source's, written under whatever its own
+                        // publication asked: this one states no compression for it.
+                        published_images.push(published_image(
+                            internal::PublishedImageRole::Lower,
+                            &digest.to_string(),
+                            internal::TemplateFilesystem::Erofs,
+                            None,
+                        ));
+                        layer_digests.push(digest);
+                    }
+                    NextLayer::Built(image) => {
+                        let encoded = encode(&image.path, RootRole::OverlayLower)?;
+                        upload(objects_of(&encoded))?;
+                        let digest = encoded.manifest.digest();
+                        lower_manifests.push(manifest_json(&encoded)?);
+                        published_images.push(published_image(
+                            internal::PublishedImageRole::Lower,
+                            &digest.to_string(),
+                            internal::TemplateFilesystem::Erofs,
+                            Some(order.compression),
+                        ));
+                        layer_digests.push(digest);
+                        built.push((image.path.as_path(), encoded));
+                    }
                 }
             }
-        }
-        let metadata = encode(
-            &next.metadata.path,
-            RootRole::OverlayMetadata {
-                layers: layer_digests.clone(),
-            },
-        )?;
-        uploads.put(&metadata)?;
+            let metadata = encode(
+                &next.metadata.path,
+                RootRole::OverlayMetadata {
+                    layers: layer_digests.clone(),
+                },
+            )?;
+            upload(objects_of(&metadata))?;
+            let root = encode(
+                &upper,
+                RootRole::OverlayUpper {
+                    layers: layer_digests,
+                    metadata: Some(metadata.manifest.digest()),
+                    direct: source.direct.clone(),
+                    runtime: source.runtime,
+                },
+            )?;
+            Ok((metadata, root))
+        })?;
+        // The root names the other images, which are all stored by now.
+        let root_copy = uploads.put(&objects_of(&root))?;
         lower_manifests.insert(0, manifest_json(&metadata)?);
         published_images.insert(
             0,
@@ -559,16 +583,6 @@ impl<D: Driver + 'static> Engine<D> {
                 Some(order.compression),
             ),
         );
-        let root = encode(
-            &upper,
-            RootRole::OverlayUpper {
-                layers: layer_digests,
-                metadata: Some(metadata.manifest.digest()),
-                direct: source.direct.clone(),
-                runtime: source.runtime,
-            },
-        )?;
-        let root_copy = uploads.put(&root)?;
         for (image, encoded) in &built {
             uploads.adopt(data_dir, image, encoded);
         }
@@ -1057,6 +1071,13 @@ fn published_image(
     }
 }
 
+/// What an upload of an image stores: its layer object, then the chain document that names it.
+type Objects = [StoredObject; 2];
+
+fn objects_of(encoded: &EncodedImage) -> Objects {
+    [encoded.layer.clone(), encoded.chain.clone()]
+}
+
 /// The objects a publication uploads, each under a copy of its own, and the copies it keeps.
 struct Uploads<'a> {
     order: &'a TemplateOrder,
@@ -1097,19 +1118,51 @@ impl<'a> Uploads<'a> {
         Ok(())
     }
 
-    /// Uploads an image's layer object, then its chain document; answers the document's copy.
-    fn put(&mut self, encoded: &EncodedImage) -> Result<String> {
-        self.upload(&encoded.layer.path, &encoded.layer.name.to_string())?;
-        self.upload(&encoded.chain.path, &encoded.chain.name.to_string())
+    /// Has `make` encode images, and uploads on a thread of its own each one that `make` hands over.
+    /// A hand-over waits for the upload before it, so no more than two encoded images lie on the
+    /// disk. Answers once all that was handed over is stored. The first upload that fails is the
+    /// answer, and nothing is uploaded after it.
+    fn beside<T>(
+        mut self,
+        make: impl FnOnce(&dyn Fn(Objects) -> Result<()>) -> Result<T>,
+    ) -> Result<(Self, T)> {
+        let (hand, handed) = mpsc::sync_channel::<Objects>(0);
+        let ended = || EngineError::Io {
+            what: "upload a publication's images",
+            path: PathBuf::new(),
+            error: std::io::Error::other("the uploading thread ended"),
+            location: snafu::location!(),
+        };
+        std::thread::scope(|scope| {
+            let uploader = std::thread::Builder::new()
+                .name("template-upload".to_owned())
+                .spawn_scoped(scope, move || -> Result<Self> {
+                    for objects in handed {
+                        self.put(&objects)?;
+                    }
+                    Ok(self)
+                })
+                .map_err(io("start a publication's uploads", Path::new("")))?;
+            let made = make(&|objects| hand.send(objects).map_err(|_| ended()));
+            drop(hand);
+            // What ended the uploads says more than that a hand-over found them ended.
+            let uploads = uploader.join().unwrap_or_else(|_| Err(ended()))?;
+            Ok((uploads, made?))
+        })
     }
 
-    fn upload(&mut self, path: &Path, name: &str) -> Result<String> {
-        if let Some((copy, _)) = self.copies.get(name) {
+    /// Uploads an image's objects in their order, each of which then leaves the disk; answers the
+    /// copy of the chain document.
+    fn put(&mut self, [layer, chain]: &Objects) -> Result<String> {
+        self.upload(layer)?;
+        self.upload(chain)
+    }
+
+    fn upload(&mut self, object: &StoredObject) -> Result<String> {
+        let (path, name) = (&object.path, object.name.to_string());
+        if let Some((copy, _)) = self.copies.get(&name) {
             return Ok(copy.clone());
         }
-        let size = std::fs::metadata(path)
-            .map_err(io("stat an image object", path))?
-            .len();
         let copy = CopyId::new_v7().to_string();
         let key = format!("objects/{name}.{copy}");
         let bound = self
@@ -1123,9 +1176,10 @@ impl<'a> Uploads<'a> {
             });
         }
         self.tools
-            .store(&key, path, size, bound)
+            .store(&key, path, object.size, bound)
             .map_err(tooling("store an image object"))?;
-        self.copies.insert(name.to_owned(), (copy.clone(), true));
+        let _ = std::fs::remove_file(path);
+        self.copies.insert(name, (copy.clone(), true));
         Ok(copy)
     }
 

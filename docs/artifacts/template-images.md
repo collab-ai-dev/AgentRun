@@ -176,7 +176,9 @@ of the guest's `/`; the disk stays sparse.
 
 7. 
 
-   Uploads the layer, the metadata image and the writable disk, each before what names it.
+   Uploads the layer, the metadata image and the writable disk, each before what names it. While one image is uploaded the next is encoded, and
+each object leaves the node's disk once it is stored, so no more than two encoded images lie there. The writable disk is uploaded when both
+others are stored. An upload that fails ends the publication: nothing is uploaded after it, and its files go.
 
 8. 
 

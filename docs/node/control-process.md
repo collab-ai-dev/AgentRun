@@ -62,11 +62,12 @@ budget, the placement workers (as many as the starts by default), the pool refil
 (`pool.refill_concurrency`, 16, at most 256), the hydration fill waiters (8), the template pulls'
 fan-out to their images (8 × 5), the diagnostics drain (4) and its writer (1), the watch thread, its chore threads (2 death threads, 4 daemon threads), the launch release workers
 (32), the network stock's workers (8), the settling workers (16), the handoff
-publication threads (16), the node's own pauses (4), the waits that a kill cuts short (one for each place of the captures, starts and
+publication threads (16), the helpers with images (a quarter of the CPUs; [disks/roots.md](disks/roots.md#the-image-pool-and-decoded-disks)),
+the uploads of template publications (2), the node's own pauses (4), the waits that a kill cuts short (one for each place of the captures, starts and
 background lanes and 8 more: a capture or a move waits for its guest, or for the target of the move, on one thread more, so that a kill
 need not wait), the guests told that they run on (one for each place of the captures lane), the VMM driver's own (36: its VMMs' exits, their leaves, the read-ahead of
-memory images, the end of a burst's read advice, and the 32 that close held KVM VMs), and the threads every process starts (8): 744
-threads with up to 32 CPUs, 1,368 with 240 and 1,416 with 256 or more at the defaults (design goal, not measured). None
+memory images, the end of a burst's read advice, and the 32 that close held KVM VMs), and the threads every process starts (8): 754
+threads with 32 CPUs, 1,430 with 240 and 1,482 with 256 at the defaults (design goal, not measured). None
 grows with `max_sandboxes`.
 It refuses to start where `pids.max` of its cgroup or an ancestor, `kernel.pid_max` or
 `kernel.threads-max` allows fewer.
