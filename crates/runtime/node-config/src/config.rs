@@ -425,12 +425,6 @@ impl NodeConfiguration {
                         "Cloud Hypervisor runs only with full or anon",
                     );
                 }
-                if self.classes.sets_a_rate() {
-                    check.fail(
-                        "classes",
-                        "Cloud Hypervisor applies no rate and refuses them",
-                    );
-                }
             }
             Some(Backend::Simulated | Backend::Auto) | None => {}
         }

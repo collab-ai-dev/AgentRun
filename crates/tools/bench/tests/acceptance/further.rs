@@ -842,13 +842,10 @@ pub fn service_classes() -> Outcome {
     crate::real::needs_real(
         "a class's OOM score, CPU share and reclaim age are a real VMM's and a real guest's",
     )?;
-    let firecracker = crate::real::backend() == Backend::Firecracker;
     let mut setup = NodeSetup::standalone("node-a");
-    if firecracker {
-        setup.extra = format!(
-            "\n[classes.best_effort.limits]\ndisk_mib_per_sec = {BE_RATE_MIB}\nburst_secs = {BE_BURST_SECS}\n"
-        );
-    }
+    setup.extra = format!(
+        "\n[classes.best_effort.limits]\ndisk_mib_per_sec = {BE_RATE_MIB}\nburst_secs = {BE_BURST_SECS}\n"
+    );
     let mut node = Node::new(setup)?;
     node.start()?;
     build_startup(&node)?;
@@ -863,8 +860,7 @@ pub fn service_classes() -> Outcome {
                 let what = format!("{start} {class}");
                 let id = create_class(&client, source.clone(), class, None).await?;
                 faults.extend(expect_class(&node, &client, &id, class, 1, &what).await?);
-                let ceiling =
-                    (class == "best_effort" && firecracker).then_some((BE_RATE_MIB, BE_BURST_SECS));
+                let ceiling = (class == "best_effort").then_some((BE_RATE_MIB, BE_BURST_SECS));
                 faults.extend(expect_disk_ceiling(&client, &id, ceiling, &what).await?);
                 // A restored guest's reclaim would push out what the guest is about to read, so
                 // it waits for new file pages. The probe above writes past the page cache.
@@ -898,9 +894,6 @@ pub fn service_classes() -> Outcome {
                     );
                     let _ = client.delete_sandbox(&id).await;
                 }
-                Err(error) if !firecracker => {
-                    eprintln!("{start}: an asked disk ceiling is refused here: {error}");
-                }
                 Err(error) => faults.push(format!(
                     "{start}: an asked disk ceiling is refused: {error}"
                 )),
@@ -923,7 +916,7 @@ pub fn service_classes() -> Outcome {
         faults.extend(
             expect_class(&node, &client, &id, "best_effort", 1, "resumed best_effort").await?,
         );
-        let ceiling = firecracker.then_some((BE_RATE_MIB, BE_BURST_SECS));
+        let ceiling = Some((BE_RATE_MIB, BE_BURST_SECS));
         faults.extend(expect_disk_ceiling(&client, &id, ceiling, "resumed best_effort").await?);
         Ok::<_, String>(())
     })?;
