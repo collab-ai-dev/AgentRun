@@ -390,6 +390,8 @@ the first boot, the smoke program in each of the others. A kernel whose configur
 fuzz: 4 threads with the seeds `0x50800001` to `0x50800004` of a 32-bit xorshift (`<< 13`, `>> 17`, `<< 5`), each 100 batches of
 100 operations on a fresh address space; its draws and operations are below.
 
+`scripts/aspace-selftests.sh --firecracker BINARY --kernel VMLINUX` builds the programs from the patch and runs the three boots.
+
 **The test guest of the self-tests**:
 
 | Item | Rule |

@@ -7,7 +7,6 @@ any	ACC_VMM_LANDLOCK=*	0255
 cloudhv-driver-acceptance	a real VMM on a TAP of the test's own namespace, adopted by a driver that replaces the one that started it, and restored into a second namespace	0260
 linux-kvm-acceptance	the sandboxed-exec level	0099
 linux-kvm-acceptance	the guest * bench	0262
-linux-kvm-acceptance	the address-space switcher's self-tests	0262
 linux-suites	node pager	0276
 linux-suites	pager takeover	0276
 managed-cell-acceptance	an enforcing round takes both orphans and leaves the archive	0270

@@ -470,12 +470,11 @@ done
 # recipe's guest kernel, which carries no switcher.
 if [[ -d /sys/module/kvm_pvm ]]; then
   acc_skip "the address-space switcher's self-tests: the PVM guest kernel carries no switcher"
-elif [[ -x scripts/aspace-selftests.sh ]]; then
-  ported_step "the address-space switcher's self-tests" "${report_dir}/aspace-selftests.log" \
-    scripts/aspace-selftests.sh --firecracker "${firecracker}" --kernel "${kernel}"
+elif scripts/aspace-selftests.sh --firecracker "${firecracker}" --kernel "${kernel}" \
+  --report-dir "${report_dir}/aspace-selftests" > "${report_dir}/aspace-selftests.log" 2>&1; then
+  acc_pass "the address-space switcher's self-tests"
 else
-  acc_unported "the address-space switcher's self-tests" \
-    "no script boots the runtime's kernel on its self-tests (scripts/aspace-selftests.sh)"
+  acc_fail "the address-space switcher's self-tests: $(grep -m1 -E "^FAIL|^aspace-selftests:" "${report_dir}/aspace-selftests.log")"
 fi
 
 if ! acc_alone "at end"; then
