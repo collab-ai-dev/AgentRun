@@ -1208,6 +1208,17 @@ fn a_uefi_node_checks_its_firmware_once_and_takes_its_launch_profile() {
     let mut configuration = configured(Configured::CloudHv);
     configuration.node.system_dir = data_dir(dir.path());
     configuration.node.run_dir = dir.path().join("run");
+    // What the node sells is measured on the machine that runs the test, which may have no more
+    // CPUs than a node keeps for itself.
+    configuration.capacity.cpu.reserved = 0;
+    let components = &mut configuration.capacity.components;
+    for component in [
+        &mut components.control,
+        &mut components.remote,
+        &mut components.network,
+    ] {
+        component.cpu_millicores = 0;
+    }
     configuration.vmm.cloud_hv.binary = Some(binary);
     configuration.vmm.cloud_hv.firmware = Some(firmware.clone());
     configuration.vmm.cloud_hv.runtime = uefi_runtime(GuestOs::Windows, &bytes);
