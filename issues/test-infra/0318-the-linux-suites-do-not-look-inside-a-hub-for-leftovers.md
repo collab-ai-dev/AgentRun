@@ -19,11 +19,11 @@ A leak of one conntrack entry or permanent neighbour for each guest shows after 
 ## Current behavior
 
 - `scripts/linux-suites.sh` compares the names of namespaces, tables, block devices, links, cgroups and mounts before and after. It compares the host's routing rules, permanent neighbours and the flows that carry an admission's mark as well, and fails on a new one; new routes are noted. The flows need `conntrack(8)` on the host. It looks into no namespace. `scripts/privileged-tests.sh` compares nothing.
-- Firecracker keeps its I/O events until the last memory slot is set (`upstream/firecracker/src/vmm/src/vstate/ioevents.rs`). No test or script would notice a later patch that breaks this.
+- Firecracker keeps its I/O events until the last memory slot is set (`upstream/firecracker/src/vmm/src/vstate/ioevents.rs`). `a_restore_sets_every_memory_slot_before_its_first_io_event` (`crates/vmm/firecracker/tests/binary.rs`) restores a guest with two pmem devices under `strace` and fails where a memory slot or a vCPU follows the first I/O event. It reads the order of the guest's boot too, which keeps no event back, and fails where it finds nothing there: so the check sees what it looks for on every run.
 
 ## Proposed solution
 
-At the end of a drill compare a node's hub with its book: links, neighbours and entries that belong to no slot fail it. For the order, one restore under a trace of `ioctl`, which fails on a memory slot or a vCPU that follows the first I/O event.
+At the end of a drill compare a node's hub with its book: links, neighbours and entries that belong to no slot fail it.
 
 ## Alternatives considered
 
@@ -32,8 +32,8 @@ At the end of a drill compare a node's hub with its book: links, neighbours and 
 ## Acceptance criteria
 
 - [x] A test that leaves a permanent neighbour or a conntrack entry on the host fails the suites.
-- [ ] A drill fails where a node's hub holds a link, a neighbour or an entry that belongs to no slot.
-- [ ] The order's check passes on the present VMM and fails with the patch taken out.
+- [x] A drill fails where a node's hub holds a link, a neighbour or an entry that belongs to no slot.
+- [ ] The order's check passes on the present VMM (it does, on a KVM host) and fails with the patch taken out (not run yet: every binary at hand keeps its events).
 
 ## References
 
