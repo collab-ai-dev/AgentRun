@@ -133,6 +133,13 @@ async fn a_restore_seed_is_taken_before_ready_and_named_by_it() {
     assert_eq!(seeds[1].set_clock_unix_nanos, None);
 }
 
+/// Waits until the agent ends the connection of `client`, whatever it says before.
+async fn ends(client: &mut Client) {
+    let ended = async { while client.next().await.is_some() {} };
+    let ended = tokio::time::timeout(support::WAIT, ended).await;
+    ended.expect("the connection of an earlier run stays open");
+}
+
 /// A guest whose agent is a service is bound to its new run on another port. Its captured run's
 /// connections have nobody at their other end, and a copy must not answer for what its original
 /// was asked.
@@ -158,7 +165,7 @@ async fn a_run_bound_on_another_port_is_named_and_ends_the_captured_one() {
     // The same sandbox again: it remembers what it was asked.
     *agent.platform().bound_restore.lock() = Some("first".into());
     agent.bound_to_new_run(false);
-    while captured.next().await.is_some() {}
+    ends(&mut captured).await;
     let (mut resumed, restored) = run("asked").await;
     assert_eq!(restored.as_deref(), Some("first"));
     assert_eq!(started(), 1, "the answer is remembered");
@@ -166,7 +173,7 @@ async fn a_run_bound_on_another_port_is_named_and_ends_the_captured_one() {
     // A copy: its own requests start from nothing.
     *agent.platform().bound_restore.lock() = Some("second".into());
     agent.bound_to_new_run(true);
-    while resumed.next().await.is_some() {}
+    ends(&mut resumed).await;
     let (_copy, restored) = run("asked").await;
     assert_eq!(restored.as_deref(), Some("second"));
     assert_eq!(started(), 2);
