@@ -40,6 +40,7 @@ pub(crate) mod holding;
 pub(crate) mod home;
 pub(crate) mod host_bytes;
 pub(crate) mod hydration;
+mod idle_hold;
 mod image_evict;
 pub(crate) mod image_uses;
 mod kill;

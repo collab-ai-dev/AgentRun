@@ -166,6 +166,8 @@ struct IdlePause {
     anchor: i64,
     /// Its idle timeout, in milliseconds.
     timeout_ms: i64,
+    /// When its last session closed, zero for none.
+    closed_ms: i64,
 }
 
 /// What one own pause did.
@@ -182,6 +184,8 @@ enum OwnPause {
         /// What the mounts said.
         reason: String,
     },
+    /// Somebody came to it, and its guest runs on.
+    UsedAgain,
     Failed,
 }
 
@@ -191,6 +195,10 @@ impl<D: Driver + 'static> Engine<D> {
     pub(super) fn idle_sandboxes(&self, now: i64) -> Vec<Due> {
         let core = &self.core;
         let mut due = Vec::new();
+        // Nobody can say that a sandbox is idle, and a pause without that may cut a session.
+        if !core.sessions.answers() {
+            return due;
+        }
         for (sandbox, _, _) in core.live.sandboxes() {
             let Some(entry) = core.row(&sandbox) else {
                 continue;
@@ -199,6 +207,10 @@ impl<D: Driver + 'static> Engine<D> {
                 || core.attempts.running(&sandbox)
                 || core.own_tasks.runs(&sandbox)
             {
+                continue;
+            }
+            // One past its deadline pauses whoever uses it, which nobody is asked.
+            if entry.record.deadline_ms <= now && self.expiry_pauses(&entry, now) {
                 continue;
             }
             if let Some(idle) = self.idle_pause_due(&entry, now) {
@@ -271,7 +283,7 @@ impl<D: Driver + 'static> Engine<D> {
             return ends;
         };
         let deadline = entry.record.deadline_ms;
-        match self.own_pause(&entry, OwnPauseCause::ExpiryPause, deadline) {
+        match self.own_pause(&entry, OwnPauseCause::ExpiryPause, deadline, None) {
             OwnPause::Paused => ends.paused = 1,
             OwnPause::Refused { reason } => {
                 ends.failed = 1;
@@ -286,7 +298,7 @@ impl<D: Driver + 'static> Engine<D> {
             OwnPause::HookAborted {
                 disks_alone_at_expiry,
             } => return self.after_hook_aborted(sandbox, disks_alone_at_expiry),
-            OwnPause::Failed => ends.failed = 1,
+            OwnPause::Failed | OwnPause::UsedAgain => ends.failed = 1,
         }
         ends
     }
@@ -303,8 +315,8 @@ impl<D: Driver + 'static> Engine<D> {
         let mut ends = OwnEnds::default();
         if disks_alone && let Some(entry) = running() {
             let deadline = entry.record.deadline_ms;
-            if self.own_pause(&entry, OwnPauseCause::ExpiryDiskPause, deadline) == OwnPause::Paused
-            {
+            let paused = self.own_pause(&entry, OwnPauseCause::ExpiryDiskPause, deadline, None);
+            if paused == OwnPause::Paused {
                 ends.paused = 1;
                 return ends;
             }
@@ -346,8 +358,11 @@ impl<D: Driver + 'static> Engine<D> {
         let Some((idle, entry)) = due() else {
             return ends;
         };
-        match self.own_pause(&entry, OwnPauseCause::AutoPause, idle.anchor) {
+        let unused_since = Some(idle.closed_ms);
+        match self.own_pause(&entry, OwnPauseCause::AutoPause, idle.anchor, unused_since) {
             OwnPause::Paused => ends.paused = 1,
+            // Its idle time starts again with the end of the session.
+            OwnPause::UsedAgain => {}
             OwnPause::Failed | OwnPause::Refused { .. } => ends.failed = 1,
             OwnPause::HookAborted { .. } => {
                 // An idle sandbox whose hook aborts waits a whole idle timeout again.
@@ -418,7 +433,11 @@ impl<D: Driver + 'static> Engine<D> {
         (core.mounts)
             .capturable(sandbox, CaptureKind::IdlePause)
             .ok()?;
-        Some(IdlePause { anchor, timeout_ms })
+        Some(IdlePause {
+            anchor,
+            timeout_ms,
+            closed_ms: closed,
+        })
     }
 
     /// Whether the sandbox of `row`, whose deadline passed, is to pause now, as far as can be seen
@@ -474,7 +493,7 @@ impl<D: Driver + 'static> Engine<D> {
     /// whether it is paused.
     pub(super) fn pause_without_network(&self, entry: &Arc<SandboxEntry>) -> bool {
         let generation = i64::try_from(entry.record.execution_generation.0).unwrap_or(i64::MAX);
-        self.own_pause(entry, OwnPauseCause::NetworkLost, generation) == OwnPause::Paused
+        self.own_pause(entry, OwnPauseCause::NetworkLost, generation, None) == OwnPause::Paused
     }
 
     /// Whether the journal holds `operation` as failed.
@@ -487,8 +506,16 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// A node's own pause of a running row, under the caller's lock: a local pause under an
     /// operation derived from its cause, its anchor and its attempt. A failure that leaves the VM
-    /// running is tried again after 10 s, doubling to 300 s, without end.
-    fn own_pause(&self, entry: &Arc<SandboxEntry>, cause: OwnPauseCause, anchor: i64) -> OwnPause {
+    /// running is tried again after 10 s, doubling to 300 s, without end. `unused_since_ms` is when
+    /// the last session closed (zero for none) of one that pauses because nobody uses it: a
+    /// session since then ends the pause before its guest stops.
+    fn own_pause(
+        &self,
+        entry: &Arc<SandboxEntry>,
+        cause: OwnPauseCause,
+        anchor: i64,
+        unused_since_ms: Option<i64>,
+    ) -> OwnPause {
         let core = &self.core;
         let sandbox = entry.sandbox_id;
         let (operation, attempt) = self.own_operation(sandbox, cause, anchor);
@@ -528,6 +555,7 @@ impl<D: Driver + 'static> Engine<D> {
                 plan,
                 None,
             )?;
+            run.unused_since_ms = unused_since_ms;
             if disks_alone {
                 crate::entry::disk_pause::keep_disks_alone(&mut run)?;
             }
@@ -552,6 +580,11 @@ impl<D: Driver + 'static> Engine<D> {
                 OwnPause::HookAborted {
                     disks_alone_at_expiry,
                 }
+            }
+            Err(EngineError::UsedAgain { .. }) => {
+                core.own_pauses.lock().remove(&sandbox);
+                tracing::debug!(%sandbox, "an idle sandbox is used again and does not pause");
+                OwnPause::UsedAgain
             }
             Err(error) => {
                 METRICS.own_pause_failures_total.inc();

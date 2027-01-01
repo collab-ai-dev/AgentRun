@@ -194,6 +194,15 @@ pub enum EngineError {
         location: Location,
     },
 
+    /// Somebody came to a sandbox that was to pause because nobody uses it. No caller sees it:
+    /// the node alone asks for such a pause.
+    #[snafu(display("sandbox {sandbox} is used again and does not pause for being idle"))]
+    UsedAgain {
+        sandbox: SandboxId,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     /// What the sandbox's own application asks for: another node would do no better, and nothing
     /// is tried again.
     #[snafu(display("the guest of {sandbox} aborted the operation in its hook: {reason}"))]
@@ -643,7 +652,7 @@ impl ErrorExt for EngineError {
             EngineError::TemplateNotFound { .. } => {
                 return StatusCode::Public(PublicCode::NotFound.answer());
             }
-            EngineError::NotCapturable { .. } => {
+            EngineError::NotCapturable { .. } | EngineError::UsedAgain { .. } => {
                 return StatusCode::Public(PublicCode::NotCapturable.answer());
             }
             EngineError::ArtifactUnavailable { .. } => I::ArtifactUnavailable,

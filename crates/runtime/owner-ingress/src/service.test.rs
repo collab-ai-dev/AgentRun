@@ -1129,8 +1129,9 @@ async fn an_answer_on_which_nothing_moves_gives_its_session_back() {
 async fn an_answer_that_is_read_slowly_lives() {
     let h = harness_with(
         IngressConfig {
-            stream_idle_timeout: Duration::from_millis(300),
-            response_header_timeout: Duration::from_millis(300),
+            // Far over the pause between two reads, for a host that is busy with other work.
+            stream_idle_timeout: Duration::from_secs(1),
+            response_header_timeout: Duration::from_secs(1),
             ..IngressConfig::default()
         },
         FakeGuest::default(),
@@ -1141,7 +1142,7 @@ async fn an_answer_that_is_read_slowly_lives() {
         .handle(forwarded_request(&token, 8080, "/flood", Method::GET))
         .await;
     let mut body = response.into_body();
-    for _ in 0..12 {
+    for _ in 0..15 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         for _ in 0..4 {
             body.frame().await.unwrap().unwrap();
@@ -1408,4 +1409,89 @@ async fn a_refused_wake_is_answered_by_what_the_route_says_now() {
         assert!(!body.contains("/srv/agentrun"), "{body}");
         assert_eq!(headers["retry-after"], "2");
     }
+}
+
+/// The next ask for a resume.
+async fn next_resume(h: &mut Harness) -> wire::Resume {
+    loop {
+        if let Some(wire::from_net::Message::Resume(resume)) =
+            h.control.recv().await.unwrap().message
+        {
+            return resume;
+        }
+    }
+}
+
+/// The sandbox of `route` resumes as the run 2, as `ask` wants.
+fn resumes(h: &Harness, mut route: crate::route::Route, ask: wire::Resume) {
+    route.run = Some(run(2, 2));
+    h.ingress.table.upsert(route);
+    h.ingress.wakes.resumed(wire::Resumed {
+        ask: ask.ask,
+        outcome: Some(wire::resumed::Outcome::Resumed(wire::ResumedTo {
+            tenancy: 2,
+            execution_id: vec![2; 16],
+        })),
+    });
+}
+
+/// A request that comes between the control process's last question and the pause wakes what
+/// paused, whether it read the route before the question or after it.
+#[tokio::test]
+async fn a_request_that_meets_the_pause_of_an_idle_sandbox_wakes_it() {
+    let (mut h, _, route) = desktop_node(DesktopSystem::Macos, [Play::answers(TREE_READ)]);
+    let pauses = |h: &Harness| {
+        for state in [Lifecycle::Pausing, Lifecycle::PausedLocalReady] {
+            h.ingress.table.upsert(in_state(route.clone(), state));
+        }
+    };
+    state(&h, vec![route.clone()]);
+
+    // After it.
+    assert_eq!(h.ingress.table.hold_if_idle(&sandbox(1)), None);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let ingress = Arc::clone(&h.ingress);
+    let asked = tokio::spawn(async move {
+        let request = forwarded_request(&token, 8080, "/ok", Method::GET);
+        ingress.handle(request).await
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!asked.is_finished());
+    assert_eq!(h.ingress.limits.open(), 0);
+    pauses(&h);
+    let ask = next_resume(&mut h).await;
+    resumes(&h, route.clone(), ask);
+    assert_eq!(asked.await.unwrap().status(), StatusCode::OK);
+    no_session(&h).await;
+
+    // Before it: the request's body ends once the question was answered.
+    state(&h, vec![route.clone()]);
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let (parts, _) = desktop_request(&token, "accessibility", TREE).into_parts();
+    let (mut sender, body) = http_body_util::Channel::<Bytes, BodyError>::new(1);
+    let ingress = Arc::clone(&h.ingress);
+    let asked = ingress.handle(Request::from_parts(parts, body));
+    let meets = async {
+        sender.send_data(Bytes::from_static(b"")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(matches!(
+            h.ingress.table.hold_if_idle(&sandbox(1)),
+            Some(Err(_))
+        ));
+        sender
+            .send_data(Bytes::from_static(TREE.as_bytes()))
+            .await
+            .unwrap();
+        drop(sender);
+        while h.ingress.limits.open() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        pauses(&h);
+        let ask = next_resume(&mut h).await;
+        resumes(&h, route.clone(), ask);
+    };
+    let (answer, ()) = tokio::join!(asked, meets);
+    let (status, _, answer) = text_of(answer).await;
+    assert_eq!((status, answer.as_str()), (StatusCode::OK, TREE_READ));
+    no_session(&h).await;
 }

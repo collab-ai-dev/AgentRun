@@ -44,7 +44,7 @@ use crate::relay::{Ends, Liveness};
 use crate::request::{Parsed, Target};
 use crate::route::{Meets, Route};
 use crate::sdk_calls::{SdkCall, SdkOutcome};
-use crate::session::{Counts, LimitHit, SessionLimits, SessionPermit};
+use crate::session::{Counts, LimitHit, NotBound, SessionLimits, SessionPermit};
 use crate::table::{Lookup, RouteTable, Slot};
 use crate::wake::Wakes;
 use crate::{forward as forwarding, request, sdk};
@@ -306,9 +306,22 @@ impl<D: GuestDial> Ingress<D> {
 
         // 7. Bind and dial; 8. relay.
         call.step(SdkOutcome::DialFailed);
-        if !permit.bind(slot.route.run) {
-            return Err(moved_on());
-        }
+        let (slot, pass) = match permit.bind(slot.route.run) {
+            Ok(()) => (slot, pass),
+            // The sandbox was idle until this request came, and is about to pause.
+            Err(NotBound::Held) if !asks_health => {
+                // A pause waits for what has a pass.
+                drop(pass);
+                call.step(SdkOutcome::WakeFailed);
+                let (slot, pass) = self
+                    .reach(&parsed, request.headers(), slot, sdk_call, call)
+                    .await?;
+                call.step(SdkOutcome::DialFailed);
+                permit.bind(slot.route.run).map_err(|_| moved_on())?;
+                (slot, pass)
+            }
+            Err(NotBound::Held | NotBound::Moved) => return Err(moved_on()),
+        };
         let route = Arc::clone(&slot.route);
         let stalls = (request.version() == Version::HTTP_2)
             .then(|| (Arc::clone(&self.stalls), parsed.sandbox_id));

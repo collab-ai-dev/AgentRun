@@ -347,8 +347,8 @@ impl<B: Binder> Worker<B> {
                     refused,
                 }))
             }
-            // Routes are owner ingress's.
-            In::Route(_) | In::Unroute(_) | In::Resumed(_) => Vec::new(),
+            // Routes and sessions are owner ingress's.
+            In::Route(_) | In::Unroute(_) | In::Resumed(_) | In::Idle(_) => Vec::new(),
         }
     }
 

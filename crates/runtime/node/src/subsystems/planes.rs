@@ -769,6 +769,17 @@ impl MountPlane for NoMounts {
     }
 }
 
+/// What became of the wish to pause a sandbox because nobody uses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleHold {
+    /// No session is open, and a new one waits until the sandbox's route changes.
+    Held,
+    /// A session is open.
+    InUse,
+    /// Nobody said so in time.
+    Unanswered,
+}
+
 /// The data-plane sessions of a sandbox, as the network process reports them: idle pause reads
 /// them.
 pub trait SessionActivity: Send + Sync {
@@ -787,8 +798,24 @@ pub trait SessionActivity: Send + Sync {
     /// tells it nothing.
     fn on_sdk_drained(&self, _hook: super::DrainedHook) {}
 
-    /// States the sandbox's route to its owner again: the owner acknowledges a closed one anew.
+    /// States the sandbox's route to its owner again: the owner acknowledges a closed one anew,
+    /// and lets the sessions go on that it holds.
     fn state_again(&self, _sandbox: SandboxId) {}
+
+    /// Whether who opens the sessions can be asked now ([`SessionActivity::hold_if_idle`]).
+    fn answers(&self) -> bool {
+        true
+    }
+
+    /// Asks who opens the sessions, for `within` at most, whether the sandbox has none now, and
+    /// where it has none to let no new one to it: each waits until the sandbox's route changes or
+    /// is stated again. What was heard of it counts from then on.
+    fn hold_if_idle(&self, sandbox: SandboxId, _within: std::time::Duration) -> IdleHold {
+        if self.has_open_session(sandbox) {
+            return IdleHold::InUse;
+        }
+        IdleHold::Held
+    }
 
     /// Whether the network process serves now, by its beats. Never on a node that runs none.
     fn up(&self) -> bool {

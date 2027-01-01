@@ -66,6 +66,9 @@ message ToNet {
     // Add entries to the export table of a served admission, answered by an
     // ExportAdded with the same ask.
     ExportAdd export_add = 17;
+    // Say whether a sandbox is idle and, where it is, have its new sessions
+    // wait; answered by an IdleAnswer with the same ask.
+    IdleAsk idle = 18;
   }
   reserved 5, 6;
 }
@@ -108,6 +111,14 @@ message ExportAdd {
   uint64 ask = 1;
   AdmissionKey key = 2;
   repeated ExportEntry entries = 3;
+}
+
+// A sandbox that is to pause because nobody uses it. Where it is idle its new
+// sessions wait from the answer on: until its route, stated again or changed,
+// says another state than pausing, and for 5 s at most where none comes.
+message IdleAsk {
+  uint64 ask = 1;
+  string sandbox_id = 2;
 }
 
 message UsageAsk {
@@ -381,6 +392,8 @@ message FromNet {
     // A process that took over the listeners serves from here on: dial it. This
     // connection stays until this process drained, for its wakes and its beats.
     HandedOver handed_over = 13;
+    // The answer to an IdleAsk.
+    IdleAnswer idle = 14;
   }
 }
 
@@ -390,6 +403,13 @@ message ExportAdded {
   uint64 ask = 1;
   // Why the entries were not added; absent where each is in the table.
   optional string refused = 2;
+}
+
+message IdleAnswer {
+  uint64 ask = 1;
+  // What a beat would say of the sandbox. Absent where it had no session
+  // since the process started.
+  optional Activity activity = 2;
 }
 
 message UsageAnswer {

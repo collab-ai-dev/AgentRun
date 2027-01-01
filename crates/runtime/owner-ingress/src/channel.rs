@@ -276,6 +276,17 @@ impl<D: GuestDial> ChannelServer<D> {
                     traffic: None,
                 }));
             }
+            M::Idle(ask) => {
+                let sandbox = SandboxId::parse(&ask.sandbox_id).ok();
+                let activity = sandbox.and_then(|sandbox| {
+                    let state = self.ingress.table.hold_if_idle(&sandbox)?;
+                    Some(activity(sandbox, state))
+                });
+                link.send(wire::from_net::Message::Idle(wire::IdleAnswer {
+                    ask: ask.ask,
+                    activity,
+                }));
+            }
             M::ExportAdd(add) => {
                 link.send(wire::from_net::Message::ExportAdded(wire::ExportAdded {
                     ask: add.ask,
@@ -342,23 +353,24 @@ impl<D: GuestDial> ChannelServer<D> {
 
     /// A beat: the status and the activity of every routed sandbox that had a session.
     pub fn beat(&self) -> wire::Beat {
-        let activity = self
-            .ingress
-            .table
-            .activity()
-            .into_iter()
-            .map(|(sandbox, state)| wire::Activity {
-                sandbox_id: sandbox.to_string(),
-                idle: Some(match state {
-                    Ok(()) => wire::activity::Idle::Busy(wire::Busy {}),
-                    Err(since) => wire::activity::Idle::Since(since),
-                }),
-            })
-            .collect();
+        let states = self.ingress.table.activity().into_iter();
         wire::Beat {
             status: Some(self.status()),
-            activity,
+            activity: states
+                .map(|(sandbox, state)| activity(sandbox, state))
+                .collect(),
         }
+    }
+}
+
+/// What the channel says of a sandbox that is busy, or idle since a Unix time.
+fn activity(sandbox: SandboxId, state: Result<(), i64>) -> wire::Activity {
+    wire::Activity {
+        sandbox_id: sandbox.to_string(),
+        idle: Some(match state {
+            Ok(()) => wire::activity::Idle::Busy(wire::Busy {}),
+            Err(since) => wire::activity::Idle::Since(since),
+        }),
     }
 }
 

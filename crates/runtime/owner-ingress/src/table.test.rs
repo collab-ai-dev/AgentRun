@@ -85,7 +85,7 @@ async fn a_pause_ends_the_sessions_once_they_handed_over_what_they_hold() {
         table.restate(vec![running(sandbox(1), run(1, 1))]);
         let sessions = found(table.lookup(&sandbox(1))).sessions;
         let mut session = limits.reserve(&sessions, 1, Counts::Activity).unwrap();
-        assert!(session.bind(Some(run(1, 1))));
+        session.bind(Some(run(1, 1))).unwrap();
         if stated_anew {
             table.restate(vec![paused()]);
         } else {
@@ -99,7 +99,7 @@ async fn a_pause_ends_the_sessions_once_they_handed_over_what_they_hold() {
         // Its resume is another run, whose sessions the pause does not touch.
         table.upsert(running(sandbox(1), run(2, 1)));
         let mut next = limits.reserve(&sessions, 1, Counts::Activity).unwrap();
-        assert!(next.bind(Some(run(2, 1))));
+        next.bind(Some(run(2, 1))).unwrap();
         tokio::time::sleep(LAST_BYTES * 2).await;
         assert!(!next.ended().is_cancelled());
     }
@@ -194,4 +194,46 @@ fn the_routes_gauge_follows_the_table() {
     assert!(METRICS.routes.value() >= many);
     table.restate(Vec::new());
     assert!(METRICS.routes.value() < many);
+}
+
+/// A request that comes to an idle sandbox once the control process asked about it meets the route
+/// that ends its pause, and no other.
+#[tokio::test(start_paused = true)]
+async fn a_request_to_a_sandbox_that_is_to_pause_waits_for_the_end_of_that() {
+    let of = |state| in_state(running(sandbox(1), run(1, 1)), state);
+    let (long, short) = (Duration::from_secs(60), Duration::from_secs(2));
+    for (ends, expected) in [
+        (Lifecycle::PausedLocalReady, Meets::Wake(run(1, 1))),
+        (Lifecycle::Running, Meets::Reach),
+    ] {
+        let table = Arc::new(RouteTable::new());
+        table.restate(vec![of(Lifecycle::Running)]);
+        assert_eq!(table.hold_if_idle(&sandbox(1)), None, "it had no session");
+        let writer = Arc::clone(&table);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            writer.upsert(of(Lifecycle::Pausing));
+            // Longer than a hold without a route.
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            writer.restate(vec![of(ends)]);
+        });
+        let began = Instant::now();
+        // One that does not wait for so long goes on with what it finds.
+        let slot = found(table.lookup_settled(&sandbox(1), began + short).await);
+        assert_eq!(slot.route.meets(), Meets::State);
+        assert_eq!(began.elapsed(), short);
+        let slot = found(table.lookup_settled(&sandbox(1), began + long).await);
+        assert_eq!(slot.route.meets(), expected);
+        assert_eq!(began.elapsed(), Duration::from_secs(21));
+    }
+
+    // Nobody says anything more: it reaches the guest, which runs.
+    let table = RouteTable::new();
+    table.restate(vec![of(Lifecycle::Running)]);
+    table.hold_if_idle(&sandbox(1));
+    let began = Instant::now();
+    let slot = found(table.lookup_settled(&sandbox(1), began + long).await);
+    assert_eq!(slot.route.meets(), Meets::Reach);
+    assert_eq!(began.elapsed(), crate::session::PAUSE_COMES);
+    assert_eq!(table.hold_if_idle(&sandbox(2)), None, "not routed here");
 }

@@ -69,10 +69,11 @@ pub use net::{
 };
 pub use planes::{
     ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, Cut, EgressAdmission,
-    EndedRun, ExportTableEntry, ExportTree, FailedCommit, HeldSlot, LentNetwork, LiveMounts,
-    MountPlane, MountRefusal, MountedLive, NET_BEAT_BOUND, NET_GRACE, NativeGuest, NetworkPlane,
-    NetworkTraffic, NoArchives, NoMounts, NoNetwork, NoPublication, NoSessions, PolicyEvidence,
-    PolicyStep, PolicyTransfer, Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
+    EndedRun, ExportTableEntry, ExportTree, FailedCommit, HeldSlot, IdleHold, LentNetwork,
+    LiveMounts, MountPlane, MountRefusal, MountedLive, NET_BEAT_BOUND, NET_GRACE, NativeGuest,
+    NetworkPlane, NetworkTraffic, NoArchives, NoMounts, NoNetwork, NoPublication, NoSessions,
+    PolicyEvidence, PolicyStep, PolicyTransfer, Publication, ReplicaAnswer, ReplicaRound,
+    SessionActivity,
 };
 pub use planes::{EncodedRound, HandoffRound, RoundEncode, RoundFetched, StopEncode};
 pub use published::{

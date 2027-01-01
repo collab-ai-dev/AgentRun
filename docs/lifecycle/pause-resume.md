@@ -124,6 +124,13 @@ and goes on with the kills and the disk guard. At most 4 own pauses run at once,
 the control process's start. An open data-plane session excludes the sandbox from idle pause. The node asks this once
 more under the sandbox's lock, after its guest was trimmed.
 
+    The node hears of sessions once a second, so **the network process is asked once more right before the row says
+    `pausing`**, after the guest's hook, and that one answers and holds the sandbox's new sessions in one step
+    ([node/network/ingress.md](../node/network/ingress.md#sessions-of-a-sandbox-that-is-to-pause)). A session either is seen
+    and the guest runs on, its idle time starting again, or it waits for the end of the pause, and then wakes the sandbox.
+    While the network process does not serve, no idle sandbox pauses. One that serves and does not answer within 1 s fails
+    the pause as in rule 1. A pause that a caller asked for, and an expiry's, ask nobody.
+
 5. `idle_timeout_secs` of 0 disables idle pause. Absent disables it on a managed node; a
 standalone node uses `lifecycle.idle_pause_ttl` (30 min). The maximum is 604800.
 

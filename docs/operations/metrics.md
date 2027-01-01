@@ -108,7 +108,7 @@ edge is more than twice the one before.
 | `agentrun_net_routes`, `agentrun_net_control_connected` | Routes the process holds, and 1 while the control process's channel is attached |
 | `agentrun_net_routes_unreadable_total` | Routes the control process stated that this build could not read. Such a sandbox takes no session (`503`, retryable) and is not "not here" |
 | `agentrun_net_session_refusals_total{reason}` (`held`, `state`; and `limit`, `request`, `route`, `guest` for the refusals of the other checks) | New sessions refused by the route ([node/network/ingress.md](../node/network/ingress.md#the-route-table)) |
-| `agentrun_net_session_route_waits_total{outcome}` (`moved`, `timed_out`) | New sessions that met a route on its way to running and waited ([node/network/ingress.md](../node/network/ingress.md#routes-on-their-way-to-running)) |
+| `agentrun_net_session_route_waits_total{outcome}` (`moved`, `timed_out`) | New sessions that met a route on its way to running, or an idle sandbox that was to pause, and waited ([node/network/ingress.md](../node/network/ingress.md#routes-on-their-way-to-running)) |
 | `agentrun_net_forwarded_total{key}` (`first`, `second`) | Requests of the public ingress, by which key of the node's file had sealed their metadata. `second` grows as long as a proxy holds the older key ([security/keys-and-credentials.md](../security/keys-and-credentials.md#forwarded-metadata-key)) |
 | `agentrun_net_connections_open`, `agentrun_net_connection_waits_total` | Data-plane connections open now, and the times that the listener took none because all its places were taken |
 | `agentrun_net_sessions_open`, `agentrun_net_relay_bytes_total{direction}` (`up`, `down`) | Sessions open now, and the bytes relayed between clients and guests |

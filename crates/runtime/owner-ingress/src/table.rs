@@ -3,9 +3,9 @@
 //!
 //! The control process projects each row into a route after each commit, in commit order; the
 //! table applies each as it reads it. A table that has heard no full state answers every request
-//! with a retryable refusal. A request that meets a route on its way to running registers with
-//! its shard's notifier, then reads the route again, so no change between the read and the wait
-//! is lost.
+//! with a retryable refusal. A request that meets a route on its way to running, or an idle
+//! sandbox that is to pause, registers with its shard's notifier, then reads the route again, so
+//! no change between the read and the wait is lost.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
@@ -43,8 +43,17 @@ pub(crate) enum Lookup {
 }
 
 impl Lookup {
-    fn on_its_way(&self) -> bool {
-        matches!(self, Lookup::Found(slot) if slot.route.meets() == Meets::OnItsWay)
+    /// Until when a request that found this waits for the next route, by `deadline`; none where it
+    /// goes on with this one.
+    fn waits_until(&self, deadline: Instant) -> Option<Instant> {
+        let Lookup::Found(slot) = self else {
+            return None;
+        };
+        if slot.route.meets() == Meets::OnItsWay {
+            return Some(deadline);
+        }
+        let hold = slot.sessions.hold()?;
+        Some(hold.until.map_or(deadline, |until| until.min(deadline)))
     }
 }
 
@@ -133,9 +142,18 @@ impl RouteTable {
         }
     }
 
-    /// Looks `sandbox` up and, where its route is on its way to running, waits for the next
-    /// route until `deadline`. A route that moved on, or went, ends the wait; at the deadline
-    /// the request goes on with the route it holds.
+    /// What the sandbox did, as a beat says it, and where it is idle its new sessions wait from
+    /// here on, for its pause. None where it had no session, or none of its is routed here.
+    pub(crate) fn hold_if_idle(&self, sandbox: &SandboxId) -> Option<Result<(), i64>> {
+        match self.lookup(sandbox) {
+            Lookup::Found(slot) => slot.sessions.hold_if_idle(),
+            Lookup::NoState | Lookup::Absent => None,
+        }
+    }
+
+    /// Looks `sandbox` up and, where its route is on its way to running or the sandbox is to
+    /// pause, waits for the next route until `deadline`. A route that moved on, or went, ends the
+    /// wait; at the deadline the request goes on with the route it holds.
     pub(crate) async fn lookup_settled(&self, sandbox: &SandboxId, deadline: Instant) -> Lookup {
         let shard = self.shard(sandbox);
         let mut waited = false;
@@ -144,7 +162,7 @@ impl RouteTable {
             // poll. A settled route takes no lock of the notifier so.
             let changed = shard.changed.notified();
             let lookup = self.lookup(sandbox);
-            if !lookup.on_its_way() {
+            let Some(until) = lookup.waits_until(deadline) else {
                 if waited {
                     METRICS
                         .session_route_waits_total
@@ -152,9 +170,10 @@ impl RouteTable {
                         .inc();
                 }
                 return lookup;
-            }
+            };
             waited = true;
-            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+            let timed_out = tokio::time::timeout_at(until, changed).await.is_err();
+            if timed_out && until == deadline {
                 METRICS
                     .session_route_waits_total
                     .with(WaitOutcome::TimedOut)
@@ -176,6 +195,7 @@ impl RouteTable {
             let sessions = match slots.get(&route.sandbox_id) {
                 Some(slot) => {
                     slot.sessions.follow(route.run);
+                    slot.sessions.hold_as(&route);
                     if route.state == Lifecycle::PausedLocalReady {
                         slot.sessions.pause();
                     }
@@ -240,6 +260,7 @@ impl RouteTable {
                     let sessions = match slots.remove(&route.sandbox_id) {
                         Some(slot) => {
                             slot.sessions.follow(route.run);
+                            slot.sessions.hold_as(&route);
                             if route.state == Lifecycle::PausedLocalReady {
                                 slot.sessions.pause();
                             }

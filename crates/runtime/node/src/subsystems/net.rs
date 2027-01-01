@@ -42,7 +42,7 @@ use parking_lot::Mutex;
 use prost::Message;
 
 use crate::subsystems::{
-    EgressAdmission, NET_BEAT_BOUND, NET_GRACE, NetworkPlane, SessionActivity,
+    EgressAdmission, IdleHold, NET_BEAT_BOUND, NET_GRACE, NetworkPlane, SessionActivity,
 };
 
 /// What the topology knows of a sandbox's slot that an `Admit` carries.
@@ -305,6 +305,16 @@ enum Sessions {
 }
 
 impl Sessions {
+    /// What the network process says of a sandbox.
+    fn stated(activity: &wire::Activity) -> Option<(SandboxId, Self)> {
+        let sandbox = SandboxId::parse(&activity.sandbox_id).ok()?;
+        let now = match activity.idle.as_ref()? {
+            wire::activity::Idle::Busy(_) => Sessions::Busy,
+            wire::activity::Idle::Since(since) => Sessions::IdleSince(since.saturating_mul(1_000)),
+        };
+        Some((sandbox, now))
+    }
+
     /// The same sessions once the process that relayed them is gone, at `now_ms`.
     fn ended(self, now_ms: i64) -> Self {
         match self {
@@ -341,6 +351,9 @@ struct PlaneState {
     slots: AHashMap<SandboxId, SlotFacts>,
     /// The highest epoch of each sandbox's SDK route the owner acknowledged drained.
     drained: AHashMap<SandboxId, u64>,
+    /// The asks whether a sandbox is idle that wait for an answer, and the number of the next.
+    idle_asks: AHashMap<u64, mpsc::Sender<()>>,
+    next_idle_ask: u64,
 }
 
 impl PlaneState {
@@ -359,7 +372,21 @@ impl PlaneState {
             retiring: BTreeSet::new(),
             slots: AHashMap::new(),
             drained: AHashMap::new(),
+            idle_asks: AHashMap::new(),
+            next_idle_ask: 1,
         }
+    }
+
+    /// The sessions that the process of `connection` reports: the one that serves, or one that is
+    /// leaving.
+    fn sessions_of(&mut self, connection: u64) -> Option<&mut AHashMap<SandboxId, Sessions>> {
+        if self.connection == connection {
+            return Some(&mut self.sessions);
+        }
+        let leaving = self.leaving.as_mut();
+        leaving
+            .filter(|leaving| leaving.connection == connection)
+            .map(|leaving| &mut leaving.sessions)
     }
 
     /// Whether no new session goes to the guest of `sandbox`.
@@ -765,31 +792,28 @@ impl NetPlane {
     /// activity. The beat of a process that handed over says only the latter.
     pub fn beat(&self, connection: u64, beat: &wire::Beat) {
         let mut state = self.state.lock();
-        let state = &mut *state;
-        let sessions = if state.connection == connection {
+        if state.connection == connection {
             *self.served.lock() = Some(Served {
                 at: std::time::Instant::now(),
                 beaten: true,
             });
-            &mut state.sessions
-        } else {
-            match &mut state.leaving {
-                Some(leaving) if leaving.connection == connection => &mut leaving.sessions,
-                _ => return,
-            }
+        }
+        let Some(sessions) = state.sessions_of(connection) else {
+            return;
         };
-        for activity in &beat.activity {
-            let Ok(sandbox) = SandboxId::parse(&activity.sandbox_id) else {
-                continue;
-            };
-            let now = match activity.idle {
-                Some(wire::activity::Idle::Busy(_)) => Sessions::Busy,
-                Some(wire::activity::Idle::Since(since)) => {
-                    Sessions::IdleSince(since.saturating_mul(1_000))
-                }
-                None => continue,
-            };
-            sessions.insert(sandbox, now);
+        sessions.extend(beat.activity.iter().filter_map(Sessions::stated));
+    }
+
+    /// Takes the answer of `connection` to an ask whether a sandbox is idle.
+    pub fn idle(&self, connection: u64, answer: &wire::IdleAnswer) {
+        let mut state = self.state.lock();
+        let Some(sessions) = state.sessions_of(connection) else {
+            return;
+        };
+        sessions.extend(answer.activity.iter().filter_map(Sessions::stated));
+        if let Some(asker) = state.idle_asks.get(&answer.ask) {
+            // One that waits no more has its time over.
+            let _ = asker.send(());
         }
     }
 }
@@ -919,6 +943,51 @@ impl SessionActivity for NetPlane {
             .sdk_drained
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    fn answers(&self) -> bool {
+        // A node that watches no network process has nobody who opens a session.
+        if self.served.lock().is_none() {
+            return true;
+        }
+        // The successor of one that handed over cannot be asked before it is connected.
+        self.up() && !self.state.lock().handed_over
+    }
+
+    fn hold_if_idle(&self, sandbox: SandboxId, within: std::time::Duration) -> IdleHold {
+        if self.served.lock().is_some() {
+            if !self.answers() {
+                return IdleHold::Unanswered;
+            }
+            let (answer, answers) = mpsc::channel();
+            let (ask, asked) = {
+                let mut state = self.state.lock();
+                let ask = state.next_idle_ask;
+                state.next_idle_ask += 1;
+                state.idle_asks.insert(ask, answer);
+                let message = to_net(wire::to_net::Message::Idle(wire::IdleAsk {
+                    ask,
+                    sandbox_id: sandbox.to_string(),
+                }));
+                // One that is leaving takes requests on the connections that it still has.
+                let leaving = state.leaving.as_ref().map(|leaving| &leaving.link);
+                let asked = [Some(&state.link), leaving].into_iter().flatten();
+                (ask, asked.map(|link| link.send(message.clone())).count())
+            };
+            let until = std::time::Instant::now() + within;
+            let heard = (0..asked).all(|_| {
+                let left = until.saturating_duration_since(std::time::Instant::now());
+                answers.recv_timeout(left).is_ok()
+            });
+            self.state.lock().idle_asks.remove(&ask);
+            if !heard {
+                return IdleHold::Unanswered;
+            }
+        }
+        if self.has_open_session(sandbox) {
+            return IdleHold::InUse;
+        }
+        IdleHold::Held
     }
 
     fn state_again(&self, sandbox: SandboxId) {
@@ -1124,6 +1193,11 @@ impl NetConnection {
                         Some(wire::from_net::Message::SdkClosed(closed)) => {
                             if let Some(plane) = weak_plane.upgrade() {
                                 plane.sdk_closed(number, &closed);
+                            }
+                        }
+                        Some(wire::from_net::Message::Idle(answer)) => {
+                            if let Some(plane) = weak_plane.upgrade() {
+                                plane.idle(number, &answer);
                             }
                         }
                         Some(wire::from_net::Message::HandedOver(_)) => {

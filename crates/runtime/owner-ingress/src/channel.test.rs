@@ -140,6 +140,42 @@ async fn a_management_connection_applies_routes_and_answers_what_is_not_its_busi
     }
     assert!(ingress.table.route(&sandbox(1)).is_none());
     assert!(ingress.table.route(&sandbox(2)).is_some());
+    // Whether a sandbox is idle: what a beat would say, and where it is idle its sessions wait.
+    let limits = Arc::new(crate::session::SessionLimits::new(8, 8));
+    let sessions = || match ingress.table.lookup(&sandbox(2)) {
+        crate::table::Lookup::Found(slot) => slot.sessions,
+        other => panic!("{other:?}"),
+    };
+    for (ask, of, open) in [(3, 1, false), (4, 2, false), (5, 2, true), (6, 2, false)] {
+        let session = open.then(|| {
+            let counts = crate::session::Counts::Activity;
+            limits.reserve(&sessions(), 1, counts).unwrap()
+        });
+        let idle = wire::to_net::Message::Idle(wire::IdleAsk {
+            ask,
+            sandbox_id: sandbox(of).to_string(),
+        });
+        control.write_all(&to_net(idle)).await.unwrap();
+        let wire::from_net::Message::Idle(answer) = next_answer(&mut control).await else {
+            panic!("no answer to the ask {ask}");
+        };
+        assert_eq!(answer.ask, ask);
+        let said = answer.activity.map(|activity| {
+            assert_eq!(activity.sandbox_id, sandbox(of).to_string());
+            activity.idle.unwrap()
+        });
+        match ask {
+            3 | 4 => assert_eq!(said, None, "the ask {ask}"),
+            5 => assert_eq!(said, Some(wire::activity::Idle::Busy(wire::Busy {}))),
+            _ => assert!(matches!(said, Some(wire::activity::Idle::Since(_)))),
+        }
+        // That of the ask before the busy one ended by then: the route was stated again.
+        assert_eq!(sessions().hold().is_some(), ask == 4 || ask == 6, "{ask}");
+        drop(session);
+        let mut again = running(sandbox(2), run(1, 2));
+        again.sdk = None;
+        ingress.table.upsert(again);
+    }
     control
         .write_all(&to_net(
             wire::to_net::Message::Admit(wire::Admit::default()),
