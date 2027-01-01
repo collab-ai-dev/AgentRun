@@ -19,12 +19,13 @@ A node is killed by its supervisor, by an operator or by the kernel, and then ta
 ## Current behavior
 
 - The kill points of `crates/runtime/node/src/kp.rs` are private to that crate. `crates/runtime/daemon` and `crates/runtime/net` name none.
-- The model test's network is a fake without slots.
-- The takeovers of `crates/runtime/daemon/src/native/slots.test.rs` begin with records that the test wrote, and `crates/runtime/net/tests/hub_start.rs` makes some half-built hubs with the real kernel.
+- The engine's model test has a network that is a fake without slots.
+- `crates/runtime/daemon/src/native/killed.test.rs` kills the control process after each change that its network's work makes over the fake kernel, one after the other: builds, recycles, destroys, gates, seals, the purge, sweeps, and the record of a stop. The next process has to hold each run on the slot its row names, give every TAP to one slot, and leave the elements a fresh start would write. A second kill follows over what the first left.
+- On the real kernel no process ends within a step. `crates/runtime/net/tests/hub_start.rs` makes some half-built hubs there by hand.
 
 ## Proposed solution
 
-Kill points in a crate that both can use, placed in the slot book between each kernel call and the change of the book, and in the writer of the record. A model test over the daemon's fake kernel ends the process at each point, starts it again and compares: no slot belongs to two runs, no TAP without an owner, no mark is given out twice, and the stock fills.
+What is left: a chosen few of the same kills on the real kernel, in a hub namespace of the test's own, as root on a Linux host. No hook in the product is needed for it: the test may put a kernel that stops after a number of changes before the real one.
 
 ## Alternatives considered
 
@@ -32,8 +33,9 @@ Kill points in a crate that both can use, placed in the slot book between each k
 
 ## Acceptance criteria
 
-- [ ] Every kill point of the network is met by a test, and the list of kill points says by which.
-- [ ] After each one, the takeover ends with a consistent book on the fake kernel, and a chosen few also on the real one.
+- [x] Every kill point of the network is met by a test, and the list of kill points says by which.
+- [x] After each one, the takeover ends with a consistent book on the fake kernel.
+- [ ] A chosen few do so on the real kernel too.
 
 ## References
 

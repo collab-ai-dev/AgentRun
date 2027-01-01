@@ -16,6 +16,10 @@ use super::testkit::{FakeKernel, settings, settings_with};
 use super::{NativeHost, NativeNetwork, NativeSettings, NoPolicies, PolicySource, ResolvedPolicy};
 use crate::topology::SlotTopology;
 
+/// The process ended at each step of its network's work.
+#[path = "native/killed.test.rs"]
+mod killed;
+
 const DIGEST: &str = "sha256:bb";
 /// A second policy a live update moves to: the effective digest of its document.
 const NARROW: &str = r#"{"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["198.51.100.0/24"], "ports": [{"first": 443, "last": 443}]}]}, "deny": []}"#;
@@ -139,27 +143,7 @@ fn composed_of(
     slots: &[StandingSlot],
     supervised: bool,
 ) -> crate::error::Result<Node> {
-    let hub = dir.path().join("arhub");
-    std::fs::write(&hub, b"").unwrap();
-    let host = NativeHost::over(settings, Arc::new(kernel.clone())).unwrap();
-    let net = Arc::new(NetPlane::new(dir.path(), Arc::new(NoLink)));
-    let topology = Arc::new(
-        SlotTopology::new(
-            &NodeConfiguration::default(),
-            NodeId::parse("node1").unwrap(),
-            Arc::clone(&net),
-        )
-        .with_hub_path(hub),
-    );
-    let native = NativeNetwork::compose(
-        host,
-        Arc::clone(&net),
-        topology,
-        policies,
-        standing,
-        slots,
-        &dir.path().join("run"),
-    )?;
+    let (net, native) = network_over(settings, dir.path(), &kernel, policies, standing, slots)?;
     if supervised {
         let supervisor = Arc::new(EgressSupervisor::new(
             dir.path().join("workers"),
@@ -184,6 +168,39 @@ fn composed_of(
         net,
         native,
     })
+}
+
+/// The network of a process whose state is under `dir` and whose host is `kernel`.
+fn network_over(
+    settings: NativeSettings,
+    dir: &std::path::Path,
+    kernel: &FakeKernel,
+    policies: Arc<dyn PolicySource>,
+    standing: &[StandingBinding],
+    slots: &[StandingSlot],
+) -> crate::error::Result<(Arc<NetPlane>, Arc<NativeNetwork>)> {
+    let hub = dir.join("arhub");
+    std::fs::write(&hub, b"").unwrap();
+    let host = NativeHost::over(settings, Arc::new(kernel.clone()))?;
+    let net = Arc::new(NetPlane::new(dir, Arc::new(NoLink)));
+    let topology = Arc::new(
+        SlotTopology::new(
+            &NodeConfiguration::default(),
+            NodeId::parse("node1").unwrap(),
+            Arc::clone(&net),
+        )
+        .with_hub_path(hub),
+    );
+    let native = NativeNetwork::compose(
+        host,
+        Arc::clone(&net),
+        topology,
+        policies,
+        standing,
+        slots,
+        &dir.join("run"),
+    )?;
+    Ok((net, native))
 }
 
 /// Ends the node's process as a stop does.

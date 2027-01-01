@@ -87,6 +87,11 @@ pub(crate) struct KernelState {
     pub hub_data: BTreeMap<(String, Vec<u8>), Vec<u8>>,
     /// The guests' own rates of new flows, by set and generation mark.
     pub own_rates: BTreeMap<(String, Vec<u8>), u32>,
+    /// How many more changes take effect before the process that asks for them is killed; none
+    /// where nothing kills it.
+    pub dies_after: Option<usize>,
+    /// The changes that took effect.
+    pub changes: usize,
     next_index: u32,
 }
 
@@ -96,11 +101,29 @@ fn stuck(zone: u16) -> Refusal {
 }
 
 impl KernelState {
+    /// Whether the process was killed: nothing it asks for happens any more.
+    pub fn is_killed(&self) -> bool {
+        self.dies_after == Some(0)
+    }
+
+    /// One change that outlives the process, which a killed one no longer makes.
+    pub fn change(&mut self) -> Result<(), BoxError> {
+        if self.is_killed() {
+            return Err(refused("the process was killed"));
+        }
+        if let Some(left) = &mut self.dies_after {
+            *left -= 1;
+        }
+        self.changes += 1;
+        Ok(())
+    }
+
     fn remove(&mut self, tap: &str) -> Result<(), BoxError> {
         if self.fail_removals > 0 {
             self.fail_removals -= 1;
             return Err(refused("the TAP stays"));
         }
+        self.change()?;
         self.taps.remove(tap);
         Ok(())
     }
@@ -296,6 +319,7 @@ impl HubKernel for FakeKernel {
             if state.taps.contains_key(name.as_str()) {
                 return Err(refused("a link already has the TAP's name"));
             }
+            state.change()?;
             state.made += 1;
             state.next_index += 1;
             let index = state.next_index;
@@ -338,6 +362,7 @@ impl HubKernel for FakeKernel {
             state.fail_hub_after = None;
             return Err(refused(what));
         }
+        state.change()?;
         state.hub.push(what);
         state.apply_hub(transaction);
         Ok(())
@@ -348,6 +373,7 @@ impl HubKernel for FakeKernel {
         if state.fail_root == Some(what) {
             return Err(refused(what));
         }
+        state.change()?;
         state.root.push(what);
         state.policy_writes += usize::from(transaction.render().contains(" ar_policy_"));
         state.apply_root(transaction);
@@ -400,6 +426,7 @@ impl HubKernel for FakeKernel {
             state.fail_purges -= 1;
             return Err(refused("the purge"));
         }
+        state.change()?;
         state.purges.push(purge.clone());
         Ok(Purged {
             deleted: 0,
@@ -414,6 +441,7 @@ impl HubKernel for FakeKernel {
         if state.fail_sweep {
             return Err(refused("the sweep"));
         }
+        state.change()?;
         state.sweeps.push(pass.generations().len());
         Ok(pass
             .zones()
