@@ -54,9 +54,9 @@ pub use acquisition::{
 pub use analysis::{
     Assessment, BestOf, CreateDemand, Holding, HoldingFlags, HostCpu, HostMemory, Infeasibility,
     LOCALITY_BUCKET_LIMIT, MountProvider, NodeContext, NodeSnapshot, NodeTraits, RestoreFormat,
-    SampleWalk, Selection, Selector, StockKey, Unmet, WarmStock, assess, fill_rank, no_room_rank,
-    ranks_whole_list, settled_by_traits, shape_digest, spread_places, unmet_constraint,
-    unmet_trait, workload_digest,
+    SampleWalk, Selection, Selector, StartStocks, StockKey, Unmet, WarmStock, assess, fill_rank,
+    no_room_rank, ranks_whole_list, settled_by_traits, shape_digest, spread_places,
+    unmet_constraint, unmet_trait, workload_digest,
 };
 pub use catalog::{
     AccountingPolicy, AllocationModel, CATALOG_PROFILE_REVISION, MIB, ResourceDescriptor,

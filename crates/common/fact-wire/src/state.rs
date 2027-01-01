@@ -15,7 +15,7 @@ use crate::node::v1 as facts;
 use agentrun_identity::{ArtifactId, TenantId};
 use agentrun_scheduling::{
     Holding, HoldingFlags, HostCpu, HostMemory, PressureLevel, ResourceName, ResourceVector,
-    SharedMap, StockKey, WarmKeyText, WarmStock,
+    SharedMap, StartStocks, StockKey, WarmKeyText, WarmStock,
 };
 use snafu::ResultExt;
 
@@ -66,6 +66,8 @@ pub struct Host {
     pub host_memory: Option<HostMemory>,
     /// How busy the host's CPUs are; none from a node that does not tell.
     pub host_cpu: Option<HostCpu>,
+    /// How full its stocks for the next starts are; none from a node that does not tell.
+    pub start_stocks: Option<StartStocks>,
     /// The network is degraded.
     pub traffic_degraded: bool,
     /// The node drains.
@@ -214,6 +216,10 @@ fn host(wire: &facts::HostState) -> Result<Host> {
         host_cpu: wire.host_cpu.map(|cpu| HostCpu {
             busy_64ths: cpu.busy_64ths,
             threads_per_core: cpu.threads_per_core,
+        }),
+        start_stocks: wire.start_stocks.map(|stocks| StartStocks {
+            processes_4ths: stocks.processes_4ths,
+            slots_4ths: stocks.slots_4ths,
         }),
         traffic_degraded: wire.traffic_degraded,
         draining: wire.draining,

@@ -503,6 +503,36 @@ fn a_node_past_the_cpu_limit_ranks_after_one_under_it() {
 }
 
 #[test]
+fn of_two_nodes_alike_the_one_with_more_ready_is_first() {
+    let demand = Demand::new();
+    let with = |id: &str, processes_4ths, slots_4ths| {
+        let mut node = snapshot(id);
+        node.start_stocks = Some(StartStocks {
+            processes_4ths,
+            slots_4ths,
+        });
+        node
+    };
+    let full = with("n1", Some(4), Some(4));
+    let half = with("n2", Some(2), Some(4));
+    // A start waits for the emptier of the two.
+    let drained = with("n3", Some(4), Some(0));
+    assert!(score(&full, &demand) < score(&half, &demand));
+    assert!(score(&half, &demand) < score(&drained, &demand));
+    // A stock that a node does not keep, and a node that does not tell, count as nothing lacking.
+    assert_eq!(
+        score(&with("n4", None, Some(4)), &demand),
+        score(&full, &demand)
+    );
+    assert_eq!(score(&snapshot("n5"), &demand), score(&full, &demand));
+    // It decides between nodes that are equal in all else: what the node holds and how full it is
+    // come before.
+    let mut fuller = with("n6", Some(4), Some(4));
+    fuller.free = vector(&[("vcpu", 100_000), ("memory", 900), ("sandbox", 100)]);
+    assert!(score(&drained, &demand) < score(&fuller, &demand));
+}
+
+#[test]
 fn a_host_of_whole_cores_reaches_its_cpu_limit_later() {
     let whole = |busy_64ths| HostCpu {
         busy_64ths,

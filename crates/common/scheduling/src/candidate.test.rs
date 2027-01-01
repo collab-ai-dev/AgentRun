@@ -18,6 +18,7 @@ const BEST: Score = Score {
     template: TemplateDistance::Realized,
     memory: MemoryDistance::Mapped,
     fill: 0,
+    stocks_lacking: 0,
 };
 
 fn ranked(id: &str, score: Score) -> RankKey {
@@ -66,6 +67,10 @@ fn rank_keys_compare_in_the_table_order() {
         ..BEST
     });
     let full = a(Score { fill: 99, ..BEST });
+    let drained = a(Score {
+        stocks_lacking: 4,
+        ..BEST
+    });
     let other_node = best("b");
     // A degraded network outranks every other key; then the fault band; then pressure.
     let worst_but_degraded = ranked(
@@ -81,11 +86,15 @@ fn rank_keys_compare_in_the_table_order() {
     assert!(pressed < faulty);
     assert!(far < pressed);
     assert!(full < far);
+    // What stands ready is the last that a node is told apart by, before the names.
+    assert!(drained < full);
+    assert!(other_node < drained);
     assert!(best("a") < other_node);
     let mut keys = vec![
         degraded.clone(),
         other_node.clone(),
         full.clone(),
+        drained.clone(),
         faulty.clone(),
         far.clone(),
         pressed.clone(),
@@ -94,7 +103,16 @@ fn rank_keys_compare_in_the_table_order() {
     keys.sort();
     assert_eq!(
         keys,
-        [best("a"), other_node, full, far, pressed, faulty, degraded]
+        [
+            best("a"),
+            other_node,
+            drained,
+            full,
+            far,
+            pressed,
+            faulty,
+            degraded
+        ]
     );
 }
 

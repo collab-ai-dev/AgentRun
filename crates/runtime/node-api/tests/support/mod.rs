@@ -28,7 +28,7 @@ use agentrun_vmm_driver::discovery::{
 use agentrun_vmm_driver::{
     Capture, CaptureForm, CaptureRequest, CapturedDisk, CreateRequest as DriverCreate, Driver,
     DriverError, Ended, ExitSignal, ExitStatus, ExitWatch, HandleBack, ResizeRequest, Resized,
-    RestoreRequest, SnapshotDescription, Vm, VmShape,
+    RestoreRequest, SnapshotDescription, StockDepth, Vm, VmShape,
 };
 use agentrun_vmm_ir::test_support::linux_spec;
 use agentrun_vmm_ir::{
@@ -118,6 +118,7 @@ struct HostState {
     procs: BTreeMap<BackendId, Proc>,
     faults: Vec<FakeFault>,
     calls: Vec<&'static str>,
+    process_stock: Option<StockDepth>,
 }
 
 /// The fake host: its VMMs outlive every engine built over it.
@@ -137,6 +138,11 @@ impl FakeHost {
         let mut state = self.state.lock();
         let index = state.faults.iter().position(matches)?;
         Some(state.faults.remove(index))
+    }
+
+    /// Says how many VMM processes stand ready from now on, and of how many.
+    pub fn stock_processes(&self, ready: usize, wanted: usize) {
+        self.state.lock().process_stock = Some(StockDepth { ready, wanted });
     }
 
     /// The backend IDs of the VMMs that run.
@@ -384,6 +390,10 @@ impl Driver for FakeDriver {
 
     fn restore_format_key(&self) -> RestoreFormatKey {
         self.format_key.clone()
+    }
+
+    fn process_stock(&self) -> Option<StockDepth> {
+        self.host.state.lock().process_stock
     }
 
     fn cpu_templates(

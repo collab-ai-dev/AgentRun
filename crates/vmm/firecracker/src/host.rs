@@ -897,6 +897,10 @@ impl VmmHost for NodeHost {
         self.stock.end_hot_work();
     }
 
+    fn stock_depth(&self) -> Option<agentrun_vmm_driver::StockDepth> {
+        self.stock.depth()
+    }
+
     fn end_stock(&self) {
         self.shutdown();
     }

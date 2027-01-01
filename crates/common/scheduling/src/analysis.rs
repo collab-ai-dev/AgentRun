@@ -154,6 +154,24 @@ impl HostCpu {
     }
 }
 
+/// How full the stocks are that a node keeps for its next starts, in quarters; one it does not keep
+/// is none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StartStocks {
+    /// The VMM processes.
+    pub processes_4ths: Option<u32>,
+    /// The network slots.
+    pub slots_4ths: Option<u32>,
+}
+
+impl StartStocks {
+    /// The quarters that the emptier stock lacks: a start waits for what is not ready.
+    pub fn lacking_4ths(&self) -> u32 {
+        let lacking = |stock: Option<u32>| stock.map_or(0, |ready| 4u32.saturating_sub(ready));
+        lacking(self.processes_4ths).max(lacking(self.slots_4ths))
+    }
+}
+
 /// What a node states of itself that has nothing to do with its room, its name or what it holds.
 /// Nodes of one kind state the same, so a cell keeps one copy for all of them, and what one node
 /// of them can serve all of them can. Lists are sorted.
@@ -236,6 +254,8 @@ pub struct NodeSnapshot {
     pub host_memory: Option<HostMemory>,
     /// How busy its CPUs are; `None` where it does not tell.
     pub host_cpu: Option<HostCpu>,
+    /// How full its stocks for the next starts are; `None` where it does not tell.
+    pub start_stocks: Option<StartStocks>,
     /// Its warm stock, by tenant and key.
     pub warm_stock: SharedMap<StockKey, WarmStock>,
     /// What this replica remembers of its refusals.
@@ -272,6 +292,7 @@ impl NodeSnapshot {
             capacity_revision: 0,
             host_memory: None,
             host_cpu: None,
+            start_stocks: None,
             warm_stock: SharedMap::new(),
             refusals: Arc::default(),
         }
@@ -806,6 +827,7 @@ pub fn assess(
                 Some(cpu) => cpu_full_rank(&cpu),
                 None => fill_rank(use_ppm, settings),
             },
+            stocks_lacking: (node.start_stocks).map_or(0, |stocks| stocks.lacking_4ths()),
         },
     )
 }

@@ -1826,6 +1826,10 @@ impl Driver for CloudHypervisorDriver {
         }))
     }
 
+    fn process_stock(&self) -> Option<agentrun_vmm_driver::StockDepth> {
+        self.inner.stock.depth()
+    }
+
     fn vm_oom_kills(&self, vm: &ChVm) -> Option<u64> {
         vm.leaf.oom_kills().ok()
     }

@@ -790,3 +790,36 @@ async fn a_cpu_reading_moves_no_capacity_revision() {
     assert_eq!((told.busy_64ths, told.threads_per_core), (22, 2));
     assert!(told.is_past_limit());
 }
+
+/// A scheduler sees the stocks of a node that joined fill, and a node that keeps them full says
+/// nothing of each start that takes from them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_depth_of_the_start_stocks_is_told_in_quarters() {
+    let (node, stream) = quiet().await;
+    let told = |stream: &Stream| stream.consumer.state().host().unwrap().start_stocks;
+    assert_eq!(told(&stream), None, "a node that keeps no stock");
+
+    let beating = TestNode::build(|_, _| {}, true);
+    beating.host.stock_processes(0, 64);
+    let mut stream = opened(&beating).await;
+    let quarters = |processes| {
+        Some(agentrun_scheduling::StartStocks {
+            processes_4ths: Some(processes),
+            slots_4ths: None,
+        })
+    };
+    for (ready, expected) in [(0, 0), (1, 1), (17, 2), (64, 4)] {
+        beating.host.stock_processes(ready, 64);
+        while told(&stream) != quarters(expected) {
+            stream.state().await;
+        }
+    }
+    // A start takes one and the stock fills again: nothing that is told moves.
+    beating.host.stock_processes(63, 64);
+    let seen = stream.consumer.state().host().copied();
+    for _ in 0..3 {
+        stream.state().await;
+        assert_eq!(stream.consumer.state().host().copied(), seen);
+    }
+    drop(node);
+}

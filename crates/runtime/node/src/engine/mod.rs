@@ -47,7 +47,7 @@ use agentrun_node_store::{
 };
 use agentrun_vmm_driver::cpu_template::{CpuTemplateCatalog, CpuTemplateSet};
 use agentrun_vmm_driver::jail::run_dir::RunDir;
-use agentrun_vmm_driver::{Driver, Vm};
+use agentrun_vmm_driver::{Driver, StockDepth, Vm};
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use snafu::ResultExt;
@@ -1161,6 +1161,20 @@ impl<D: Driver + 'static> Engine<D> {
     /// How busy the host's CPUs are; none before the sampler's second reading.
     pub fn host_cpu(&self) -> Option<crate::host_cpu::HostCpu> {
         *self.core.host_cpu.lock()
+    }
+
+    /// How deep the stocks are that the node keeps for its next starts: its VMM processes and its
+    /// network slots. One that it does not keep is none.
+    pub fn start_stocks(&self) -> (Option<StockDepth>, Option<StockDepth>) {
+        let slots = self.core.network.network_state().map(|state| StockDepth {
+            ready: state.stock.ready.min(state.stock.target),
+            wanted: state.stock.target,
+        });
+        let kept = |depth: &StockDepth| depth.wanted > 0;
+        (
+            self.core.driver.process_stock().filter(kept),
+            slots.filter(kept),
+        )
     }
 
     /// The pressure level the node reports.

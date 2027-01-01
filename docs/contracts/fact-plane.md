@@ -61,7 +61,7 @@ A restore asks for no guest: the restore format, the CPU template and the networ
 |---|---|---|
 | `totals` | Capacity and queue revisions, committed and offered resources, ticket and offer counts | Whole |
 | `tenants` | Committed per tenant | Upserts and removed ordinals, with the digest of the whole map |
-| `host` | Pressure, host memory (in 1/64 steps), traffic degraded, draining, drain progress (`open`, `draining`, `empty`) | Whole |
+| `host` | Pressure, host memory (in 1/64 steps), the busy share of the CPUs (in 64ths), how much of its stocks of VMM processes and network slots stands ready (in quarters, rounded up), traffic degraded, draining, drain progress (`open`, `draining`, `empty`) | Whole |
 | `counts` | Running, paused and in-flight sandboxes | Whole |
 | `holdings` | Template holdings and their revision | Upserts and removals, with a digest |
 | `images` | The memory images the node holds decoded | Whole |

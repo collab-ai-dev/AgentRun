@@ -422,6 +422,15 @@ pub struct VmIo {
 /// handle reads after it let go of it. None where the VMM is gone, or its host says nothing.
 pub struct UsageRead(Box<dyn FnOnce() -> Option<VmUsage> + Send>);
 
+/// How deep a stock is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StockDepth {
+    /// The units that stand ready, those past the target left out.
+    pub ready: usize,
+    /// The units that the stock keeps ready: its target.
+    pub wanted: usize,
+}
+
 impl UsageRead {
     /// A reading that `read` takes.
     pub fn new(read: impl FnOnce() -> Option<VmUsage> + Send + 'static) -> Self {
@@ -525,6 +534,11 @@ pub trait Driver: Send + Sync {
     /// The reading of what every VMM of the node uses together, from their common group; none
     /// where the backend has none.
     fn usage_of_all(&self) -> Option<UsageRead> {
+        None
+    }
+
+    /// The VMM processes that stand ready for the next starts; none where the backend keeps none.
+    fn process_stock(&self) -> Option<StockDepth> {
         None
     }
 

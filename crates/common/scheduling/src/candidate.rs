@@ -95,6 +95,8 @@ pub struct Score {
     /// The fill rank the policy gives the node's use after placement; a node without room now
     /// ranks last.
     pub fill: u32,
+    /// The quarters that the node's stocks for its next starts lack.
+    pub stocks_lacking: u32,
 }
 
 /// A node's rank for one create: its score, then the names.

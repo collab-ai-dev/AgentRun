@@ -296,6 +296,8 @@ pub struct HostState {
     pub drain_progress: i32,
     #[prost(message, optional, tag = "6")]
     pub host_cpu: ::core::option::Option<HostCpu>,
+    #[prost(message, optional, tag = "7")]
+    pub start_stocks: ::core::option::Option<StartStocks>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HostMemory {
@@ -315,6 +317,17 @@ pub struct HostCpu {
     pub busy_64ths: u32,
     #[prost(uint32, tag = "3")]
     pub threads_per_core: u32,
+}
+/// How much of what the node keeps ready for its next starts stands ready, in quarters, rounded up: 4 is nearly all of
+/// it, 0 none. A stock that the node does not keep is absent.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StartStocks {
+    /// VMM processes
+    #[prost(uint32, optional, tag = "1")]
+    pub processes_4ths: ::core::option::Option<u32>,
+    /// network slots
+    #[prost(uint32, optional, tag = "2")]
+    pub slots_4ths: ::core::option::Option<u32>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SandboxCounts {
