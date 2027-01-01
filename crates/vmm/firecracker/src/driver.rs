@@ -1939,11 +1939,12 @@ impl Driver for FirecrackerDriver {
                     "the VM's balloon hints no free pages",
                 ));
             }
-            // A restored guest's pages are its checkpoint's: no hinting reaches it.
-            if !matches!(state.manifest.memory, MemoryState::Booted { .. }) {
+            // A restored guest's pages are its checkpoint's: no hinting reaches it. One restored
+            // from a local image is recorded as a booted guest over that image.
+            if state.manifest.memory != MemoryState::BOOTED {
                 return Err(DriverError::unsupported(
                     "shed",
-                    "a restored guest takes no hinting run",
+                    "a guest whose memory stands on an image takes no hinting run",
                 ));
             }
             if state.phase != Phase::Running {
