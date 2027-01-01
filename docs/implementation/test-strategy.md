@@ -97,6 +97,10 @@ retried to pass: a range broker test that failed 5 runs of 15 on one host was a 
 back what the same guest just wrote, passes on a broken product. The change that adds a drill step says which break of the product it was seen to
 fail on.
 
+10. **Work that costs a round trip is counted by a test.** A restore that asks its origin for twice as much still restores, and no gate of
+correctness sees it. The test `a_restore_asks_its_origin_for_what_it_always_did_and_for_no_byte_twice` holds one restore, and three at once, to
+the requests, bytes and devices it names. A change that moves them changes the figures, and its commit says why.
+
 ## Hostile bytes
 
 A decoder that takes bytes from outside the process's own trust has property tests over arbitrary bytes and over valid messages with bytes or

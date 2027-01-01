@@ -21,7 +21,7 @@ A change that doubles the requests of a restore, or holds a lock longer, passes 
 - `crates/tools/bench` measures codecs, checksums, lifecycle levels and whole populations. It has no bench of one step of the remote process.
 - `scripts/fetch-counters.py` turns two scrapes into a table by hand. No scenario compares one with a stored count.
 - `scripts/trace-latency.sh` follows faults and device reads. Nothing sums waits by lock.
-- The restore scenarios do not look at a VMM that did not answer in time.
+- A test holds a restore to its requests, its bytes and its devices, for one alone and three at once (`a_restore_asks_its_origin_for_what_it_always_did_and_for_no_byte_twice` in `crates/runtime/remote/src/driver/mod.test.rs`). Threads, and a held read that allocates nothing, are not counted.
 
 ## Proposed solution
 

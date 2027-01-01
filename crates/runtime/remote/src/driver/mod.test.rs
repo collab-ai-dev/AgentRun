@@ -185,6 +185,9 @@ impl Nodes {
         let path = self.dir.join(format!("ublkb{dev_id}"));
         std::fs::write(&path, b"device").unwrap();
         if let Some(backing) = backing {
+            // As long as its disk, or a playback's read of it would fail and end the fetch.
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_len(backing.size()).unwrap();
             self.served.lock().insert(dev_id, Arc::from(backing));
         }
         Box::new(Device {
@@ -1757,6 +1760,150 @@ async fn a_disk_whose_base_is_founded_plays_back_its_chain_s_first_reads_once() 
         assert_eq!(source.fetches.load(Ordering::SeqCst), fetched);
         second.close().unwrap();
         first.close().unwrap();
+    }
+}
+
+/// What a restore asks of its origin and its kernel, by itself and with others of the same
+/// checkpoint at once. A change that moves one of these figures says in its commit why: each
+/// request is a round trip to an object store, before the guest's first answer.
+const RESTORE_REQUESTS: usize = 118;
+const RESTORE_BYTES: u64 = 2_273_552;
+const RESTORE_DEVICES: usize = 2;
+
+/// A thread that opens a backing of `restore`. Where another open founds its device now, it waits for
+/// that one and opens again, as the table of the backings does.
+fn opening(
+    dir: &std::path::Path,
+    (kind, restore): (&str, u64),
+    open: impl Fn(OpenContext) -> Result<Box<dyn ServedBacking>> + Send + 'static,
+) -> std::thread::JoinHandle<Result<Box<dyn ServedBacking>>> {
+    let records = dir.join(format!("{kind}-{restore}"));
+    std::fs::create_dir_all(&records).unwrap();
+    let runtime = Handle::current();
+    std::thread::spawn(move || {
+        loop {
+            match open(member(&records, None, restore)) {
+                Err(RemoteError::FoundingElsewhere { wait, .. }) => {
+                    assert!(runtime.block_on(wait.wait(Duration::from_secs(10))));
+                }
+                opened => return opened,
+            }
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_asks_its_origin_for_what_it_always_did_and_for_no_byte_twice() {
+    let (disk_reads, disk_text, disk_objects) = disk_with_first_reads();
+    let chain = memory_chain(512);
+    let memory_reads: Vec<(u64, u64)> = (2..102u64).step_by(5).map(|at| (at * 4 + 1, 3)).collect();
+    let memory_text = crate::testkit::with_prefetch(&chain.text, &memory_reads);
+    // Where each first read lies in its object: behind the layer's header of 4 KiB, and behind the
+    // pages before it that are not zero, each fourth being one.
+    let named = |objects: &Objects, name| {
+        let (name, bytes) = objects.iter().find(|(held, _)| *held == name).unwrap();
+        agentrun_remote_reads::ObjectRef::new(*name, bytes.len() as u64)
+    };
+    let (layer, pages) = (
+        named(&disk_objects, disk_objects[0].0),
+        named(&chain.objects, chain.data[0]),
+    );
+    let mut first_reads: Vec<_> = (disk_reads.iter())
+        .map(|(offset, length)| (&layer, offset + 4096, *length))
+        .collect();
+    first_reads.extend(
+        (memory_reads.iter()).map(|(page, pages_read)| {
+            (&pages, (page - page.div_ceil(4)) * 4096, pages_read * 4096)
+        }),
+    );
+    for restores in [1u64, 3] {
+        let dir = tempfile::tempdir().unwrap();
+        let objects = [chain.objects.clone(), disk_objects.clone()].concat();
+        let source = crate::testkit::MemorySource::with(objects);
+        let cache = agentrun_remote_reads::SparseCache::new(&dir.path().join("sparse"));
+        let (driver, served) = driver_on(
+            dir.path(),
+            Arc::new(Kernel::default()),
+            DriverSettings::default(),
+            FillSources {
+                indexes: Default::default(),
+                engine: Engine::new(EngineSettings::default()),
+                cache: Some(Arc::new(cache)),
+                sources: vec![Arc::clone(&source) as Arc<dyn agentrun_remote_reads::RemoteSource>],
+                peers: None,
+                complete: Vec::new(),
+            },
+            (Handle::current(), Handle::current()),
+        );
+        let driver = Arc::new(driver);
+        let opens = (1..=restores).flat_map(|restore| {
+            let mut root = crate::testkit::root_spec(dir.path(), restore, "i");
+            root.manifest = disk_text.clone();
+            let mut memory = memory_spec(dir.path(), restore, "i");
+            memory.manifest = memory_text.clone();
+            memory.playback = crate::records::backing::Playback::Recorded;
+            let (of_root, of_memory) = (Arc::clone(&driver), Arc::clone(&driver));
+            [
+                opening(dir.path(), ("root", restore), move |ctx| {
+                    of_root.open_rootfs(&root, ctx)
+                }),
+                opening(dir.path(), ("memory", restore), move |ctx| {
+                    of_memory.open_memory(&memory, ctx)
+                }),
+            ]
+        });
+        let opens: Vec<_> = opens.collect();
+        let backings: Vec<_> = (opens.into_iter())
+            .map(|open| open.join().unwrap().unwrap())
+            .collect();
+        let broker = driver
+            .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        while !(first_reads.iter()).all(|(object, at, length)| broker.holds(object, *at, *length)) {
+            assert!(
+                std::time::Instant::now() < until,
+                "the first reads were not played back"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Every guest reads what its template's first one did, and waits on no origin.
+        let played = source.asked.lock().len();
+        let devices: Vec<_> = served.lock().values().cloned().collect();
+        let sizes = [
+            (4u64 << 20, &disk_reads, 1),
+            (512 * 4096, &memory_reads, 4096),
+        ];
+        for device in &devices {
+            let (_, reads, unit) =
+                (sizes.iter().find(|(size, ..)| *size == device.size())).unwrap();
+            for (at, length) in *reads {
+                let mut buf = vec![0u8; usize::try_from(length * unit).unwrap()];
+                let (device, offset) = (Arc::clone(device), at * unit);
+                off_runtime(move || device.read_at(offset, &mut buf)).unwrap();
+            }
+        }
+        assert_eq!(
+            source.asked.lock().len(),
+            played,
+            "a first read asked again"
+        );
+
+        let mut asked = source.asked.lock().clone();
+        asked.sort_by_key(|(name, range)| (name.to_string(), range.start));
+        for pair in asked.windows(2) {
+            let twice = pair[0].0 == pair[1].0 && pair[1].1.start < pair[0].1.end;
+            assert!(!twice, "{restores} restores asked twice: {pair:?}");
+        }
+        let bytes: u64 = asked.iter().map(|(_, range)| range.end - range.start).sum();
+        assert_eq!(
+            (asked.len(), bytes, devices.len()),
+            (RESTORE_REQUESTS, RESTORE_BYTES, RESTORE_DEVICES),
+            "{restores} restores at once: requests, bytes and devices"
+        );
+        for backing in backings {
+            backing.close().unwrap();
+        }
     }
 }
 

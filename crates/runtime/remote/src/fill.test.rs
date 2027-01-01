@@ -967,7 +967,8 @@ async fn a_pass_asks_again_for_the_extents_that_failed_before_it_copies_the_entr
         }
         // What came is asked for once, whatever failed beside it.
         let asked = source.asked.lock();
-        assert_eq!(asked.iter().filter(|asked| asked.contains(&0)).count(), 1);
+        let first = asked.iter().filter(|(_, asked)| asked.contains(&0));
+        assert_eq!(first.count(), 1);
     }
 }
 
@@ -1009,7 +1010,7 @@ async fn a_pass_that_fails_keeps_the_extents_that_came_before_the_one_that_did_n
     let again = source.asked.lock().clone();
     assert!(!again.is_empty());
     assert!(
-        again.iter().all(|asked| asked.start >= 8 << 20),
+        again.iter().all(|(_, asked)| asked.start >= 8 << 20),
         "{again:?}"
     );
 }

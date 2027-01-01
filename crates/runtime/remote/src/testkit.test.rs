@@ -300,8 +300,8 @@ pub(crate) struct MemorySource {
     pub delay_ms: std::sync::atomic::AtomicU64,
     /// The fetches that wait for their first byte now, and the most at once.
     pub waiting: Mutex<(usize, usize)>,
-    /// The bytes that each fetch asked for, in order.
-    pub asked: Mutex<Vec<std::ops::Range<u64>>>,
+    /// The object and the bytes that each fetch asked for, in order.
+    pub asked: Mutex<Vec<(ObjectName, std::ops::Range<u64>)>>,
     /// The offset whose fetch is refused at once, and how many times still.
     pub refuses: Mutex<(u64, usize)>,
 }
@@ -369,7 +369,7 @@ impl RemoteSource for MemorySource {
             self.fetches.fetch_add(1, Ordering::Relaxed);
             self.copies.lock().push(request.object.copy);
             let asked = request.offset..request.offset + request.length;
-            self.asked.lock().push(asked.clone());
+            (self.asked.lock()).push((request.object.name, asked.clone()));
             {
                 let mut refuses = self.refuses.lock();
                 if refuses.1 > 0 && asked.contains(&refuses.0) {
