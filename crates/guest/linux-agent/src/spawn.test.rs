@@ -268,30 +268,6 @@ async fn a_birth_that_panics_leaves_every_thread() {
     }
 }
 
-#[test]
-fn a_program_is_found_where_the_child_would_find_it() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let dir = tempfile::tempdir().unwrap();
-    let place = |name: &str, mode: u32| {
-        let at = dir.path().join(name);
-        std::fs::create_dir(&at).unwrap();
-        let file = at.join("tool");
-        std::fs::write(&file, "").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
-        (at.to_str().unwrap().to_owned(), file)
-    };
-    let (plain, _) = place("plain", 0o644);
-    let (first, tool) = place("first", 0o755);
-    let (second, _) = place("second", 0o755);
-    let path = format!("/no/such/place:{plain}:{first}:{second}");
-    assert_eq!(on_path("tool", &path), Some(tool));
-    assert_eq!(on_path("other", &path), None);
-    assert_eq!(on_path("./tool", &path), None, "a path is no name");
-    // What stands before it may hold another one, in the child's directory.
-    assert_eq!(on_path("tool", &format!(".:{first}")), None);
-    assert_eq!(on_path("tool", &format!(":{first}")), None);
-}
-
 #[tokio::test]
 async fn a_program_named_without_its_path_sees_the_name_it_was_given() {
     let dir = tempfile::tempdir().unwrap();

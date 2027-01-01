@@ -21,6 +21,7 @@ pub mod freeze;
 pub mod guard;
 pub mod hold;
 pub mod idle_caches;
+mod launch;
 pub mod log;
 pub mod memory;
 pub mod metadata;
