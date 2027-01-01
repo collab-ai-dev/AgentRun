@@ -9,7 +9,6 @@ any	the AIO templates' prime in their wire start	0256
 capture-trim-acceptance	a boot of the template on a served root	0257
 cloudhv-acceptance	set the best-effort disk ceiling of * MiB/s per vCPU, * s burst	0258
 cloudhv-acceptance	*: its disk is held to its class's ceiling	0258
-cloudhv-acceptance	*: the tools drive shares its immutable store inode	0259
 cloudhv-acceptance	*: the root is a local writer over a device	0257
 cloudhv-acceptance	*: the root names its device	0257
 cloudhv-acceptance	*: every block descriptor the VMM holds is O_RDONLY	0257

@@ -2,6 +2,9 @@
 //! kernels in the tools pool (`<data dir>/tools/<hex>.img`), toolkit images under the artifact
 //! root's `toolkits/` (`<hex>`).
 //!
+//! The node's configured drives are copied into the pool at its start, and guests open the pool's
+//! file: what is written at the configured path later reaches no guest that runs or is restored.
+//!
 //! A pushed pool file is held through the fetch a start's pull makes: a file held whole is not
 //! fetched again, and a fetched one is hashed against its digest before the pool takes it. A
 //! pushed toolkit image is held as a start holds it.
@@ -22,7 +25,7 @@
 //! pool lacks fetch it once: the first runs the fetch, the others wait no later than their own
 //! deadlines and then find it held; where the first fails, the next waiter fetches it itself.
 
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -152,6 +155,58 @@ pub(crate) fn hold_pool_file(
         &FetchPurpose::start_waits(),
     )?;
     Ok(pin.path(data_dir))
+}
+
+/// Holds the configured drive `tools` in the tools pool under `data_dir`, and names the pool's file
+/// in it. A file of its digest and size that the pool holds is the pool's: its bytes were read at
+/// the first start since the host's.
+pub(crate) fn hold_configured(data_dir: &Path, tools: &mut ToolsDrive) -> Result<()> {
+    let image = &mut tools.image;
+    let pin = PoolPin {
+        digest: image.digest,
+        size: image.size_bytes,
+        copy: None,
+    };
+    let path = pin.path(data_dir);
+    let io = |what: &'static str, at: &Path| {
+        let path = at.to_path_buf();
+        move |error: std::io::Error| EngineError::Io {
+            what,
+            path,
+            error,
+            location: snafu::location!(),
+        }
+    };
+    if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == pin.size) {
+        // One control process of the node makes it: what an earlier one left half made goes.
+        let staged = path.with_extension("part");
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(io("create the tools pool", dir))?;
+        }
+        match std::fs::remove_file(&staged) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(io("remove a half made tools image", &staged)(error));
+            }
+            _ => {}
+        }
+        std::fs::copy(image.path.as_path(), &staged)
+            .map_err(io("copy a tools drive", image.path.as_path()))?;
+        let copied = crate::entry::toolkits::file_digest(&staged)?;
+        if copied != pin.digest.to_string() {
+            return Err(EngineError::invalid(format!(
+                "the tools drive {} was written to while the node started: it read as {} before \
+                 and as {copied} now",
+                image.path.as_path().display(),
+                pin.digest
+            )));
+        }
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o444))
+            .map_err(io("make a tools image read-only", &staged))?;
+        std::fs::rename(&staged, &path).map_err(io("place a tools image", &path))?;
+    }
+    image.path =
+        HostPath::from_path(&path).map_err(|error| EngineError::invalid(error.to_string()))?;
+    Ok(())
 }
 
 /// Where the record of the copy the pool fetched `digest` at stands under `data_dir`.

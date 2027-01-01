@@ -149,7 +149,9 @@ A node's configuration names two drives that serve only templates of that config
 drive (`vmm.tools_drive`, required where a Firecracker or Cloud Hypervisor driver is linked) and the SDK drive
 (`vmm.tools_drive_envd`, optional; a node without it refuses a cold boot whose start runs the SDK daemon). A cold boot
 whose start sets `envd: true` takes the SDK drive; every other takes the plain drive. A template the node holds is registered again where the
-drive of its start is another one since. **A sandbox runs one tools image
+drive of its start is another one since. At its start the node copies both drives into its tools pool, checked by digest, and its guests open the
+pool's file: an operator may write a new drive over the old one while guests run, and the next start of the node takes it. A standalone node
+evicts nothing from its pool, so a guest or a snapshot of an older drive still finds it. **A sandbox runs one tools image
 for its life**: a checkpoint records the image's digest and its agent's wire, and a restore is given this node's copy
 of exactly that image.
 

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -10,8 +10,8 @@ use ahash::AHashSet;
 use parking_lot::Mutex;
 
 use super::{
-    Evicted, KEEP_UNNAMED, copy_of, evict_unkept, fetch_once, hex_of, hold_pool_file,
-    hold_recorded_tools_from, named_digest, prove_pool, record_copy,
+    Evicted, KEEP_UNNAMED, copy_of, evict_unkept, fetch_once, hex_of, hold_configured,
+    hold_pool_file, hold_recorded_tools_from, named_digest, prove_pool, record_copy,
 };
 use crate::entry::registered::PoolPin;
 use crate::subsystems::{FetchPurpose, RemoteFile, RemoteStore};
@@ -245,6 +245,62 @@ fn a_restore_whose_drive_the_pool_let_go_fetches_it_again_at_the_copy_it_was_poo
     // Held again: the next restore fetches nothing.
     hold_recorded_tools_from(&origin, data.path(), "origin", &mut tools, None, later()).unwrap();
     assert_eq!(origin.asked.lock().len(), 2);
+}
+
+/// The operator writes a new drive over the old one, or puts one in its place: a guest of the old
+/// one reads what it booted from, also after the node started again.
+#[test]
+fn a_configured_drive_is_copied_into_the_pool_and_outlives_what_replaces_it() {
+    let data = tempfile::tempdir().unwrap();
+    let configured = data.path().join("tools.erofs");
+    let (old, new) = (b"the old tools image".to_vec(), b"a new one".to_vec());
+    std::fs::write(&configured, &old).unwrap();
+    let mut before = drive(&configured, &old);
+    // A start that ended within its copy left this.
+    let digest = ObjectDigest::of_bytes(&old).to_string();
+    let pool = data.path().join("tools");
+    std::fs::create_dir_all(&pool).unwrap();
+    std::fs::write(pool.join(format!("{}.part", hex_of(&digest))), b"half").unwrap();
+    hold_configured(data.path(), &mut before).unwrap();
+    let pooled = pool.join(format!("{}.img", hex_of(&digest)));
+    assert_eq!(before.image.path.as_path(), pooled);
+    let held = std::fs::metadata(&pooled).unwrap();
+    assert_eq!(held.permissions().mode() & 0o777, 0o444);
+    assert_ne!(held.ino(), std::fs::metadata(&configured).unwrap().ino());
+
+    std::fs::write(&configured, &new).unwrap();
+    let mut after = drive(&configured, &new);
+    hold_configured(data.path(), &mut after).unwrap();
+    assert_ne!(after.image.path, before.image.path);
+    assert_eq!(std::fs::read(after.image.path.as_path()).unwrap(), new);
+    assert_eq!(std::fs::read(&pooled).unwrap(), old);
+    // What the pool holds is not copied again.
+    let mut again = drive(&configured, &old);
+    hold_configured(data.path(), &mut again).unwrap();
+    assert_eq!(again.image.path, before.image.path);
+    assert_eq!(std::fs::metadata(&pooled).unwrap().ino(), held.ino());
+    assert_eq!(
+        std::fs::read_dir(&pool).unwrap().count(),
+        2,
+        "nothing half made"
+    );
+}
+
+#[test]
+fn a_configured_drive_that_changes_while_the_node_reads_it_is_not_pooled() {
+    let data = tempfile::tempdir().unwrap();
+    let configured = data.path().join("tools.erofs");
+    std::fs::write(&configured, b"written since").unwrap();
+    let mut tools = drive(&configured, b"what was read");
+    let error = hold_configured(data.path(), &mut tools).unwrap_err();
+    assert!(error.to_string().contains("was written to"), "{error}");
+    assert_eq!(tools.image.path.as_path(), configured);
+    let pooled = std::fs::read_dir(data.path().join("tools")).unwrap();
+    assert!(
+        pooled
+            .flatten()
+            .all(|file| !file.file_name().to_string_lossy().ends_with(".img"))
+    );
 }
 
 #[test]

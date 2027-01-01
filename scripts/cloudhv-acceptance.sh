@@ -435,8 +435,6 @@ expect_guest() {
   mounts="$(guest "${id}" cat /proc/mounts)"
   tools_opts="$(awk '$2 == "/run/agentrun-tools" { o = $4 } END { print o }' <<< "${mounts}")"
   acc_expect "${label}: the tools mount is read-only" ro "$(chv_access "${tools_opts}")"
-  acc_unported "${label}: the tools drive shares its immutable store inode" \
-    "a standalone node boots vmm.tools_drive in place and keeps no immutable store copy of it; its tools store holds the drives a managed template version pins, not the configured one"
   root="$(awk '$2 == "/" { r = $1 " " $3 } END { print r }' <<< "${mounts}")"
   acc_expect "${label}: the guest's root is an overlay" "overlay overlay" "${root}"
   echoed="$(guest "${id}" sh -c "echo ${id} > /root/acceptance && cat /root/acceptance")"
@@ -495,6 +493,24 @@ expect_served() {
     "$(guest "${id}" cat /sys/block/vdb/queue/logical_block_size)"
 }
 
+# expect_tools_shared <label> <vmm pid>: the VMM holds the node's one read-only copy of the tools
+# drive open, and not the file the operator configured.
+expect_tools_shared() {
+  local label="$1" pid="$2" digest pooled configured fd inode held=none
+  digest="$(sha256sum "$(readlink -f "${tools}")" | cut -d' ' -f1)"
+  pooled="$(stat -L -c '%d:%i' "${data_dir}/tools/${digest}.img" 2>/dev/null)"
+  configured="$(stat -L -c '%d:%i' "${tools}" 2>/dev/null)"
+  for fd in /proc/"${pid}"/fd/*; do
+    inode="$(stat -L -c '%d:%i' "${fd}" 2>/dev/null)" || continue
+    case "${inode}" in
+      "${pooled}") held=store ;;
+      "${configured}") held=configured; break ;;
+    esac
+  done
+  acc_expect "${label}: the tools drive shares its immutable store inode" "store 444" \
+    "${held} $(stat -L -c '%a' "${data_dir}/tools/${digest}.img" 2>/dev/null)"
+}
+
 # expect_vmm <label> <sandbox> <class>: the VMM as the owner manifest the driver published names it.
 expect_vmm() {
   local label="$1" id="$2" class="$3" owner pid vcpus backend_id uid cgroup leaf memory_max oom
@@ -512,6 +528,7 @@ expect_vmm() {
   uid=$(( account_base + pid ))
   acc_expect "${label}: the VMM runs as the account of its process id" "${uid} ${uid} ${uid} ${uid}" \
     "$(awk '/^Uid:/ { print $2, $3, $4, $5 }' "/proc/${pid}/status")"
+  expect_tools_shared "${label}" "${pid}"
   acc_expect "${label}: the VMM holds no capability" 0000000000000000 \
     "$(awk '/^CapEff:/ { print $2 }' "/proc/${pid}/status")"
   acc_expect "${label}: the VMM gains no privilege" 1 "$(awk '/^NoNewPrivs:/ { print $2 }' "/proc/${pid}/status")"

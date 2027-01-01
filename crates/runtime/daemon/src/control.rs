@@ -1590,6 +1590,19 @@ impl<B: Backend> ControlProcess<B> {
             .await
             .map_err(|error| DaemonError::refused(format!("the stores' claim ended: {error}")))??;
         }
+        if let Some(mut kit) = settings.guest.take() {
+            let data_dir = data_dir.clone();
+            let held = tokio::task::spawn_blocking(move || {
+                kit.hold_in_pool(&data_dir)
+                    .map_err(boxed("hold the node's tools drives"))?;
+                Ok::<_, DaemonError>(kit)
+            });
+            settings.guest = Some(held.await.map_err(|error| {
+                DaemonError::refused(format!(
+                    "the hold of the node's tools drives ended: {error}"
+                ))
+            })??);
+        }
         if real {
             // A VMM's ruleset grants a store only where it exists at the VMM's spawn, and a
             // stocked VMM is spawned before the node first fills one.

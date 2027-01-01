@@ -82,6 +82,16 @@ pub struct GuestKit {
 }
 
 impl GuestKit {
+    /// Holds the kit's drives in the tools pool under `data_dir`, where its guests open them: a
+    /// file put at a configured path later changes no guest.
+    pub fn hold_in_pool(&mut self, data_dir: &Path) -> Result<()> {
+        let sdk = self.sdk.as_mut().map(|sdk| &mut sdk.tools);
+        for drive in std::iter::once(&mut self.tools).chain(sdk) {
+            crate::entry::pushed_tools::hold_configured(data_dir, drive)?;
+        }
+        Ok(())
+    }
+
     /// The kit with the revisions its tools drive's sentry and its kernel's switcher carry.
     pub fn with_sentry(
         mut self,
