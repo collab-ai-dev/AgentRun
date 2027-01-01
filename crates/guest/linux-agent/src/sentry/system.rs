@@ -7,7 +7,8 @@
 //!   environment, standard input from `/dev/null`, its errors on its log, a process group of its
 //!   own and only the named descriptors inheritable; then the connection, made before the
 //!   listener is dropped, so a sentry that died resets it.
-//! - **End**: `SIGKILL` to the sentry's process group, the sentry reaped, and a wait until no
+//! - **End**: a short wait for the status of a sentry that ended by itself, left unreaped so its
+//!   PID names no other; `SIGKILL` to the sentry's process group, the sentry reaped, and a wait until no
 //!   process of the group is left (the orphan collector reaps the rest); then the bind point and
 //!   each bind left in the stage detached, and each directory removed where it is empty.
 //! - **A bind of the view**: the tenant's place, opened within the tree, bound (not recursively)
@@ -21,15 +22,15 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustix::fs::{Mode, OFlags};
 use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
-use rustix::process::{Pid, Signal, WaitOptions};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, WaitOptions};
 
 use super::args::{Launch, control_name, sentry_args};
 use super::view::BindFlags;
-use super::{Booted, SentryHost, StartPlan, Unbound};
+use super::{Booted, SentryHost, StartPlan, Unbound, ended};
 
 /// Where every control directory of the agent's sentries lives.
 pub const RUN_DIR: &str = "/run/agentrun-sentry";
@@ -249,6 +250,27 @@ impl SentryHost for KernelHost {
             self.clear(&dir);
         }
         started
+    }
+
+    fn ended(&self, pid: i32, most: Duration) -> Option<i32> {
+        let pid = Pid::from_raw(pid)?;
+        let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+        let until = Instant::now() + most;
+        let mut pause = Duration::from_millis(1);
+        loop {
+            match rustix::process::waitid(WaitId::Pid(pid), options) {
+                Ok(Some(status)) => {
+                    let signal = || Some(ended::SIGNALLED + status.terminating_signal()?);
+                    return status.exit_status().or_else(signal);
+                }
+                Ok(None) if Instant::now() < until => {
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(LOOK_MOST);
+                }
+                Err(rustix::io::Errno::INTR) => {}
+                Ok(None) | Err(_) => return None,
+            }
+        }
     }
 
     fn stop(&self, pid: i32) {

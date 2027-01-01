@@ -1779,7 +1779,10 @@ impl EnvdSession for LinkedEnvd {
         };
         match answered {
             Ok(answer) => answer.map(EnvdInit::Answered),
-            Err(StreamEnd::Exited(_)) => Ok(EnvdInit::Ended(std::mem::take(&mut self.said))),
+            Err(StreamEnd::Exited(result)) => {
+                crate::sentry_ends::note(self.target.sandbox_id, &result);
+                Ok(EnvdInit::Ended(std::mem::take(&mut self.said)))
+            }
             Err(StreamEnd::Lost) => Ok(EnvdInit::Lost),
         }
     }
@@ -1794,6 +1797,7 @@ impl EnvdSession for LinkedEnvd {
                 StreamEnd::Exited(result) => {
                     let sandbox = held.target.sandbox_id;
                     let killed = result.oom_killed == Some(true);
+                    crate::sentry_ends::note(sandbox, &result);
                     tracing::warn!(%sandbox, exit_code = result.exit_code, oom_killed = killed, said = held.said.trim(), "a sandbox's SDK daemon ended");
                     if killed {
                         EnvdWatchEnd::OomKilled

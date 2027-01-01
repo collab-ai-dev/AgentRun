@@ -9,8 +9,9 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
+use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 /// The bytes the ring holds at most.
 pub const RING_BYTES: usize = 64 << 10;
@@ -24,6 +25,8 @@ struct Held {
     /// Every byte the sentry wrote.
     total: u64,
     bytes: VecDeque<u8>,
+    /// No more comes.
+    is_whole: bool,
 }
 
 /// One sentry's log ring.
@@ -32,6 +35,7 @@ pub struct LogRing {
     serial: u64,
     capacity: usize,
     held: Mutex<Held>,
+    ended: Condvar,
 }
 
 impl LogRing {
@@ -46,6 +50,7 @@ impl LogRing {
             serial,
             capacity: capacity.max(1),
             held: Mutex::new(Held::default()),
+            ended: Condvar::new(),
         }
     }
 
@@ -81,6 +86,20 @@ impl LogRing {
         held.bytes.drain(..cut);
     }
 
+    /// The pipe ended.
+    fn end(&self) {
+        self.held.lock().is_whole = true;
+        self.ended.notify_all();
+    }
+
+    /// The bytes held once the sentry's last one came, or after `most`.
+    pub fn last_lines(&self, most: Duration) -> Vec<u8> {
+        let until = Instant::now() + most;
+        let mut held = self.held.lock();
+        while !held.is_whole && !self.ended.wait_until(&mut held, until).timed_out() {}
+        held.bytes.iter().copied().collect()
+    }
+
     /// The position of the first byte held, and the bytes held.
     pub fn snapshot(&self) -> (u64, Vec<u8>) {
         let held = self.held.lock();
@@ -93,7 +112,12 @@ impl LogRing {
 }
 
 /// Reads `source` in pieces into `ring` until its end or an error.
-pub fn drain(ring: &LogRing, mut source: impl Read) {
+pub fn drain(ring: &LogRing, source: impl Read) {
+    read_all(ring, source);
+    ring.end();
+}
+
+fn read_all(ring: &LogRing, mut source: impl Read) {
     let mut piece = vec![0u8; PIECE];
     loop {
         match source.read(&mut piece) {

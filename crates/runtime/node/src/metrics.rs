@@ -221,6 +221,24 @@ pub enum DeathReason {
     BackingLost,
 }
 
+/// How the sentry of a sandbox ended, as its guest's agent says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
+#[label(name = "kind")]
+pub enum SentryEndLabel {
+    /// Its code panicked.
+    Panic,
+    /// It made a call that its own filter refuses.
+    RefusedCall,
+    /// It met a memory or an instruction fault.
+    Fault,
+    /// The guest kernel or a program outside it killed it, for memory above all.
+    Killed,
+    /// The agent ended it, whose control connection had ended.
+    Stopped,
+    /// Any other end.
+    Exit,
+}
+
 /// Why a keeper of the remote process's backings ended a run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, LabelSet)]
 #[label(name = "reason")]
@@ -1114,6 +1132,10 @@ pub struct EngineMetrics {
     pub vmm_deaths_total: Counter<DeathReason, { DeathReason::CARDINALITY }>,
     /// Running rows that a sweep found with no VMM and no operation on them, ended by it.
     pub runs_without_vmm_total: Counter,
+    /// Sentries of sandboxes that ended and took the SDK daemon with them, by how.
+    pub sentry_ends_total: Counter<SentryEndLabel, { SentryEndLabel::CARDINALITY }>,
+    /// Panics of a sentry at a place where another sandbox's panicked within the hour.
+    pub sentry_panics_again_total: Counter,
     /// Turns of the background loops that panicked, by loop.
     pub background_panics_total: Counter<BackgroundLoop, { BackgroundLoop::CARDINALITY }>,
     /// Runs a keeper of the remote process's backings ended, by why.

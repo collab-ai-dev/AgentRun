@@ -294,6 +294,7 @@ fn exit(status: i64, setup_error: Option<&str>) -> Vec<u8> {
             exit_code: status,
             setup_error: setup_error.map(str::to_owned),
             oom_killed: None,
+            sentry_end: None,
         },
     });
     encode_control(&frame).unwrap()

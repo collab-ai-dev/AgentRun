@@ -279,6 +279,7 @@ impl Agent {
                                 exit_code: 0,
                                 setup_error: None,
                                 oom_killed: None,
+                                sentry_end: None,
                             },
                         }),
                     );
@@ -531,6 +532,7 @@ impl Agent {
                             exit_code: 137,
                             setup_error: None,
                             oom_killed: None,
+                            sentry_end: None,
                         },
                     }),
                 );

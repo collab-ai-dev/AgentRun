@@ -76,6 +76,7 @@ fn exit(execution_id: u64) -> GuestFrame {
             exit_code: 0,
             setup_error: None,
             oom_killed: None,
+            sentry_end: None,
         },
     })
 }

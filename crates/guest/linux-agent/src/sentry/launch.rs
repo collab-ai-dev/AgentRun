@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use agentrun_agent_core::{BoxFuture, ExitInfo, LaunchKind, LaunchSpec, ProcessControl, Signal};
 use agentrun_guest_wire::AgentError;
-use agentrun_guest_wire::operations::Confinement;
+use agentrun_guest_wire::operations::{Confinement, SentryEnd};
 use agentrun_sentry_control::{Request, Spawn, TerminalSize};
 
 use super::args::TenantUser;
@@ -234,6 +234,10 @@ impl ProcessControl for SentryProcess {
 
     fn oom_killed(&self, _ended: &ExitInfo) -> bool {
         self.leader.oom_killed()
+    }
+
+    fn sentry_end(&self) -> Option<SentryEnd> {
+        self.leader.sentry_end().cloned()
     }
 }
 

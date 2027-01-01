@@ -4,6 +4,7 @@ use std::os::fd::AsFd as _;
 use std::sync::mpsc;
 use std::thread;
 
+use agentrun_guest_wire::operations::SentryEndKind;
 use agentrun_sentry_control::{ControlClient, ExitStatus, FRAME_BOUND, encode_frame};
 
 use super::*;
@@ -245,8 +246,14 @@ fn the_end_fails_every_pending_request_and_finishes_the_leaders() {
     assert!(reader.join().unwrap().contains("truncated"));
     assert!(!link.alive());
     assert_eq!(leader.code(), None);
-    link.finish_all(137);
+    assert_eq!(leader.sentry_end(), None);
+    let end = SentryEnd {
+        kind: SentryEndKind::Fault,
+        panicked_at: None,
+    };
+    link.finish_all(137, &end);
     assert_eq!(leader.code(), Some(137));
+    assert_eq!(leader.sentry_end(), Some(&end));
     // A leader ends once.
     leader.finish(0);
     assert_eq!(leader.code(), Some(137));

@@ -10,7 +10,7 @@ use std::time::Duration;
 use agentrun_agent_state::SeedPlan;
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, BootMarks, Confinement, FileStatRequest, FileStatResponse,
-    HookPoints, IdleReclaim, OutputStream, RootfsState, RunAs, TransferCommit,
+    HookPoints, IdleReclaim, OutputStream, RootfsState, RunAs, SentryEnd, TransferCommit,
 };
 use agentrun_guest_wire::{AgentError, IdempotencyKey};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -168,6 +168,12 @@ pub trait ProcessControl: Send + Sync + 'static {
     fn oom_killed(&self, ended: &ExitInfo) -> bool {
         let _ = ended;
         false
+    }
+
+    /// How the sentry ended that the process ran in, where that ended the process. Asked once the
+    /// leader ended.
+    fn sentry_end(&self) -> Option<SentryEnd> {
+        None
     }
 }
 

@@ -255,10 +255,30 @@ in the sentry adjusts after a restore. A startup snapshot keeps the kernel comma
 
 | Failure | What happens |
 |---|---|
-| The sentry ends | Every process inside it ends; the agent ends each execution and session with exit code 137 and the reason, and starts a new sentry for a later request. Nothing falls back to a run outside the sentry |
+| The sentry ends | Every process inside it ends; the agent ends each execution and session with exit code 137, and starts a new sentry for a later request. Nothing falls back to a run outside the sentry. Each execution's end says how the sentry ended ([below](#how-a-sentry-ended)) |
 | The control connection ends while the sentry lives (it closes a connection on a frame it refuses) | The agent kills the sentry's process group and waits until no process of it is left before it reports the processes ended (137) and starts the next ([decisions/register.md](../decisions/register.md), D-35) |
 | The switcher faults in the guest kernel | A sentry guest boots `oops=panic` and the node's base line holds `panic=1 reboot=k`: an oops panics the guest, the VMM exits, and the node ends the run with that reason. Without `oops=panic` an oops in process context would kill only the faulting sentry thread and leave a tainted kernel running |
 | Memory runs low | [The memory soft limit](#the-memory-soft-limit); the guest kernel's OOM killer, as the last resort, kills the whole sentry, and the first row applies |
+
+### How a sentry ended
+
+Once the control connection ends, the agent gives the sentry 500 ms to end by itself and reads the status of its waiting parent, which
+takes the sentry's status as its own. Then it kills what is left. `ExecResult.sentry_end` carries the kind to whoever reads the
+execution's end:
+
+| Kind | Status of the parent |
+|---|---|
+| `panic` | 134. `panicked_at` is the file and the line from the log's `panic` record, at most 256 bytes; the panic's text stays in the log |
+| `refused_call` | 128 plus `SIGSYS`: a call that the sentry's own filter refuses |
+| `fault` | 128 plus `SIGILL`, `SIGBUS`, `SIGFPE` or `SIGSEGV` |
+| `killed` | 128 plus `SIGKILL`: the guest kernel for memory above all |
+| `stopped` | None within the 500 ms: the sentry lived on and the agent ended it |
+| `exit` | Any other |
+
+The SDK daemon is an execution like every other, and the node watches its end in each sandbox that runs it, with and without
+diagnostics. It counts each sentry's end by its kind, logs it, and counts apart a panic at a place where another sandbox's sentry
+panicked within the hour ([operations/metrics.md](../operations/metrics.md)). In a sandbox without the daemon the reader of an execution
+learns of the end, and the node does not.
 
 ## The control plane and the node
 

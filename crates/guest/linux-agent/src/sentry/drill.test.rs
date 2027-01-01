@@ -10,6 +10,7 @@ use std::os::fd::{AsFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use agentrun_agent_core::sentries::OwnSentry as _;
 use agentrun_sentry_control::{Reply, Spawn};
@@ -103,6 +104,10 @@ impl SentryHost for DrillHost {
                 Err(format!("cannot keep the control stream: {error}"))
             }
         }
+    }
+
+    fn ended(&self, pid: i32, most: Duration) -> Option<i32> {
+        self.real.ended(pid, most)
     }
 
     fn stop(&self, pid: i32) {

@@ -191,7 +191,8 @@ fn make_log(log_fd: Option<i32>) -> Log {
     Log::new(json, Box::new(StderrOut), wall_clock)
 }
 
-/// The panic hook: a `panic` record with the thread's return addresses, then `_exit(134)`.
+/// The panic hook: a `panic` record with its place and the thread's return addresses, then
+/// `_exit(134)`.
 ///
 /// The process ends here, before the stack unwinds: no destructor sees state that the panic left
 /// half changed, and no other thread takes a lock over it. So nothing in the sentry catches a
@@ -200,6 +201,9 @@ fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let message = info.to_string();
         let frames = super::frames::panic_frames();
+        let (file, line) = info
+            .location()
+            .map_or(("", 0), |place| (place.file(), place.line()));
         if let Some(log) = LOG.get() {
             log.write(
                 Level::Error,
@@ -207,6 +211,8 @@ fn install_panic_hook() {
                 "panic",
                 &[
                     ("message", Value::Str(&message)),
+                    ("file", Value::Str(file)),
+                    ("line", Value::Uint(u64::from(line))),
                     ("tid", Value::Int(i64::from(sys::gettid()))),
                     ("frames", Value::Str(&frames)),
                 ],

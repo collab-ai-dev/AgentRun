@@ -775,6 +775,7 @@ impl Process {
                     exit_code: info.code,
                     setup_error: info.setup_error.clone(),
                     oom_killed: oom,
+                    sentry_end: self.control.sentry_end(),
                 },
             }),
             ProcessKind::Session => GuestFrame::SessionExit(SessionExitFrame {

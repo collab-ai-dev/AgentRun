@@ -22,6 +22,7 @@ path = "src/main.rs"
 # - error, snafu: the error stack;
 # - tokio: the one runtime (no `fs`, no `process`);
 # - bytes, serde, parking_lot: frames, the guard's report and the lock rule;
+# - serde_json: the sentry's log, whose record of a panic names its place;
 # - rustix: safe system calls (processes, PTYs, pidfds, credentials, the clock, polls, the
 #   tenant init's and Android's mounts and namespaces);
 # - libc: the vsock address, the BPF call and mount_setattr, which rustix does not wrap.
@@ -39,13 +40,13 @@ libc.workspace = true
 parking_lot.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "mount", "net", "process", "pty", "stdio", "termios", "time", "system", "thread", "pipe", "param"] }
 serde.workspace = true
+serde_json.workspace = true
 snafu.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 agentrun-wire-scenarios.workspace = true
 prost.workspace = true
-serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

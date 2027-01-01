@@ -64,7 +64,7 @@ control socket there, opens `/dev/aspace`, one `O_PATH` root for each bind and t
 executes the sentry with an empty environment and only the named descriptors. It connects before it drops its listener. The sentry then,
 in order:
 
-1. Installs its panic hook (a log record with the message, the thread and up to 40 return addresses from the unwinder, then
+1. Installs its panic hook (a log record with the message, its file and line, the thread and up to 40 return addresses from the unwinder, then
 `_exit(134)`; without `--log-fd`, two lines on standard error), parses its arguments (`--help` prints and ends here), and settles
 the clock source before any clock read ([platform.md](platform.md#the-clock-source)). `--dump` branches here.
 
@@ -894,7 +894,7 @@ through it. The log's descriptor survives the start's close of unnamed descripto
 | `sweep of old address spaces ended` | error | `errno` (the sweep's timer could not be set; logged once) | None |
 | `fault` | error | `signal`, `addr`, `ip`, `offset`, `tid` | None |
 | `fault frames` | error | `frames`, `tid` | None |
-| `panic` | error | `message`, `tid`, `frames` | None |
+| `panic` | error | `message`, `file`, `line`, `tid`, `frames` | None |
 
 **Field forms.** A number field is a JSON number; every other field is a JSON string. Fields follow the order of the table, with no
 space after a colon or a comma.
