@@ -495,11 +495,23 @@ pub(crate) fn settings_with(
     inline: u32,
     trusted: &[&str],
 ) -> crate::error::Result<NativeSettings> {
+    settings_of("node1", root, (low, high, inline), trusted)
+}
+
+/// The same for the node `node`, whose claim lock is under `root` too; `stock` is its low mark, its
+/// high mark and its inline permits.
+pub(crate) fn settings_of(
+    node: &str,
+    root: &std::path::Path,
+    (low, high, inline): (u32, u32, u32),
+    trusted: &[&str],
+) -> crate::error::Result<NativeSettings> {
     let mut configuration = NodeConfiguration::default();
     configuration.node.system_dir = root.join("system");
     configuration.node.run_dir = root.join("run");
     configuration.network.native.enabled = true;
     configuration.network.native.net_uid = Some(990);
+    configuration.network.native.claim_directory = Some(root.join("claims"));
     configuration.pool.slot.low_watermark = low;
     configuration.pool.slot.high_watermark = high;
     configuration.pool.slot.refill_workers = 2;
@@ -510,7 +522,7 @@ pub(crate) fn settings_with(
     std::fs::create_dir_all(&configuration.node.system_dir).unwrap();
     NativeSettings::of(
         &configuration,
-        NodeId::parse("node1").unwrap(),
+        NodeId::parse(node).unwrap(),
         (0x8000_0000, 0x8000_0000),
     )
 }

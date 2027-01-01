@@ -179,9 +179,20 @@ fn network_over(
     standing: &[StandingBinding],
     slots: &[StandingSlot],
 ) -> crate::error::Result<(Arc<NetPlane>, Arc<NativeNetwork>)> {
+    let host = NativeHost::over(settings, Arc::new(kernel.clone()))?;
+    network_of(host, dir, policies, standing, slots)
+}
+
+/// The network of a process whose state is under `dir`, over the claimed `host`.
+fn network_of(
+    host: NativeHost,
+    dir: &std::path::Path,
+    policies: Arc<dyn PolicySource>,
+    standing: &[StandingBinding],
+    slots: &[StandingSlot],
+) -> crate::error::Result<(Arc<NetPlane>, Arc<NativeNetwork>)> {
     let hub = dir.join("arhub");
     std::fs::write(&hub, b"").unwrap();
-    let host = NativeHost::over(settings, Arc::new(kernel.clone()))?;
     let net = Arc::new(NetPlane::new(dir, Arc::new(NoLink)));
     let topology = Arc::new(
         SlotTopology::new(
