@@ -14,7 +14,6 @@ linux-kvm-acceptance	the guest * bench	0262
 linux-kvm-acceptance	the address-space switcher's self-tests	0262
 linux-suites	node pager	0276
 linux-suites	pager takeover	0276
-linux-suites	cross-node create	0276
 managed-cell-acceptance	an enforcing round takes both orphans and leaves the archive	0270
 native-egress-acceptance	the worker inventory probe build	0262
 native-egress-acceptance	the egress worker probes	0262

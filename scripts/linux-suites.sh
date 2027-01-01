@@ -229,7 +229,7 @@ named_suites=(
     "rootfs backing|-p agentrun-remote --test restart|--test-threads 4"
     "publication|-p agentrun-publication --test publish|--test-threads 4"
     "fill|-p agentrun-daemon --test remote_reads the_node_stores_fills_and_flattens_through_the_remote_process|--test-threads 4"
-    "cross-node create|-|no suite starts a sandbox over a remote root on a real kernel; the acceptance scenarios of a cold restore do, with guests"
+    "cross-node create|-p agentrun-daemon --test remote_reads a_start_stands_on_a_served_root|--test-threads 1"
     "allocator|-p agentrun-allocator --lib|--test-threads 1"
 )
 # The privileged suites' verdicts, by "<package>|<target>|<filter>".

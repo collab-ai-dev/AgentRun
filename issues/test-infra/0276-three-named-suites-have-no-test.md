@@ -21,12 +21,11 @@ A row without a test says nothing of the product. While these rows counted as fa
 ## Current behavior
 
 - "node pager" and "pager takeover" are about a guest's memory served over `userfaultfd` by the remote process, and about a new remote process that takes a guest's fault descriptor over. The pager is built and tested by itself (`agentrun-pager`), and no plan takes it: memory is served by devices. No memory backing is armed for a VMM, so there is nothing for either suite to run.
-- "cross-node create" is a sandbox started over a remote root on a real kernel: a device started for it, handed to the guest and given back at its end. The acceptance scenarios of a cold restore do this with real guests. No suite does it without a cell.
-- The three rows count as unported, and `scripts/unported-steps.tsv` lists them with this issue.
+- "cross-node create" is a sandbox started over a remote root on a real kernel: a device started for it, handed to the guest and given back at its end. The acceptance scenarios of a cold restore do this with real guests. Without a guest, `a_start_stands_on_a_served_root_and_gives_it_back` does it: the node lays a start out over a device of the remote process, and the device goes with the run.
+- The two pager rows count as unported, and `scripts/unported-steps.tsv` lists them with this issue.
 
 ## Proposed solution
 
-- "cross-node create": a test in `crates/runtime/daemon/tests` that starts a sandbox over a served root with the real device plane, beside the one that stands a cold restore on the remote process's devices.
 - The two pager suites: tests once a plan takes the pager. If it is given up instead, remove the rows with it.
 
 ## Alternatives considered
@@ -35,7 +34,7 @@ A row without a test says nothing of the product. While these rows counted as fa
 
 ## Acceptance criteria
 
-- [ ] `scripts/linux-suites.sh` runs a test for "cross-node create".
+- [x] `scripts/linux-suites.sh` runs a test for "cross-node create".
 - [ ] The two pager rows run a test, or are gone together with the pager.
 - [ ] `scripts/unported-steps.tsv` lists none of the three.
 
