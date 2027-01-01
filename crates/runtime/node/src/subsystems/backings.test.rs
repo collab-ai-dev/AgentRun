@@ -10,9 +10,9 @@ use agentrun_identity::{SandboxId, TenantId};
 use agentrun_net::channel::frames::{FrameReader, send_frame};
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::{
-    DiskReadRecord, MEMORY_DEVICE, MEMORY_READS, MemoryBackingOwner, MemoryBackingSpec,
-    MemoryDeviceSpec, MemoryReadRecord, Playback, PresentedMemoryDevice, ROOT_READS,
-    RootfsBackingOwner, RootfsBackingSpec,
+    DiskReadRecord, MEMORY_DEVICE, MEMORY_OWNER, MEMORY_READS, MemoryBackingOwner,
+    MemoryBackingSpec, MemoryDeviceSpec, MemoryReadRecord, Playback, PresentedMemoryDevice,
+    ROOT_OWNER, ROOT_READS, RootfsBackingOwner, RootfsBackingSpec,
 };
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, frame_length};
@@ -407,4 +407,30 @@ fn a_root_read_record_is_flushed_by_its_kind_then_read_from_the_root_backing_s_r
         server.join().unwrap(),
         (sandbox().to_string(), 4, wire::BackingKind::Rootfs as i32)
     );
+}
+
+/// The remote process writes a backing's end in its owner's record, and its channel is not asked.
+#[test]
+fn the_records_of_a_backing_say_that_it_ended() {
+    let dir = tempfile::Builder::new().prefix("bk").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let backings = RemoteBackings::new(RemoteChannel::new(&socket), dir.path(), "i");
+    for (kind, owner) in [
+        (BackingKind::Memory, MEMORY_OWNER),
+        (BackingKind::Rootfs, ROOT_OWNER),
+    ] {
+        let has_ended = || backings.has_ended(kind, sandbox(), 4);
+        assert!(!has_ended(), "it has no records");
+        let records = records_dir(dir.path(), kind, sandbox(), 4);
+        std::fs::create_dir_all(&records).unwrap();
+        for (written, ended) in [
+            (r#"{"ended":false,"backing":1}"#, false),
+            (r#"{"ended":true,"backing":1}"#, true),
+            (r#"{"backing":1}"#, false),
+            ("{", false),
+        ] {
+            std::fs::write(records.join(owner), written).unwrap();
+            assert_eq!(has_ended(), ended, "{written}");
+        }
+    }
 }

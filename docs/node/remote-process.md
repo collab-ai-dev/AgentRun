@@ -251,6 +251,11 @@ A VM a keeper ends commits `ended` with `end_reason: backing_lost`
 ([D-61](../decisions/register.md#deviations-from-sandbox-lab)). The keeper takes the VM's handle before the kill, so the VMM's
 exit is not recorded as `vmm_exited`; a kill that is not proven leaves the row as it is for the next pass.
 
+A VMM that reads through an ended backing may exit before a pass hears of the end. So the judge of an exit
+reads the records of the run's backings before it gives them back, and where one says that it ended, the run
+ends with `backing_lost` too. It reads the records and not the backing's connection: that one also ends with
+a remote process whose devices the next one takes back, and a run adopted at a restart has none.
+
 A verdict ends only a run whose row runs: a start or a restore holds its sandbox's lock until its row
 runs, and the keeper waits out no such lock, so a later pass judges that run once it runs.
 

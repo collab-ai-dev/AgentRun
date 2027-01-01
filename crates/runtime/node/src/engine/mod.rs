@@ -1536,6 +1536,8 @@ impl<D: Driver + 'static> Core<D> {
                 backend_id,
                 generation,
                 status,
+                // Its exit may have given its backings back before this.
+                backing_ended: self.assembly.backing_ended(sandbox, generation),
             });
         }
         before
@@ -1937,6 +1939,7 @@ impl<D: Driver + 'static> Core<D> {
                     backend_id,
                     generation,
                     status,
+                    backing_ended: false,
                 });
             }
         });

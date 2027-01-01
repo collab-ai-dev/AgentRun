@@ -1441,6 +1441,31 @@ fn a_lost_backing_ends_its_run_and_only_its_run() {
     assert!(!node.engine().end_lost_backing(id, generation).unwrap());
 }
 
+/// A VMM may exit for its backing's end before a keeper hears of that end.
+#[test]
+fn a_vmm_that_exits_once_its_backing_ended_ends_its_run_for_the_backing() {
+    let node = FakeNode::served();
+    let engine = node.engine();
+    let (remote, disk, _) = published_served(&node);
+    for (ended, reason) in [(false, "vmm_exited"), (true, "backing_lost")] {
+        let id = sandbox();
+        engine
+            .create_from_published(
+                remote_request(&node, id, &remote),
+                remote.clone(),
+                vec![disk.clone()],
+            )
+            .unwrap();
+        node.backings.ended.store(ended, Ordering::SeqCst);
+        let vmm = engine.get(id).unwrap().backend_id().unwrap();
+        node.host.crash(vmm, false);
+        assert_eq!(engine.run_chores(), 1);
+        let view = engine.get(id).unwrap();
+        assert_eq!(view.state(), NodeState::Ended);
+        assert_eq!(view.end_reason(), Some(reason));
+    }
+}
+
 /// A verdict on a run whose row does not run waits on no lock: a start or a restore holds its
 /// sandbox's lock while its row does not run yet, and a later pass judges the run once it runs.
 #[test]

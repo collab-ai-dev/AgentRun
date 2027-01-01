@@ -362,8 +362,12 @@ fn a_run_a_restart_adopted_holds_its_backings_until_its_vmm_exits() {
     runs.launched(sandbox(), generation, backend);
     assert!(runs.holds(sandbox(), generation));
     assert!(!runs.holds(sandbox(), ExecutionGeneration(2)));
-    // It is known by its VMM alone: it names no device, no closure and no ended backing.
+    // It is known by its VMM alone: it names no device and no closure. Its backing's records tell
+    // of the end.
     assert!(!runs.ended(sandbox(), generation));
+    backings.ended.store(true, Ordering::Relaxed);
+    assert!(runs.ended(sandbox(), generation));
+    assert!(!runs.ended(sandbox(), ExecutionGeneration(2)));
     assert_eq!(runs.memory_node(sandbox(), generation), None);
     assert_eq!(runs.memory_run(sandbox()), None);
     assert_eq!(runs.root_run(sandbox()), None);

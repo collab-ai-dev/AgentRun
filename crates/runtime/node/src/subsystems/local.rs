@@ -1303,13 +1303,6 @@ impl LocalAssembly {
         })
     }
 
-    /// Whether a backing of the run of `sandbox` at `generation` ended.
-    pub fn backing_ended(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
-        self.served
-            .as_ref()
-            .is_some_and(|served| served.ended(sandbox, generation))
-    }
-
     /// Holds a template: writes its record (whole, by rename) and keeps it.
     pub fn install_template(&self, record: TemplateRecord) -> Result<(), BoxError> {
         VmDescription::new(record.spec.clone()).map_err(|error| invalid(error.to_string()))?;
@@ -4489,6 +4482,12 @@ impl StartAssembly for LocalAssembly {
         self.served
             .as_ref()
             .is_some_and(|served| served.holds(sandbox, generation))
+    }
+
+    fn backing_ended(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
+        self.served
+            .as_ref()
+            .is_some_and(|served| served.ended(sandbox, generation))
     }
 
     fn owes_closes(&self) -> bool {

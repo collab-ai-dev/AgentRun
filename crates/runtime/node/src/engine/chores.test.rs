@@ -14,6 +14,7 @@ fn exits_are_taken_in_order_until_the_queue_stops() {
         backend_id: BackendId::new(BackendKind::Firecracker, 1, sequence).unwrap(),
         generation: ExecutionGeneration(1),
         status: ExitStatus::KILLED,
+        backing_ended: false,
     };
     let (first, second) = (exit(1), exit(2));
     chores.push(first);

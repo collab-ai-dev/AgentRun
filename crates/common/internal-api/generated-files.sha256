@@ -1,5 +1,5 @@
 a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../package-lock.json
-05690998e31144cd96910d59950c56c770bd82bd0afabbbbba192cf0aa67d4ba  ../../../specs/openapi/internal.yaml
+d948d8b5f0663aff1e5b7192a55ce8a200d3416b812c53bc897006fb9837ce69  ../../../specs/openapi/internal.yaml
 eb29365f7d1f9233a876a9799b4c5f1e64b4907151fa9bdbb249782caaa46085  ../../../tools/codegen/lib/checks.mjs
 8c7bcdffdf2b9d7e766b4d9b3780b530538642d4f41efea8c9a86cb1c2a4a9fb  ../../../tools/codegen/lib/document.mjs
 c565ecbf7b93a3a1db75f36c9c5e187fcfed6e349f39e2f2af2446ff5b4995b8  ../../../tools/codegen/lib/generate.mjs
@@ -446,7 +446,7 @@ d0d6f7c4d4d943ff97cbb2fde8ec4652e8761c60e4da05271899c67a8091a8ec  src/generated/
 19260496ccded550f6d06a79ec63a7e071e5a8e3ebb831adbb464c4afbbfa05e  src/generated/models/sandbox_diagnostics_instance.rs
 248697ac9935523115a29496ad5bdad5bf0b76e4b3382d615428f2749432022e  src/generated/models/sandbox_diagnostics_request.rs
 b0fd146ea538f5053cdfe248a85ef266687f7e7ffa9c22364119c71b2695fcb2  src/generated/models/sandbox_diagnostics_sample.rs
-f9ee2ab42a02dbd871e8f1035276323592f12930b184a4c54f0da71c58099eb8  src/generated/models/sandbox_end_reason.rs
+5606fde767c76f5aa642dd6ab2b15808704e18df7bd94232385d1161ffb16d57  src/generated/models/sandbox_end_reason.rs
 c1c4907ec255dbbc666210db67ac960de180c065f7e68867098e58179ee4e284  src/generated/models/sandbox_envd_usage.rs
 1a49afb92e41901b665758329eb7896cc8c934c6e97d8bb90b978233051d7262  src/generated/models/sandbox_guest_usage.rs
 3dcddcfcbdeaf4bcbfe06421b3237f409e146cfc07dc86861bfd8b4586daac85  src/generated/models/sandbox_host_usage.rs

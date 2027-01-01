@@ -412,3 +412,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0321](bug/0321-a-published-versions-startup-checkpoint-has-no-network.md) | bug | The startup checkpoint of a version published from a sandbox has no NIC, so no start with a network restores it | closed | p1 | none |
 | [0322](bug/0322-the-remote-process-may-not-read-the-objects-of-declared-templates.md) | bug | With its ruleset on, the remote process may not read the objects of the templates that the node file declares | closed | p2 | none |
 | [0323](bug/0323-a-guest-s-read-fails-while-the-store-has-its-bytes.md) | bug | A guest's read fails with an I/O error while the store still has its bytes | closed | p1 | none |
+| [0324](bug/0324-a-run-whose-device-ended-is-said-to-end-for-its-vmm.md) | bug | A run whose device ended is recorded as the exit of its VMM | open | p2 | none |

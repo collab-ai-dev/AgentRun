@@ -614,6 +614,11 @@ pub trait StartAssembly: Send + Sync {
         false
     }
 
+    /// Whether a backing that the run of `sandbox` at `generation` holds has ended.
+    fn backing_ended(&self, _sandbox: SandboxId, _generation: ExecutionGeneration) -> bool {
+        false
+    }
+
     /// Whether a close of a run's backing failed and is to be asked again.
     fn owes_closes(&self) -> bool {
         false

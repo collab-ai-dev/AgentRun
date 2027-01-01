@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// SandboxEndReason : Why a node or the cell ended a sandbox. expiry_pause_refused: its mounts refused the pause its expiry asks, for good or for too long. backing_lost: the memory or disk backing the VM read through ended or stopped answering while its remote process served (written by the keepers). host_lost: the admin worker's retirement round tombstoned an unprotected sandbox of a retired incarnation.
-/// Why a node or the cell ended a sandbox. expiry_pause_refused: its mounts refused the pause its expiry asks, for good or for too long. backing_lost: the memory or disk backing the VM read through ended or stopped answering while its remote process served (written by the keepers). host_lost: the admin worker's retirement round tombstoned an unprotected sandbox of a retired incarnation.
+/// SandboxEndReason : Why a node or the cell ended a sandbox. expiry_pause_refused: its mounts refused the pause its expiry asks, for good or for too long. backing_lost: the memory or disk backing the VM read through ended or stopped answering while its remote process served (written by the keepers, and at its VMM's exit). host_lost: the admin worker's retirement round tombstoned an unprotected sandbox of a retired incarnation.
+/// Why a node or the cell ended a sandbox. expiry_pause_refused: its mounts refused the pause its expiry asks, for good or for too long. backing_lost: the memory or disk backing the VM read through ended or stopped answering while its remote process served (written by the keepers, and at its VMM's exit). host_lost: the admin worker's retirement round tombstoned an unprotected sandbox of a retired incarnation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum SandboxEndReason {
     #[serde(rename = "disk_pressure")]

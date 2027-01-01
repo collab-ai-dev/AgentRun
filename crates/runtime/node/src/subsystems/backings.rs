@@ -24,9 +24,9 @@ use agentrun_identity::SandboxId;
 use agentrun_net::NetError;
 use agentrun_net::channel::frames::{FrameReader, send_frame};
 use agentrun_node_channel::records::backing::{
-    DiskReadRecord, MEMORY_DEVICE, MEMORY_READS, MemoryBackingOwner, MemoryBackingSpec,
-    MemoryReadRecord, PART_DESCRIPTOR, PresentedMemoryDevice, ROOT_OWNER, ROOT_READS,
-    RootfsBackingOwner, RootfsBackingSpec,
+    DiskReadRecord, MEMORY_DEVICE, MEMORY_OWNER, MEMORY_READS, MemoryBackingOwner,
+    MemoryBackingSpec, MemoryReadRecord, PART_DESCRIPTOR, PresentedMemoryDevice, ROOT_OWNER,
+    ROOT_READS, RootfsBackingOwner, RootfsBackingSpec,
 };
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, encode_frame};
@@ -502,6 +502,13 @@ pub trait ServedBackings: Send + Sync + std::fmt::Debug {
         backing: Option<u64>,
     ) -> Result<(), BoxError>;
 
+    /// Whether the records of one execution's backing of `kind` say that it ended for another
+    /// reason than its close. False where it has none, or none that can be read.
+    fn has_ended(&self, kind: BackingKind, sandbox: SandboxId, execution: u64) -> bool {
+        let _ = (kind, sandbox, execution);
+        false
+    }
+
     /// Has one execution's memory backing publish its read record now, and reads it; none where
     /// its device keeps none.
     fn memory_reads(
@@ -815,6 +822,19 @@ impl ServedBackings for RemoteBackings {
         self.channel
             .close(kind.wire(), sandbox, execution, backing)
             .map_err(BoxError::new)
+    }
+
+    fn has_ended(&self, kind: BackingKind, sandbox: SandboxId, execution: u64) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Owner {
+            ended: bool,
+        }
+        let name = match kind {
+            BackingKind::Memory => MEMORY_OWNER,
+            BackingKind::Rootfs => ROOT_OWNER,
+        };
+        let path = records_dir(&self.system_dir, kind, sandbox, execution).join(name);
+        read_record::<Owner>(&path, "a backing's owner").is_ok_and(|owner| owner.ended)
     }
 
     fn memory_reads(

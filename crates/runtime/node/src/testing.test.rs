@@ -4452,6 +4452,15 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         Ok(())
     }
 
+    fn has_ended(
+        &self,
+        _kind: crate::subsystems::BackingKind,
+        _sandbox: SandboxId,
+        _execution: u64,
+    ) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
     fn disk_reads(
         &self,
         sandbox: SandboxId,

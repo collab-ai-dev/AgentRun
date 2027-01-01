@@ -867,18 +867,15 @@ impl ServedRuns {
         self.runs.lock().contains_key(&(sandbox, generation.0))
     }
 
-    /// Whether a backing of the run of `sandbox` at `generation` ended.
+    /// Whether a backing that the run of `sandbox` at `generation` holds has ended, as its records
+    /// say: a run adopted at a restart has no connection to its backings, and a connection also
+    /// ends with a remote process whose devices the next one takes back.
     pub(crate) fn ended(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
-        self.runs
-            .lock()
-            .get(&(sandbox, generation.0))
-            .is_some_and(|run| {
-                // The run's guest maps each image device of its images' backing: a backing
-                // that ends fails the guest's reads of them as a root device's end does.
-                run.memory.as_ref().is_some_and(|(_, _, hold)| hold.ended())
-                    || run.roots.iter().any(|(_, _, hold)| hold.ended())
-                    || run.images.as_ref().is_some_and(|(_, _, hold)| hold.ended())
-            })
+        // The images' backing of a run with no root device is of the root's kind too.
+        self.holds(sandbox, generation)
+            && [BackingKind::Memory, BackingKind::Rootfs]
+                .into_iter()
+                .any(|kind| self.backings.has_ended(kind, sandbox, generation.0))
     }
 }
 

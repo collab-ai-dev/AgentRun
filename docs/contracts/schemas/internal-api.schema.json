@@ -14382,7 +14382,7 @@
     "backing_lost",
     "host_lost"
    ],
-   "description": "Why a node or the cell ended a sandbox. backing_lost: the memory or disk backing the VM read through ended or stopped answering while its remote process served (written by the keepers). host_lost: the admin worker's retirement round tombstoned an unprotected sandbox of a retired incarnation."
+   "description": "Why a node or the cell ended a sandbox. backing_lost: the memory or disk backing the VM read through ended or stopped answering while its remote process served (written by the keepers, and at its VMM's exit). host_lost: the admin worker's retirement round tombstoned an unprotected sandbox of a retired incarnation."
   },
   "SandboxEnvdUsage": {
    "type": "object",
