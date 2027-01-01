@@ -189,6 +189,10 @@ whether the store honors it when it completes a multipart upload. The configurat
 names or assigned UUIDv7 names, so an overwrite writes the same bytes, and the header is only an optimization. A store whose
 header overwrites anyway (an S3 gateway that ignores all three) leaves it unset.
 
+**What a store has to do** is a test: `the_store_that_the_environment_names_keeps_the_contract` of `agentrun-origin` asks the store that
+the file in `AGENTRUN_ORIGIN_CONTRACT` names (an `s3` origin without its `kind`), prints what the store does line by line, and fails where
+it lacks something a cell cannot do without. It writes about 12 MiB under a prefix of its own and deletes them.
+
 **Credentials.** `credentials` is one of four kinds. A provider refreshes on a thread of its own; no request waits for it.
 
 | Kind | Source |
