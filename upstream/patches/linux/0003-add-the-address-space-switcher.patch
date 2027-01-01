@@ -97,11 +97,11 @@ Signed-off-by: AgentRun <agentrun@invalid>
  mm/aspace-gup.h                               |   83 +
  mm/gup.c                                      |    4 +
  tools/testing/selftests/aspace/Makefile       |   47 +
- tools/testing/selftests/aspace/abi.c          |  609 ++++
+ tools/testing/selftests/aspace/abi.c          |  625 ++++
  tools/testing/selftests/aspace/aspace_test.h  |  151 +
  tools/testing/selftests/aspace/atomic.c       |  114 +
  tools/testing/selftests/aspace/cgroup.h       |   66 +
- tools/testing/selftests/aspace/control.c      |  215 ++
+ tools/testing/selftests/aspace/control.c      |  222 ++
  tools/testing/selftests/aspace/elf.c          |   95 +
  tools/testing/selftests/aspace/enter.c        |  128 +
  tools/testing/selftests/aspace/enter.h        |   45 +
@@ -112,7 +112,7 @@ Signed-off-by: AgentRun <agentrun@invalid>
  tools/testing/selftests/aspace/io.c           |  358 +++
  tools/testing/selftests/aspace/lifecycle.c    |  271 ++
  tools/testing/selftests/aspace/memory.c       |  293 ++
- tools/testing/selftests/aspace/page.c         | 1930 ++++++++++++
+ tools/testing/selftests/aspace/page.c         | 1932 ++++++++++++
  tools/testing/selftests/aspace/page.h         |   45 +
  tools/testing/selftests/aspace/page_fuse.c    |  196 ++
  tools/testing/selftests/aspace/pressure.c     |   85 +
@@ -125,7 +125,7 @@ Signed-off-by: AgentRun <agentrun@invalid>
  .../aspace/syzkaller/seeds/enter.syz          |    8 +
  .../aspace/syzkaller/seeds/file-answer.syz    |   10 +
  tools/testing/selftests/aspace/teardown.c     |  140 +
- 52 files changed, 11021 insertions(+), 2 deletions(-)
+ 52 files changed, 11046 insertions(+), 2 deletions(-)
  create mode 100644 arch/x86/kernel/aspace-barrier.S
  create mode 100644 arch/x86/kernel/fpu/aspace.c
  create mode 100644 fs/aspace-stat.h
@@ -4376,10 +4376,10 @@ index 000000000..d462fed65
 +.PHONY: all clean
 diff --git a/tools/testing/selftests/aspace/abi.c b/tools/testing/selftests/aspace/abi.c
 new file mode 100644
-index 000000000..9e18acb1b
+index 000000000..8028a0a31
 --- /dev/null
 +++ b/tools/testing/selftests/aspace/abi.c
-@@ -0,0 +1,609 @@
+@@ -0,0 +1,625 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * abi: the FPU interface (get, set, reset, faults, the supervisor's control
@@ -4444,6 +4444,15 @@ index 000000000..9e18acb1b
 +	__asm__ volatile("fldcw %0" : : "m"(v));
 +}
 +
++/*
++ * The FPU state is the calling thread's, whatever space it enters: a case
++ * that must start with the initial state asks for it.
++ */
++static void initial_fpu(int sp)
++{
++	CHECK(ioctl(sp, ASPACE_FPU_SET, &(struct aspace_fpu){ 0, 0, 0 }) == 0);
++}
++
 +static void case_fpu_get_set(void)
 +{
 +	/* stmxcsr -8(%rsp); mov -8(%rsp),%ebx; syscall */
@@ -4477,7 +4486,7 @@ index 000000000..9e18acb1b
 +	run(sp, &regs, &ex);
 +	CHECK(ex.reason == ASPACE_EXIT_SYSCALL && (uint32_t)regs.rbx == 0x1f40);
 +
-+	CHECK(ioctl(sp, ASPACE_FPU_SET, &(struct aspace_fpu){ 0, 0, 0 }) == 0);
++	initial_fpu(sp);
 +	regs_at(&regs, CODE, STACK + 4096);
 +	run(sp, &regs, &ex);
 +	CHECK((uint32_t)regs.rbx == 0x1f80);
@@ -4575,11 +4584,16 @@ index 000000000..9e18acb1b
 +	uint16_t fcw = get_fcw();
 +
 +	CHECK(sp >= 0);
++	/* The divide by zero of an earlier case would fault at the fldcw. */
++	initial_fpu(sp);
 +	for (i = 0; i < 100; i++) {
 +		set_mxcsr(0x9fc0);
 +		set_fcw(0x27f);
 +		regs_at(&regs, CODE, STACK + 4096);
 +		run(sp, &regs, &ex);
++		if (ex.reason != ASPACE_EXIT_SYSCALL)
++			printf("control, round %d: reason %u code %#x rip %#llx\n", i,
++			       ex.reason, ex.code, (unsigned long long)regs.rip);
 +		CHECK(ex.reason == ASPACE_EXIT_SYSCALL);
 +		CHECK(get_mxcsr() == 0x9fc0);
 +		CHECK(get_fcw() == 0x27f);
@@ -4683,16 +4697,18 @@ index 000000000..9e18acb1b
 +	a = make_code_space(dev, CODE, code, sizeof(code) - 1, STACK);
 +	b = make_code_space(dev, CODE, code, sizeof(code) - 1, STACK);
 +	CHECK(a >= 0 && b >= 0);
++	initial_fpu(a);
 +	regs_at(&regs, CODE, STACK + 4096);
 +	regs.rdi = 0x7777;
 +	run(a, &regs, &ex);
 +	CHECK(ex.reason == ASPACE_EXIT_SYSCALL && regs.rbx == 0);
++	initial_fpu(b);
 +	regs_at(&regs, CODE, STACK + 4096);
 +	run(b, &regs, &ex);
 +	CHECK(ex.reason == ASPACE_EXIT_SYSCALL && regs.rbx == 0);
 +	close(a);
 +	close(b);
-+	pass("ZMM registers are cleared between applications");
++	pass("a reset clears the ZMM registers between applications");
 +}
 +
 +static void case_amx(void)
@@ -5340,10 +5356,10 @@ index 000000000..8402639d9
 +#endif /* ASPACE_CGROUP_H */
 diff --git a/tools/testing/selftests/aspace/control.c b/tools/testing/selftests/aspace/control.c
 new file mode 100644
-index 000000000..78daef9b0
+index 000000000..804b91805
 --- /dev/null
 +++ b/tools/testing/selftests/aspace/control.c
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,222 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * control: the kick (its errors and 1,000 rounds) and a space's vDSO (a
@@ -5481,18 +5497,25 @@ index 000000000..78daef9b0
 +	return 0;
 +}
 +
++/*
++ * Whether the vDSO of this process reads the clock itself. The name of the
++ * clock source does not say it: a kvm-clock that its host does not call
++ * stable falls back to the call. The text filter ends a child whose vDSO
++ * makes that call, since it does not come from the program's text.
++ */
 +static bool clocksource_has_vdso(void)
 +{
-+	char cs[64] = "";
-+	int fd = open("/sys/devices/system/clocksource/clocksource0/current_clocksource",
-+		      O_RDONLY);
++	uint64_t at = getauxval(AT_SYSINFO_EHDR) + vdso_symbol("__vdso_clock_gettime");
++	int (*clock)(clockid_t, struct timespec *) = (void *)(uintptr_t)at;
++	struct timespec ts;
++	pid_t pid = fork();
++	int status;
 +
-+	if (fd < 0)
-+		return false;
-+	if (read(fd, cs, sizeof(cs) - 1) < 0)
-+		cs[0] = 0;
-+	close(fd);
-+	return !strncmp(cs, "tsc", 3) || !strncmp(cs, "kvm-clock", 9);
++	CHECK(pid >= 0);
++	if (pid == 0)
++		_exit(clock(CLOCK_MONOTONIC, &ts) ? 1 : 0);
++	CHECK(waitpid(pid, &status, 0) == pid);
++	return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 +}
 +
 +static void case_vdso(void)
@@ -7467,10 +7490,10 @@ index 000000000..731ee9d9e
 +}
 diff --git a/tools/testing/selftests/aspace/page.c b/tools/testing/selftests/aspace/page.c
 new file mode 100644
-index 000000000..03a72690b
+index 000000000..f534807e2
 --- /dev/null
 +++ b/tools/testing/selftests/aspace/page.c
-@@ -0,0 +1,1930 @@
+@@ -0,0 +1,1932 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * page: the enter through the page and everything the page carries. The
@@ -8156,14 +8179,16 @@ index 000000000..03a72690b
 +	pg->fpu_addr = 0xdead0000;
 +	CHECK(run_at(sp, CODE + C_SYSCALL, NULL) == ASPACE_ENTER_FPU);
 +	/*
-+	 * A frame with no valid state: a saved frame whose XSAVE header names
-+	 * the compacted form, which a standard XRSTOR refuses.
++	 * A frame with no valid state: a saved frame whose XSAVE header is of
++	 * the compacted form and names a state (AVX) that the form leaves out.
++	 * XRSTOR refuses it in either form, whatever state is in use.
 +	 */
 +	pg->fpu_op = ASPACE_FPU_SAVE;
 +	pg->fpu_addr = DATA + 4096 * 4;
 +	pg->fpu_size = 4096 * 4;
 +	CHECK(run_at(sp, CODE + C_SYSCALL, NULL) == 0);
 +	CHECK(space_read(sp, DATA + 4096 * 4, frame, sizeof(frame)) == 0);
++	*(uint64_t *)(frame + 512) |= 4;
 +	*(uint64_t *)(frame + 512 + 8) = 1ULL << 63 | 3;
 +	CHECK(space_write(sp, DATA + 4096 * 4, frame, sizeof(frame)) == 0);
 +	pg->fpu_op = ASPACE_FPU_RESTORE;

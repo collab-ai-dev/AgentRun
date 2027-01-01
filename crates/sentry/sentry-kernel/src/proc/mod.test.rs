@@ -8,7 +8,7 @@ use crate::sys::{Handler, nr};
 use crate::task::cred::CAP_SETUID;
 use crate::task::rlimit::{RLIMIT_NOFILE, RLIMIT_STACK};
 use crate::task::{ExitStatus, Process, ThreadInit};
-use crate::testhost::{SpawnMode, TestSpace, World};
+use crate::testhost::{HostLog, SpawnMode, TestSpace, World};
 
 fn sys(ctx: &mut ThreadContext, f: Handler, args: [u64; 6]) -> SysResult<u64> {
     ctx.regs.set_args(args);
@@ -68,6 +68,27 @@ fn fork_exit_and_wait() {
         sys(&mut ctx, wait::wait4, [ANY, 0, 0, 0, 0, 0]),
         Err(Errno::ECHILD)
     );
+}
+
+/// A sentry thread serves one task after another, and holds the state of the last one.
+#[test]
+fn a_child_whose_fpu_state_cannot_be_loaded_starts_with_the_initial_one() {
+    let sets = |fails: bool| {
+        let world = World::new();
+        world.host.set_spawn(SpawnMode::Threads);
+        let mut ctx = world.context();
+        world.space_of(&ctx).script_fork_exits([Ok(Exit::Syscall {
+            nr: u64::from(nr::EXIT_GROUP),
+        })]);
+        if fails {
+            world.host.fail_fpu();
+        }
+        ok(clone::fork(&mut ctx));
+        world.host.join();
+        let log = world.host.log();
+        log.iter().filter(|&done| *done == HostLog::FpuSet).count()
+    };
+    assert_eq!((sets(false), sets(true)), (1, 2));
 }
 
 #[test]
