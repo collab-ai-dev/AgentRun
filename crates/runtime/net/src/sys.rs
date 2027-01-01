@@ -221,13 +221,17 @@ mod linux {
     use crate::hub::{GATEWAY_MAC, HubTables, UPLINK_HUB_MAC, UPLINK_ROOT_MAC};
     use crate::links::{
         DeleteLink, DeleteMulticastRoute, FwmarkRule, LinkSetup, NewDummy, NewVeth, NoQueue,
-        VethPeer, no_device, no_route,
+        VethPeer, no_address, no_device, no_route,
     };
     use crate::names::{IfName, LOOPBACK, STEER, UPLINK_HUB};
     use crate::namespace::{Found, Step, step};
-    use crate::plan::{HubPlan, Sysctl, TPROXY_RULE_PRIORITY, TapSettings};
+    use crate::plan::{
+        HubPlan, PlannedAddress, PlannedRoute, Sysctl, TPROXY_RULE_PRIORITY, TapSettings,
+    };
     use crate::routes::{
-        DeleteRoute, HostRoute, RoutesBeside, judge_routes, parse_route, route_dump_request,
+        DeleteAddress, DeleteRoute, HostRoute, RoutesBeside, address_dump_request,
+        earlier_addresses, earlier_routes, judge_routes, parse_address, parse_route,
+        route_dump_request,
     };
     use crate::sweep::{Purge, Purged, Refusal, SweepPass};
     use crate::tables::{
@@ -893,7 +897,8 @@ mod linux {
     /// Builds the hub at the control process's first start and ensures it at every later start
     /// over what is there: its settings, the uplink, the steer device, the listener addresses,
     /// the routes and the transparent listeners' rule, then its base tables. Every slot's
-    /// elements are kept. Answers the hub.
+    /// elements are kept. What an earlier configuration put on the node's own links goes, but for
+    /// its routes in the host's namespace ([`routes_beside`] names those). Answers the hub.
     pub fn ensure_hub(plan: &HubPlan, tables: &HubTables) -> Result<NetNamespace> {
         let kernel_ipv6 = kernel_has_ipv6();
         plan.check_kernel(kernel_ipv6)?;
@@ -1000,6 +1005,10 @@ mod linux {
                 .context(RtnlSnafu)?;
             }
             add_routes(&mut rtnl, &hub_routes, true)?;
+            // After the default routes lead to the address of now.
+            let own = [UPLINK_HUB, STEER];
+            drop_earlier_addresses(&mut rtnl, &own, &hub_addresses, kernel_ipv6)?;
+            drop_earlier_routes(&mut rtnl, &own, &hub_routes, kernel_ipv6)?;
             for (v6, mark, table) in rules {
                 ignore_exists(rtnl.execute(&FwmarkRule {
                     v6,
@@ -1021,7 +1030,81 @@ mod linux {
         // Beside the host's own routes: one of another's to the same pool is kept, and the look at
         // the host's routes that follows names it.
         add_routes(&mut rtnl, &plan.root_routes(), false)?;
+        drop_earlier_addresses(
+            &mut rtnl,
+            &[root_end.as_str()],
+            &root_addresses,
+            kernel_ipv6,
+        )?;
         Ok(hub)
+    }
+
+    /// Reads what `request` asks of each family out of the calling thread's namespace.
+    fn dump_families<T>(
+        ipv6: bool,
+        request: impl Fn(Family, u32) -> Vec<u8>,
+        parse: impl Fn(&[u8]) -> Option<T>,
+    ) -> Result<Vec<T>> {
+        let socket = agentrun_rtnl::KernelSocket::open().context(RtnlSnafu)?;
+        let mut query = NetlinkQuery::over(Box::new(socket));
+        let mut found = Vec::new();
+        for family in [Some(Family::V4), ipv6.then_some(Family::V6)]
+            .into_iter()
+            .flatten()
+        {
+            found.extend(query.dump(|sequence| request(family, sequence), &parse)?);
+        }
+        Ok(found)
+    }
+
+    /// The index and the name of each of the node's own links `names`.
+    fn own_links<'n>(rtnl: &mut NetlinkSocket, names: &[&'n str]) -> Result<Vec<(u32, &'n str)>> {
+        names
+            .iter()
+            .map(|name| Ok((link_made(rtnl, name)?, *name)))
+            .collect()
+    }
+
+    /// Removes from the node's own links `links` the addresses that are not `planned`.
+    fn drop_earlier_addresses(
+        rtnl: &mut NetlinkSocket,
+        links: &[&str],
+        planned: &[PlannedAddress],
+        ipv6: bool,
+    ) -> Result<()> {
+        let own = own_links(rtnl, links)?;
+        let found = dump_families(ipv6, address_dump_request, parse_address)?;
+        for held in earlier_addresses(&found, &own, planned) {
+            match rtnl.execute(&DeleteAddress(held)) {
+                Err(error) if !no_address(&error) => return Err(error).context(RtnlSnafu),
+                _ => tracing::info!(
+                    address = %held.address,
+                    prefix = held.prefix,
+                    ?links,
+                    "an address of an earlier configuration is removed from the node's uplink"
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the routes over the node's own links `links` that are not `planned`.
+    fn drop_earlier_routes(
+        rtnl: &mut NetlinkSocket,
+        links: &[&str],
+        planned: &[PlannedRoute],
+        ipv6: bool,
+    ) -> Result<()> {
+        let own = own_links(rtnl, links)?;
+        let found = dump_families(ipv6, route_dump_request, parse_route)?;
+        let earlier = earlier_routes(&found, &own, planned);
+        for route in &earlier {
+            tracing::info!(
+                destination = %route.destination,
+                "a route of an earlier configuration is removed from the node's hub"
+            );
+        }
+        remove_routes(&earlier)
     }
 
     /// Every `inet` table of the calling thread's namespace, with its comment.

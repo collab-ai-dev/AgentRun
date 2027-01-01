@@ -431,6 +431,11 @@ pub fn no_route(error: &agentrun_rtnl::Error) -> bool {
     matches!(error, agentrun_rtnl::Error::Kernel { errno: 3, .. })
 }
 
+/// Whether an rtnetlink error is the kernel's `EADDRNOTAVAIL`: no such address to delete.
+pub fn no_address(error: &agentrun_rtnl::Error) -> bool {
+    matches!(error, agentrun_rtnl::Error::Kernel { errno: 99, .. })
+}
+
 /// Whether an rtnetlink error is the kernel's `ENODEV`: no link of that name or index.
 pub fn no_device(error: &agentrun_rtnl::Error) -> bool {
     matches!(error, agentrun_rtnl::Error::Kernel { errno: 19, .. })

@@ -73,7 +73,7 @@ pub use ipam::{
 pub use joined::{BatchError, BatchSender, JoinedSocket, MAX_BATCH_MESSAGES};
 pub use links::{
     DeleteLink, DeleteMulticastRoute, DeviceRoute, FwmarkRule, LinkSetup, NewDummy, NewVeth,
-    NoQueue, VethPeer, exists, no_device, no_route,
+    NoQueue, VethPeer, exists, no_address, no_device, no_route,
 };
 pub use marks::{
     ADMISSION_BIT, AdmissionMark, Claim, ClaimDecision, GENERATION_BASE, GenerationMark,
@@ -103,7 +103,9 @@ pub use policy::{
 };
 pub use prove::{NetworkProof, prove_network};
 pub use routes::{
-    DeleteRoute, HostRoute, RoutesBeside, judge_routes, parse_route, route_dump_request,
+    DeleteAddress, DeleteRoute, HostRoute, LinkAddress, RoutesBeside, address_dump_request,
+    earlier_addresses, earlier_routes, judge_routes, parse_address, parse_route,
+    route_dump_request,
 };
 pub use starts::{RunningStarts, START_QUIET};
 pub use statistics::LinkView;

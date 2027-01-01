@@ -2,6 +2,8 @@
 //! a route of anyone else's inside one, or around one, would take the answers to some guests
 //! elsewhere, or the host's own traffic into the hub. The start reads the routes of every table
 //! before it adds one, refuses such a pool, and removes what an earlier pool of this node left.
+//! On the links that the node made it removes the addresses and the routes of its earlier
+//! configuration too: the site may use them now.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -11,13 +13,19 @@ use agentrun_rtnl::Request;
 
 use crate::names::hub_of_uplink;
 use crate::nft::netlink::attrs;
+use crate::plan::{PlannedAddress, PlannedRoute};
 
 const NLM_F_REQUEST: u16 = 0x1;
 const NLM_F_ACK: u16 = 0x4;
 const NLM_F_DUMP: u16 = 0x300;
 
+const RTM_DELADDR: u16 = 21;
+const RTM_GETADDR: u16 = 22;
 const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
+
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
 
 const RTA_DST: u16 = 1;
 const RTA_OIF: u16 = 4;
@@ -29,6 +37,8 @@ const AF_INET6: u8 = 10;
 
 /// `rtmsg`: family, destination length, source length, TOS, table, protocol, scope, type, flags.
 const RTMSG: usize = 12;
+/// `ifaddrmsg`: family, prefix length, flags, scope, the link.
+const IFADDRMSG: usize = 8;
 /// A copy the kernel made of a route for one destination.
 const RTM_F_CLONED: u32 = 0x200;
 /// The routes the node adds say they come from the system's setup.
@@ -51,6 +61,17 @@ pub struct HostRoute {
     pub links: Vec<u32>,
 }
 
+/// One address of a link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkAddress {
+    /// The link.
+    pub index: u32,
+    /// The address.
+    pub address: IpAddr,
+    /// Its prefix length.
+    pub prefix: u8,
+}
+
 /// What the host's routes say of the node's pools.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoutesBeside {
@@ -65,11 +86,88 @@ pub struct RoutesBeside {
 /// The request for every route of `family`, in every table.
 pub fn route_dump_request(family: Family, sequence: u32) -> Vec<u8> {
     let mut header = [0u8; RTMSG];
-    header[0] = match family {
+    header[0] = number_of(family);
+    message(RTM_GETROUTE, NLM_F_DUMP, sequence, &header)
+}
+
+/// The request for every address of `family`.
+pub fn address_dump_request(family: Family, sequence: u32) -> Vec<u8> {
+    let mut header = [0u8; IFADDRMSG];
+    header[0] = number_of(family);
+    message(RTM_GETADDR, NLM_F_DUMP, sequence, &header)
+}
+
+fn number_of(family: Family) -> u8 {
+    match family {
         Family::V4 => AF_INET,
         Family::V6 => AF_INET6,
+    }
+}
+
+/// The address a dump's message holds. Of a link with an address at its other end, `IFA_LOCAL` is
+/// its own.
+pub fn parse_address(payload: &[u8]) -> Option<LinkAddress> {
+    let header = payload.get(..IFADDRMSG)?;
+    let (mut local, mut other) = (None, None);
+    for attr in attrs(&payload[IFADDRMSG..])? {
+        match attr.kind {
+            IFA_LOCAL => local = address(attr.value),
+            IFA_ADDRESS => other = address(attr.value),
+            _ => {}
+        }
+    }
+    Some(LinkAddress {
+        index: u32::from_ne_bytes(header[4..8].try_into().ok()?),
+        address: local.or(other)?,
+        prefix: header[1],
+    })
+}
+
+/// The addresses of `found` that an earlier configuration left: those on the node's own links
+/// `own`, each its index and its name, that `planned` does not hold. A link-local one is the
+/// kernel's.
+pub fn earlier_addresses(
+    found: &[LinkAddress],
+    own: &[(u32, &str)],
+    planned: &[PlannedAddress],
+) -> Vec<LinkAddress> {
+    let is_planned = |link: &str, held: &LinkAddress| {
+        planned.iter().any(|plan| {
+            plan.link == link && plan.address == held.address && plan.prefix == held.prefix
+        })
     };
-    message(RTM_GETROUTE, NLM_F_DUMP, sequence, &header)
+    let of_kernel =
+        |address: IpAddr| matches!(address, IpAddr::V6(v6) if v6.is_unicast_link_local());
+    let mut earlier = found.to_vec();
+    earlier.retain(|held| {
+        own.iter().any(|(index, link)| {
+            *index == held.index && !of_kernel(held.address) && !is_planned(link, held)
+        })
+    });
+    earlier
+}
+
+/// The routes of `found` that an earlier configuration left: those the node made over one of its
+/// own links `own`, each its index and its name, that `planned` does not hold.
+pub fn earlier_routes(
+    found: &[HostRoute],
+    own: &[(u32, &str)],
+    planned: &[PlannedRoute],
+) -> Vec<HostRoute> {
+    let is_planned = |link: &str, held: &HostRoute| {
+        let destination = Some((held.destination.network(), held.destination.prefix()));
+        planned
+            .iter()
+            .any(|plan| plan.link == link && plan.destination == destination)
+    };
+    let mut earlier = found.to_vec();
+    earlier.retain(|held| {
+        held.protocol == RTPROT_BOOT
+            && own
+                .iter()
+                .any(|(index, link)| held.links == [*index] && !is_planned(link, held))
+    });
+    earlier
 }
 
 /// The route a dump's message holds; none for a default route, which gives way to every other,
@@ -207,6 +305,31 @@ impl Request for DeleteRoute {
         put(&mut body, RTA_OIF, &self.index.to_ne_bytes());
         put(&mut body, RTA_TABLE, &self.table.to_ne_bytes());
         Ok(message(RTM_DELROUTE, NLM_F_ACK, sequence, &body))
+    }
+}
+
+/// Deletes an address of a link (`RTM_DELADDR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeleteAddress(pub LinkAddress);
+
+impl Request for DeleteAddress {
+    const NAME: &'static str = "an address's deletion";
+
+    fn encode(&self, sequence: u32) -> Result<Vec<u8>, agentrun_rtnl::Error> {
+        let LinkAddress {
+            index,
+            address,
+            prefix,
+        } = self.0;
+        let (family, octets) = match address {
+            IpAddr::V4(v4) => (AF_INET, v4.octets().to_vec()),
+            IpAddr::V6(v6) => (AF_INET6, v6.octets().to_vec()),
+        };
+        let mut body = vec![family, prefix, 0, 0];
+        body.extend_from_slice(&index.to_ne_bytes());
+        put(&mut body, IFA_LOCAL, &octets);
+        put(&mut body, IFA_ADDRESS, &octets);
+        Ok(message(RTM_DELADDR, NLM_F_ACK, sequence, &body))
     }
 }
 
