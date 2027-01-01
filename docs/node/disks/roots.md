@@ -76,7 +76,20 @@ complete local objects, decodes the mapped runs into a staging file (at most 120
 publishes it read-only under its assembly digest (no read-back, no sync), and records it. A finished
 fill or a pull of a held template wakes the pass. A later boot of that image lays a delta over the
 file and starts no backing. No setting turns this off: `remote_block.serve_held_images = true`, which
-would keep every start on a served root, is refused until a boot can be served.
+would keep every start on a served root, is refused.
+
+### A boot over served devices
+
+The first boot of a registered template that the node does not hold waits for its tools files alone. The node holds the template at
+its head ([../remote-process.md](../remote-process.md#pushed-templates)) and opens one root backing for the run: the device of the
+disk's chain, on which the guest's writer stands, and beside it the device of each image that the node does not hold decoded. A disk
+of holes has no chain, and its writer stands on holes. The hydration loop pulls the template behind the boot, and later boots stand on the decoded files.
+
+- The run's directory records what it stands on, as a restore's does: the copies stay claimed, a capture references the layers, and a
+  checkpoint of the run is served or laid out like any other.
+- The boot waits for the whole pull where it needs the files: it builds warm stock, a disk of it keeps versions, or the template's
+  disk is a flat image; and where a restore would wait too (no devices served now, or a layer of no known copy).
+- A start whose allowed root realizations exclude `served` is refused, as before: the node does not hold the template.
 
 **No copy shares extents.** Every file copy of the node (an import, a publication, an export, a
 handoff's image) copies data extents through `splice` or a buffer; it never clones and never calls

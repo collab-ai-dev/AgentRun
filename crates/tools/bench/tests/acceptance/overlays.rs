@@ -1,6 +1,7 @@
 //! further.11-overlay-templates: EROFS overlay roots of one and two layers, mounted by the guest
-//! kernel and mapped directly; a changed sandbox published as its template's next version: a
-//! new layer and metadata image over the source's layers, with none of the deleted bytes.
+//! kernel and mapped directly, the first boots over served devices; a changed sandbox published as
+//! its template's next version: a new layer and metadata image over the source's layers, with none
+//! of the deleted bytes.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -307,6 +308,13 @@ pub fn overlay_templates() -> Outcome {
         pause_resume(&client, &id, json!({})).await?;
         Ok::<_, String>(id)
     })?;
+    // The node held neither template whole: the first boot of each stood on served devices, its
+    // pause and resume too.
+    let served = cell.nodes[0].metrics()?.sum("agentrun_served_boots_total");
+    ensure!(
+        served >= 1.0,
+        "no boot of a template that the node did not hold stood on served devices"
+    );
     let version = cell.block_on(publish_version(&client, &id, "layered"))?;
     ensure!(
         version["version"] == json!(2),

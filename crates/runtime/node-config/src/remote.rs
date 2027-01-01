@@ -433,8 +433,8 @@ impl RemoteBlockSettings {
             "remote_block.device.max_io_bytes",
             "a power of two from 4 KiB to 1 GiB",
         );
-        // No boot stands on a served disk yet: a node that asks for one would boot from a file
-        // it holds, and say nothing.
+        // A boot stands on served devices only where the node does not hold the template's files:
+        // a node that asks for more would boot from a file, and say nothing.
         for (key, asked) in [
             ("remote_block.serve_held_images", self.serve_held_images),
             (
@@ -442,7 +442,11 @@ impl RemoteBlockSettings {
                 self.serve_overlay_startup_builds,
             ),
         ] {
-            check.rule(!asked, key, "false: a boot over a served disk is not built");
+            check.rule(
+                !asked,
+                key,
+                "false: a boot of a template that the node holds uses its files",
+            );
         }
         check.at_least("remote_block.max_pending_cuts", self.max_pending_cuts, 1);
         check.at_least(

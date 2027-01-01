@@ -118,16 +118,13 @@ artifact that cannot be read now to `artifact_unavailable`, while the node answe
 
 ### A boot over a served root
 
-[node/disks/roots.md](../node/disks/roots.md) serves a boot whose template's disk the node does not hold from a device under the
-guest's local writer, keeps every boot there where `remote_block.serve_held_images` is on, and
-[node/disks/README.md](../node/disks/README.md) names the setting. **Meanwhile**: a restore over a published closure is served so, and
-no boot is. The node refuses `true` for both settings, `serve_held_images` and `serve_overlay_startup_builds`; a
-boot always lays its delta over a file the node holds, so a template whose disk is not held is pulled before its first boot. **What it
-takes**, in order: the remote process reads the objects of a template the node file configures (a `complete-local` origin, since
-today it reads the hydration and publication stores, peers and the durable origin); the template's record keeps its disk's chain
-document and where its objects are; the launch planner is told the realizations it may take and reserves their devices; the boot's
-layout opens the backing, stands the writer over the device and records the served closure; and startup builds, the settle of a
-served disk, publication and adoption take a boot's served root as they take a restore's.
+[node/disks/roots.md](../node/disks/roots.md#a-boot-over-served-devices) serves the boot of a registered template that the node does
+not hold. [node/disks/README.md](../node/disks/README.md) names `remote_block.serve_held_images`, which keeps every boot on a served
+root. **Meanwhile**: the node refuses `true` for it and for `serve_overlay_startup_builds`. A template that it holds boots over its files;
+so does one that its own file declares, which has no durable origin to be served from. **What it
+takes**: the remote process reads the objects of a template that the node file declares (a `complete-local` origin, since
+today it reads the hydration and publication stores, peers and the durable origin), and the record of a template held whole keeps its
+chains and where their objects are, as the record of its head does.
 
 ### A sentry start of a node-configured template
 
@@ -1117,13 +1114,10 @@ failed one at its retry, at most 5 minutes after the failure.
 The pass derives "each held template target" a head job or its whole images, but "a template whose images are all decoded here
 makes no job". **Reading taken**: a `disk` or `full` target is pulled whole, so its images are decoded here and it makes no
 job. A `head` or `hot` target is held at its head: its images' chains told, its tools files held, its record kept apart where
-no start resolves it, nothing decoded; it makes its head job, and a restore of its checkpoints maps the images from served
+no record of a whole template lies, nothing decoded; it makes its head job, and a restore of its checkpoints maps the images from served
 devices and pulls it whole in the background. Where such a restore would wait for the pull, the target is pulled whole ahead
-of its creates. A boot of a template held at its head pulls it whole first: the levels say what a node holds ahead of its
-starts ([control-plane/templates.md](../control-plane/templates.md#distribution)), and only `disk` and `full` name the disk
-whole. Holding whole a `head` or `hot` template with no startup checkpoint of the node's class, so that its boots need not
-wait, would hold every template whole on every node: a first registration pushes `hot` before any checkpoint exists, and
-nothing gives a whole hold back. An earlier reading pulled every target whole, which held every pushed template's images
+of its creates. A boot of a template held at its head stands on served devices too, and pulls it whole behind it
+([node/disks/roots.md](../node/disks/roots.md#a-boot-over-served-devices)). An earlier reading pulled every target whole, which held every pushed template's images
 decoded on every node whatever its level asked.
 
 ### What a hot fill warms, and how the ledger measures its entries

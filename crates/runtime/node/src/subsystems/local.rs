@@ -253,14 +253,29 @@ pub fn template_heads_dir(templates_dir: &Path) -> PathBuf {
 pub struct TemplateHead {
     /// The template's manifest digest: what its head jobs read under.
     pub source: String,
-    /// Each image's assembly (`sha256:` and 64 hex digits), in root order.
+    /// What its writable disk stands on.
+    pub disk: HeadDisk,
+    /// Each image's assembly (`sha256:` and 64 hex digits), in root order: the disk's chain, where
+    /// it has one, leads them.
     pub images: Vec<String>,
     /// The copy at the origin of each object, by object name.
     pub copies: std::collections::BTreeMap<String, String>,
 }
 
+/// What the writable disk of a template held at its head stands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadDisk {
+    /// Nothing: the disk is holes.
+    Holes,
+    /// The chain that leads the template's images.
+    Chain,
+    /// A flat image, which no device serves: a boot waits for the pull.
+    Image,
+}
+
 /// A template held at its head: the record a whole pull would install (with no disk base), and
-/// what its head jobs read. No start resolves it.
+/// what its head jobs read. A boot stands on the devices that serve it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateHeadRecord {
@@ -1486,10 +1501,87 @@ impl LocalAssembly {
         }
     }
 
+    /// Lays out the boot of a template held at its head: its writable disk over the device that
+    /// serves the disk's chain, where it has one, and each image that this node does not hold
+    /// decoded over the device that serves it. The closure is recorded in `vm`, as a restore's is:
+    /// a capture of the run references its layers, and the run claims their copies.
+    fn lay_out_served_boot_in(
+        &self,
+        vm: &VmDir,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        closure: &ServedClosure,
+        mut spec: VmSpec,
+    ) -> Result<VmSpec, BoxError> {
+        let dirs = self.settings.shard_dirs();
+        // An image that another template brought here may lie in any data directory.
+        crate::entry::registered::localize_overlay(spec.overlay.as_mut(), &dirs);
+        let images = super::served::images_to_serve(
+            closure,
+            spec.overlay.as_ref(),
+            &dirs,
+            self.settings.served_pmem_images,
+        )?;
+        let description =
+            VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
+        let root = (description.layout().drives().iter())
+            .find(|slot| !slot.read_only && slot.role == DriveRole::TemplateDisk)
+            .and_then(|slot| u32::try_from(slot.index).ok());
+        // The chain is named for the drive that the template's disk is in this VM.
+        let mut closure = closure.clone();
+        for disk in &mut closure.disks {
+            disk.drive = root.ok_or_else(|| invalid("a template's disk and no drive of it"))?;
+        }
+        let mut nodes = None;
+        let base = match closure.disks.first() {
+            None => None,
+            Some(disk) => {
+                self.recorded.record_or_warn(self.data.path(), &disk.chain);
+                let (base, images) = self.served_runs()?.open_disk(
+                    vm,
+                    sandbox,
+                    generation,
+                    &closure,
+                    disk,
+                    images.as_ref(),
+                )?;
+                nodes = Some(images);
+                Some(base)
+            }
+        };
+        let none = BootVersions {
+            root: None,
+            data: None,
+        };
+        let root = match &base {
+            Some(base) => BootRoot::Device(base),
+            None => BootRoot::Holes,
+        };
+        let mut spec = self.lay_out_boot_in(vm, root, spec, none)?;
+        write_served(&closure, vm.path())?;
+        if let Some(images) = &images {
+            let nodes = match nodes {
+                Some(nodes) => nodes,
+                None => self
+                    .served_runs()?
+                    .open_lowers(sandbox, generation, &closure, images)?,
+            };
+            self.map_served_images(vm, images, &nodes, &mut spec)?;
+        }
+        tracing::info!(
+            %sandbox,
+            disk = base.is_some(),
+            images = images.as_ref().map_or(0, |images| images.places.len()),
+            "a boot stands on the devices that serve its template"
+        );
+        VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
+        Ok(spec)
+    }
+
     fn lay_out_boot_in(
         &self,
         vm: &VmDir,
-        record: &TemplateRecord,
+        root: BootRoot<'_>,
         mut spec: VmSpec,
         versions: BootVersions<'_>,
     ) -> Result<VmSpec, BoxError> {
@@ -1501,9 +1593,28 @@ impl LocalAssembly {
             let index = u32::try_from(slot.index).map_err(|_| invalid("a drive index"))?;
             let (base, delta) = match slot.role {
                 DriveRole::TemplateDisk => {
-                    let base = match &record.disk_base {
-                        Some(base) => base.clone(),
-                        None => holes(self.data_dir_holding(vm.path()), slot.size_bytes)?,
+                    let base = match root {
+                        BootRoot::File(base) => base.to_path_buf(),
+                        BootRoot::Holes => {
+                            holes(self.data_dir_holding(vm.path()), slot.size_bytes)?
+                        }
+                        BootRoot::Device(base) => {
+                            let writer = drive_of(vm, index)
+                                .create(
+                                    BaseSource::Device(base),
+                                    slot.size_bytes,
+                                    self.settings.writer,
+                                )
+                                .map_err(chain_error("create a writer over a served disk"))?;
+                            let own = DeltaSlot {
+                                index,
+                                path: PathBuf::new(),
+                                root: true,
+                                data_disk: None,
+                            };
+                            name_writer(&mut spec, &own, &writer.path)?;
+                            continue;
+                        }
                     };
                     (
                         base,
@@ -3713,6 +3824,23 @@ fn link_part(from: &Path, to: &Path) -> Result<(), BoxError> {
     }))
 }
 
+/// What the writable disk of a boot stands on.
+#[derive(Clone, Copy, Debug)]
+enum BootRoot<'a> {
+    /// The template's decoded image.
+    File(&'a Path),
+    /// Nothing: the disk is holes.
+    Holes,
+    /// The device of the run, by its name in the VM's directory.
+    Device(&'a str),
+}
+
+impl<'a> BootRoot<'a> {
+    fn of(record: &'a TemplateRecord) -> Self {
+        (record.disk_base.as_deref()).map_or(BootRoot::Holes, BootRoot::File)
+    }
+}
+
 /// The file a boot of `record` over `spec` stands on, which ties it to its shard: the
 /// template's disk base, else the first data directory's base of holes; none for a boot with
 /// no writable template disk.
@@ -3788,7 +3916,7 @@ impl StartAssembly for LocalAssembly {
         let vm = self.fresh_run(root, sandbox, generation, process)?;
         let laid = self.lay_out_boot_in(
             &vm,
-            &record,
+            BootRoot::of(&record),
             spec,
             BootVersions {
                 root: None,
@@ -3796,6 +3924,32 @@ impl StartAssembly for LocalAssembly {
             },
         );
         if laid.is_err() {
+            self.discard_run(sandbox, generation, &vm);
+        }
+        laid
+    }
+
+    fn lay_out_served_boot(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        closure: &ServedClosure,
+        spec: VmSpec,
+        process: Option<BackendId>,
+    ) -> Result<VmSpec, BoxError> {
+        let root = self.place(
+            "a boot over served devices",
+            &[],
+            sandbox,
+            generation,
+            process,
+        )?;
+        let vm = self.fresh_run(root, sandbox, generation, process)?;
+        let laid = self.lay_out_served_boot_in(&vm, sandbox, generation, closure, spec);
+        if laid.is_err() {
+            if let Some(served) = &self.served {
+                served.close_run(sandbox, generation.0);
+            }
             self.discard_run(sandbox, generation, &vm);
         }
         laid
@@ -3826,7 +3980,7 @@ impl StartAssembly for LocalAssembly {
             process,
         )?;
         let vm = self.fresh_run(root, sandbox, generation, process)?;
-        let laid = self.lay_out_boot_in(&vm, &record, spec, versions);
+        let laid = self.lay_out_boot_in(&vm, BootRoot::of(&record), spec, versions);
         if laid.is_err() {
             self.discard_run(sandbox, generation, &vm);
         }
@@ -4508,6 +4662,13 @@ impl StartAssembly for LocalAssembly {
 
     fn template_heads(&self) -> Vec<TemplateHeadRecord> {
         self.with_heads(|heads| heads.values().cloned().collect())
+    }
+
+    fn template_head(&self, reference: &str) -> Option<(ResolvedTemplate, TemplateHead)> {
+        self.with_heads(|heads| {
+            let held = heads.get(reference)?;
+            Some((held.template.resolved(), held.head.clone()))
+        })
     }
 
     fn holds_template_head(&self, reference: &str) -> bool {

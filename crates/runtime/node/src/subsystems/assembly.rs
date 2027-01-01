@@ -381,6 +381,20 @@ pub trait StartAssembly: Send + Sync {
         process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError>;
 
+    /// Lays out a boot of a template held at its head: as [`StartAssembly::lay_out_boot`] does,
+    /// over the devices that serve `closure`, the template's disk and those of its images that
+    /// this node does not hold decoded. The drive that `closure` names for the disk is set here.
+    fn lay_out_served_boot(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+        _closure: &ServedClosure,
+        _spec: VmSpec,
+        _process: Option<BackendId>,
+    ) -> Result<VmSpec, BoxError> {
+        Err(no_chains("a boot over served devices"))
+    }
+
     /// Lays out a boot whose data disk that keeps versions begins as the version `version`
     /// holds: the run lands where the hold is, has the version's files by links of its own and
     /// a writer over the newest. A version that is named is the one source of that disk: a
@@ -718,9 +732,9 @@ pub trait StartAssembly: Send + Sync {
         }))
     }
 
-    /// Holds `template` at its head: its record kept apart from the templates held whole, so
-    /// no start resolves it, beside `head`, what the head jobs of its images read; read again
-    /// after a restart. Holding the template whole lets the head record go.
+    /// Holds `template` at its head: its record kept apart from the templates held whole, beside
+    /// `head`, what the head jobs of its images read and a boot over served devices stands on;
+    /// read again after a restart. Holding the template whole lets the head record go.
     fn install_template_head(
         &self,
         _template: &ResolvedTemplate,
@@ -760,6 +774,15 @@ pub trait StartAssembly: Send + Sync {
         _beside: &Path,
     ) -> Result<Option<std::path::PathBuf>, BoxError> {
         Ok(None)
+    }
+
+    /// The template `reference` as it is held at its head: its VM and what its images are read
+    /// by; none where the node holds no head of it.
+    fn template_head(
+        &self,
+        _reference: &str,
+    ) -> Option<(ResolvedTemplate, super::local::TemplateHead)> {
+        None
     }
 
     /// Whether the template `reference` is held at its head.

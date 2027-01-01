@@ -420,14 +420,14 @@ process serving again wake the owner (the last also turns every failed target *w
 **What a pull holds.** A `disk` or `full` target is pulled whole: the template's record, its files and every image decoded. A
 `head` or `hot` target is *held at its head*: the pull tells the node each image's chain, holds the tools files the template
 pins, and writes the template's record in `template-heads/` beside `templates/`, apart from the templates held whole; it
-decodes nothing, and the hydration pass fills its head job. No start resolves a template held at its head. A restore of one
+decodes nothing, and the hydration pass fills its head job. A restore of one
 of its checkpoints maps each image from the remote process's image devices and leaves the template's whole pull to the
-hydration loop, as a restore over a template the node does not hold does; a boot pulls it whole first, as a boot of a template the push does
-not name does, so a template whose boots must not wait is distributed at `disk`. A `head` or `hot` target is pulled whole
+hydration loop, as a restore over a template the node does not hold does; a boot stands its writer on the device of the disk's chain
+beside them ([disks/roots.md](disks/roots.md#a-boot-over-served-devices)). A `head` or `hot` target is pulled whole
 where a restore would wait for that pull: the node lacks the remote disk plane, its images are pmem and its VMM maps no
-served device as pmem, the template has no image, an image's origin is not the node's, or a layer has no copy the pull
+served device as pmem, the template has neither an image nor a disk of a chain, an image's origin is not the node's, or a layer has no copy the pull
 names. A template pulled whole loses its head record, and each push lets go of the head records of the templates it no
-longer names. The node reports a template held at its head from that record
+longer names, but for one that the hydration loop is about to pull whole behind a boot. The node reports a template held at its head from that record
 ([control-plane/facts.md](../control-plane/facts.md)).
 
 **What a level's jobs hold.** A `head` job holds, for each image of the root (the disk chain and every image under it, each read

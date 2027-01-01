@@ -6160,6 +6160,7 @@ impl FakeNode {
     ) -> crate::TemplatePull {
         crate::TemplatePull {
             origin: origin.to_owned(),
+            source: "sha256:manifest".to_owned(),
             template: ResolvedTemplate {
                 reference: reference.to_owned(),
                 identity: Some(serde_json::json!({ "root": reference })),

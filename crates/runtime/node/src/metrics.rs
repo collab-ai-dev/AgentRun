@@ -1192,6 +1192,8 @@ pub struct EngineMetrics {
     pub restore_memory_total: Counter<RestoredMemory, { RestoredMemory::CARDINALITY }>,
     /// The writable disks that restores laid out, by what each stands on.
     pub restore_disks_total: Counter<RestoredDisk, { RestoredDisk::CARDINALITY }>,
+    /// Boots over the devices that serve a template which the node did not hold whole.
+    pub served_boots_total: Counter,
     /// Flat images made of a template's layers: one for each image, however many starts wait.
     pub images_decoded_total: Counter,
     /// How long each took to decode, without the fetch of its layers.

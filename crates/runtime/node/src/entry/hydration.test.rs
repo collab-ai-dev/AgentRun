@@ -1702,7 +1702,7 @@ fn a_template_held_at_its_head_warms_each_image_s_head_and_states_it_held() {
     }
     assert!(
         engine
-            .hold_template_head(&pull, "sha256:manifest", Duration::from_secs(5))
+            .hold_template_head(&pull, Duration::from_secs(5))
             .unwrap()
     );
     // The head names an image whose chain the node was not told.

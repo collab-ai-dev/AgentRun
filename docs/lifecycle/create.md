@@ -189,6 +189,10 @@ route until the `running` route lands, for at most the handshake bound
 ([node/network/ingress.md](../node/network/ingress.md#routes-on-their-way-to-running)). The answer carries `served_from: template` and the timing of each
 phase. A create on a standalone node mints a random ID and skips the cluster side.
 
+A boot of a template that the node does not hold does not wait for the template's disk where the node serves devices: it waits for the tools
+files, and its root stands on the device of the disk's chain ([node/disks/roots.md](../node/disks/roots.md#a-boot-over-served-devices)).
+The whole pull runs behind it. Where the boot needs the files, it waits for the pull.
+
 ### The pull's refusals
 
 A node pulls at most 8 templates at once from one origin. A pull's refusals are typed, each with a subject where one applies:

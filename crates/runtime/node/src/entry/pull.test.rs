@@ -737,7 +737,7 @@ fn a_template_held_at_its_head_is_told_its_disk_s_chain_first() {
     let engine = node.engine();
     assert!(
         engine
-            .hold_template_head(&pull, "sha256:manifest", Duration::from_secs(5))
+            .hold_template_head(&pull, Duration::from_secs(5))
             .unwrap()
     );
     let assembly_of = |text: &str| {
@@ -761,7 +761,7 @@ fn a_template_held_at_its_head_is_told_its_disk_s_chain_first() {
 }
 
 /// A template held at its head holds its record apart from the templates the node holds whole,
-/// the tools files it pins and its images' chains, and decodes nothing: no start resolves it.
+/// the tools files it pins and its images' chains, and decodes nothing.
 /// Pulled whole, it is no longer held at its head; let go, it is held no more; a restart reads
 /// the record again.
 #[test]
@@ -774,11 +774,11 @@ fn a_template_held_at_its_head_holds_its_record_tools_and_chains_and_decodes_not
     let engine = node.engine();
     assert!(
         engine
-            .hold_template_head(&pull, "sha256:manifest", Duration::from_secs(5))
+            .hold_template_head(&pull, Duration::from_secs(5))
             .unwrap()
     );
     assert!(engine.holds_template_head(PULLED));
-    assert!(!engine.holds_template(PULLED), "no start resolves it");
+    assert!(!engine.holds_template(PULLED));
     assert!(pin.path(node.dir.path()).exists());
     assert_eq!(
         node.remote.fetches.load(Ordering::SeqCst),
@@ -820,7 +820,7 @@ fn a_template_held_at_its_head_holds_its_record_tools_and_chains_and_decodes_not
     second.template.reference = "t0a1b2c3/second:1".to_owned();
     assert!(
         other
-            .hold_template_head(&second, "sha256:manifest", Duration::from_secs(5))
+            .hold_template_head(&second, Duration::from_secs(5))
             .unwrap()
     );
     assert_eq!(
@@ -846,7 +846,7 @@ fn a_template_whose_images_a_restore_cannot_serve_is_not_held_at_its_head() {
         }
         let held = node
             .engine()
-            .hold_template_head(&pull, "sha256:manifest", Duration::from_secs(5))
+            .hold_template_head(&pull, Duration::from_secs(5))
             .unwrap();
         assert!(!node.engine().holds_template_head(PULLED));
         assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
@@ -972,4 +972,167 @@ fn a_pulled_template_is_decoded_in_its_home_and_boots_there() {
         .create_pulling(node.template_request(sandbox(), "t0a1b2c3/other:1"), other)
         .unwrap();
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), fetches);
+}
+
+/// A template on `node` whose disk is a chain and whose VM maps one image, each layer held by the
+/// origin at a copy, with a tools image: answers its pull, the image's chain and the disk's.
+fn chained_pull(node: &FakeNode) -> (crate::TemplatePull, Vec<u8>, Vec<u8>) {
+    let tools = crate::testing::image_chain(b"image");
+    let (mut pull, _, _) = served_pull(node, &tools, b"tools image");
+    let (drive, size) = node.template_drive();
+    let disk = node.publish_chain(size, drive, false).0.document;
+    let image = node.publish_chain(256 << 20, drive, false).0.document;
+    for document in [&image, &disk] {
+        let chain = agentrun_artifact_format::DiskChainDocument::decode(document).unwrap();
+        let mut objects = node.remote.objects.lock();
+        for layer in &chain.lowers {
+            let name = layer.name.to_string();
+            let copy = agentrun_identity::CopyId::new_v7().to_string();
+            let path = objects[&name].clone();
+            objects.insert(format!("objects/{name}.{copy}"), path);
+            pull.copies.insert(name, copy);
+        }
+    }
+    let chain = agentrun_artifact_format::DiskChainDocument::decode(&image).unwrap();
+    let decoded =
+        chain_documents::decoded_image(&node.settings.data_dir, chain.assembly_digest().as_bytes());
+    let images = &mut pull.template.spec.overlay.as_mut().unwrap().images;
+    images.truncate(1);
+    images[0].path = agentrun_vmm_ir::HostPath::from_path(&decoded).unwrap();
+    pull.images = vec![image.clone()];
+    pull.disk = TemplateDisk::Chain {
+        document: disk.clone(),
+    };
+    (pull, image, disk)
+}
+
+/// The kind of parent that the root's writer of `sandbox` stands on.
+fn root_parent(
+    node: &FakeNode,
+    sandbox: agentrun_identity::SandboxId,
+) -> agentrun_cow::delta::ParentKind {
+    let writer = agentrun_chains::names::writer_name(node.template_drive().0);
+    let bytes = std::fs::read(node.run_dir_of(sandbox).join(writer)).unwrap();
+    agentrun_cow::DeltaHeader::decode(&bytes[..4096])
+        .unwrap()
+        .parent_kind
+}
+
+/// The first boot of a template that the node does not hold waits for the tools files alone: its
+/// writer stands on the device that serves the disk's chain. The template is pulled behind it, and
+/// later boots stand on the decoded file.
+#[test]
+fn a_boot_of_a_template_the_node_does_not_hold_stands_on_its_devices() {
+    use agentrun_cow::delta::ParentKind;
+    let node = FakeNode::served();
+    let (pull, image, disk) = chained_pull(&node);
+    let engine = node.engine();
+    let first = sandbox();
+    engine
+        .create_pulling(node.template_request(first, PULLED), pull.clone())
+        .unwrap();
+    assert_eq!(
+        node.remote.fetches.load(Ordering::SeqCst),
+        1,
+        "the tools image alone"
+    );
+    assert!(!engine.holds_template(PULLED));
+    assert_eq!(root_parent(&node, first), ParentKind::DeviceDescriptor);
+    let opened = node.backings.roots.lock().clone();
+    assert_eq!(opened.len(), 1);
+    assert_eq!(opened[0].manifest.as_bytes(), disk);
+    assert_eq!(opened[0].lowers.len(), 1);
+    assert_eq!(opened[0].lowers[0].manifest.as_bytes(), image);
+    assert_eq!(opened[0].source, pull.source);
+    let layers = agentrun_artifact_format::DiskChainDocument::decode(&disk)
+        .unwrap()
+        .lowers
+        .len();
+    assert_eq!(opened[0].grants.len(), layers);
+    // The run says what it stands on, so its copies stay claimed and its checkpoint is served too.
+    let standing = crate::subsystems::ServedClosure::read(&node.run_dir_of(first))
+        .unwrap()
+        .unwrap();
+    assert_eq!(standing.disks[0].chain.manifest.as_bytes(), disk);
+    assert_eq!(standing.disks[0].drive, node.template_drive().0);
+    // Another boot of it meanwhile fetches nothing.
+    let second = sandbox();
+    engine
+        .create_pulling(node.template_request(second, PULLED), pull.clone())
+        .unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    assert_eq!(root_parent(&node, second), ParentKind::DeviceDescriptor);
+    // No push names the template, and the pull behind the boots still has its head.
+    assert_eq!(engine.let_go_template_heads(&|_| false), 0);
+
+    engine.pull_wanted(&pull, Duration::from_secs(10)).unwrap();
+    let third = sandbox();
+    engine
+        .create_pulling(node.template_request(third, PULLED), pull)
+        .unwrap();
+    assert_eq!(root_parent(&node, third), ParentKind::RawFile);
+    for id in [first, second, third] {
+        engine.kill(id, mutation()).unwrap();
+    }
+    engine.run_chores();
+    assert_eq!(node.backings.closed.lock().len(), 2);
+}
+
+/// What needs the template's files waits for its pull: a build of warm stock, a start that names
+/// no served root, a disk that is a flat image, and a node whose devices are withdrawn.
+#[test]
+fn a_boot_that_needs_the_template_s_files_waits_for_them() {
+    let node = FakeNode::served();
+    let (pull, _, _) = chained_pull(&node);
+    let engine = node.engine();
+    let budget = Duration::from_secs(5);
+    let versions = crate::StartOptions {
+        disk_versions: Some(agentrun_domain::DiskVersionsSpec::default()),
+        ..crate::StartOptions::default()
+    };
+    assert!(!engine.hold_for_boot(&pull, &versions, budget).unwrap());
+    let assembled = crate::StartOptions {
+        roots: crate::RootSet {
+            served: false,
+            assembled: true,
+        },
+        ..crate::StartOptions::default()
+    };
+    assert!(!engine.hold_for_boot(&pull, &assembled, budget).unwrap());
+    let flat = crate::TemplatePull {
+        disk: TemplateDisk::Image(RemoteFile {
+            name: "disk.img".to_owned(),
+            digest: "sha256:0123".to_owned(),
+            size: 1,
+            source: None,
+        }),
+        ..pull.clone()
+    };
+    let plain = crate::StartOptions::default();
+    assert!(!engine.hold_for_boot(&flat, &plain, budget).unwrap());
+    assert!(!engine.holds_template_head(PULLED));
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+
+    assert!(engine.hold_for_boot(&pull, &plain, budget).unwrap());
+    assert!(engine.boots_template(PULLED, &plain));
+    assert!(!engine.boots_template(PULLED, &versions));
+    *node.backings.withdrawn.lock() = Some("the remote process is down".into());
+    assert!(!engine.boots_template(PULLED, &plain));
+}
+
+/// A device that does not open fails the boot, and leaves neither a run nor an open backing.
+#[test]
+fn a_boot_whose_device_does_not_open_leaves_nothing() {
+    let node = FakeNode::served();
+    let (pull, _, _) = chained_pull(&node);
+    node.backings.refuse_roots.store(true, Ordering::SeqCst);
+    node.engine()
+        .create_pulling(node.template_request(sandbox(), PULLED), pull.clone())
+        .unwrap_err();
+    let runs = node.local.as_ref().unwrap().delta_root().vms();
+    assert_eq!(std::fs::read_dir(runs).unwrap().count(), 0);
+    node.backings.refuse_roots.store(false, Ordering::SeqCst);
+    node.engine()
+        .create_pulling(node.template_request(sandbox(), PULLED), pull)
+        .unwrap();
 }

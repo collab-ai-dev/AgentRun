@@ -1063,15 +1063,34 @@ impl<D: Driver + 'static> Engine<D> {
         let operation = request
             .placement_operation_id
             .unwrap_or_else(OperationId::new_create);
-        let template = core.assembly.resolve_template(reference).map_err(|error| {
-            EngineError::refused(
-                Refusal::new(
-                    RefusalCode::NodeInfeasible,
-                    format!("the template is not held here: {error}"),
-                )
-                .with_subject(RefusalSubject::Template(reference.to_owned())),
-            )
-        })?;
+        let (template, served) = match core.assembly.resolve_template(reference) {
+            Ok(template) => (template, None),
+            Err(error) => {
+                // Held at its head, it boots over the devices that serve it.
+                let served = (warm.is_none() && self.boots_template(reference, options))
+                    .then(|| core.served_template(reference))
+                    .flatten()
+                    .ok_or_else(|| {
+                        EngineError::refused(
+                            Refusal::new(
+                                RefusalCode::NodeInfeasible,
+                                format!("the template is not held here: {error}"),
+                            )
+                            .with_subject(RefusalSubject::Template(reference.to_owned())),
+                        )
+                    })?;
+                (served.template, Some(served.closure))
+            }
+        };
+        // What the devices read stays claimed until the run's own record of it does that: a copy
+        // that a condemnation took is refused here.
+        let _reading = match &served {
+            Some(closure) => Some(
+                core.reads
+                    .admit(crate::engine::ObjectRead::of_closure(closure))?,
+            ),
+            None => None,
+        };
         // A sentry guest on the node's own kernel boots only where the node's tools pairing serves
         // the sentry now (a restore keeps its snapshot's guest and is not checked).
         if template.spec.sentry
@@ -1352,7 +1371,11 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         };
-        let laid_out = if root_origin.is_some() || origin.is_some() {
+        let laid_out = if let Some(closure) = &served {
+            crate::METRICS.served_boots_total.inc();
+            core.assembly
+                .lay_out_served_boot(sandbox, generation, closure, spec, process.id())
+        } else if root_origin.is_some() || origin.is_some() {
             core.assembly.lay_out_boot_from(
                 sandbox,
                 generation,

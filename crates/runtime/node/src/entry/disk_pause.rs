@@ -432,13 +432,12 @@ fn manifest_of<D: Driver + 'static>(
             what: "a pause of the disks alone of a sandbox that booted from no template".into(),
             location: snafu::location!(),
         })?;
-    let template = core
-        .assembly
-        .resolve_template(&reference)
-        .map_err(|error| EngineError::ArtifactUnavailable {
-            what: format!("template {reference}: {error}"),
-            location: snafu::location!(),
-        })?;
+    let template =
+        core.known_template(&reference)
+            .map_err(|error| EngineError::ArtifactUnavailable {
+                what: format!("template {reference}: {error}"),
+                location: snafu::location!(),
+            })?;
     Ok(DiskCheckpoint {
         version: DISK_CHECKPOINT_VERSION,
         template: reference,
@@ -560,13 +559,12 @@ pub(crate) fn check_boot<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &DiskCheckpoint,
 ) -> Result<ResolvedTemplate> {
-    let template = core
-        .assembly
-        .resolve_template(&checkpoint.template)
-        .map_err(|error| EngineError::ArtifactUnavailable {
+    let template = core.known_template(&checkpoint.template).map_err(|error| {
+        EngineError::ArtifactUnavailable {
             what: format!("template {}: {error}", checkpoint.template),
             location: snafu::location!(),
-        })?;
+        }
+    })?;
     let backend = core.driver.capabilities().backend;
     if boot_fingerprint(backend, &template)? != checkpoint.fingerprint {
         return Err(EngineError::ArtifactUnavailable {

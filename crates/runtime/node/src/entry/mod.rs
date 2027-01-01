@@ -508,6 +508,15 @@ pub struct ArchivedLease {
 }
 
 impl StartOptions {
+    /// Whether a boot may stand on the devices that serve its template. A disk that keeps versions
+    /// stands on files: its versions are laid out under other sandboxes.
+    pub fn stands_on_devices(&self) -> bool {
+        let versioned = (self.mounts.mounts.iter())
+            .filter_map(|mount| mount.scratch())
+            .any(|disk| disk.versioned());
+        self.roots.served && self.disk_versions.is_none() && !versioned
+    }
+
     /// What the start brought along of `version`, where the origin has it.
     pub(crate) fn durable_of(
         &self,

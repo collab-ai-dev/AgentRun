@@ -62,8 +62,9 @@ pub use health::{BEAT, HUNG_AFTER, Health, MISSED_BEATS, RemoteHealth, UNANSWERE
 pub use link::LinkedGuest;
 pub(crate) use local::run_dir_name;
 pub use local::{
-    HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_READS, MEMORY_WRITER,
-    TemplateHead, TemplateHeadRecord, TemplateRecord, drive_reads_name, template_heads_dir,
+    HeadDisk, HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_READS,
+    MEMORY_WRITER, TemplateHead, TemplateHeadRecord, TemplateRecord, drive_reads_name,
+    template_heads_dir,
 };
 pub use mounts::{PlaneMounts, StoreLedger};
 pub use net::{
