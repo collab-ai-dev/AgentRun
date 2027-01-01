@@ -399,7 +399,9 @@ permissions; `direct_open` (`type mark; size 65535; flags dynamic`) counts its o
 
 - **direct_flow** (regular)
 
-   1. `ct state new add @direct_open { meta mark ct count over <limit> } update @refused { iifname } counter name refused_direct drop`
+   1. `ct state new oifname "hup" add @direct_open { meta mark ct count over <limit> } update @refused { iifname } counter name refused_direct drop`.
+      A first packet passes here in `interception` too, where it has no way out yet: counted in both, a flow would be two to
+      the kernel, which looks for one it has counted only once in a clock tick.
 
    2. `accept`
 

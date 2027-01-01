@@ -38,7 +38,7 @@ fn each_selector_is_one_rule_that_asks_for_its_own_bit() {
     assert_eq!(
         lines(&rules, ADMITTED),
         [
-            "ct state new add @direct_open { meta mark ct count over 7 } update @refused { iifname } counter name \"refused_direct\" drop",
+            "ct state new oifname \"hup\" add @direct_open { meta mark ct count over 7 } update @refused { iifname } counter name \"refused_direct\" drop",
             "accept",
         ]
     );

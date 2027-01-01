@@ -116,8 +116,12 @@ pub(crate) fn hub_rules(
         rules.push((DIRECT, rule.build()));
     }
     if let Some(most) = most {
+        // A flow's first packet comes here twice, on its way in and where it is forwarded. Only
+        // there does it have a way out, and it is counted there alone: the kernel may take the
+        // second look at one packet for another flow.
         let past = RuleBuilder::new()
             .ct_state(CT_NEW, "new")
+            .oifname(UPLINK_HUB, true)
             .flows_over(OPEN_DIRECT, most)
             .note_iifname(REFUSED_TAPS)
             .counted(REFUSED_DIRECT)
