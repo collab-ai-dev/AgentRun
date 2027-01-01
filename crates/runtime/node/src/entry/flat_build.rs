@@ -194,9 +194,12 @@ fn build_one<D: Driver + 'static>(
     };
     let (manifest, document) = (&held.manifest, &held.document);
     let generations = GenerationNames::of_chain(document);
-    // The image is made in the data directory of the checkpoint it realizes, the first where
-    // none is named: a restore maps only an image of its own checkpoint's.
-    let root = match wanted.beside.as_deref() {
+    // The image is made in the data directory of the checkpoint it realizes: a restore maps only an
+    // image of its own checkpoint's. One that no restore named is a pushed checkpoint's, whose
+    // closure comes with its template; the first where the node knows neither.
+    let beside = (wanted.beside.clone())
+        .or_else(|| crate::entry::hydration::pushed_closure(core, wanted.chain));
+    let root = match beside.as_deref() {
         Some(checkpoint) => core.flat.root_for(checkpoint),
         None => core.flat.roots().first().map(PathBuf::as_path),
     };

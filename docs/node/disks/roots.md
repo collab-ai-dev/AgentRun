@@ -309,9 +309,11 @@ stripes, never copies a template to another shard and never moves anything betwe
 | The artifact root | Tools drives, the realization index, toolkits, `published/`, custody, chain documents. On the first data directory's filesystem |
 
 An object or a decoded image that the node looks for is looked for in every store that may hold it: the
-publication stores, each hydration directory, and each shard's `decoded/`. **Not built**: a pulled template and a
-closure fetched for a restore go to the first data directory whatever its load, and so does the lay-out of its disks;
-the image that such a lay-out stands on is looked for there only, since a link crosses no filesystem.
+publication stores, each hydration directory, and each shard's `decoded/`. A pulled template is decoded in its
+[home](#template-home), and a closure fetched for a restore is laid out [beside its template](#a-fetched-closures-shard).
+The image that such a lay-out stands on is looked for in the closure's own shard only, since a link crosses no
+filesystem. The warm-up of a node that does not run yet, and the images that a publication builds here, go to the first
+data directory.
 
 The system directory may equal one data directory. The node checks at start, in order, and refuses to
 start on the first failure:
@@ -411,10 +413,36 @@ shard with fewer such templates. Where no shard has room, the least used shard.
 
 5. The choice enters the homing map.
 
+The home is the same for a template registered from a directory and for one pulled from the origin: its disk and each
+image of its overlay are decoded there. An image that another shard holds already is read in place. The files of the
+tools pool stay in the first data directory. The template's record names each file where it was decoded, and a boot
+runs in the shard of the template's disk.
+
 The snapshot bytes of each shard (allocated bytes of `snapshots/`, and their count) come from the
 measurement thread below, so the choice, which holds the homing map's lock, walks no directory
 ([D-49](../../decisions/register.md#deviations-from-sandbox-lab)). After a restart the map is empty: a
 decoded disk answers step 2, and an undecoded template is homed again.
+
+### A fetched closure's shard
+
+Everything of one closure stands in one shard: its directory, the hold of its disks, the image that they lie over, and
+the memory image that its restore maps. What the rounds of a handoff bring ahead of the restore, a disk's delta and the
+part of a memory image, stands there too. The shard is chosen once, by the first of these that answers:
+
+1. On a node of one shard, that shard.
+
+2. The shard where the closure stands already.
+
+3. The shard it was given before, by a round or by the build of its memory image. The node remembers this for 30
+minutes from the last use, in memory only.
+
+4. The shard of the memory image that the node offers for its chain, else of the decoded image under one of its disks.
+Where that shard has no room and the one that the next step names has, the image is decoded once more there.
+
+5. The [home](#template-home) of the template that its root names, else of the closure itself.
+
+The memory image of a checkpoint that the cell pushed, and that no restore asked for yet, is built in the shard that its
+closure comes in.
 
 ### The disk measurement
 

@@ -7,7 +7,7 @@ use agentrun_identity::ArtifactId;
 use agentrun_node_store::{NodeState, ServedFrom};
 
 use super::RemoteCheckpoint;
-use crate::subsystems::chain_documents;
+use crate::subsystems::{StartAssembly as _, chain_documents};
 use crate::testing::{FakeNode, sandbox, tenant};
 use crate::{EngineError, StartSource};
 
@@ -2186,4 +2186,52 @@ fn a_disk_that_goes_from_node_to_node_reads_as_its_guests_wrote_it() {
         );
         nodes.push(next);
     }
+}
+
+/// The data directory that the closure of `remote` and the run of `id` are in.
+fn placed(node: &FakeNode, remote: &RemoteCheckpoint, id: agentrun_identity::SandboxId) -> PathBuf {
+    let core = &node.engine().core;
+    let record = crate::entry::create::load_checkpoint(core, &remote.artifact_id).unwrap();
+    let closure = PathBuf::from(&record.directory);
+    let dir = closure.parent().and_then(std::path::Path::parent).unwrap();
+    let generation = (node.engine().get(id).unwrap().entry().record).execution_generation;
+    let run = node.local.as_ref().unwrap().run_data_dir(id, generation);
+    assert_eq!(run.as_deref(), Some(dir));
+    dir.to_path_buf()
+}
+
+#[test]
+fn a_fetched_closure_comes_to_the_home_of_its_template() {
+    let node = FakeNode::local_with(crate::testing::two_data_dirs);
+    let second = node.home_in_the_second();
+    let (remote, disk, shown, drive) = published_chain(&node, true);
+    let base = disk.base.unwrap();
+    let start = |remote: &RemoteCheckpoint, disk: &RemoteDisk| {
+        let id = sandbox();
+        let request = remote_request(&node, id, remote);
+        node.engine()
+            .create_from_published(request, remote.clone(), vec![disk.clone()])
+            .unwrap();
+        assert!(read_disk(&node, id, drive, shown.len()) == shown);
+        id
+    };
+    // The node holds nothing of the template: both come to the home it is given.
+    let id = start(&remote, &disk);
+    assert_eq!(placed(&node, &remote, id), second);
+    let image = chain_documents::decoded_image(&second, base.image.as_bytes());
+    assert!(image.is_file());
+    assert!(decoded_images(&node).is_empty(), "none in the first");
+
+    // The first has room, and is the lighter one now: another checkpoint still goes to the
+    // template, and its disk links the image there.
+    let weight = second.join("snapshots").join("heavy");
+    std::fs::create_dir_all(&weight).unwrap();
+    std::fs::write(weight.join("memory"), vec![1u8; 16 << 20]).unwrap();
+    let other = RemoteCheckpoint {
+        artifact_id: ArtifactId::new_v7(false, remote.artifact_id.tenant()),
+        ..remote.clone()
+    };
+    let id = start(&other, &disk);
+    assert_eq!(placed(&node, &other, id), second);
+    assert!(decoded_images(&node).is_empty());
 }

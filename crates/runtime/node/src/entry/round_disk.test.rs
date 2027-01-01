@@ -30,7 +30,10 @@ struct Moved {
 }
 
 fn moved() -> Moved {
-    let node = FakeNode::served();
+    moved_to(FakeNode::served())
+}
+
+fn moved_to(node: FakeNode) -> Moved {
     let (mut remote, mut disk, mut shown, drive) = node.publish_remote_chain(true);
     node.hold_template_of(&mut disk);
     remote.served = Some(ServedClosure {
@@ -163,6 +166,36 @@ fn a_moved_guest_s_disk_is_the_one_that_its_rounds_filled() {
     let record = crate::entry::create::load_checkpoint(core, &moved.remote.artifact_id).unwrap();
     let image = PathBuf::from(&record.directory).join(image_name(moved.disk.drive));
     assert!(image.is_file());
+}
+
+/// A delta lies over the image of its template by a link, so the rounds and the restore go to the
+/// data directory that holds the image.
+#[test]
+fn a_moved_guest_s_disk_is_filled_in_the_data_directory_of_its_template() {
+    let moved = moved_to(FakeNode::served_with(crate::testing::two_data_dirs));
+    let first = &moved.node.settings.data_dir;
+    let second = first.join("data-2");
+    fs::create_dir_all(second.join("decoded")).unwrap();
+    for image in fs::read_dir(first.join("decoded")).unwrap().flatten() {
+        fs::rename(image.path(), second.join("decoded").join(image.file_name())).unwrap();
+    }
+    moved.bring(&moved.round);
+    moved.import(&moved.round);
+    let merging = agentrun_chains::DataDirectory::open(&second)
+        .and_then(|data| data.delta_root())
+        .unwrap()
+        .merging();
+    assert_eq!((moved.staged(), moved.left()), (1, 0), "none in the first");
+    assert_eq!(fs::read_dir(&merging).unwrap().count(), 1);
+
+    moved.bring(&moved.stop);
+    let (id, served) = moved.restore();
+    assert_eq!((served, moved.staged()), (0, 0));
+    assert_eq!(fs::read_dir(&merging).unwrap().count(), 0);
+    moved.assert_shown(id);
+    let core = &moved.node.engine().core;
+    let record = crate::entry::create::load_checkpoint(core, &moved.remote.artifact_id).unwrap();
+    assert!(PathBuf::from(&record.directory).starts_with(&second));
 }
 
 /// Where the rounds' delta is of no use, the closure's disk is served as any other's.

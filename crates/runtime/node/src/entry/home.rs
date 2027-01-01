@@ -9,18 +9,32 @@
 //! together spread. Ties go to the shard fewer templates arrive at, then to the one the disk's
 //! score ranks first, which spreads templates over a fresh node where every reading is zero. An
 //! image a shard already holds is read in place.
+//!
+//! What a node fetches of a checkpoint to restore it, and what the rounds of a handoff bring ahead
+//! of its restore, follows the template: a link crosses no filesystem, so the disks of such a
+//! closure, the image they lie over and the memory image it maps stand in one shard.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use agentrun_artifact_format::DiskChainDocument;
+use agentrun_identity::ArtifactId;
+use agentrun_vmm_driver::Driver;
 use ahash::AHashMap;
 use parking_lot::Mutex;
+
+use crate::engine::Core;
+use crate::entry::remote::FETCHED_CLOSURE;
+use crate::subsystems::chain_documents;
 
 /// How long a disk's homing is kept before it is chosen again, unless it is decoded first.
 pub(crate) const HOMING_FOR: Duration = Duration::from_secs(30 * 60);
 
 /// The directory of a data directory's decoded images.
 const DECODED: &str = "decoded";
+
+/// The directory of a data directory's checkpoints, and of the closures it fetched.
+const SNAPSHOTS: &str = "snapshots";
 
 /// A shard's snapshots, measured at `at`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +63,9 @@ pub(crate) struct ShardReading {
 pub(crate) struct TemplateHomes {
     homing: Mutex<AHashMap<String, (PathBuf, Instant)>>,
     measured: Mutex<AHashMap<PathBuf, Snapshots>>,
+    /// The shards that closures were given, kept [`HOMING_FOR`] from their last use: the rounds of
+    /// a handoff come one after another, and its restore after them.
+    closures: Mutex<AHashMap<ArtifactId, (PathBuf, Instant)>>,
     /// How old a measurement grows before it is made again: one sweep interval.
     keep: Duration,
 }
@@ -59,6 +76,7 @@ impl TemplateHomes {
         TemplateHomes {
             homing: Mutex::new(AHashMap::new()),
             measured: Mutex::new(AHashMap::new()),
+            closures: Mutex::new(AHashMap::new()),
             keep,
         }
     }
@@ -114,6 +132,24 @@ impl TemplateHomes {
         self.homing.lock().remove(disk);
     }
 
+    /// The shard that the closure of `artifact` was given, where it was.
+    fn closure(&self, artifact: &ArtifactId) -> Option<PathBuf> {
+        let now = Instant::now();
+        let mut closures = self.closures.lock();
+        closures.retain(|_, (_, used)| now.saturating_duration_since(*used) < HOMING_FOR);
+        let (home, used) = closures.get_mut(artifact)?;
+        *used = now;
+        Some(home.clone())
+    }
+
+    /// Gives the closure of `artifact` the shard `home`, unless another caller gave it one
+    /// meanwhile; answers its shard.
+    fn give(&self, artifact: ArtifactId, home: PathBuf) -> PathBuf {
+        let mut closures = self.closures.lock();
+        let (home, _) = (closures.entry(artifact)).or_insert_with(|| (home, Instant::now()));
+        home.clone()
+    }
+
     fn kept(&self, disk: &str, now: Instant) -> Option<PathBuf> {
         self.homing
             .lock()
@@ -147,6 +183,78 @@ impl TemplateHomes {
         let measured = measure(dir);
         self.measured.lock().insert(dir.to_path_buf(), measured);
         measured
+    }
+}
+
+impl<D: Driver + 'static> Core<D> {
+    /// The data directory that the image of `document` is decoded in: the one that holds it, else
+    /// the home it is given.
+    pub(crate) fn image_home(&self, document: &DiskChainDocument) -> PathBuf {
+        let name = chain_documents::decoded_name(document.assembly_digest().as_bytes());
+        self.home_of(&name, document.virtual_size)
+    }
+
+    /// [`Core::image_home`] of the decoded image `name` of `size` bytes.
+    pub(crate) fn home_of(&self, name: &str, size: u64) -> PathBuf {
+        let shards = self.settings.shard_dirs();
+        match held_in(&shards, name, size) {
+            Some(held) => held.to_path_buf(),
+            None => self.homes.home(name, &shards, &self.shard_room()),
+        }
+    }
+
+    /// Whether the filesystem of a data directory has room, and how used it is.
+    fn shard_room(&self) -> impl Fn(&Path) -> (bool, Option<u64>) + use<D> {
+        let room = crate::flat::DiskRoom::new(
+            std::sync::Arc::clone(&self.disk_readings) as _,
+            self.settings.disk_pressure_ppm.1,
+        );
+        move |dir| (room.has_room(dir), room.used_ppm(dir))
+    }
+
+    /// The data directory that `path` lies in, else the first.
+    pub(crate) fn data_dir_of(&self, path: &Path) -> &Path {
+        (self.shards.of_path(path))
+            .and_then(|root| self.shards.data_dir_of(root))
+            .unwrap_or(&self.settings.data_dir)
+    }
+
+    /// The directory that the closure fetched of the checkpoint `artifact` is laid out in, and that
+    /// whatever a handoff's rounds bring ahead of it stands beside: where it stands already or was
+    /// said to come before, else the shard of the file `beside` that a part of it lies over, else
+    /// the home of the image `template` under its disks. A shard with no room is left for a home
+    /// that has some, where the image is decoded once more.
+    pub(crate) fn closure_directory(
+        &self,
+        artifact: &ArtifactId,
+        template: Option<&str>,
+        beside: impl FnOnce(&[PathBuf]) -> Option<PathBuf>,
+    ) -> PathBuf {
+        let name = format!("{FETCHED_CLOSURE}{artifact}");
+        let shards = self.settings.shard_dirs();
+        let directory = |shard: &Path| shard.join(SNAPSHOTS).join(&name);
+        if shards.len() < 2 {
+            return directory(&self.settings.data_dir);
+        }
+        let stands = (shards.iter())
+            .map(|shard| directory(shard))
+            .find(|closure| closure.exists());
+        if let Some(closure) = stands {
+            return closure;
+        }
+        if let Some(home) = self.homes.closure(artifact) {
+            return directory(&home);
+        }
+        let room = self.shard_room();
+        let beside = beside(&shards).map(|file| self.data_dir_of(&file).to_path_buf());
+        let home = match beside {
+            Some(shard) if room(&shard).0 => shard,
+            beside => {
+                let home = (self.homes).home(template.unwrap_or(&name), &shards, &room);
+                beside.filter(|_| !room(&home).0).unwrap_or(home)
+            }
+        };
+        directory(&self.homes.give(*artifact, home))
     }
 }
 
@@ -204,7 +312,7 @@ fn least_used(shards: &[ShardReading]) -> PathBuf {
 /// The snapshots of the data directory `dir`: what its snapshots and its delta root's holds
 /// take on disk, links not followed, and how many snapshots it holds.
 pub(crate) fn measure(dir: &Path) -> Snapshots {
-    let snapshots = dir.join("snapshots");
+    let snapshots = dir.join(SNAPSHOTS);
     let mut bytes = walk(&snapshots);
     if let Ok(root) = agentrun_chains::DataDirectory::open(dir).and_then(|data| data.delta_root()) {
         bytes = bytes.saturating_add(walk(&root.holds()));

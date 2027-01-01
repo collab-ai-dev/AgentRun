@@ -725,8 +725,7 @@ impl<D: Driver + 'static> Engine<D> {
             let assembly = *chain.document().assembly_digest().as_bytes();
             // An image held decoded keeps its entry: each pass derives its job only while the
             // node does not hold the decoded file, so a file that goes is warmed again.
-            let decoded =
-                crate::subsystems::chain_documents::decoded_image(data_dir, &assembly).is_file();
+            let decoded = image_held(&self.core, &assembly);
             let Some(reads) = document.reads_of(record.image, chain.document()) else {
                 laid.unfit += 1;
                 continue;
@@ -2077,6 +2076,7 @@ fn derive<D: Driver + 'static>(
     // Then the head jobs of the templates held at their head.
     for (document, job) in template_head_jobs(
         &core.settings.data_dir,
+        &core.settings.shard_dirs(),
         &core.assembly.template_heads(),
         tenant,
     ) {
@@ -2127,10 +2127,28 @@ fn derive<D: Driver + 'static>(
 
 /// Whether `chain` warms an overlay image the node holds decoded: its starts read the file.
 fn image_decoded<D: Driver + 'static>(core: &Core<D>, chain: &HotChain) -> bool {
-    chain.image.is_some_and(|assembly| {
-        crate::subsystems::chain_documents::decoded_image(&core.settings.data_dir, &assembly)
-            .is_file()
-    })
+    chain
+        .image
+        .is_some_and(|assembly| image_held(core, &assembly))
+}
+
+/// The directory that the closure of the pushed checkpoint whose memory chain is `chain` comes in;
+/// none where no push names one that the node would fetch.
+pub(crate) fn pushed_closure<D: Driver + 'static>(
+    core: &Core<D>,
+    chain: ChainIdentity,
+) -> Option<std::path::PathBuf> {
+    let known = {
+        let state = core.hydration.state.lock();
+        let held = (state.held.iter()).find(|held| held.memory_chain() == Some(chain))?;
+        Arc::clone(held.closure.as_ref()?)
+    };
+    Some(known.directory(core))
+}
+
+/// Whether a data directory of the node holds the image of `assembly` decoded.
+fn image_held<D: Driver + 'static>(core: &Core<D>, assembly: &[u8; 32]) -> bool {
+    crate::subsystems::chain_documents::held_image(&core.settings.shard_dirs(), assembly).is_some()
 }
 
 /// The chains running guests read, each with its run's sandbox.
@@ -2358,12 +2376,13 @@ pub(crate) fn image_head_key(assembly: &[u8; 32]) -> String {
 }
 
 /// The head jobs of the templates `heads` the node holds at their head, read for `tenant`: each
-/// image the node does not hold decoded warms the bootstrap extents its document does not carry
-/// inline; an image of the overlay's metadata, which every lookup of the root reads, is held
-/// whole. An image whose chain the node was not told, or whose objects the push names no copy
-/// of, makes none.
+/// image that no data directory of `decoded_in` holds decoded warms the bootstrap extents its
+/// document does not carry inline; an image of the overlay's metadata, which every lookup of the
+/// root reads, is held whole. An image whose chain the node was not told, or whose objects the push
+/// names no copy of, makes none.
 fn template_head_jobs(
     data_dir: &std::path::Path,
+    decoded_in: &[std::path::PathBuf],
     heads: &[crate::subsystems::TemplateHeadRecord],
     tenant: TenantId,
 ) -> Vec<(ObjectDigest, HydrationJob)> {
@@ -2386,7 +2405,7 @@ fn template_head_jobs(
             let Some(assembly) = chain_documents::assembly_bytes(text) else {
                 continue;
             };
-            if chain_documents::decoded_image(data_dir, &assembly).is_file() {
+            if chain_documents::held_image(decoded_in, &assembly).is_some() {
                 continue;
             }
             let Some(chain) = chain_documents::told(data_dir, &assembly) else {

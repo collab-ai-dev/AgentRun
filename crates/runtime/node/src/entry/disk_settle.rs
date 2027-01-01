@@ -75,6 +75,24 @@ pub struct KnownClosure {
     pub disks: Vec<RemoteDisk>,
 }
 
+impl KnownClosure {
+    /// The directory that the closure is laid out in, or comes in: see
+    /// [`Core::closure_directory`]. A restore finds the memory image that it maps first.
+    pub(crate) fn directory<D: Driver + 'static>(&self, core: &Core<D>) -> PathBuf {
+        let template = (self.disks.iter())
+            .find_map(|disk| disk.base)
+            .map(|base| chain_documents::decoded_name(base.image.as_bytes()));
+        core.closure_directory(&self.remote.artifact_id, template.as_deref(), |shards| {
+            crate::entry::remote::memory_image(core, &self.remote).or_else(|| {
+                (self.disks.iter())
+                    .filter_map(|disk| DiskChainDocument::decode(&disk.document).ok())
+                    .find_map(|document| chain_documents::template_base(shards, &document))
+                    .map(|(image, _)| image)
+            })
+        })
+    }
+}
+
 /// The closures that restores fetched with served disks. A closure stays while the node holds it,
 /// laid out or not: the disk guard may serve its disks again, and a settle then lays them out anew.
 #[derive(Debug, Default)]
@@ -243,7 +261,7 @@ impl DiskSettling {
 
     /// Forgets the closures that are no longer in `snapshots`, where the last look is
     /// [`FORGET_EVERY`] old at `now`. A directory that does not list forgets nothing.
-    fn forget_gone(&self, snapshots: &Path, now: Instant) {
+    fn forget_gone(&self, snapshots: &[PathBuf], now: Instant) {
         let mut forgot = self.forgot.lock();
         if forgot.is_some_and(|last| now.saturating_duration_since(last) < FORGET_EVERY) {
             return;
@@ -252,12 +270,23 @@ impl DiskSettling {
         drop(forgot);
         // One noted while the directory is read stays, listed or not.
         let until = self.noted.lock().next;
-        let Ok(entries) = std::fs::read_dir(snapshots) else {
+        let mut held: AHashSet<ArtifactId> = AHashSet::new();
+        let mut is_listed = false;
+        for snapshots in snapshots {
+            match std::fs::read_dir(snapshots) {
+                Ok(entries) => {
+                    is_listed = true;
+                    let closures = entries.flatten();
+                    held.extend(closures.filter_map(|entry| fetched_artifact(&entry.path())));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                // What a directory that does not read holds is not gone.
+                Err(_) => return,
+            }
+        }
+        if !is_listed {
             return;
-        };
-        let held: AHashSet<ArtifactId> = (entries.flatten())
-            .filter_map(|entry| fetched_artifact(&entry.path()))
-            .collect();
+        }
         self.noted.lock().keep(&held, until);
         // One that is here and laid out is found so again by the next pass that looks at it.
         self.laid.lock().retain(|artifact| held.contains(artifact));
@@ -330,7 +359,7 @@ impl<D: Driver + 'static> Engine<D> {
             return report;
         }
         let now = Instant::now();
-        (core.disk_settling).forget_gone(&core.settings.snapshots_dir(), now);
+        (core.disk_settling).forget_gone(&core.snapshots_dirs(), now);
         let mut laid_any = false;
         for candidate in self.settle_candidates() {
             if stopped() {
@@ -435,6 +464,7 @@ impl<D: Driver + 'static> Engine<D> {
             }
             let pushed = &candidate.known;
             // Every disk's layers first, so a closure is fetched only to be laid out.
+            let comes = pushed.directory(core);
             let mut whole = true;
             for disk in &candidate.known.disks {
                 let document = DiskChainDocument::decode(&disk.document)
@@ -445,7 +475,7 @@ impl<D: Driver + 'static> Engine<D> {
                     })?
                     .into_parts()
                     .0;
-                whole &= self.held_disk(&dirs, disk, &document).is_some();
+                whole &= self.held_disk(&comes, &dirs, disk, &document).is_some();
             }
             if !whole {
                 return Ok(Settled::Waiting);
@@ -505,7 +535,7 @@ impl<D: Driver + 'static> Engine<D> {
                     document: Vec::new(),
                     base: None,
                 });
-            match self.held_disk(&dirs, &told, &document) {
+            match self.held_disk(&directory, &dirs, &told, &document) {
                 Some(held) => wanted.push(held),
                 None => return Ok(Settled::Waiting),
             }
@@ -539,7 +569,7 @@ impl<D: Driver + 'static> Engine<D> {
                     let until = began + SETTLE_FETCH_BUDGET;
                     let count = usize::try_from(named.layers).unwrap_or(usize::MAX);
                     let below = || Ok(disk.layers.iter().take(count).cloned().collect());
-                    let data_dir = &core.settings.data_dir;
+                    let data_dir = core.data_dir_of(&directory);
                     Some(decoded::hold_base(
                         data_dir,
                         &disk.document,
@@ -605,16 +635,18 @@ impl<D: Driver + 'static> Engine<D> {
     }
 
     /// The disk `told` names, its chain `document`, where every layer above its base image is whole
-    /// in `dirs`: each layer's file, and the image of its template where the decoded store holds
-    /// it, or else the layers that the disk's root names as the template's.
+    /// in `dirs`: each layer's file, and the image of its template where the decoded store beside
+    /// the closure's `directory` holds it, or else the layers that the disk's root names as the
+    /// template's.
     fn held_disk(
         &self,
+        directory: &Path,
         dirs: &[PathBuf],
         told: &RemoteDisk,
         document: &DiskChainDocument,
     ) -> Option<HeldDisk> {
-        let data_dir = &self.core.settings.data_dir;
-        let base = chain_documents::template_base(data_dir, document);
+        let data_dir = self.core.data_dir_of(directory);
+        let base = chain_documents::template_base(&[data_dir], document);
         let named = told
             .base
             .filter(|named| base.is_none() && named.is_under(document));
@@ -649,31 +681,39 @@ pub(crate) struct LaidEvicted {
 
 impl<D: Driver + 'static> Engine<D> {
     /// The disk guard's step over laid-out closures, after every object of the hydration store:
-    /// where the filesystem of the closures' holds is above `capacity.disk.evict_above`, the
-    /// disks settles laid out of fetched closures are taken back toward
+    /// where the filesystem of a data directory's holds is above `capacity.disk.evict_above`, the
+    /// disks settles laid out of the closures fetched there are taken back toward
     /// `capacity.disk.evict_to`: the closures no pushed checkpoint names first, then the pushed
     /// checkpoints', those whose distribution asks a flat disk last, each rank the earliest laid
     /// out first. Each closure's disks are served again; a settle lays them out once there is
     /// room. The closures are found by their settled records, which a restart keeps.
     pub(crate) fn guard_laid_disks(&self) -> LaidEvicted {
-        let core = &self.core;
         let mut evicted = LaidEvicted::default();
-        let Ok(holds) = agentrun_chains::DataDirectory::open(&core.settings.data_dir)
-            .and_then(|data| data.delta_root())
-            .map(|root| root.holds())
-        else {
-            return evicted;
-        };
+        for (data_dir, root) in self.core.shards.dirs() {
+            self.guard_laid_disks_of(data_dir, &root.holds(), &mut evicted);
+        }
+        // A checkpoint whose disk is served again is not settled for its flat disk, and its disk
+        // chains make their jobs again.
+        if evicted.closures > 0 {
+            self.disks_settled();
+        }
+        evicted
+    }
+
+    /// [`Engine::guard_laid_disks`] of the closures in `data_dir`, whose holds are in `holds`.
+    fn guard_laid_disks_of(&self, data_dir: &Path, holds: &Path, evicted: &mut LaidEvicted) {
+        let core = &self.core;
         let Some(need) = core
             .disk
-            .measure(&holds)
+            .measure(holds)
             .and_then(|reading| crate::flat::eviction_need(reading, core.settings.disk_watermarks))
         else {
-            return evicted;
+            return;
         };
-        let Ok(entries) = std::fs::read_dir(core.settings.snapshots_dir()) else {
-            return evicted;
+        let Ok(entries) = std::fs::read_dir(data_dir.join("snapshots")) else {
+            return;
         };
+        let mut freed_here = 0u64;
         let held = self.held_startups();
         let mut order: Vec<(u8, std::time::SystemTime, ArtifactId, PathBuf)> = Vec::new();
         for entry in entries.flatten() {
@@ -693,13 +733,14 @@ impl<D: Driver + 'static> Engine<D> {
         }
         order.sort_by_key(|(rank, laid, _, _)| (*rank, *laid));
         for (_, _, artifact, directory) in order {
-            if evicted.bytes >= need {
+            if freed_here >= need {
                 break;
             }
             match self.unlay_closure(artifact, &directory) {
                 Ok(Some(freed)) => {
                     evicted.closures += 1;
                     evicted.bytes = evicted.bytes.saturating_add(freed);
+                    freed_here = freed_here.saturating_add(freed);
                     tracing::info!(%artifact, freed, "a laid-out disk is taken back under disk pressure: it is served again");
                 }
                 Ok(None) => {}
@@ -708,12 +749,6 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
         }
-        // A checkpoint whose disk is served again is not settled for its flat disk, and its disk
-        // chains make their jobs again.
-        if evicted.closures > 0 {
-            self.disks_settled();
-        }
-        evicted
     }
 
     /// Serves the disks a settle laid out of the fetched closure of `artifact` in `directory`

@@ -124,7 +124,7 @@ fn a_kept_entry_gathers_what_each_keeping_named_and_only_fetched_closures_and_im
     keep_entry(&imported, digest(3), &[digest(30)]);
     std::fs::write(imports.join("stray.tmp"), b"{}").unwrap();
 
-    let (fetched, imported) = kept_entries(&snapshots, &imports);
+    let (fetched, imported) = kept_entries(std::slice::from_ref(&snapshots), &imports);
     let mut gathered = vec![digest(10), digest(11)];
     gathered.sort();
     assert_eq!(fetched, vec![(digest(1), gathered)]);

@@ -1715,6 +1715,7 @@ fn a_template_held_at_its_head_warms_each_image_s_head_and_states_it_held() {
         ));
     let jobs = template_head_jobs(
         &engine.core.settings.data_dir,
+        &engine.core.settings.shard_dirs(),
         &heads,
         crate::entry::startup::node_tenant().unwrap(),
     );
@@ -1770,6 +1771,7 @@ fn a_template_held_at_its_head_warms_each_image_s_head_and_states_it_held() {
     fs::write(&decoded, b"").unwrap();
     let jobs = template_head_jobs(
         &engine.core.settings.data_dir,
+        &engine.core.settings.shard_dirs(),
         &heads,
         crate::entry::startup::node_tenant().unwrap(),
     );

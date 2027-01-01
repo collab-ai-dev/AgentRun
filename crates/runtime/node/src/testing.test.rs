@@ -5565,6 +5565,11 @@ pub fn stored_chain(
     chain
 }
 
+/// Settings of a node over its data directory and `data-2` in it.
+pub fn two_data_dirs(settings: &mut EngineSettings) {
+    settings.data_dirs = vec![settings.data_dir.clone(), settings.data_dir.join("data-2")];
+}
+
 impl FakeNode {
     /// A node, started and serving.
     pub fn new() -> FakeNode {
@@ -6097,6 +6102,23 @@ impl FakeNode {
             base,
         };
         (disk, shown)
+    }
+
+    /// Gives the node's first data directory the most snapshots, so that what comes to the node
+    /// finds its home in its second one, `data-2` in the first; answers the second. The node's
+    /// settings name both ([`two_data_dirs`]).
+    pub fn home_in_the_second(&self) -> PathBuf {
+        let first = self.settings.data_dir.clone();
+        let second = first.join("data-2");
+        assert!(self.settings.data_dirs.contains(&second));
+        for dir in [&first, &second] {
+            self.disk.set_at(dir, 100_000);
+        }
+        self.engine().observe_disk_pressure();
+        let old = first.join("snapshots").join("old");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("memory"), vec![1u8; 4 << 20]).unwrap();
+        second
     }
 
     /// Has the node hold decoded, as a pull of its template would leave it, the image that the

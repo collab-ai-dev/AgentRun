@@ -125,10 +125,13 @@ fn kept_entry(path: &Path) -> Option<Entry> {
     Some((entry.manifest, entry.objects))
 }
 
-/// The entries kept under `snapshots` by fetched closures and under `imports` by imports.
-pub(crate) fn kept_entries(snapshots: &Path, imports: &Path) -> (Vec<Entry>, Vec<Entry>) {
-    let fetched = std::fs::read_dir(snapshots)
-        .into_iter()
+/// The entries kept under each of `snapshots` by fetched closures and under `imports` by imports.
+pub(crate) fn kept_entries(
+    snapshots: &[std::path::PathBuf],
+    imports: &Path,
+) -> (Vec<Entry>, Vec<Entry>) {
+    let fetched = (snapshots.iter())
+        .filter_map(|snapshots| std::fs::read_dir(snapshots).ok())
         .flatten()
         .flatten()
         .filter(|entry| {
@@ -416,7 +419,7 @@ impl<D: Driver + 'static> Engine<D> {
         if core.held.take_relearn() {
             let learned = crate::entry::publish::learn_published(core);
             let (fetched, imported) = kept_entries(
-                &core.settings.snapshots_dir(),
+                &core.snapshots_dirs(),
                 &imports_dir(&core.settings.data_dir),
             );
             let (fetched_count, imported_count) = (fetched.len(), imported.len());

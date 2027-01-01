@@ -723,7 +723,7 @@ fn a_version_with_its_source_s_memory_is_of_the_images_that_its_guest_has_mounte
     let served = crate::subsystems::served::images_to_serve(
         &closure,
         Some(&overlay),
-        elsewhere.path(),
+        &[elsewhere.path().to_path_buf()],
         true,
     );
     assert_eq!(served.unwrap().unwrap().places, [0]);

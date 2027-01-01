@@ -1711,7 +1711,7 @@ impl LocalAssembly {
             Some(closure) => super::served::images_to_serve(
                 closure,
                 saved.spec().overlay.as_ref(),
-                self.data.path(),
+                &self.settings.shard_dirs(),
                 self.settings.served_pmem_images,
             )?,
             None => None,
@@ -1763,7 +1763,7 @@ impl LocalAssembly {
             Some(closure) if !records => super::served::images_to_serve(
                 closure,
                 saved.spec().overlay.as_ref(),
-                self.data.path(),
+                &self.settings.shard_dirs(),
                 self.settings.served_pmem_images,
             )?,
             _ => None,
@@ -4106,7 +4106,7 @@ impl StartAssembly for LocalAssembly {
         let images = super::served::images_to_serve(
             &closure,
             saved.spec().overlay.as_ref(),
-            self.data.path(),
+            &self.settings.shard_dirs(),
             self.settings.served_pmem_images,
         );
         if matches!(images, Ok(Some(_))) {

@@ -214,3 +214,54 @@ fn a_shards_snapshot_bytes_are_what_its_snapshots_take() {
     assert!(measured.bytes >= empty + (1 << 16));
     assert_eq!(measured.count, 1, "the boot's name is no snapshot");
 }
+
+/// A closure stays where it stands, and the rounds of a handoff and its restore agree on one place
+/// before it does.
+#[test]
+fn a_closure_is_given_one_data_directory() {
+    let node = crate::testing::FakeNode::with(
+        crate::subsystems::TemplateHooks::default(),
+        crate::testing::two_data_dirs,
+    );
+    let first = node.settings.data_dir.clone();
+    let second = node.home_in_the_second();
+    let core = &node.engine().core;
+    let artifact = || agentrun_identity::ArtifactId::new_v7(false, crate::testing::tenant());
+    let home = |artifact: &agentrun_identity::ArtifactId, beside: Option<PathBuf>| {
+        let directory = core.closure_directory(artifact, None, |_| beside);
+        assert_eq!(
+            directory.file_name().unwrap().to_string_lossy(),
+            format!("remote-{artifact}")
+        );
+        core.data_dir_of(&directory).to_path_buf()
+    };
+    // Beside what a part of it lies over, and there again with nothing said.
+    let given = artifact();
+    assert_eq!(
+        home(&given, Some(first.join("decoded").join("a.img"))),
+        first
+    );
+    assert_eq!(home(&given, None), first);
+    // With nothing under it, the home of any template.
+    assert_eq!(home(&artifact(), None), second);
+    // Not beside an image whose disk is full.
+    node.disk.set_at(&first, 990_000);
+    node.engine().observe_disk_pressure();
+    let other = artifact();
+    assert_eq!(
+        home(&other, Some(first.join("decoded").join("a.img"))),
+        second
+    );
+    // Where the other has no room either, one more image of it there would help nothing.
+    node.disk.set_at(&second, 990_000);
+    node.engine().observe_disk_pressure();
+    let full = artifact();
+    assert_eq!(
+        home(&full, Some(first.join("decoded").join("a.img"))),
+        first
+    );
+    // One that stands is replaced in place.
+    let stands = artifact();
+    std::fs::create_dir_all(first.join("snapshots").join(format!("remote-{stands}"))).unwrap();
+    assert_eq!(home(&stands, None), first);
+}

@@ -38,13 +38,16 @@ Built:
   the home full, a boot and a paused guest's resume are refused `root_full` and lay nothing out; a
   template homed in the other shard boots there; once the home empties, boots return to it.
 
+- A pulled template is decoded in its home, and its boots run there. A closure fetched for a restore, and what the
+  rounds of a handoff bring ahead of it, stands in the shard of its template.
+
 Still open:
 
-- A pulled template is decoded into the first data directory, not into a home.
 - A start tied to nothing is not run in V08: every boot and resume of a standalone node is tied.
   Its ranking is covered by the unit tests of `Shards::for_launch`.
-
-The issue stays in progress until pulled templates are homed.
+- No node with two disks has run any of this: the tests use two directories of one filesystem.
+- The warm-up of a node that does not run yet, and the images that a publication builds, go to the first data
+  directory.
 
 ## Alternatives considered
 

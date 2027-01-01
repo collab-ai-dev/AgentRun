@@ -39,7 +39,7 @@ use snafu::ResultExt;
 
 use crate::engine::{Core, Engine};
 use crate::error::{EngineError, Result, StoreSnafu};
-use crate::subsystems::{ResolvedTemplate, TemplateHooks};
+use crate::subsystems::{ResolvedTemplate, TemplateHooks, chain_documents};
 
 /// The longest template name.
 const NAME_MAX_BYTES: usize = 128;
@@ -1192,7 +1192,7 @@ fn read_root(path: &Path) -> Result<(ContentDigest, ConfiguredRoot, Vec<u8>)> {
 
 /// The decoded store's name of the image of `document`.
 fn decoded_name(document: &DiskChainDocument) -> String {
-    format!("{}.img", document.assembly_digest()).replace(':', "-")
+    chain_documents::decoded_name(document.assembly_digest().as_bytes())
 }
 
 /// The data directory among `shards` whose decoded store holds the image of `document`.
@@ -1526,19 +1526,7 @@ impl<D: Driver + 'static> Engine<D> {
         // The template's upper and lowers are decoded in its home; an image a shard holds
         // already is read in place.
         let shards = core.settings.shard_dirs();
-        let room = crate::flat::DiskRoom::new(
-            std::sync::Arc::clone(&core.disk_readings) as _,
-            core.settings.disk_pressure_ppm.1,
-        );
-        let key = decoded_name(&root.upper.1);
-        let home = held_image(&shards, &root.upper.1).map_or_else(
-            || {
-                core.homes.home(&key, &shards, &|dir| {
-                    (room.has_room(dir), room.used_ppm(dir))
-                })
-            },
-            Path::to_path_buf,
-        );
+        let home = core.image_home(&root.upper.1);
         let decoded = decode_homed(&shards, &home, dir, &root.upper.1).and_then(|upper| {
             if upper.size == 0 {
                 return Err(invalid("a template's writable disk is above 0 bytes"));
@@ -1550,7 +1538,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .collect::<Result<Vec<_>>>()?;
             Ok((upper, lowers))
         });
-        core.homes.decoded(&key);
+        core.homes.decoded(&decoded_name(&root.upper.1));
         let (upper, lowers) = decoded?;
         let device_only = Size::new(1, 1).map_err(|e| invalid(e.to_string()))?;
         let probe = template_spec(

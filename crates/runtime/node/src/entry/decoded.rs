@@ -92,7 +92,7 @@ fn unread(what: &'static str) -> impl FnOnce(BoxError) -> EngineError {
 }
 
 /// Whether the store holds the image `path` of `size` bytes.
-fn stands(path: &Path, size: u64) -> bool {
+pub(super) fn stands(path: &Path, size: u64) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.len() == size)
 }
 

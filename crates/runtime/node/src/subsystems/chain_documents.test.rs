@@ -215,7 +215,7 @@ fn the_image_of_the_most_layers_a_chain_begins_with_is_its_base() {
         lowest.lowers.truncate(count);
         decoded_image(dir.path(), lowest.assembly_digest().as_bytes())
     };
-    assert_eq!(template_base(dir.path(), &chain), None);
+    assert_eq!(template_base(&[dir.path()], &chain), None);
     fs::create_dir_all(image_of(1).parent().unwrap()).unwrap();
     let place = |count: usize, size: u64| {
         fs::File::create(image_of(count))
@@ -223,16 +223,16 @@ fn the_image_of_the_most_layers_a_chain_begins_with_is_its_base() {
             .unwrap();
     };
     place(1, chain.virtual_size);
-    assert_eq!(template_base(dir.path(), &chain), Some((image_of(1), 1)));
+    assert_eq!(template_base(&[dir.path()], &chain), Some((image_of(1), 1)));
     // One of another length is not whole.
     place(2, chain.virtual_size - 4096);
-    assert_eq!(template_base(dir.path(), &chain), Some((image_of(1), 1)));
+    assert_eq!(template_base(&[dir.path()], &chain), Some((image_of(1), 1)));
     place(2, chain.virtual_size);
-    assert_eq!(template_base(dir.path(), &chain), Some((image_of(2), 2)));
+    assert_eq!(template_base(&[dir.path()], &chain), Some((image_of(2), 2)));
     // A disk of another size is not laid out over the template, whatever its layers are.
     let mut grown = chain.clone();
     grown.virtual_size *= 2;
-    assert_eq!(template_base(dir.path(), &grown), None);
+    assert_eq!(template_base(&[dir.path()], &grown), None);
 }
 
 /// A longer chain says what its template's layers are, not what else the template's document says:

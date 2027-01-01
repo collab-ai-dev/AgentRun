@@ -187,7 +187,7 @@ pub(crate) struct ImagesToServe {
 pub(crate) fn images_to_serve(
     closure: &ServedClosure,
     overlay: Option<&agentrun_vmm_ir::OverlayStack>,
-    data_dir: &std::path::Path,
+    data_dirs: &[std::path::PathBuf],
     served_pmem: bool,
 ) -> Result<Option<ImagesToServe>, BoxError> {
     let Some(overlay) = overlay else {
@@ -196,15 +196,17 @@ pub(crate) fn images_to_serve(
     if closure.images.is_empty() {
         return Ok(None);
     }
-    let decoded = data_dir.join("decoded");
     let mut missing = Vec::new();
     for (index, image) in overlay.images.iter().enumerate() {
         let Some(name) = image.path.as_path().file_name() else {
             continue;
         };
-        let held = decoded.join(name);
-        crate::entry::image_uses::uses(&held);
-        if !held.is_file() {
+        let is_held = data_dirs.iter().any(|dir| {
+            let held = dir.join("decoded").join(name);
+            crate::entry::image_uses::uses(&held);
+            held.is_file()
+        });
+        if !is_held {
             missing.push((index, name));
         }
     }
@@ -221,11 +223,10 @@ pub(crate) fn images_to_serve(
         .iter()
         .filter_map(|image| {
             let document = DiskChainDocument::decode(image.manifest.as_bytes()).ok()?;
-            let path = crate::subsystems::chain_documents::decoded_image(
-                data_dir,
+            let name = crate::subsystems::chain_documents::decoded_name(
                 document.assembly_digest().as_bytes(),
             );
-            Some((path.file_name()?.to_os_string(), image))
+            Some((name.into(), image))
         })
         .collect();
     let mut places = Vec::new();

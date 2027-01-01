@@ -58,13 +58,26 @@ pub fn entry_path(data_dir: &Path, assembly: &[u8; 32]) -> PathBuf {
     ))
 }
 
+/// The name of the realization of the chain of `assembly` in a decoded store.
+pub fn decoded_name(assembly: &[u8; 32]) -> String {
+    format!(
+        "{}{DECODED_EXTENSION}",
+        assembly_text(assembly).replace(':', "-")
+    )
+}
+
 /// Where the decoded store of `data_dir` holds the realization of the chain of `assembly`: a
 /// flat file named by the assembly.
 pub fn decoded_image(data_dir: &Path, assembly: &[u8; 32]) -> PathBuf {
-    data_dir.join("decoded").join(format!(
-        "{}{DECODED_EXTENSION}",
-        assembly_text(assembly).replace(':', "-")
-    ))
+    data_dir.join("decoded").join(decoded_name(assembly))
+}
+
+/// The realization of the chain of `assembly`, where one of the data directories `data_dirs`
+/// holds it: a template is decoded in its home, which may be any of them.
+pub fn held_image(data_dirs: &[PathBuf], assembly: &[u8; 32]) -> Option<PathBuf> {
+    (data_dirs.iter())
+        .map(|dir| decoded_image(dir, assembly))
+        .find(|path| path.is_file())
 }
 
 /// The assembly a file of the decoded store is the realization of, read from its name; none for
@@ -341,19 +354,23 @@ pub fn layer_copies(
 }
 
 /// The decoded image that the lowest layers of `document` assemble to, and how many of them it
-/// stands for: the one of the most layers. A chain over a registered template begins with the
-/// template's layers, so a node that holds the template decoded finds it by the document alone.
-pub fn template_base(data_dir: &Path, document: &DiskChainDocument) -> Option<(PathBuf, usize)> {
+/// stands for: the one of the most layers, in any of `data_dirs`. A chain over a registered
+/// template begins with the template's layers, so a node that holds the template decoded finds it
+/// by the document alone.
+pub fn template_base<P: AsRef<Path>>(
+    data_dirs: &[P],
+    document: &DiskChainDocument,
+) -> Option<(PathBuf, usize)> {
     let whole = |path: &Path| {
         fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == document.virtual_size)
     };
     let mut lowest = document.clone();
     (1..=document.lowers.len()).rev().find_map(|count| {
         lowest.lowers.truncate(count);
-        let path = decoded_image(data_dir, lowest.assembly_digest().as_bytes());
-        if !whole(&path) {
-            return None;
-        }
+        let assembly = lowest.assembly_digest();
+        let path = (data_dirs.iter())
+            .map(|dir| decoded_image(dir.as_ref(), assembly.as_bytes()))
+            .find(|path| whole(path))?;
         // Told of before the look that counts: the disk guard takes it no more.
         crate::entry::image_uses::uses(&path);
         whole(&path).then_some((path, count))
