@@ -10,6 +10,9 @@ use super::{JobPhase, PublicationKind, PublicationOrder};
 use crate::testing::{FakeNode, mutation};
 use crate::{Clock, SnapshotRequest};
 
+// Only Linux: the pages that a guest wrote into a layer of its memory are those that the layer's
+// file has blocks for, which no other system tells page by page.
+#[cfg(target_os = "linux")]
 #[path = "publish_through.test.rs"]
 mod through;
 
@@ -920,6 +923,9 @@ fn over_one_image(node: &FakeNode, layered: usize) -> Vec<ArtifactId> {
     taken.split_off(1)
 }
 
+/// Only Linux: the pages that a guest wrote into a layer of its memory are those that the layer's
+/// file has blocks for, which no other system tells page by page.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_checkpoint_of_memory_layers_is_encoded_here_as_one_generation_over_the_chain_of_its_base() {
     let node = FakeNode::layered();
@@ -1599,6 +1605,9 @@ pub(crate) fn served_layers(
     (artifact, seed.document)
 }
 
+/// Only Linux: the pages that a guest wrote into a layer of its memory are those that the layer's
+/// file has blocks for, which no other system tells page by page.
+#[cfg(target_os = "linux")]
 #[test]
 fn memory_layers_over_a_served_chain_are_published_as_one_generation_over_it() {
     let node = FakeNode::layered();

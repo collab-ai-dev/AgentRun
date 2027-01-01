@@ -1523,6 +1523,7 @@ fn a_guest_restored_from_a_checkpoint_the_node_published_lays_its_first_round_ov
 /// A layered node that carries rounds, encoded into its publication store, and a running guest
 /// whose last capture lies over a served closure: the guest, the checkpoint, and the document of
 /// the chain the closure serves.
+#[cfg(target_os = "linux")]
 fn guest_over_a_served_closure() -> (
     FakeNode,
     SandboxId,
@@ -1547,6 +1548,7 @@ fn guest_over_a_served_closure() -> (
 }
 
 /// Hands the guest `id` off and answers the chain its first round lay over.
+#[cfg(target_os = "linux")]
 fn first_round_over(node: &FakeNode, id: SandboxId) -> agentrun_identity::ChainIdentity {
     node.engine()
         .handoff_pause(id, mutation(), rounds_record(8, "abort"))
@@ -1559,6 +1561,7 @@ fn first_round_over(node: &FakeNode, id: SandboxId) -> agentrun_identity::ChainI
 
 /// Asserts that `chain` is the served chain with the checkpoint's memory layers as one more
 /// generation, held whole.
+#[cfg(target_os = "linux")]
 fn assert_holds_the_layers(
     node: &FakeNode,
     chain: agentrun_identity::ChainIdentity,
@@ -1574,6 +1577,9 @@ fn assert_holds_the_layers(
     assert!(agentrun_publication::memory::holds_whole(&store, chain).unwrap());
 }
 
+/// Only Linux: the pages that a guest wrote into a layer of its memory are those that the layer's
+/// file has blocks for, which no other system tells page by page.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_guest_over_unpublished_layers_of_a_served_closure_lays_its_first_round_over_the_layers() {
     let (node, id, checkpoint, served) = guest_over_a_served_closure();
@@ -1584,6 +1590,9 @@ fn a_guest_over_unpublished_layers_of_a_served_closure_lays_its_first_round_over
     assert_holds_the_layers(&node, chain, checkpoint, served.document());
 }
 
+/// Only Linux: the pages that a guest wrote into a layer of its memory are those that the layer's
+/// file has blocks for, which no other system tells page by page.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_guest_over_layers_whose_publication_ended_lays_its_first_round_over_the_published_chain() {
     let (node, id, checkpoint, served) = guest_over_a_served_closure();
@@ -1635,6 +1644,9 @@ fn a_guest_over_layers_whose_publication_ended_lays_its_first_round_over_the_pub
     assert_holds_the_layers(&node, chain, checkpoint, served.document());
 }
 
+/// Only Linux: the pages that a guest wrote into a layer of its memory are those that the layer's
+/// file has blocks for, which no other system tells page by page.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_guest_restored_from_a_fetched_closure_lays_its_first_round_over_the_served_chain() {
     let (node, id, checkpoint, served) = guest_over_a_served_closure();

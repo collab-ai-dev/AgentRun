@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,11 +16,13 @@ use agentrun_vmm_ir::{JailShape, KvmAbiClass, OwnerKey};
 use parking_lot::Mutex;
 use tracing_subscriber::fmt::MakeWriter;
 
+#[cfg(target_os = "linux")]
+use super::cloud_hypervisor_config;
 use super::{
-    BackendInputs, BackendKind, HostFacts, NODE_PROOFS, choose, cloud_hypervisor_config,
-    cloud_hypervisor_proof_answers, configured_setting, cpu_identity, decided_capabilities,
-    firecracker_config, group_id, kvm_abi, landlock_abi, probe_account, probe_context,
-    prove_at_start, start_proof_answers, vmm_store_dirs,
+    BackendInputs, BackendKind, HostFacts, NODE_PROOFS, choose, cloud_hypervisor_proof_answers,
+    configured_setting, cpu_identity, decided_capabilities, firecracker_config, group_id, kvm_abi,
+    landlock_abi, probe_account, probe_context, prove_at_start, start_proof_answers,
+    vmm_store_dirs,
 };
 use crate::testkit::fake_binary;
 
@@ -27,6 +30,15 @@ fn configured(backend: Configured) -> NodeConfiguration {
     let mut configuration = NodeConfiguration::default();
     configuration.vmm.backend = Some(backend);
     configuration
+}
+
+/// A data directory below `dir`: a node with real guests measures the filesystem of its own, and
+/// the default one is on no machine that runs no node.
+#[cfg(target_os = "linux")]
+fn data_dir(dir: &Path) -> PathBuf {
+    let system = dir.join("system");
+    std::fs::create_dir_all(&system).unwrap();
+    system
 }
 
 #[test]
@@ -519,6 +531,8 @@ fn the_firecracker_driver_is_composed_from_the_node_file_and_the_host() {
     );
 }
 
+/// Only Linux: a node with real guests reads the host's memory from `/proc/meminfo`.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_cloud_hypervisor_driver_is_composed_from_the_node_file_and_the_host() {
     let dir = tempfile::tempdir().unwrap();
@@ -528,6 +542,7 @@ fn the_cloud_hypervisor_driver_is_composed_from_the_node_file_and_the_host() {
         "echo 'cloud-hypervisor v55.0.0'\necho 'Enabled features: [\"io_uring\", \"kvm\"]'",
     );
     let mut configuration = configured(Configured::CloudHv);
+    configuration.node.system_dir = data_dir(dir.path());
     configuration.vmm.cloud_hv.binary = Some(binary.clone());
     configuration.vmm.cloud_hv.kernel = Some("/opt/ch/vmlinux".into());
     configuration.vmm.cloud_hv.api_ready_timeout_ms = 5_000;
@@ -1173,6 +1188,8 @@ fn uefi_runtime(
     }
 }
 
+/// Only Linux: a node with real guests reads the host's memory from `/proc/meminfo`.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_uefi_node_checks_its_firmware_once_and_takes_its_launch_profile() {
     use agentrun_node_config::GuestOs;
@@ -1189,6 +1206,7 @@ fn a_uefi_node_checks_its_firmware_once_and_takes_its_launch_profile() {
     std::fs::write(&firmware, &bytes).unwrap();
     std::fs::set_permissions(&firmware, std::fs::Permissions::from_mode(0o444)).unwrap();
     let mut configuration = configured(Configured::CloudHv);
+    configuration.node.system_dir = data_dir(dir.path());
     configuration.node.run_dir = dir.path().join("run");
     configuration.vmm.cloud_hv.binary = Some(binary);
     configuration.vmm.cloud_hv.firmware = Some(firmware.clone());

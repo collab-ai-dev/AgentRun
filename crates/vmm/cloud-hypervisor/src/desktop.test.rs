@@ -11,7 +11,8 @@ fn backend() -> BackendId {
 
 #[test]
 fn the_nudge_is_one_datagram_of_one_place_there_and_back() {
-    let dir = tempfile::tempdir().unwrap();
+    // Short, as the path of a socket is: the temporary directory of a macOS user is not.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
     let run_dir = RunDir::new(dir.path(), backend());
     // A guest with no mouse is a warning, and no failure.
     redraw(&run_dir);

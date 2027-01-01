@@ -211,6 +211,8 @@ impl Bed {
     }
 }
 
+/// Only Linux: elsewhere a closed file of a small disk tells its holes as data.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_first_version_is_whole_and_the_next_one_is_what_changed() {
     let mut bed = Bed::new();
@@ -371,6 +373,8 @@ fn a_layer_whose_blocks_are_not_known_is_never_taken_in() {
     assert_eq!(bed.levels().len(), 17);
 }
 
+/// Only Linux: elsewhere a closed file of a small disk tells its holes as data.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_chain_that_costs_twice_its_disk_begins_anew() {
     let mut bed = Bed::new();

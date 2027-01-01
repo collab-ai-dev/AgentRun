@@ -1519,6 +1519,8 @@ fn a_cut_of_a_data_disk_seals_it_under_the_name_given_and_answers_its_chain() {
     let node = node();
     let chain = node.dir.path().join("deltas");
     std::fs::create_dir_all(&chain).unwrap();
+    // A cut names its files without a link on the way, as a temporary directory may have one.
+    let chain = std::fs::canonicalize(chain).unwrap();
     let description = node.description(two_chain_spec(&chain));
     let (root, data) = root_and_data(&description);
     let vm = create(&node, &node.backend, &description).unwrap();

@@ -19,6 +19,7 @@ use agentrun_desktop_protocol::bounds::{
     DEFAULT_DRAG_MS, DISPLAY_HEIGHT, DISPLAY_WIDTH, WHEEL_NOTCH_PIXELS,
 };
 use agentrun_desktop_protocol::{PointerAction, PointerButton, PointerRequest, ScreenPoint};
+use rustix::io::Errno;
 use tokio_util::sync::CancellationToken;
 
 use super::DesktopPaths;
@@ -336,9 +337,17 @@ fn sender() -> io::Result<UnixDatagram> {
     Ok(socket)
 }
 
+/// Sends `events` as one datagram. A tablet with no room for it is `WouldBlock`.
 fn send(socket: &UnixDatagram, events: &[InputEvent], paths: &DesktopPaths) -> io::Result<()> {
     let datagram: Vec<u8> = events.iter().flat_map(|event| event.to_bytes()).collect();
-    socket.send_to(&datagram, &paths.tablet).map(drop)
+    match socket.send_to(&datagram, &paths.tablet) {
+        Ok(_) => Ok(()),
+        // What macOS answers of a full socket.
+        Err(error) if error.raw_os_error() == Some(Errno::NOBUFS.raw_os_error()) => {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
