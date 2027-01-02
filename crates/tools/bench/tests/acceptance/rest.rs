@@ -602,6 +602,12 @@ fn further() -> Vec<Scenario> {
             "What a restore asks the object store for on a node that was given the template at its head, hot and whole: nothing twice, and nothing at all where the node has it whole",
             crate::restorereads::what_a_restore_asks,
         ),
+        Scenario::run(
+            "further.41-primed-template",
+            "R2",
+            "The commands of a startup build: once the application is ready, as it runs, their work in each restore and in no boot; one that fails or runs too long leaves no checkpoint",
+            crate::primed::primed_template,
+        ),
     ]
 }
 

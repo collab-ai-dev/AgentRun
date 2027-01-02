@@ -20,6 +20,8 @@ A `prime` list in the start contract (`specs/` first), run between readiness and
 
 The start contract has `prime`, and a startup build runs it. `scripts/aio-templates.sh` names one for each AIO template: the business's service, a shell command, and a file read, listed and removed. The commands were run against a small stand-in of the gateway, not in a guest: a build of such a template has yet to run.
 
+The commands themselves ran in real guests on 2027-01-02, by the scenario `further.41-primed-template` (two passes each on Firecracker and on Cloud Hypervisor, x86_64, nested KVM). A startup build runs them in their order once the application is ready, as its user, in its directory and with its environment. A restore from the checkpoint holds what they left on the disk and in memory, once; a boot holds none of it. A command that fails and one that runs past its time each end the build, with the command's number and what it said, and no checkpoint is left. What is open is a build of an AIO image, which is a download of several GB.
+
 ## Acceptance criteria
 
 - [ ] The AIO templates of the drills name their prime and the build runs it.

@@ -52,6 +52,7 @@ mod paged;
 mod partial;
 mod ports;
 mod pressure;
+mod primed;
 mod protection;
 mod public;
 mod published;
