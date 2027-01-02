@@ -859,8 +859,6 @@ def gate_documented_settings():
 # is read after all, or that is gone, leaves this list.
 SETTINGS_NOT_READ = {
     "build_fill_stall_secs": "no startup build waits for a fill yet",
-    "playback_install": "no node starts a pager yet",
-    "prefetch_pages": "no node starts a pager yet",
     "serve_overlay_startup_builds": "the check of the file refuses true",
     "firmware_state": "the check of the file takes one value",
     "allow_shared_mount_server": "the check of the file is what asks for it",

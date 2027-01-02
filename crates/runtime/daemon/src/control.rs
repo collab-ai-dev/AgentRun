@@ -803,6 +803,8 @@ fn memory_open(configuration: &NodeConfiguration, pager: bool) -> MemoryOpen {
             Playback::RecordedOrNewest => Played::RecordedOrNewest,
         },
         playback_budget_pages: playback_mib.saturating_mul((1 << 20) / 4_096),
+        playback_install: memory.playback_install,
+        prefetch_pages: memory.prefetch_pages,
         pager,
     }
 }

@@ -47,6 +47,11 @@ pub struct MemoryOpen {
     pub playback: Playback,
     /// The pages of it at most (`remote_memory.playback_budget_mib`).
     pub playback_budget_pages: u64,
+    /// Whether playback installs what it reads; None follows the source
+    /// (`remote_memory.playback_install`).
+    pub playback_install: Option<bool>,
+    /// A pager's span of one fault, in pages; 0 is the pager's own (`remote_memory.prefetch_pages`).
+    pub prefetch_pages: u32,
     /// Whether a pager serves a run's whole chain where the remote process offers one and presents
     /// no device (`remote_memory.userfaultfd`, on a node whose VMM takes one).
     pub pager: bool,
@@ -61,6 +66,8 @@ impl Default for MemoryOpen {
             fault_deadline_ms: 30_000,
             playback: Playback::RecordedOrNewest,
             playback_budget_pages: (1 << 30) / 4096,
+            playback_install: None,
+            prefetch_pages: 0,
             pager: false,
         }
     }
@@ -712,7 +719,7 @@ impl ServedRuns {
             grants: closure.grants.clone(),
             listener_path: PathBuf::new(),
             state_dir: PathBuf::new(),
-            prefetch_pages: 0,
+            prefetch_pages: self.memory.prefetch_pages,
             fault_deadline_ms: self.memory.fault_deadline_ms,
             take_over: None,
             // A part lies over a base that the run maps: a device alone presents it.
@@ -728,7 +735,7 @@ impl ServedRuns {
                 base: part.and_then(|part| part.base.clone()),
             }),
             playback: play.playback,
-            playback_install: None,
+            playback_install: self.memory.playback_install,
             playback_budget_pages: self.memory.playback_budget_pages,
             first_reads: play.first_reads.clone(),
         })?;

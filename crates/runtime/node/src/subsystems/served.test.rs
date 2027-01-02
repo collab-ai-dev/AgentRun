@@ -1091,8 +1091,11 @@ fn a_start_hears_at_once_that_its_pager_ended() {
     });
     backings.pages.store(true, Ordering::SeqCst);
     backings.no_devices.store(true, Ordering::SeqCst);
+    // The node's settings of playback and of the pager's span go with the open.
     let open = MemoryOpen {
         pager: true,
+        playback_install: Some(false),
+        prefetch_pages: 16,
         ..MemoryOpen::default()
     };
     let runs = Arc::new(ServedRuns::new(
@@ -1103,6 +1106,13 @@ fn a_start_hears_at_once_that_its_pager_ended() {
     let generation = ExecutionGeneration(3);
     runs.open_memory(sandbox(), generation, &closure, &play, None)
         .unwrap();
+    let sent: Vec<_> = backings
+        .memory
+        .lock()
+        .iter()
+        .map(|spec| (spec.playback_install, spec.prefetch_pages))
+        .collect();
+    assert_eq!(sent, [(Some(false), 16)]);
     let pager = runs.memory_pager(sandbox(), generation).unwrap();
     backings.ended.store(true, Ordering::SeqCst);
     let asked = Instant::now();
