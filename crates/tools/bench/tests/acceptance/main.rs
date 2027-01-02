@@ -20,6 +20,7 @@ mod cli;
 mod cold;
 mod density;
 mod devicelost;
+mod devicestart;
 mod dirty;
 mod diskversions;
 mod epoch;

@@ -415,7 +415,7 @@ The bounds are design goals, set well above those readings so that a miss is a c
 
 Beside them, for each system: the first command after a create and after a resume; the private memory of ten guests of one checkpoint
 after 1, 10 and 60 minutes; the CPU of an idle guest, with and without a desktop connection; and the streams of the agent against the Linux
-agent's. A report gives each step apart and no total. A build with symbols, which the kill-point tests need, is never compared with a release build.
+agent's. A report gives each step apart and no total. A build of another profile, which kill-point tests may use, is never compared with a release build.
 
 ## Owed runs
 

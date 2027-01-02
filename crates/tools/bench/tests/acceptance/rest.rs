@@ -572,6 +572,12 @@ fn further() -> Vec<Scenario> {
             crate::hung::a_guest_that_hangs,
         ),
         Scenario::run(
+            "further.35-held-at-a-device-start",
+            "R1",
+            "The remote process stands between the start of a device and its record while the control process restarts: the next boot runs on a device and the lost one leaves nothing",
+            crate::devicestart::held_at_a_device_start,
+        ),
+        Scenario::run(
             "further.36-version-with-its-memory",
             "R2",
             "A version published with its source's memory: its process finds on the disk what it remembers, in the source and in a guest started from the version",

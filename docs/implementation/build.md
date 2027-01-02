@@ -52,6 +52,11 @@ Every dependency is declared once in the root `[workspace.dependencies]` with a 
 | `guest-agent` | Inherits `release`; `lto = "fat"`, `opt-level = 3` | The Linux agent on the tools drive: every exec, file call and port forward of a guest runs through it. Evidence (sandbox-lab), M-325, lab host, musl, no default features: file 4,896,192 → 4,125,472 bytes, `.text` 2,819,358 → 3,268,558 bytes, build 46 → 67 s; the speed gain is not measured |
 | `release-sentry` | Inherits `release`; `lto = "fat"`, `opt-level = 3`, `debug = "line-tables-only"`, `strip = "none"` | The sentry ([sentry/README.md](../sentry/README.md)); the tools drive takes a copy stripped of line tables |
 
+**The symbols of a release program** are kept beside it, for a debugger and for the kill points of
+[fault-injection.md](fault-injection.md#kill-points). The program is linked with them (`CARGO_PROFILE_RELEASE_STRIP=none`), and
+`scripts/keep-symbols.sh target/release/agentrund` moves them into `agentrund.debug`. Both files carry the build ID of that link, so the
+symbols of another build are told apart; the code of the program is the one that ships.
+
 Firecracker's own release profile aborts on panic and is left as upstream sets it. Cloud Hypervisor is built at
 `opt-level = 3` ([The VMM binaries](#the-vmm-binaries)).
 

@@ -646,6 +646,7 @@ impl SharedDevices {
         name: &str,
         founded: Founded,
     ) -> std::result::Result<(Founded, Presented), Box<Unserved>> {
+        crate::kp::kp_rs3(founded.device.dev_id());
         let identity = founded.device.identity();
         let record = DeviceRecord {
             version: RecordVersion::CURRENT,
