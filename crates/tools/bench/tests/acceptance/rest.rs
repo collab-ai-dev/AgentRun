@@ -1212,7 +1212,12 @@ fn migration_interrupted() -> Outcome {
 }
 
 fn evacuation() -> Outcome {
-    let cell = cell(2, 1)?;
+    // The node that is left holds both sandboxes, and its volume may be small.
+    let cell = Cell::new(&CellSetup {
+        nodes: 2,
+        node: crate::node::disk_room(),
+        ..CellSetup::default()
+    })?;
     let client = cell.client(0)?;
     cell.block_on(async {
         for _ in 0..2 {
