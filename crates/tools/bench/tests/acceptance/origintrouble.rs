@@ -65,8 +65,8 @@ enum Trouble {
     Waits(u64),
     /// The store refuses each request for now.
     Refuses,
-    /// One answer of the store after another fails so.
-    Answers(Failure),
+    /// So many answers of the store in a row fail so, over and over.
+    Answers(usize, Failure),
     /// The other node's remote process stands still, dies, or starts again.
     PeerStands,
     PeerDies,
@@ -81,11 +81,12 @@ const OF_THE_STORE: [(&str, Trouble); 5] = [
     ("a silent store", Trouble::Waits(60_000)),
     (
         "a store that cuts its answers short",
-        Trouble::Answers(Failure::Cut(1_000)),
+        Trouble::Answers(1, Failure::Cut(1_000)),
     ),
     (
+        // A read meets more than one of them, and no two alike.
         "a store that sends other bytes",
-        Trouble::Answers(Failure::Damaged),
+        Trouble::Answers(8, Failure::Damaged),
     ),
 ];
 
@@ -101,7 +102,7 @@ fn endure(store: &FakeS3, peer: &mut Node, trouble: Trouble, lasts: Duration) ->
     match trouble {
         Trouble::Waits(ms) => store.first_byte_ms.store(ms, Ordering::SeqCst),
         Trouble::Refuses => store.down.store(true, Ordering::SeqCst),
-        Trouble::Answers(_) => {}
+        Trouble::Answers(..) => {}
         Trouble::PeerStands => signal(peer, rustix::process::Signal::STOP)?,
         Trouble::PeerDies => crate::r2::end_remote(peer)?,
         Trouble::PeerStarts => {
@@ -111,9 +112,9 @@ fn endure(store: &FakeS3, peer: &mut Node, trouble: Trouble, lasts: Duration) ->
     }
     let until = Instant::now() + lasts;
     while Instant::now() < until {
-        if let Trouble::Answers(failure) = trouble {
+        if let Trouble::Answers(times, failure) = trouble {
             store.heal();
-            store.fail("GET", "", 1, failure);
+            store.fail("GET", "", times, failure);
         }
         std::thread::sleep(NOW_AND_THEN);
     }

@@ -42,7 +42,8 @@ pub enum Failure {
     AnswerLost,
     /// The answer's body ends after this many bytes.
     Cut(usize),
-    /// The answer's body is as long as it has to be, and a byte of each page of it is another.
+    /// The answer's body is as long as it has to be, and a byte of each page of it is another: not
+    /// the same one from an answer to the next, as on a bad wire and not as in a bad copy.
     Damaged,
 }
 
@@ -92,6 +93,8 @@ pub struct FakeS3 {
     alone: Arc<AtomicU64>,
     pub requests: Arc<AtomicUsize>,
     pub refused: Arc<AtomicUsize>,
+    /// The answers that were damaged.
+    damaged: Arc<AtomicUsize>,
     /// The keys of one page of a listing.
     pub page: Arc<AtomicUsize>,
     /// Whether the store knows conditional writes; else it answers them 501.
@@ -129,6 +132,7 @@ impl FakeS3 {
             alone: Arc::default(),
             requests: Arc::default(),
             refused: Arc::default(),
+            damaged: Arc::default(),
             page: Arc::new(AtomicUsize::new(1_000)),
             conditions: Arc::new(AtomicBool::new(true)),
             copies: Arc::new(AtomicBool::new(true)),
@@ -325,8 +329,9 @@ impl FakeS3 {
                 payload.len()
             );
             if failure == Some(Failure::Damaged) {
+                let other = 1 + self.damaged.fetch_add(1, Ordering::SeqCst) % 255;
                 for page in payload.chunks_mut(4 << 10) {
-                    page[0] ^= 0xff;
+                    page[0] ^= other as u8;
                 }
             }
             if let Some(Failure::Cut(most)) = failure {
