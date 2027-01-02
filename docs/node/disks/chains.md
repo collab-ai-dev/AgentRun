@@ -135,7 +135,8 @@ the child.
 
 A disk cut pins its base as well as its sealed deltas: a device base keeps its descriptor link in
 the pin; a file base keeps a hard link, or across disks a copy, in the pin's own directory of `retained-bases/`, so the disk
-guard takes a decoded image once the last publication that reads it has ended.
+guard takes a decoded image once the last publication that reads it has ended. A device base whose decoded copy the node
+holds is pinned as that file, under the descriptor's name: a reader finds no descriptor there and asks for none.
 
 ### Bounded drain
 

@@ -121,15 +121,20 @@ pub fn device_stands(vm: &VmDir, name: &str) -> Result<bool> {
 /// device than the one bound: a number is given to a new device once its last one is gone, and a
 /// reader of the chain would read another disk. A file in the device's place (the decoded copy of
 /// what it serves) is held to its size, and to nothing where the chain is a hold's: a hold keeps
-/// no descriptor, because it is no lease of a device.
+/// no descriptor, because it is no lease of a device. Nor does a pin that retains the copy: it
+/// names the file itself by the descriptor's name.
 pub(crate) fn check_bound(dir: &Path, name: &str, base: &fs::File) -> Result<()> {
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let path = dir.join(name);
     let held = base.metadata().context(IoSnafu {
         op: "read what a chain stands on",
         path: &path,
     })?;
     let is_device = held.file_type().is_block_device();
+    let is_held = |named: fs::Metadata| (named.dev(), named.ino()) == (held.dev(), held.ino());
+    if !is_device && fs::metadata(&path).is_ok_and(is_held) {
+        return Ok(());
+    }
     let bytes = match fs::read(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !is_device => return Ok(()),
         read => read.context(IoSnafu {

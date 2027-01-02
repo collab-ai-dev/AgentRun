@@ -321,10 +321,14 @@ pub fn open_encode(plan: &Path, out: &Path, direct_out: &Path) -> Result<EncodeF
         .map_err(|error| DaemonError::refused(format!("the plan: {error}")))?;
     let (blocks, size) = match &plan.disk.head {
         Some(head) => {
-            let chain = agentrun_chains::DiskChain::from_head(&plan.disk.dir, head)
-                .map_err(|error| DaemonError::refused(format!("the cut's chain: {error}")))?;
-            let reader = agentrun_chains::ChainReader::open(&chain, &plan.disk.base)
-                .map_err(|error| DaemonError::refused(format!("the cut's chain: {error}")))?;
+            let refused = |error: agentrun_chains::ChainError| {
+                let why = crate::guest_firmware::with_causes(&error);
+                DaemonError::refused(format!("the cut's chain: {why}"))
+            };
+            let chain =
+                agentrun_chains::DiskChain::from_head(&plan.disk.dir, head).map_err(refused)?;
+            let reader =
+                agentrun_chains::ChainReader::open(&chain, &plan.disk.base).map_err(refused)?;
             let size = reader.size();
             (CutBlocks::Chain(reader), size)
         }

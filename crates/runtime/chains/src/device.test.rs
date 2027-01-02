@@ -93,6 +93,10 @@ fn a_file_in_a_device_s_place_is_held_to_what_its_chain_says_of_the_device() {
     for held in ["held.base", "nothing.base"] {
         assert!(check_bound(dir.path(), held, &whole).is_ok(), "{held}");
     }
+    // A pin names the decoded copy itself so, through a link to where it retains it.
+    std::os::unix::fs::symlink(dir.path().join("whole"), dir.path().join("pinned.base")).unwrap();
+    assert!(check_bound(dir.path(), "pinned.base", &whole).is_ok());
+    assert!(check_bound(dir.path(), "pinned.base", &short).is_err());
     std::fs::write(dir.path().join("torn.base"), b"torn").unwrap();
     assert!(check_bound(dir.path(), "torn.base", &whole).is_err());
 }

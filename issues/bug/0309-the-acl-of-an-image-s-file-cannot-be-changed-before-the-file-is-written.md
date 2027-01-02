@@ -35,7 +35,7 @@ A patch of the guest kernel: `ovl_set_acl` asks the upper layer, where the ACL g
 ## Acceptance criteria
 
 - [ ] In a guest, `setfacl -m u:1000:r` on a file of the image succeeds as its first change, and so do the removal of an ACL and a default ACL on a directory of the image.
-- [ ] `r2.published-trees` passes on Firecracker. Nodes of Cloud Hypervisor publish no version of a guest that runs on.
+- [ ] `r2.published-trees` passes on Firecracker. On 2027-01-02 it passed there with a change of the files' modes before the ACLs, so nothing else of it is missing. Nodes of Cloud Hypervisor publish no version of a guest that runs on.
 
 ## References
 
