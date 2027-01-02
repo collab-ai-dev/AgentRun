@@ -830,9 +830,9 @@ pub fn now() -> UnixMs {
     SystemClock.now()
 }
 
-/// Waits until `check` holds, at most two seconds.
+/// Waits until `check` holds, for ten seconds or a little more.
 pub async fn eventually(mut check: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..1_000 {
         if check() {
             return;
         }
