@@ -54,7 +54,8 @@ const SNAPSHOT_TEMPLATE = env('E2B_COMPAT_SNAPSHOT_TEMPLATE')
 const USER = env('E2B_COMPAT_USER')
 const RUN = { 'e2b-conformance': env('E2B_COMPAT_RUN') ?? 'unnamed' }
 const SIMULATED = ['clock', 'native', 'tenants', 'rate', 'refusals']
-const CAPABILITIES = ['guest', ...SIMULATED, 'snapshot', 'ipv4', 'ipv6', 'volume', 'volume-write', 'native-api', 'archive']
+const LIVE = ['ipv4', 'ipv6', 'volume', 'volume-write', 'native-api', 'archive', 'file-metadata']
+const CAPABILITIES = ['guest', ...SIMULATED, 'snapshot', ...LIVE]
 const HAS = new Set((env('E2B_COMPAT_CAPABILITIES') ?? 'guest').split(','))
 
 const required = ['E2B_API_URL', 'E2B_API_KEY', 'E2B_DOMAIN', 'E2B_COMPAT_TEMPLATE', 'E2B_COMPAT_PLAIN_TEMPLATE']

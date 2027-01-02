@@ -18,6 +18,8 @@ use crate::steps::Ctx;
 const DOMAIN: &str = "sdk.localhost";
 /// The port the SDK dials every sandbox's host on.
 const FRONT_PORT: u16 = 443;
+/// The one release of the daemon a node runs that takes no metadata of a file.
+const NO_FILE_METADATA: &str = "0.5.28";
 /// Every case, on a host of few processors.
 const BOUND: Duration = Duration::from_secs(1_500);
 
@@ -245,8 +247,24 @@ fn cost() -> Outcome {
     Ok(())
 }
 
+/// The release of the SDK daemon that the kit's tools drive holds.
+fn daemon_release() -> Result<String, String> {
+    let attestation = format!("{}.manifest", crate::real::kit()?.tools.display());
+    std::fs::read_to_string(&attestation)
+        .ctx("the tools attestation")?
+        .lines()
+        .find_map(|line| line.strip_prefix("envd_version="))
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{attestation} names no SDK daemon"))
+}
+
 /// Runs the suite and prints its lines; every case that ran has to pass.
 fn run(cell: &Cell, mut runner: Command, suite: &Path) -> Outcome {
+    // Its guests have no IPv6, and it serves no provider volume.
+    let mut capabilities = "guest,snapshot,ipv4,native-api,archive".to_owned();
+    if daemon_release()? != NO_FILE_METADATA {
+        capabilities.push_str(",file-metadata");
+    }
     let api = format!("http://{}", cell.replicas[0].address);
     let out: PathBuf = suite.join("out.txt");
     let output = std::fs::File::create(&out).ctx("the suite's output")?;
@@ -258,11 +276,7 @@ fn run(cell: &Cell, mut runner: Command, suite: &Path) -> Outcome {
         .env("E2B_DOMAIN", DOMAIN)
         .env("SSL_CERT_FILE", &authority)
         .env("NODE_EXTRA_CA_CERTS", &authority)
-        // Its guests have no IPv6, and it serves no provider volume.
-        .env(
-            "E2B_COMPAT_CAPABILITIES",
-            "guest,snapshot,ipv4,native-api,archive",
-        )
+        .env("E2B_COMPAT_CAPABILITIES", capabilities)
         .env("E2B_COMPAT_TEMPLATE", "base")
         .env("E2B_COMPAT_PLAIN_TEMPLATE", "plain")
         .env("E2B_COMPAT_SNAPSHOT_TEMPLATE", "snap")
