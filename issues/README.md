@@ -415,3 +415,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0324](bug/0324-a-run-whose-device-ended-is-said-to-end-for-its-vmm.md) | bug | A run whose device ended is recorded as the exit of its VMM | closed | p2 | none |
 | [0325](bug/0325-a-publication-over-a-held-copy-of-its-served-base-fails.md) | bug | A sandbox over a served root cannot be published as a version where its node holds the root's decoded copy | closed | p2 | none |
 | [0326](bug/0326-a-create-that-finds-no-network-answers-owner-unavailable.md) | bug | A node asked directly answers a create that it has no network for with owner_unavailable | closed | p3 | none |
+| [0327](bug/0327-a-restore-that-joins-a-part-device-taken-back-is-refused.md) | bug | After a restart of the remote process a restore that joins a part's memory device is refused | closed | p1 | none |

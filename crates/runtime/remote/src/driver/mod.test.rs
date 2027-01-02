@@ -2348,7 +2348,7 @@ async fn a_new_process_gives_every_backing_its_devices_again() {
         let (whole, paired, root) = (whole.clone(), paired.clone(), root.clone());
         let opened = off_runtime(move || match backing {
             1 | 2 => driver.open_memory(&whole, ctx),
-            3 => driver.open_memory(&paired, ctx),
+            3 | 6 => driver.open_memory(&paired, ctx),
             _ => driver.open_rootfs(&root, ctx),
         });
         (opened, events)
@@ -2437,6 +2437,16 @@ async fn a_new_process_gives_every_backing_its_devices_again() {
     // A new open joins what was taken back.
     let (joined, _) = open(&next, 2, None);
     assert_eq!(joined.unwrap().devices(), devices[1]);
+    // One that joins the part's device is given the part's map, as its founder was.
+    let (joined, _) = open(&next, 6, None);
+    let joined = joined.unwrap();
+    assert_eq!(joined.devices(), devices[2]);
+    let owned = |device: &crate::backing::PresentedDevice| -> Vec<(u64, agentrun_cow::Ownership)> {
+        let map = device.part_map.as_ref().expect("a part's map");
+        map.owned().collect()
+    };
+    assert_eq!(owned(&joined.device().unwrap()), owned(&presented[2]));
+    joined.close().unwrap();
     for (backing, _) in again {
         backing.close().unwrap();
     }

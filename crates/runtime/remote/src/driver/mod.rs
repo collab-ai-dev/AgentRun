@@ -1593,7 +1593,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
 
     /// Opens what the device of `spec` serves, for the process that takes it back.
     fn open_again(&self, spec: &SharedSpec, served: Arc<Served>) -> Result<TakeBack> {
-        let (backing, reads, read_ahead) = match &spec.source {
+        let (backing, reads, part_map, read_ahead) = match &spec.source {
             SharedSource::Memory { spec, below } => {
                 let part = spec.device.as_ref().and_then(|device| device.part.as_ref());
                 let presents = match (below, part) {
@@ -1603,11 +1603,16 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 };
                 let opened = self.open_generations(spec, presents)?;
                 let read_ahead = (self.memory_read_ahead_sectors(), self.runtime.clone());
-                (opened.backing, opened.reads, Some(read_ahead))
+                (
+                    opened.backing,
+                    opened.reads,
+                    opened.part_map,
+                    Some(read_ahead),
+                )
             }
             SharedSource::Disk { spec } => {
                 let (_, backing, reads) = self.open_base(spec, &self.disk_broker(spec)?)?;
-                (backing, Some(reads), None)
+                (backing, Some(reads), None, None)
             }
             SharedSource::Image { spec } => {
                 let lower = spec.lowers.first().ok_or_else(|| {
@@ -1615,12 +1620,13 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 })?;
                 let (_, backing) = self.open_image(lower, &self.disk_broker(spec)?)?;
                 let read_ahead = (self.image_read_ahead_sectors(), self.runtime.clone());
-                (backing, None, Some(read_ahead))
+                (backing, None, None, Some(read_ahead))
             }
         };
         Ok(TakeBack {
             backing: Box::new(Counted::new(backing, served, spec.founder)),
             reads,
+            part_map,
             read_ahead,
         })
     }

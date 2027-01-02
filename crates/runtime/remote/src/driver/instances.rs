@@ -1091,6 +1091,7 @@ impl SharedDevices {
         };
         let mut instance = Instance::starting(key, founder);
         instance.taken_back = true;
+        instance.grants = (spec.as_ref()).map_or_else(Vec::new, |spec| spec.source.grants());
         instance.presented = Some(Presented {
             record: record.clone(),
             block: left.block_path(),
@@ -1219,7 +1220,7 @@ impl SharedDevices {
             let presented = Presented {
                 record: left.record.clone(),
                 block: device.block_path(),
-                part_map: None,
+                part_map: prepared.part_map.clone(),
             };
             if let Some((sectors, runtime)) = &prepared.read_ahead {
                 device.give_read_ahead(*sectors, &[], runtime);
@@ -1233,7 +1234,7 @@ impl SharedDevices {
                 },
                 size: left.record.size,
                 reads: prepared.reads,
-                part_map: None,
+                part_map: prepared.part_map,
             };
             (founded, presented)
         });
@@ -1301,6 +1302,8 @@ impl SharedDevices {
 pub(super) struct TakeBack {
     pub(super) backing: Box<dyn BlockBacking>,
     pub(super) reads: Option<DeviceReads>,
+    /// A part device's map, which every backing that joins it from now on is given.
+    pub(super) part_map: Option<Arc<agentrun_cow::OwnershipMap>>,
     /// The read-ahead it is given once it serves: its 512-byte sectors, and where a later setting
     /// runs.
     pub(super) read_ahead: Option<(u64, Handle)>,

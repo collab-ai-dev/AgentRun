@@ -489,7 +489,9 @@ node without it cannot restart the remote process under its guests.
 
 **A new process takes the devices in hand first, then the backings.** Before it reads any backing's record it lists
 `<run_dir>/shared`, looks at every device that a record there names, and enters it in the table of the node's shared devices
-under its recorded name. Each backing then joins its devices by the names in its `devices.json` and waits for none of them. The
+under its recorded name. Each backing then joins its devices by the names in its `devices.json` and waits for none of them. A
+backing opened later joins a device that was taken back as it joins any other: the process makes a part's map again as it opens
+the chain, and reads the copies that the founder read under from the device's specification. The
 devices are taken back beside each other on at most 64 threads; a device that is not taken back within 60 s, with the open of
 its chain, ends its members, and its keeper ends each VM. **A chain that cannot be read for a reason that may pass ends nobody**
 (an origin that is down, a credential that is not there yet: a map, an index or a layer's head that the node does not hold has

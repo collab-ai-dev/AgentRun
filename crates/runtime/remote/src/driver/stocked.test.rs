@@ -584,6 +584,7 @@ impl Process {
                         Ok(TakeBack {
                             backing: Box::new(Empty(SIZE)),
                             reads: None,
+                            part_map: None,
                             read_ahead: None,
                         })
                     };
