@@ -49,7 +49,7 @@ impl Lookup {
         let Lookup::Found(slot) = self else {
             return None;
         };
-        if slot.route.meets() == Meets::OnItsWay {
+        if matches!(slot.route.meets(), Meets::OnItsWay | Meets::Pausing) {
             return Some(deadline);
         }
         let hold = slot.sessions.hold()?;

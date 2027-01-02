@@ -116,6 +116,12 @@ fn what_a_session_meets_follows_the_table_of_states() {
     let mut no_auto = paused.clone();
     no_auto.auto_resume = Some(false);
     assert_eq!(no_auto.meets(), Meets::ExplicitResume);
+    // One whose archive is in flight is woken as a paused one.
+    let archiving = in_state(paused.clone(), Lifecycle::Archiving);
+    assert_eq!(archiving.meets(), Meets::Wake(run(1, 1)));
+    let mut archiving_cold = archiving.clone();
+    archiving_cold.resume_mode = Some(ResumeMode::ColdBoot);
+    assert_eq!(archiving_cold.meets(), Meets::ExplicitResume);
     // A control process of an earlier minor names no auto resume: the resume mode decides.
     let mut unsaid = paused;
     unsaid.auto_resume = None;
@@ -129,12 +135,11 @@ fn what_a_session_meets_follows_the_table_of_states() {
     ] {
         assert!(in_state(base.clone(), state).is_on_its_way(), "{state:?}");
     }
-    for state in [
-        Lifecycle::Pausing,
-        Lifecycle::Killing,
-        Lifecycle::Archiving,
-        Lifecycle::Quarantined,
-    ] {
+    assert_eq!(
+        in_state(base.clone(), Lifecycle::Pausing).meets(),
+        Meets::Pausing
+    );
+    for state in [Lifecycle::Killing, Lifecycle::Quarantined] {
         assert_eq!(
             in_state(base.clone(), state).meets(),
             Meets::State,

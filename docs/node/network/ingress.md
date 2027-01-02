@@ -69,7 +69,7 @@ separator (`%2F`) passes both: the interfaces of package registries use it.
 hold, **before** it reads a body, wakes the sandbox or reserves a session. The agent and port routes give
 the same refusal as a 503 `owner_unavailable`.
 
-3. Where the route is on its way to running, wait for the next route
+3. Where the route is on its way to running, or its sandbox pausing, wait for the next route
 ([Routes on their way to running](#routes-on-their-way-to-running)), then check it again as in step 2.
 The agent, port, internal and desktop routes all wait here.
 
@@ -167,6 +167,11 @@ answers 503.
 
 4. At the deadline the request goes on with the route it holds, which refuses it for its state, retryably.
 
+**A request that meets a `pausing` route waits in the same way**, for the next route: `paused`, which it then wakes where
+traffic may wake the sandbox, or `running`, where the pause failed. A client may call a sandbox that is still pausing: the E2B
+facade shows `pausing` as paused ([contracts/e2b-facade.md](../../contracts/e2b-facade.md)), and an SDK that finds it paused
+calls it at once, expecting the call to resume it. A pause longer than the wait is refused for its state, retryably.
+
 A waiting request holds a task and no session: the session limits are taken after the wait. The waits are
 bounded by time and by the streams of their connection, with no count of their own. Waits are counted as
 `agentrun_net_session_route_waits_total{outcome}`, `moved` or `timed_out`. No lifecycle path waits for its
@@ -208,7 +213,9 @@ which wakes the sandbox where its policy lets traffic do that.
 ## Wake
 
 A request for a paused sandbox whose resume mode is `memory_restore` asks the control process to resume the run
-it found, on the channel (`Resume`), and waits up to 60 s for the answer (`Resumed`). The control process runs it in
+it found, on the channel (`Resume`). A sandbox whose archive is in flight (`archiving`) is woken as a paused one: the resume
+settles the archive first, on the node ([lifecycle/pause-resume.md](../../lifecycle/pause-resume.md)), and one that was archived
+in the meantime is answered `409 explicit_resume_required`. The request waits up to 60 s for the answer (`Resumed`). The control process runs it in
 the start lane, as every other start, under an operation ID derived from the sandbox and the paused execution
 ([contracts/identity.md](../../contracts/identity.md#operations): a traffic resume of a paused run), so every request that asks during one pause
 joins one resume. At most four wakes for each place of that lane wait or run (a constant); past it a wake is refused at once with the

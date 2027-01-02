@@ -220,7 +220,7 @@ async fn a_request_to_a_sandbox_that_is_to_pause_waits_for_the_end_of_that() {
         let began = Instant::now();
         // One that does not wait for so long goes on with what it finds.
         let slot = found(table.lookup_settled(&sandbox(1), began + short).await);
-        assert_eq!(slot.route.meets(), Meets::State);
+        assert_eq!(slot.route.meets(), Meets::Pausing);
         assert_eq!(began.elapsed(), short);
         let slot = found(table.lookup_settled(&sandbox(1), began + long).await);
         assert_eq!(slot.route.meets(), expected);

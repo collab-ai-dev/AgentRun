@@ -464,7 +464,7 @@ async fn states_that_take_no_session_are_refused_by_their_rows() {
     for (route, status, expected) in [
         (cold, StatusCode::CONFLICT, "explicit_resume_required"),
         (
-            in_state(base.clone(), Lifecycle::Pausing),
+            in_state(base.clone(), Lifecycle::Killing),
             StatusCode::SERVICE_UNAVAILABLE,
             "owner_unavailable",
         ),
@@ -636,6 +636,52 @@ async fn a_paused_sandbox_is_woken_and_then_reached() {
         })),
     });
     assert_eq!(request.await.unwrap().status(), StatusCode::OK);
+}
+
+/// A request that meets a pause waits for it to end and wakes what paused: a client that saw the
+/// sandbox as paused calls it at once. One that meets its archive wakes it as it is.
+#[tokio::test]
+async fn a_request_that_meets_a_pause_or_an_archive_wakes_what_paused() {
+    let mut h = harness_with(
+        IngressConfig {
+            handshake_timeout: Duration::from_secs(5),
+            ..IngressConfig::default()
+        },
+        FakeGuest::default(),
+    );
+    let route = running(sandbox(1), run(1, 1));
+    for (first, then) in [
+        (Lifecycle::Pausing, Some(Lifecycle::PausedLocalReady)),
+        (Lifecycle::Archiving, None),
+    ] {
+        state(&h, vec![in_state(route.clone(), first)]);
+        let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+        let ingress = Arc::clone(&h.ingress);
+        let asked = tokio::spawn(async move {
+            let request = forwarded_request(&token, 8080, "/ok", Method::GET);
+            ingress.handle(request).await
+        });
+        if let Some(then) = then {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(!asked.is_finished(), "{first:?}: it waits for the pause");
+            h.ingress.table.upsert(in_state(route.clone(), then));
+        }
+        let ask = next_resume(&mut h).await;
+        assert_eq!(ask.sandbox_id, sandbox(1).to_string());
+        resumes(&h, route.clone(), ask);
+        assert_eq!(asked.await.unwrap().status(), StatusCode::OK, "{first:?}");
+        no_session(&h).await;
+    }
+
+    // A pause that outlasts the wait is refused for its state, retryably.
+    let h = harness();
+    state(&h, vec![in_state(route, Lifecycle::Pausing)]);
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let (got, code, _) = code_of(Arc::clone(&h.ingress).handle(agent_request(&token)).await).await;
+    assert_eq!(
+        (got, code.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("owner_unavailable"))
+    );
 }
 
 #[tokio::test(start_paused = true)]
