@@ -683,9 +683,7 @@ pub(crate) fn busy_node(cell: &Cell) -> Option<usize> {
     cell.nodes.iter().position(|node| node.live_vmms() > 0)
 }
 
-/// The node of the cell whose engine holds `id`'s row and has not ended it, by index. Over a
-/// real backend, whose engines run in the nodes' own processes, the node whose control API
-/// answers the sandbox's record in a state other than `ended`.
+/// The node of the cell that holds `id`'s row and has not ended it, by index.
 pub(crate) fn owner_node(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<usize> {
     // The node's record names an ended row `terminal_local`.
     cell.nodes
