@@ -986,7 +986,9 @@ with its call. Up to 16 lines of its kernel stack.
 4. A thread in a host call gets its user stack. The dump reads the stack page by page from the stack pointer up to the end of its mapping,
 at most 256 KiB, and stops at the first page that does not read. It scans the words that point into the code right after a `call`
 instruction (at most 64). It walks by `.eh_frame` from the call's instruction pointer where the tables cover it, else from the first
-scanned word (at most 64 frames), and prints each frame `frame <frame>`. A chain of fewer than 3 frames also prints each scanned word
+scanned word (at most 64 frames), and prints each frame `frame <frame>`. The C library's `syscall` has no tables and uses `rbp` for
+itself. The caller's `rbp` is then the word right below the first scanned word, where a function pushes it first; it is taken only if
+it names a frame higher on this stack whose return address follows a `call`. A chain of fewer than 3 frames also prints each scanned word
 `scan <frame>`.
 
 5. **Locks waited for**: a thread in a `futex` call whose chain holds a frame of the standard library's contended lock is listed under

@@ -163,6 +163,70 @@ fn a_chain_from_registers_or_from_the_first_scanned_word() {
     assert_eq!(c.frames, vec![0x1125]);
 }
 
+/// A wait for a contended lock: a C function with no tables, that pushed `rbp` and uses it, was
+/// called by one whose frame is found by `rbp` alone.
+#[test]
+fn a_caller_found_by_rbp_is_walked_past_a_function_with_no_tables() {
+    let mut code = vec![0x90; 0x200];
+    code[0x10..0x15].copy_from_slice(&[0xe8, 0, 0, 0, 0]); // in a: returns to 0x1015
+    code[0x120..0x125].copy_from_slice(&[0xe8, 0, 0, 0, 0]); // in b: returns to 0x1125
+    let func = |name, start, program| Func {
+        name,
+        start,
+        len: 0x40,
+        program,
+    };
+    let bytes = build(&Spec {
+        code: vec![(0x1000, code)],
+        funcs: vec![
+            func("a", 0x1000, vec![0x44, 0x0e, 0x10]),
+            // Past its `push rbp` and `mov rbp, rsp`: the CFA is rbp + 16, the caller's rbp below.
+            func("b", 0x1100, vec![0x44, 0x0e, 0x10, 0x86, 0x02, 0x0d, 0x06]),
+        ],
+        symtab: true,
+        ..Spec::default()
+    });
+    let elf = ElfFile::parse(&bytes, "t").unwrap();
+    let tables = Tables::new(elf.image(), EH_AT as u64).unwrap();
+    let code = Code::new(elf.image(), 0, vec![(0x1000, 0x2000)]);
+    let sp = 0x8000u64;
+    let stack_of = |saved: u64| {
+        let mut stack = Stack {
+            start: sp,
+            bytes: vec![0; 0x80],
+        };
+        for (at, v) in [
+            // The function with no tables: 16 bytes of its own, then what it pushed.
+            (0x10, saved),
+            (0x18, 0x1125),
+            // b's frame, and its return into a.
+            (0x40, 0),
+            (0x48, 0x1015),
+        ] {
+            stack.bytes[at..at + 8].copy_from_slice(&u64::to_le_bytes(v));
+        }
+        stack
+    };
+    let regs = Regs {
+        pc: 0x1500,
+        sp,
+        // Its own use of the register, which is no frame.
+        bp: Some(0xca),
+    };
+    let walked = |stack: &Stack| {
+        let c = chain(Some(&tables), &code, stack, Some(regs), 64, 64);
+        let best = c.best().to_vec();
+        assert_eq!(best_of(Some(&tables), &code, stack, Some(regs), 64), best);
+        c.frames
+    };
+    assert_eq!(walked(&stack_of(sp + 0x40)), vec![0x1125, 0x1015]);
+    // What lies there is no frame of this stack: a number, an address out of it, one that is not
+    // aligned, one below the caller, and one whose return address follows no call.
+    for saved in [0xca, 0x9000, sp + 0x41, sp + 0x10, sp + 0x50, u64::MAX - 7] {
+        assert_eq!(walked(&stack_of(saved)), vec![0x1125], "{saved:#x}");
+    }
+}
+
 #[test]
 fn the_offsets_field_stays_within_its_bound() {
     let frames = [0x5000_1234, 0x5000_0010, 0x5003_f2a1];
