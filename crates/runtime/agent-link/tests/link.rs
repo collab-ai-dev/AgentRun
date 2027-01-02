@@ -71,7 +71,12 @@ async fn a_guest_that_never_answers_is_inconclusive_and_one_that_answers_wrong_d
     else {
         panic!("{error:?}");
     };
-    assert_eq!((*attempts, *accepted), (connects, 0));
+    // The wait may end while the VMM has yet to take its last connection.
+    assert!(
+        (connects..=connects + 1).contains(attempts),
+        "{attempts} attempts, {connects} connections"
+    );
+    assert_eq!(*accepted, 0);
     assert_eq!(error.unready(), Unready::VmmRefused);
     assert!(error.to_string().contains("did not open guest port 1026"));
 

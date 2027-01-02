@@ -15,8 +15,14 @@ fn the_start_sweep_removes_what_no_one_owns() {
     let orphan = Hold::create(root, "orphan", &orphan_owner).unwrap();
     fs::remove_dir(&orphan_owner).unwrap();
     fs::write(owned.dir().join(".a.index.index.1.1.tmp"), b"").unwrap();
-    let pin = Pin::create(root, "pin").unwrap();
+    let gone = root.path().join("publication");
+    let pin = Pin::create(root, "pin", &gone).unwrap();
     pin.retain_base(&node.data, &node.base, "drive-0.base")
+        .unwrap();
+    // The pin of a publication that goes on after the restart, and the base it retains.
+    let goes_on = node.checkpoint("goes-on");
+    let kept = Pin::create(root, "kept", &goes_on).unwrap();
+    kept.retain_base(&node.data, &node.base, "drive-0.base")
         .unwrap();
     let live = root.vm("live").unwrap();
     fs::write(live.file(".i.index.1.1.tmp"), b"").unwrap();
@@ -33,10 +39,16 @@ fn the_start_sweep_removes_what_no_one_owns() {
     assert_eq!(report.holds, ["orphan"]);
     assert_eq!(report.pins, ["pin"]);
     let retained = node.data.retained_bases().unwrap();
+    assert_eq!(fs::read_dir(&retained).unwrap().count(), 1);
+    assert!(kept.dir().join("drive-0.base").is_file());
+    assert_eq!(Pin::open(root, "kept").unwrap(), Some(kept.clone()));
+    assert_eq!(Pin::open(root, "pin").unwrap(), None);
+    fs::remove_dir(&goes_on).unwrap();
+    assert_eq!(sweep_at_start(root, |vm| vm == "live").pins, ["kept"]);
     assert_eq!(fs::read_dir(&retained).unwrap().count(), 0);
     // A stop after the symlink, and one before the retained directory went.
     for made in [false, true] {
-        let pin = Pin::create(root, "cut").unwrap();
+        let pin = Pin::create(root, "cut", &gone).unwrap();
         let own = retained.join("cut");
         std::os::unix::fs::symlink(own.join("drive-0.base"), pin.dir().join("drive-0.base"))
             .unwrap();
@@ -93,7 +105,7 @@ fn the_start_sweep_goes_on_past_what_it_cannot_remove() {
     let orphan_owner = node.checkpoint("orphan");
     Hold::create(root, "orphan", &orphan_owner).unwrap();
     fs::remove_dir(&orphan_owner).unwrap();
-    Pin::create(root, "pin").unwrap();
+    Pin::create(root, "pin", &orphan_owner).unwrap();
     root.vm("gone").unwrap();
     let report = sweep_at_start(root, |_| false);
     fs::set_permissions(&stuck, fs::Permissions::from_mode(0o700)).unwrap();

@@ -20,7 +20,7 @@ usage() {
 here="$(cd "$(dirname "$0")" && pwd)"
 
 serve() {
-  local netns="$1" v4="$2" v6="$3" dir="$4" quic="$5" keys git client_key lib ready
+  local netns="$1" v4="$2" v6="$3" dir="$4" quic="$5" keys git ssh client_key lib loader tool name ready
   mkdir "${dir}"
   dir="$(cd "${dir}" && pwd)"
   keys="$(mktemp -d /run/egress-protocol-keys.XXXXXX)"
@@ -64,22 +64,32 @@ PermitTunnel no
 LogLevel VERBOSE
 EOF
 
-  # What a guest downloads: the QUIC binary, the host's git and the libraries either names,
-  # except glibc's own (the guest keeps its own matching glibc and loader), the test CA and the
-  # client key.
-  cp "${quic}" "${dir}/public/quic"
-  cp "${git}" "${dir}/public/git"
+  # What a guest downloads: the QUIC program, the host's git and ssh with every library that they
+  # name and the loader that starts them, whatever C library the guest's image has, the test CA and
+  # the client key.
+  ssh="$(command -v ssh)"
   while read -r lib; do
     cp -L "${lib}" "${dir}/public/lib/"
-  done < <(ldd "${quic}" "${git}" 2>/dev/null | awk '$2 == "=>" && $3 ~ /^\// { print $3 }' \
-    | grep -Ev '/lib(c|m|dl|pthread|rt|resolv)\.so' | sort -u)
+  done < <(ldd "${quic}" "${git}" "${ssh}" | awk '$2 == "=>" && $3 ~ /^\// { print $3 }' | sort -u)
+  loader="$(ldd "${git}" | awk '$1 ~ /^\/.*\/ld-linux/ { print $1 }')"
+  cp -L "${loader}" "${dir}/public/lib/loader"
+  for tool in "quic=${quic}" "git=${git}" "ssh=${ssh}"; do
+    name="${tool%%=*}"
+    cp "${tool#*=}" "${dir}/public/lib/${name}.bin"
+    # A tool that starts another finds it by this name: it runs under the loader as well.
+    printf '#!/bin/sh\nd="$(dirname "$0")/lib"\nexec "$d/loader" --library-path "$d" --argv0 %s "$d/%s.bin" "$@"\n' \
+      "${name}" "${name}" > "${dir}/public/${name}"
+    chmod 0755 "${dir}/public/${name}"
+  done
   "${here}/tls-certs.sh" "${dir}/tls" peer
   cp "${dir}/tls/ca.crt" "${dir}/public/ca.crt"
-  tar -C "${dir}/public" -czf "${dir}/public/tools.tar.gz" git quic lib ca.crt client-key
+  tar -C "${dir}/public" -czf "${dir}/public/tools.tar.gz" git ssh quic lib ca.crt client-key
 
   ip netns exec "${netns}" /usr/sbin/sshd -D -e -f "${dir}/sshd.conf" > "${dir}/ssh.log" 2>&1 &
-  ip netns exec "${netns}" "${quic}" server "${v4}:8443" > "${dir}/quic4.log" 2>&1 &
-  ip netns exec "${netns}" "${quic}" server "[${v6}]:8443" > "${dir}/quic6.log" 2>&1 &
+  ip netns exec "${netns}" "${quic}" server "${v4}:8443" "${dir}/tls/peer.crt" "${dir}/tls/peer.key" \
+    > "${dir}/quic4.log" 2>&1 &
+  ip netns exec "${netns}" "${quic}" server "[${v6}]:8443" "${dir}/tls/peer.crt" "${dir}/tls/peer.key" \
+    > "${dir}/quic6.log" 2>&1 &
   ip netns exec "${netns}" python3 -I - "${dir}" "${v4}" "${v6}" > "${dir}/fixtures.log" 2>&1 <<'PY' &
 import http.server
 import os
@@ -241,7 +251,6 @@ except Exception as error:
 
 environment = dict(os.environ)
 environment.update({
-    "LD_LIBRARY_PATH": os.path.join(root, "lib"),
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_EXEC_PATH": root,
     "PATH": root + ":" + os.environ.get("PATH", "/usr/bin:/bin"),
@@ -268,7 +277,8 @@ for family, address in ((4, v4), (6, v6)):
     local = "0.0.0.0:0" if family == 4 else "[::]:0"
     remote = f"{address}:8443" if family == 4 else f"[{address}]:8443"
     try:
-        done = subprocess.run([os.path.join(root, "quic"), "client", local, remote, "rebind"],
+        done = subprocess.run([os.path.join(root, "quic"), "client", "--rebind", local, remote,
+                               os.path.join(root, "ca.crt")],
                               env=environment, capture_output=True, text=True, timeout=75)
         report(done.returncode == 0, f"QUIC streams and port rebinding {address}",
                f"exit {done.returncode}: {(done.stdout + done.stderr).strip()[-300:]}")

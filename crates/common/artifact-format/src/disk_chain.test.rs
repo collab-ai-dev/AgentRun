@@ -81,6 +81,25 @@ fn the_assembly_digest_ignores_what_does_not_decide_the_bytes() {
 }
 
 #[test]
+fn each_run_of_lowest_layers_has_the_digest_of_the_chain_it_is() {
+    let mut whole = document();
+    while whole.lowers.len() < 5 {
+        let mut next = whole.lowers[0].clone();
+        next.name = ObjectName::Content(ObjectDigest::of_bytes(&[whole.lowers.len() as u8]));
+        whole.lowers.push(next);
+    }
+    let assemblies = whole.lowest_assemblies();
+    assert_eq!(assemblies.len(), 5);
+    for (at, assembly) in assemblies.iter().enumerate() {
+        let mut lowest = whole.clone();
+        lowest.lowers.truncate(at + 1);
+        assert_eq!(*assembly, lowest.assembly_digest(), "{} layers", at + 1);
+    }
+    whole.lowers.clear();
+    assert!(whole.lowest_assemblies().is_empty());
+}
+
+#[test]
 fn bootstrap_bytes_are_all_or_none_and_never_in_a_layer() {
     let mut doc = document();
     doc.bootstrap.push(BootstrapExtent {

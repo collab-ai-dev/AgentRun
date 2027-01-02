@@ -3,9 +3,11 @@ id: 183
 title: "A take whose caller leaves after the take's commit is never killed on a real backend: the taken sandbox stays running past 70 s"
 type: bug
 labels: [type/bug, area/control-plane, priority/p2, needs/x86-kvm]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "passes on both VMMs"
 ---
 
 ## Summary
@@ -40,7 +42,7 @@ The scenario reports the fault that names this issue; its message carries the va
 
 ## Analysis
 
-Observed in a run. Not yet fixed.
+Observed in a run. `v03.take-disconnect` passed with a Firecracker and with a Cloud Hypervisor guest on 2027-01-01: the sandbox of a take whose caller left is killed. Which change did it was not looked for.
 
 ## Proposed next steps
 
@@ -49,8 +51,8 @@ Observed in a run. Not yet fixed.
 
 ## Acceptance criteria
 
-- [ ] `v03.take-disconnect` runs on a real backend without a fault naming issue 0183.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] `v03.take-disconnect` runs on a real backend without a fault naming issue 0183.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References
 

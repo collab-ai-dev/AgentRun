@@ -197,8 +197,10 @@ would race the same sources once more, and a peer with a damaged copy, near and 
 1. The span is withdrawn, and the sources are asked **one at a time**, the origin first, each into a buffer that no other
 read sees. No local class and no flight takes part. A read of one attempt takes a place of the scheduler for itself.
 
-2. Bytes that pass the check are answered, and written to the cache behind the answer. Bytes that do not leave their
-source out of this read.
+2. Bytes that pass the check are answered, and written to the cache behind the answer. Bytes that do not leave a **peer**
+out of this read. The origin, for which nobody stands in, is asked again after the wait of rule 4: the same bytes a second time
+mean that its copy is damaged, and it is left out; other bytes were damaged on their way, and it is asked on, until the
+read's own deadline.
 
 3. A flight keeps a note of which source brought which of its bytes, and the table keeps it with the last flights that left. A source
 that brought the whole failed span within the last 5 s is asked last. Where several brought it, none is held to have; where a
@@ -396,12 +398,13 @@ with every 50th request 1.5 s late, p99 1,532.7 ms without and 74.3 ms with, for
 
 ## Stalled bodies
 
-A request whose body delivered no byte for `remote_read.body_stall_percent` (50) of the request's
-timeout is given up as retryable; the connection closes, so the origin stops sending, and the request
-goes whole to the next attempt. A stall bound under 1 s gives nothing up; 0 gives nothing up; above 100
-is refused. A give-up spends a token that completed requests earn (five in a hundred, eight held); a
-stall with no token waits for its attempt's deadline. **Measured**: with every 50th body stopping, p99 was 5,042.3 ms giving
-nothing up and 2,574.1 ms giving up at half the 5 s attempt timeout; with the p95 hedge as well, about 116 ms (M-74).
+A request whose body delivered no byte for `remote_read.body_stall_percent` (50) of the request's timeout is given up
+as retryable; the connection closes, so the origin stops sending, and the request goes whole to the next attempt. A
+stall bound under 1 s gives nothing up, and a request has a little less than its attempt: with attempts of 5 s a
+percent up to 20 gives nothing up, as 0 does. Above 100 is refused. A give-up spends a token that completed requests
+earn (five in a hundred, eight held); a stall with no token waits for its attempt's deadline. **Measured**: with every
+50th body stopping, p99 was 5,042.3 ms giving nothing up and 2,574.1 ms giving up at half the 5 s attempt timeout;
+with the p95 hedge as well, about 116 ms (M-74).
 
 ## Retries
 
@@ -459,8 +462,9 @@ read path ([control-plane/facts.md](../control-plane/facts.md#peer-discovery)):
 complete object of; a publication teaches it its encoded objects under each chain's document) and
 its **interests** (below) as node-local records. It states the inventory
 200 ms after a change, at most every 2 s, and every 30 s with no change. What it states and what its provider serves
-come from one list of directories: the hydration store, the publication store and `<data>/published`, where imports from
-peers are installed. It looks for the manifests and roots every second and for the documents every 10 s, in a task of its own,
+come from one list of directories: the hydration store, the publication store, `<data>/published`, where imports from
+peers are installed, and the directory of each template that the node file declares (`manifest_path`), whose objects alone are
+taken from there. It looks for the manifests and roots every second and for the documents every 10 s, in a task of its own,
 reading the first bytes of each new file; directories in which no name came or went are not looked through again for a minute.
 A node that holds more than a statement names states 1,024 of each list, and the next statement moves on
 by half of them.
@@ -666,8 +670,8 @@ A restore of memory fetches a **plan** behind its guest. `remote_memory.playback
 |---|---|
 | `off` | None; the switch that turns playback off |
 | `newest_generation` | The newest generation's own data runs: what the execution the checkpoint was sealed from wrote |
-| `recorded` | The manifest's prefetch list ([The record of first reads](#the-record-of-first-reads)) |
-| `recorded_or_newest` (default) | The prefetch list where it holds extents, otherwise the newest generation's data runs (for a first checkpoint, its whole base) |
+| `recorded` | The manifest's prefetch list ([The record of first reads](#the-record-of-first-reads)). A resume or a fork on the node that captured the checkpoint takes the record that its hold keeps instead: the chain under it is the one the captured run stood on, whose list another guest recorded |
+| `recorded_or_newest` (default) | That record, or the prefetch list, where it holds extents, otherwise the newest generation's data runs (for a first checkpoint, its whole base) |
 
 The plan is cut, in order, at `remote_memory.playback_budget_mib` (0 means 1 GiB), the last extent truncated. A restore
 whose first reads are being recorded plays back nothing (it would record its own playback), and neither does a pager that

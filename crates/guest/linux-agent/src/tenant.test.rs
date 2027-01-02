@@ -51,6 +51,31 @@ fn without_a_range_the_tree_is_prepared_as_root_s() {
 }
 
 #[test]
+fn the_environment_file_s_directory_is_the_tenant_root_s_and_read_only_in_its_tree() {
+    for (cmdline, owner) in [
+        ("aspace=on", None),
+        ("aspace=on agentrun_sentry_userns=on", Some(100_000)),
+    ] {
+        let steps = plan(&boot(cmdline)).unwrap();
+        let at = |step: &Step| steps.iter().position(|s| s == step).unwrap();
+        let made = at(&Step::MakePrivate {
+            path: "/run/agentrun".to_string(),
+            owner,
+        });
+        let bound = at(&Step::BindReadOnly {
+            source: "/run/agentrun".to_string(),
+            target: "/run/agentrun-tenant/run/agentrun".to_string(),
+        });
+        assert!(made < bound, "{cmdline}");
+    }
+    assert!(
+        agentrun_guest_wire::boot::ENVIRONMENT_FILE
+            .strip_prefix(ENVIRONMENT_DIR)
+            .is_some_and(|name| name.starts_with('/'))
+    );
+}
+
+#[test]
 fn the_runs_tmpfs_is_mounted_before_what_lives_in_it() {
     let steps = plan(&boot("aspace=on")).unwrap();
     let run = steps

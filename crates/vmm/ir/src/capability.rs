@@ -202,6 +202,8 @@ pub struct CapabilityMatrix {
     pub restore_private_map: bool,
     /// A restore takes its memory from a memory device.
     pub restore_memory_device: Support,
+    /// A pager serves a restored guest's memory (`userfaultfd`).
+    pub restore_pager: Support,
     pub free_page_reporting: Feature,
     pub dirty_tracking: bool,
     /// A running guest's disk is cut apart from its memory, and the guest runs on.
@@ -250,6 +252,7 @@ impl CapabilityMatrix {
             vhost_user_fs: Feature::NO,
             restore_private_map: true,
             restore_memory_device: Support::AfterProof,
+            restore_pager: Support::AfterProof,
             free_page_reporting: Feature::YES,
             dirty_tracking: true,
             disk_capture: true,
@@ -288,6 +291,7 @@ impl CapabilityMatrix {
             vhost_user_fs: Feature::new(Support::Yes, true),
             restore_private_map: true,
             restore_memory_device: Support::Yes,
+            restore_pager: Support::No,
             free_page_reporting: Feature::new(Support::Yes, true),
             dirty_tracking: true,
             disk_capture: false,
@@ -327,6 +331,7 @@ impl CapabilityMatrix {
             vhost_user_fs: Feature::NO,
             restore_private_map: true,
             restore_memory_device: Support::No,
+            restore_pager: Support::No,
             free_page_reporting: Feature::NO,
             dirty_tracking: false,
             disk_capture: true,
@@ -364,6 +369,8 @@ pub struct HostProofs {
     pub memory_device: bool,
     /// Pmem stands on a served block device.
     pub pmem_over_served_device: bool,
+    /// A pager serves a restored guest's memory.
+    pub pager: bool,
 }
 
 impl HostProofs {
@@ -374,6 +381,7 @@ impl HostProofs {
         memory_shrink: true,
         memory_device: true,
         pmem_over_served_device: true,
+        pager: true,
     };
 }
 

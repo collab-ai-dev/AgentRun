@@ -9,6 +9,8 @@
 //!   one such read, each until its own deadline.
 //! - Once other bytes passed, each peer whose bytes were refused is passed over for the object, and
 //!   one that did so with two objects for all of them.
+//! - Nobody stands in for a broker's own source, a store: it is asked again for as long as its
+//!   refused bytes differ from those before, which were then damaged on their way.
 //! - A span that every source answers with refused bytes is no outage: the reader is told so, and
 //!   fails with its format's own error.
 
@@ -127,13 +129,15 @@ struct Recovery {
     deadline: Instant,
     answer: OwnedMutexGuard<Option<Answer>>,
     ask: VecDeque<SourceSlot>,
-    /// Those that answered "not now", asked again after the wait.
+    /// Those asked again after the wait: they answered "not now", or other damaged bytes than before.
     later: VecDeque<SourceSlot>,
     wait: Duration,
     /// The source and the bytes that are checked now.
     checked: Option<(SourceSlot, Bytes)>,
     /// The sources whose bytes the check refused, one that brought the first ones among them.
     refused: Vec<SourceId>,
+    /// The bytes of each admitted source that were refused last.
+    damaged: Vec<(SourceId, Bytes)>,
     /// Bytes of this read were refused, and not only the first ones.
     is_refused: bool,
     said: String,
@@ -216,6 +220,7 @@ impl BrokerInner {
             wait: FIRST_WAIT,
             checked: None,
             refused: brought.into_iter().collect(),
+            damaged: Vec::new(),
             is_refused: false,
             said: String::new(),
         })
@@ -357,13 +362,24 @@ impl Recovery {
     /// The bytes last answered failed the check.
     fn refuse(&mut self) {
         self.is_refused = true;
-        if let Some((slot, _)) = self.checked.take() {
-            tracing::warn!(object = %self.object.name, at = self.run.start, source = ?slot.source.kind(), "a source's bytes failed their format's check");
-            let id = slot.id();
-            if !self.refused.contains(&id) {
-                self.refused.push(id);
-            }
+        let Some((slot, run)) = self.checked.take() else {
+            return;
+        };
+        tracing::warn!(object = %self.object.name, at = self.run.start, source = ?slot.source.kind(), "a source's bytes failed their format's check");
+        let id = slot.id();
+        if !self.refused.contains(&id) {
+            self.refused.push(id.clone());
         }
+        if slot.provider.is_some() {
+            return;
+        }
+        match self.damaged.iter_mut().find(|(one, _)| *one == id) {
+            // The same bytes twice: what it has is damaged.
+            Some((_, last)) if *last == run => return,
+            Some((_, last)) => *last = run,
+            None => self.damaged.push((id, run)),
+        }
+        self.later.push_back(slot);
     }
 
     /// The bytes last answered passed: whoever waits has them, the sources whose bytes were refused

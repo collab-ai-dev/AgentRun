@@ -391,6 +391,12 @@ async fn present(uffd: &FakeUffd, page: u64) -> Vec<u8> {
     panic!("page {page} was never installed");
 }
 
+/// Whether `page` is in the pager's read record, what it plays back included.
+fn was_read<F: FaultSource>(pager: &Pager<F>, page: u64) -> bool {
+    let runs = pager.read_record().runs();
+    (runs.iter()).any(|run| (run.first_page..run.first_page + run.pages).contains(&page))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn faults_install_the_chain_and_wake_every_data_page_installed() {
     let image = Image::new();
@@ -415,11 +421,7 @@ async fn faults_install_the_chain_and_wake_every_data_page_installed() {
     }
     assert_eq!(pager.served().count(), PAGES);
     for page in 0..PAGES {
-        assert_eq!(
-            pager.read_record().contains(page),
-            image.is_data(page),
-            "{page}"
-        );
+        assert_eq!(was_read(&pager, page), image.is_data(page), "{page}");
     }
     // Data goes in without a wake, and one wake per span covers what it installed; zeros wake
     // as they install.
@@ -550,9 +552,14 @@ async fn a_takeover_publishes_its_receipt_and_wakes_every_region() {
     let dir = tempfile::tempdir().unwrap();
     let receipt = dir.path().join("armed.json");
     uffd.end(ENODEV);
-    let end = pager.serve(Some(&receipt), true, pending()).await.unwrap();
+    let calls = || uffd.calls().len();
+    let armed = Box::new(|| {
+        assert_eq!(calls(), 0);
+        crate::write_replacing(&receipt, b"armed")
+    });
+    let end = pager.serve(Some(armed), true, pending()).await.unwrap();
     assert_eq!(end, FaultEnd::VmmExited);
-    assert_eq!(std::fs::read(&receipt).unwrap(), b"{\"armed\":true}");
+    assert_eq!(std::fs::read(&receipt).unwrap(), b"armed");
     assert_eq!(
         uffd.calls(),
         [Call::Wake {
@@ -818,7 +825,8 @@ async fn a_playback_installs_its_plan_with_no_fault_and_leaves_zeros_to_the_gues
         assert!(!pager.served().contains(page), "page {page}");
     }
     // What nobody asked for is no first read, and each install wakes who waits.
-    assert_eq!(pager.read_record().count(), 0);
+    assert_eq!(pager.read_record().reads(), 0);
+    assert!((0..PAGES).all(|page| was_read(&pager, page) == planned(page)));
     for call in uffd.calls() {
         assert!(matches!(call, Call::Copy { mode: 0, .. }), "{call:?}");
     }

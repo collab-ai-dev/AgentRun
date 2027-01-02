@@ -254,6 +254,11 @@ part's device node (a file offset maps to an image offset through the part's pac
 3. Given back = unmapped − written. A range the guest wrote again after giving it back is in the snapshot's layer, which
 the checkpoint takes over the zero.
 
+A guest that a [pager](layers.md#the-pager) serves maps no file, and its pager records what it gave back. The driver asks for that
+record with the guest stopped and before it writes anything, and only at the first capture of a run: from the second on a
+page that the guest wrote after it gave it back is in an earlier layer, which the record cannot tell. What is then in the
+checkpoint of a page that the guest gave back later is its older content, and the guest holds it free.
+
 Because layers are found by name, no fold in place may run while the VM takes its written pages from pagemap. On Cloud
 Hypervisor a reported block is dropped with `MADV_DONTNEED` on its private mapping, so the page reads the file again and no
 mapping is added; only a shared file region is punched ([README.md](README.md#guest-reclaim)).
@@ -368,10 +373,11 @@ A capture whose run table would pass the cap fails, and the guest runs on.
 | The VMM's snapshot call | Per the capture failure table ([lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md#capture-failure)) | — |
 | After the VMM wrote the writer, before the seal | The writer stays the VM's, unsealed, with the pages | The next capture writes into it again; no record of them is kept apart |
 | The control process dies between the VMM's write and the checkpoint's publication | The writer holds the pages | Recovery runs the pause or the fork source again under the same operation, which finds the pages in the writer |
-| The read-record retrieval of a served guest fails after the capture | The capture is whole | The checkpoint is sealed without a read record; the next restore plays back no hint |
+| The read-record retrieval of a served guest fails after the capture | The capture is whole | The checkpoint is sealed without a read record; the next restore plays back the order of the chain under it, where that has one |
 | A hook fails after the capture (`after_restore` of the source) | The checkpoint is sealed | The source's failure is reported; the checkpoint stands |
 | The disk seal fails after the memory write | A disk may be sealed, and the memory writer holds the capture's pages | The driver moves each sealed disk to a new writer over its seal and gives the pages back, then runs the guest: `still_running`. A guest that cannot be given back is not run: `indeterminate` |
-| The pager's record of given-back pages cannot be read, or another step that plans or prepares the seal fails | Nothing sealed | The seal fails as a failed preparation ([lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md#capture-failure)); the operation ends `failed`, the guest runs on, and the checkpoint's files are removed |
+| The pager's record of given-back pages cannot be read | The VMM wrote nothing | The capture fails `still_running`: the guest runs on, and the checkpoint's files are removed |
+| A step that plans or prepares the seal fails | Nothing sealed | The seal fails as a failed preparation ([lifecycle/snapshot-fork.md](../../lifecycle/snapshot-fork.md#capture-failure)); the operation ends `failed`, the guest runs on, and the checkpoint's files are removed |
 | The run table would pass the cap | Nothing sealed | The capture fails; the guest runs on |
 | A capture finds the pages its VM wrote since its base nowhere | Nothing sealed | Refused `not_applied`; every later capture of the VM is refused the same way |
 

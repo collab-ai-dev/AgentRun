@@ -2101,6 +2101,21 @@ impl ApiService {
             Some(c) => same_shape("object compression", &c)?,
             None => internal::ObjectCompression::Lz4,
         };
+        // The source runs under its own network; a version is booted under a new one.
+        let booted = match snapshot_of {
+            internal::StartupSnapshotOf::Source => None,
+            _ => Some(self.create.build_network(caller).await?),
+        };
+        let network = booted.as_ref().map_or(
+            internal::GuestNetworkShape {
+                egress_mode: record.effective_network.egress_mode,
+                adapter_profile_version: record.effective_network.adapter_profile_version,
+            },
+            |booted| internal::GuestNetworkShape {
+                egress_mode: booted.egress_mode,
+                adapter_profile_version: booted.adapter_profile_version,
+            },
+        );
         let node_request = internal::NodeTemplatePublishRequest {
             mutation,
             sandbox_id: sandbox.to_string(),
@@ -2117,6 +2132,7 @@ impl ApiService {
                     .map(|c| same_shape("memory compression", &c))
                     .transpose()?,
                 tools: source.tools.clone(),
+                network: booted,
             }),
             drop_page_cache: request.drop_page_cache,
         };
@@ -2140,10 +2156,7 @@ impl ApiService {
                 snapshot_of,
                 vcpus: record.resources.vcpus,
                 mem_mib: record.resources.mem_mib,
-                network: internal::GuestNetworkShape {
-                    egress_mode: record.effective_network.egress_mode,
-                    adapter_profile_version: record.effective_network.adapter_profile_version,
-                },
+                network,
             }),
         };
         let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);

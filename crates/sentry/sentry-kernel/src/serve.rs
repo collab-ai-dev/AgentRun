@@ -24,11 +24,17 @@ pub fn serve(ctx: &mut ThreadContext, nr: u64) {
     ctx.carry.standing_count = None;
     // 2. The metrics, while a call metric is on: the number counted before the trace and the
     //    filter, so a call either decides is counted too, and the rest of the steps timed.
+    #[cfg(any(test, feature = "trace-calls", feature = "report-refusals"))]
+    crate::callrecord::started(ctx);
     if ctx.switches != 0 {
         serve_counted(ctx, nr);
-        return;
+    } else {
+        serve_steps(ctx);
     }
-    serve_steps(ctx);
+    #[cfg(any(test, feature = "trace-calls", feature = "report-refusals"))]
+    if !ctx.carry.armed {
+        crate::callrecord::ended(ctx, ctx.regs.rax);
+    }
 }
 
 /// A call served while a call metric is on: counted, and timed where asked.
@@ -97,6 +103,8 @@ pub fn redo(ctx: &mut ThreadContext) {
     }
     let traced = ctx.thread.work() & WORK_TRACED != 0;
     finish(ctx, nr, result, traced);
+    #[cfg(any(test, feature = "trace-calls", feature = "report-refusals"))]
+    crate::callrecord::ended(ctx, ctx.regs.rax);
 }
 
 /// Wears the thread's file identity when its credentials changed since the last wear: one compare
@@ -170,6 +178,8 @@ pub fn carried_done(ctx: &mut ThreadContext) {
         ctx.carry.armed = false;
         let nr = ctx.call.nr;
         ctx.thread.io_counts.account(nr, &result);
+        #[cfg(any(test, feature = "trace-calls", feature = "report-refusals"))]
+        crate::callrecord::ended(ctx, result.unwrap_or_else(Errno::to_rax));
     }
 }
 

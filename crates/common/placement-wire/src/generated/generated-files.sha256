@@ -1,9 +1,9 @@
 e7534ec28fb4bd6428fbcef74d1c6bd18f9b2e9b7e3f5f95bd2e7ec50bb2b67e  ../../../../../specs/proto/common.proto
-4eca7366ea34007c59a4701ecfb779344b17321cc3b139ac1fe2c6c8e0070300  ../../../../../specs/proto/facts.proto
+fdac0aa40e0318dbf3bb5a8197ddf1e0a0838d9940058d5172092318797c15ce  ../../../../../specs/proto/facts.proto
 b8ec09137f383d4d819ac81346f5b7b26d2895bec82863b3a4ec99c7c92b2824  ../../../../../specs/proto/placement.proto
 ba5985be8d41b8c53f82a47f46253c355352507a52673e1c21ee66639dd75cdc  ../../../../tools/codegen/src/generate.rs
 f9473e4fa62480c9824dcc94ca759e2197c21a9c2b382951ba08ff8f7127b8c3  ../../../../tools/codegen/src/manifest.rs
 ca98b6fed11671e08b5293de772c364656f2931acb11bd757b514a70a662c99e  ../../../../tools/codegen/templates/build.rs
 ca98b6fed11671e08b5293de772c364656f2931acb11bd757b514a70a662c99e  ../../build.rs
 d26bd52db175258e1c4b913399b6a7dc9b0668d8e5a1af678f94c3e8ff77f678  agentrun.placement.v1.rs
-45821926773b5103132b412e2cfcdaf38d8a66e7571cc04679b579ca1ebd5066  file_descriptor_set.bin
+82d258c64b5ef5759c9e1b476ed1e613bd13595f1a5023873602b737c3daab9a  file_descriptor_set.bin

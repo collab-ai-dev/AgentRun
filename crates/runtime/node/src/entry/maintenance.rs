@@ -1228,7 +1228,7 @@ fn owned_by_unfinished<D: Driver + 'static>(core: &Core<D>, candidate: &RootfsOb
 }
 
 /// Records each of `names` as a candidate that no cut made, where it is not one already.
-fn record_cache_candidates<D: Driver + 'static>(
+pub(crate) fn record_cache_candidates<D: Driver + 'static>(
     core: &Core<D>,
     names: BTreeSet<String>,
 ) -> Result<()> {

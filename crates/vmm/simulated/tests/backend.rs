@@ -128,6 +128,7 @@ fn capture(dir: &Path) -> CaptureRequest<'_> {
     CaptureRequest {
         dir,
         memory: MemoryForm::Image,
+        discards: None,
         deadline: Instant::now() + Duration::from_secs(30),
     }
 }
@@ -445,6 +446,7 @@ fn an_image_is_refused_past_a_booted_guests_first_capture_as_firecracker_refuses
     let layered = CaptureRequest {
         dir: &node.capture_dir("l2"),
         memory: MemoryForm::Layered,
+        discards: None,
         deadline: Instant::now() + Duration::from_secs(30),
     };
     let layer = node.backend.snapshot(op(), &vm, layered).unwrap();
@@ -489,6 +491,7 @@ fn an_image_is_refused_past_a_booted_guests_first_capture_as_firecracker_refuses
     let layered = CaptureRequest {
         dir: &node.capture_dir("l1"),
         memory: MemoryForm::Layered,
+        discards: None,
         deadline: Instant::now() + Duration::from_secs(30),
     };
     let error = node.backend.snapshot(op(), &vm, layered).unwrap_err();
@@ -1245,6 +1248,7 @@ fn rounds_copy_the_pages_written_while_the_guest_runs_and_go_back_on_request() {
             &vm,
             CaptureRequest {
                 memory: MemoryForm::Diff,
+                discards: None,
                 ..capture(&node.capture_dir("s"))
             },
         )
@@ -1277,6 +1281,7 @@ fn a_held_capture_is_the_rest_of_the_rounds_and_its_resume_gives_them_back() {
             &vm,
             CaptureRequest {
                 memory: MemoryForm::Image,
+                discards: None,
                 ..capture(&dir)
             },
         )

@@ -223,8 +223,8 @@ pub(crate) fn disk_chain(
     disk_chain_of(size, vec![lower, upper], prefetch)
 }
 
-/// The disk chain of `layers` (LSMT layer files stored whole, base first) for a disk of `size`
-/// bytes, with `prefetch` as its prefetch hint: its canonical text and its objects.
+/// The disk chain of `layers` (LSMT layer files, stored whole or as ZFiles, base first) for a disk of
+/// `size` bytes, with `prefetch` as its prefetch hint: its canonical text and its objects.
 pub(crate) fn disk_chain_of(
     size: u64,
     layers: Vec<Vec<u8>>,
@@ -247,7 +247,7 @@ pub(crate) fn disk_chain_of(
                 offset: 0,
                 length: bytes.len() as u64,
             },
-            layer_size: bytes.len() as u64,
+            layer_size: open.layer_size(),
             index: open.lsmt().index(),
             index_entries: open.lsmt().index_entries(),
         });
@@ -300,10 +300,12 @@ pub(crate) struct MemorySource {
     pub delay_ms: std::sync::atomic::AtomicU64,
     /// The fetches that wait for their first byte now, and the most at once.
     pub waiting: Mutex<(usize, usize)>,
-    /// The bytes that each fetch asked for, in order.
-    pub asked: Mutex<Vec<std::ops::Range<u64>>>,
+    /// The object and the bytes that each fetch asked for, in order.
+    pub asked: Mutex<Vec<(ObjectName, std::ops::Range<u64>)>>,
     /// The offset whose fetch is refused at once, and how many times still.
     pub refuses: Mutex<(u64, usize)>,
+    /// How many fetches more bring damaged bytes, each other ones.
+    pub damages: AtomicU32,
 }
 
 impl MemorySource {
@@ -369,7 +371,7 @@ impl RemoteSource for MemorySource {
             self.fetches.fetch_add(1, Ordering::Relaxed);
             self.copies.lock().push(request.object.copy);
             let asked = request.offset..request.offset + request.length;
-            self.asked.lock().push(asked.clone());
+            (self.asked.lock()).push((request.object.name, asked.clone()));
             {
                 let mut refuses = self.refuses.lock();
                 if refuses.1 > 0 && asked.contains(&refuses.0) {
@@ -406,7 +408,14 @@ impl RemoteSource for MemorySource {
             let Some(slice) = bytes.get(request.offset as usize..end) else {
                 return Err(SourceFailure::new(SourceFault::NotHere, "past the end"));
             };
-            Ok(Box::new(Frames(Some(Bytes::copy_from_slice(slice)))) as Box<dyn SourceBody>)
+            let mut answer = slice.to_vec();
+            let left = (self.damages).fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            });
+            if let Ok(left) = left {
+                answer.iter_mut().for_each(|byte| *byte ^= 1 << (left % 8));
+            }
+            Ok(Box::new(Frames(Some(Bytes::from(answer)))) as Box<dyn SourceBody>)
         })
     }
 }
@@ -733,6 +742,7 @@ pub(crate) fn memory_spec(
         playback: Playback::Off,
         playback_install: None,
         playback_budget_pages: 0,
+        first_reads: Vec::new(),
     }
 }
 
@@ -755,6 +765,7 @@ pub(crate) fn root_spec(system_dir: &Path, execution: u64, incarnation: &str) ->
         owner_path: dir.join("owner.json"),
         lowers: Vec::new(),
         image_reads: None,
+        held_base: None,
         device_root: None,
     }
 }

@@ -6,6 +6,8 @@
 //! the chosen change on, nothing that is asked of it happens. A commit of a run's row and the
 //! writing of the slot record count as changes of their own, so a kill falls between them and
 //! the kernel's too. So every boundary between two changes is met, whatever steps the work has.
+//!
+//! A few of the same kills meet the kernel itself, in a namespace of their own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -17,12 +19,21 @@ use agentrun_net::nft::model::Transaction;
 use agentrun_node::subsystems::{EgressAdmission, NetworkPlane};
 use agentrun_node::{StandingBinding, StandingSlot};
 
-use super::{DIGEST, OnePolicy, admission, elements_of, network_over, settings, standing};
+use super::{DIGEST, OnePolicy, admission, elements_of, network_of, settings, standing};
+use super::{Elements, NativeHost, NativeSettings};
 use crate::native::NativeNetwork;
 use crate::native::testkit::FakeKernel;
 
+// Network namespaces, TAPs and nf_tables are Linux's.
+#[cfg(target_os = "linux")]
+#[path = "killed_hub.test.rs"]
+mod hub;
+
 /// The slots the stock keeps ready.
 const LOW: u32 = 1;
+
+/// The most slots the stock keeps.
+const HIGH: u32 = 2;
 
 /// The longest a wait for the refill workers' work takes here.
 const SETTLED_WITHIN: Duration = Duration::from_secs(10);
@@ -48,20 +59,83 @@ fn vmm(run: u64) -> BackendId {
 /// The rows of the store, by sandbox: what it says of each run that is recorded running.
 type Rows = BTreeMap<SandboxId, (StandingBinding, StandingSlot)>;
 
+/// What stands in the tables: the elements, and what the hub's maps give where the kernel says it.
+type Tables = (Elements, BTreeMap<(String, Vec<u8>), Vec<u8>>);
+
+/// The kernel of the node's host, which outlives the node's processes and ends them.
+trait Kernel {
+    /// How long a start waits for its slot here.
+    const PATIENCE: Duration;
+
+    /// The settings of a node whose state is under `root`.
+    fn settings(&self, root: &Path) -> NativeSettings;
+    /// The first step of a process that starts: its host, claimed and with its tables.
+    fn claim(&self, settings: NativeSettings) -> crate::error::Result<NativeHost>;
+    /// Kills the process that asks for changes once `changes` more took effect; none spares it.
+    fn kill_after(&self, changes: Option<usize>);
+    /// A change that is not the kernel's. None once the process was killed.
+    fn change(&self) -> Option<()>;
+    /// Whether the process was killed.
+    fn is_killed(&self) -> bool;
+    /// The names of the TAPs in the hub.
+    fn taps(&self) -> BTreeSet<String>;
+    /// What stands in the tables.
+    fn tables(&self) -> Tables;
+}
+
+impl Kernel for FakeKernel {
+    const PATIENCE: Duration = Duration::from_millis(20);
+
+    fn settings(&self, root: &Path) -> NativeSettings {
+        settings(root, LOW, HIGH, 1)
+    }
+
+    fn claim(&self, settings: NativeSettings) -> crate::error::Result<NativeHost> {
+        NativeHost::over(settings, Arc::new(self.clone()))
+    }
+
+    fn kill_after(&self, changes: Option<usize>) {
+        self.state.lock().dies_after = changes;
+    }
+
+    fn change(&self) -> Option<()> {
+        self.state.lock().change().ok()
+    }
+
+    fn is_killed(&self) -> bool {
+        self.state.lock().is_killed()
+    }
+
+    fn taps(&self) -> BTreeSet<String> {
+        self.state.lock().taps.keys().cloned().collect()
+    }
+
+    fn tables(&self) -> Tables {
+        let elements = elements_of(self);
+        (elements, self.state.lock().hub_data.clone())
+    }
+}
+
 /// The host of the node, which outlives its processes.
-struct Host {
+struct Host<K> {
     dir: tempfile::TempDir,
-    kernel: FakeKernel,
+    kernel: K,
     rows: Rows,
     /// The last run that was started: no number is given out twice.
     runs: u64,
 }
 
-impl Host {
+impl Host<FakeKernel> {
     fn new() -> Self {
+        Host::over(FakeKernel::default())
+    }
+}
+
+impl<K: Kernel> Host<K> {
+    fn over(kernel: K) -> Self {
         Host {
             dir: tempfile::tempdir().unwrap(),
-            kernel: FakeKernel::default(),
+            kernel,
             rows: Rows::new(),
             runs: 0,
         }
@@ -69,11 +143,11 @@ impl Host {
 
     /// A commit of the store, or a file written: none once the process was killed.
     fn change(&self) -> Option<()> {
-        self.kernel.state.lock().change().ok()
+        self.kernel.change()
     }
 
     fn record(&self) -> std::path::PathBuf {
-        settings(self.dir.path(), LOW, 2, 1).slots.record
+        self.kernel.settings(self.dir.path()).slots.record
     }
 
     /// The network of a process that starts now, told of the VMMs that run on; none where the
@@ -81,14 +155,8 @@ impl Host {
     fn start(&self) -> Option<Arc<NativeNetwork>> {
         let (bindings, slots): (Vec<_>, Vec<_>) = self.rows.values().cloned().unzip();
         let path: &Path = self.dir.path();
-        let native = network_over(
-            settings(path, LOW, 2, 1),
-            path,
-            &self.kernel,
-            Arc::new(OnePolicy),
-            &bindings,
-            &slots,
-        );
+        let host = self.kernel.claim(self.kernel.settings(path)).ok()?;
+        let native = network_of(host, path, Arc::new(OnePolicy), &bindings, &slots);
         let (_, native) = native.ok()?;
         for (binding, _) in self.rows.values() {
             let run = binding.generation;
@@ -102,7 +170,7 @@ impl Host {
     fn run(&mut self, native: &NativeNetwork, n: usize) -> Option<()> {
         self.runs += 1;
         let (id, run) = (sandbox(n), self.runs);
-        let until = Instant::now() + Duration::from_millis(20);
+        let until = Instant::now() + K::PATIENCE;
         native.lend(id, run, 1, until).ok()?;
         NetworkPlane::bind(native, id, run, DIGEST).ok()?;
         native.slots().opened(&id, (1, mark(run)));
@@ -172,7 +240,7 @@ impl Host {
     fn stop(&self, native: &NativeNetwork) -> Option<()> {
         native.close();
         self.change()?;
-        if self.kernel.state.lock().is_killed() {
+        if self.kernel.is_killed() {
             std::fs::write(self.record().with_extension("json.tmp"), b"{\"schema\"").unwrap();
             return None;
         }
@@ -183,9 +251,9 @@ impl Host {
     /// Kills the process that starts next once `changes` more took effect. Answers whether that
     /// was before its end.
     fn killed_after(&mut self, changes: usize) -> bool {
-        self.kernel.state.lock().dies_after = Some(changes);
+        self.kernel.kill_after(Some(changes));
         let ended = self.live();
-        self.kernel.state.lock().dies_after = None;
+        self.kernel.kill_after(None);
         ended.is_none()
     }
 
@@ -216,30 +284,25 @@ impl Host {
         for key in ["tap", "zone", "subnet"] {
             assert_eq!(of(key).len(), slots.len(), "{case}: a {key} is two slots'");
         }
-        let taps = self.kernel.state.lock().taps.clone();
-        let taps: BTreeSet<String> = taps.keys().map(|tap| format!("\"{tap}\"")).collect();
+        let taps = self.kernel.taps();
+        let taps: BTreeSet<String> = taps.iter().map(|tap| format!("\"{tap}\"")).collect();
         assert_eq!(of("tap"), taps, "{case}: a TAP is no slot's");
 
-        let stood = self.tables();
+        drop(native);
+        let stood = self.kernel.tables();
         let next = self.start().expect("nothing kills this process");
-        assert_eq!(self.tables(), stood, "{case}");
+        assert_eq!(self.kernel.tables(), stood, "{case}");
         self.holds_its_runs(&next, case);
-    }
-
-    /// What stands in the tables: the elements, and what the hub's maps give.
-    fn tables(&self) -> impl PartialEq + std::fmt::Debug + use<> {
-        let elements = elements_of(&self.kernel);
-        (elements, self.kernel.state.lock().hub_data.clone())
     }
 
     /// Each run that the store has running holds the slot its row names.
     fn holds_its_runs(&self, native: &NativeNetwork, case: &str) {
         assert_eq!(native.slots().held(), self.rows.len(), "{case}");
-        let taps = self.kernel.state.lock().taps.clone();
+        let taps = self.kernel.taps();
         for (binding, slot) in self.rows.values() {
             let held = NetworkPlane::held_slot(native, binding.sandbox, binding.generation);
             assert_eq!(held.as_ref(), Some(&slot.slot), "{case}");
-            assert!(taps.contains_key(&slot.slot.tap), "{case}");
+            assert!(taps.contains(&slot.slot.tap), "{case}");
         }
     }
 
@@ -249,7 +312,7 @@ impl Host {
         loop {
             let wait = native.slots().work_once().unwrap_or_default();
             let (ready, held) = (native.slots().ready(), native.slots().held());
-            let taps = self.kernel.state.lock().taps.len();
+            let taps = self.kernel.taps().len();
             if ready >= LOW as usize && taps == ready + held {
                 return;
             }

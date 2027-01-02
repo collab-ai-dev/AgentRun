@@ -124,7 +124,14 @@ pub fn make(
     }
     let dir = current.as_ref().map_or(base, AsFd::as_fd);
     match last {
-        Last::Directory => make_dir(dir, final_part, owner),
+        Last::Directory => {
+            let made = make_dir(dir, final_part, owner)?;
+            // A file that is there already is no directory to enter or to mount on.
+            if made == Made::Ready {
+                open_dir(dir, final_part)?;
+            }
+            Ok(made)
+        }
         Last::File => match rustix::fs::openat(
             dir,
             *final_part,

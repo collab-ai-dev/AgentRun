@@ -37,7 +37,7 @@ Built, with two options in place of six, since a list is shorter on a boot line:
 - `sentry_options` of a template has the fields `multicast`, `urgent_data`, `congestion_control`, `socket_timestamps` (true by default) and `network_namespaces_max` (64 by default).
 - An option that only sets a field of a socket, such as the hop limit of a group, stays open: the runtimes of several languages set it at their start and would fail. The join and the send are refused.
 
-Unit tests cover each link from the template to the filter. No guest has run with a feature closed, and the two measurements below wait.
+Unit tests cover each link from the template to the filter. `scripts/sentry-acceptance.sh` has an option for each side: on 2027-01-02 its three runs passed on the x86_64 test host (Firecracker, nested KVM, no step failed). With the defaults (55 steps, and 64 with a user namespace for each sandbox) a program joins a group, sends to it, sends urgent data, chooses another congestion control and asks for the receive time, and a user makes a network namespace. With `--close-sockets --network-namespaces 0` (55 steps) the five calls answer `ENODEV`, `ENETUNREACH`, `EOPNOTSUPP`, `ENOENT` and `ENOPROTOOPT`, the namespace `EINVAL`, and every other step passes as before. The two criteria left are runs that take long.
 
 ## Alternatives considered
 
@@ -45,7 +45,7 @@ Off by default: it would break templates that work today, and nothing tells thei
 
 ## Acceptance criteria
 
-- [ ] A template sets each option; the sandbox's sentry starts with it, and a start without the sentry that names one is refused.
+- [x] A template sets each option; the sandbox's sentry starts with it, and a start without the sentry that names one is refused.
 - [x] With a feature off, its calls answer as listed and the filter refuses its numbers.
 - [ ] The language suites pass with the defaults.
 - [ ] The cost of a copy in place of the pages is a row of the measurements.

@@ -15,6 +15,9 @@
 //!
 //! further.24-streams-over-checkpoints: a guest's open streams live through its checkpoints, each
 //! byte once and in order, and a fork's child starts with none of them.
+//!
+//! further.28-held-stream-and-idle-time: a stream without a byte keeps its sandbox running past the
+//! sandbox's idle time, which runs from the stream's close.
 
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -27,9 +30,9 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::ensure;
-use crate::node::{Node, NodeSetup};
+use crate::node::{Node, NodeSetup, TEMPLATE};
 use crate::runner::Outcome;
-use crate::steps::{Ctx, boot_request, code_of, id_of, state};
+use crate::steps::{Ctx, boot_request, code_of, id_of, model, state, until_state};
 
 /// How long a stream may take to end once its request was sent: far below the ingress's cut of
 /// an idle stream, so a close that does not reach the client fails here.
@@ -203,6 +206,115 @@ async fn echoes(stream: &mut PortStream, text: &str) -> Outcome {
         .ctx("an echo")?;
     ensure!(back == text.as_bytes(), "{text:?} came back as {back:?}");
     Ok(())
+}
+
+/// A service that says back what it is told, for streams to the port of a guest: the guest
+/// program in a real guest, and a service of this process for a simulated one, whose ports are the
+/// host's.
+pub struct Echoes {
+    /// The host's, where the guests are simulated.
+    host: Option<u16>,
+}
+
+/// An open stream of an [`Echoes`], and the service in the guest that holds its other end.
+pub struct EchoStream {
+    stream: PortStream,
+    _service: Option<Execution>,
+}
+
+impl Echoes {
+    pub fn start() -> Result<Echoes, String> {
+        if crate::real::is_real() {
+            crate::isolation::program()?;
+            return Ok(Echoes { host: None });
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).ctx("the host's service")?;
+        let port = listener.local_addr().ctx("the host's service")?.port();
+        // It ends with the scenario's process.
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut back = stream.try_clone()?;
+                    std::io::copy(&mut &stream, &mut back)
+                });
+            }
+        });
+        Ok(Echoes { host: Some(port) })
+    }
+
+    /// A stream to the service, which answered on it.
+    pub async fn stream(&self, client: &Client, id: &SandboxId) -> Result<EchoStream, String> {
+        let (port, service) = match self.host {
+            Some(port) => (port, None),
+            None => (GUEST_SERVICE_PORT, echo_service(client, id).await.ok()),
+        };
+        let mut target = client.data_plane(id).await.ctx("the data plane")?;
+        let mut stream = open(client, &mut target, port).await?;
+        echoes(&mut stream, "opened").await?;
+        Ok(EchoStream {
+            stream,
+            _service: service,
+        })
+    }
+}
+
+impl EchoStream {
+    pub fn stream(&mut self) -> &mut PortStream {
+        &mut self.stream
+    }
+
+    /// Sends `text` and reads it back.
+    pub async fn turn(&mut self, text: &str) -> Outcome {
+        echoes(&mut self.stream, text).await
+    }
+
+    /// The stream ends, within [`ECHO_WITHIN`].
+    pub async fn ends(&mut self) -> Outcome {
+        match ends_after(&mut self.stream, ECHO_WITHIN).await? {
+            Some(_) => Ok(()),
+            None => Err("the stream to the guest's port did not end".to_owned()),
+        }
+    }
+}
+
+/// The idle time of the sandbox that holds a stream, how much longer the stream is held, and how
+/// long after the idle time the pause may come.
+const IDLE: Duration = Duration::from_secs(10);
+const HELD_PAST: Duration = Duration::from_secs(8);
+const IDLE_PAUSE: Duration = Duration::from_secs(60);
+
+pub fn a_held_stream_holds_the_idle_time() -> Outcome {
+    let service = Echoes::start()?;
+    let node = Node::standalone("node-a")?;
+    let client = node.client()?;
+    node.block_on(async {
+        let request = model(json!({
+            "source": {"kind": "boot", "template": TEMPLATE},
+            "lifecycle": {"idle_timeout_secs": IDLE.as_secs()}
+        }))?;
+        let id = id_of(&client.create_sandbox(&request).await.ctx("create")?)?;
+        let mut held = service.stream(&client, &id).await?;
+        tokio::time::sleep(IDLE + HELD_PAST).await;
+        let read = client.get_sandbox(&id).await.ctx("get")?;
+        ensure!(
+            state(&read) == "running",
+            "under an open stream the sandbox reads `{}`",
+            state(&read)
+        );
+        echoes(&mut held.stream, "still here").await?;
+        drop(held);
+        let closed = Instant::now();
+        until_state(&client, &id, &["paused"], IDLE + IDLE_PAUSE).await?;
+        let paused = closed.elapsed();
+        println!("  paused {:.1} s after the close", paused.as_secs_f64());
+        // A second for the clocks' rounding.
+        ensure!(
+            paused + Duration::from_secs(1) >= IDLE,
+            "the sandbox paused {paused:?} after the close, before its idle time"
+        );
+        client.delete_sandbox(&id).await.ctx("delete")?;
+        Ok(())
+    })
 }
 
 /// How long `stream` stays open without a byte, at most `most`: `None` where it outlives that.

@@ -269,7 +269,7 @@ fn a_reason_is_final_where_another_try_would_fail_the_same() {
 
 #[test]
 fn final_failures_are_not_tried_again_and_others_wait_longer_each_time() {
-    let mut r = row(NOW + 1);
+    let mut r = row(NOW + 7_200_000);
     r.failures = vec![
         failure("a", MigrationReason::Aborted, NOW),
         failure("b", MigrationReason::NoTarget, NOW - 59_000),
@@ -287,9 +287,15 @@ fn final_failures_are_not_tried_again_and_others_wait_longer_each_time() {
     let v = node(Drain::Draining, roster.to_vec());
     assert_eq!(started(decided(&r, Some(&v), &moves)), ["c", "e"]);
     assert_eq!(
-        [1, 2, 3, 4, 5, 40].map(pause_ms),
+        [1, 2, 3, 4, 5, 40].map(|tries| pause_ms(tries, 7_200_000)),
         [60_000, 120_000, 240_000, 480_000, 600_000, 600_000]
     );
+    // Half of what was left, where that is less, and some seconds at least.
+    assert_eq!(
+        [1_000_000, 300_000, 30_000, 8_000, 0, -1].map(|left| pause_ms(40, left)),
+        [500_000, 150_000, 15_000, 5_000, 5_000, 5_000]
+    );
+    assert_eq!(pause_ms(1, 300_000), 60_000);
 }
 
 #[test]
@@ -674,6 +680,50 @@ async fn a_refused_start_is_named_and_not_repeated_in_every_round() {
     assert_eq!((row.started, row.state), (0, EvacuationState::Running));
     sweep.rig.api.state.lock().migrate_refused = None;
     assert_eq!(sweep.round().await, 1);
+}
+
+/// Room that comes free before the end is found, also in an evacuation of half a minute: each try
+/// is a migration of its own, and not the answer of the one that failed.
+#[tokio::test]
+async fn a_short_evacuation_tries_a_sandbox_several_times() {
+    let mut sweep = Sweep::of(1).await;
+    let start = sweep.rig.clock.now_ms();
+    sweep.rig.store.state.lock().evacuations[0].deadline_at = start + 30_000;
+    sweep.rig.api.state.lock().migrate_refused = Some(InternalErrorCode::CapacityUnavailable);
+    let mut tried = Vec::new();
+    for second in 0..28 {
+        assert_eq!(sweep.round().await, 0);
+        tried.resize(migration(&sweep, 1).len(), second);
+        sweep.wait(1_000);
+    }
+    assert_eq!(tried, [0, 15, 23]);
+    sweep.rig.api.state.lock().migrate_refused = None;
+    assert_eq!(sweep.round().await, 1);
+    let asked = migration(&sweep, 1);
+    let keys: BTreeSet<&String> = asked.iter().map(|(_, key)| key).collect();
+    assert_eq!((asked.len(), keys.len()), (4, 4));
+}
+
+/// A try without an answer may have begun: the next holder of the tenure, which knows the row
+/// alone, asks for it under the same key.
+#[tokio::test]
+async fn the_next_holder_asks_again_under_the_same_key() {
+    use crate::testkit::{retryable, unanswered};
+
+    let mut sweep = Sweep::of(1).await;
+    let refused = retryable(InternalErrorCode::CapacityUnavailable);
+    let answers = [Err(refused), Err(unanswered())];
+    sweep.rig.api.state.lock().migrate_answers = [(sid("tenant01", 1), answers.into())].into();
+    assert_eq!(sweep.round().await, 0);
+    sweep.wait(60_000);
+    assert_eq!(sweep.round().await, 0);
+    sweep.memory = EvacuationMemory::default();
+    sweep.wait(5_000);
+    assert_eq!(sweep.round().await, 1);
+    let asked = migration(&sweep, 1);
+    assert_eq!(asked.len(), 3);
+    assert_ne!(asked[0].1, asked[1].1, "another try");
+    assert_eq!(asked[1], asked[2], "the same try");
 }
 
 #[tokio::test]

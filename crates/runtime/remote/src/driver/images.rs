@@ -34,6 +34,7 @@ use agentrun_artifact_format::{
 };
 use agentrun_error::BoxError;
 use agentrun_identity::{ChainIdentity, CopyId};
+use agentrun_layer_codec::HeldDisk;
 use agentrun_pager::{PrefaultStop, ReadRecord};
 use agentrun_remote_reads::{ObjectRef, RangeBroker, ReadKind};
 use agentrun_ublk::BlockBacking;
@@ -42,10 +43,11 @@ use tokio::runtime::Handle;
 use tokio::task::JoinSet;
 
 use super::shared::Membership;
+use crate::chains::LowestLayers;
 use crate::error::{RemoteError, Result};
 use crate::hot::{DiskMap, Piece, pieces_of, requests};
-use crate::metrics::METRICS;
-use crate::records::backing::{DiskReadRecord, Grant, ImageReadsRef, lower_reads};
+use crate::metrics::{HeldBaseOutcome, METRICS};
+use crate::records::backing::{DiskReadRecord, Grant, HeldBase, ImageReadsRef, lower_reads};
 use crate::records::{RecordDir, RecordVersion};
 
 /// The requests of one start's playback at once: what is on the wire is the scheduler's bound.
@@ -54,7 +56,8 @@ pub const PLAYED_AT_ONCE: usize = 128;
 /// The most bytes played back of one disk or image, where the settings name no budget.
 pub const PLAYED_BYTES: u64 = 1 << 30;
 
-/// The flat file of an image the node holds decoded, read in place of its chain.
+/// The flat file of an image the node holds decoded, read in place of its chain, or in place of the
+/// lowest layers of a longer one.
 #[derive(Debug)]
 pub(super) struct HeldImage {
     file: File,
@@ -65,24 +68,56 @@ pub(super) struct HeldImage {
 impl HeldImage {
     /// Opens `path`, which must hold `size` bytes.
     pub(super) fn open(path: &Path, size: u64) -> Result<Self> {
-        let refused = |reason: String| RemoteError::refused(reason, false);
-        let file = File::open(path)
-            .map_err(|error| refused(format!("the decoded image {}: {error}", path.display())))?;
-        let held = file
-            .metadata()
-            .map_err(|error| refused(format!("the decoded image {}: {error}", path.display())))?
-            .len();
-        if held != size {
-            return Err(refused(format!(
-                "the decoded image {} holds {held} bytes, not the {size} its chain holds",
-                path.display()
-            )));
+        let image = HeldImage::of(path)?;
+        if image.size != size {
+            return Err(RemoteError::refused(
+                format!(
+                    "the decoded image {} holds {} bytes, not the {size} its chain holds",
+                    path.display(),
+                    image.size
+                ),
+                false,
+            ));
         }
+        Ok(image)
+    }
+
+    /// Opens `path`, whatever its size is.
+    pub(super) fn of(path: &Path) -> Result<Self> {
+        let refused = |error: std::io::Error| {
+            RemoteError::refused(
+                format!("the decoded image {}: {error}", path.display()),
+                false,
+            )
+        };
+        let file = File::open(path).map_err(refused)?;
+        let size = file.metadata().map_err(refused)?.len();
         Ok(HeldImage {
             file,
             path: path.to_path_buf(),
             size,
         })
+    }
+}
+
+/// The disk that the layers of a chain lie on, its reads counted.
+impl HeldDisk for HeldImage {
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), BoxError> {
+        BlockBacking::read_at(self, offset, buf)?;
+        METRICS.held_base_read_bytes_total.add(buf.len() as u64);
+        Ok(())
+    }
+
+    fn read_now(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, BoxError> {
+        let read = BlockBacking::read_now(self, offset, buf)?;
+        if read {
+            METRICS.held_base_read_bytes_total.add(buf.len() as u64);
+        }
+        Ok(read)
     }
 }
 
@@ -102,6 +137,22 @@ impl BlockBacking for HeldImage {
     fn read_now(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<bool, BoxError> {
         agentrun_remote_reads::read_exact_nowait(&self.file, offset, buf)
             .map_err(|error| self.read_failed(error))
+    }
+}
+
+/// The disk of a chain's lowest layers that `named` says this node holds, opened. None, counted,
+/// where its file does not open: whoever reads the chain then reads it whole.
+pub(super) fn lowest_layers(named: &HeldBase) -> Option<LowestLayers> {
+    match HeldImage::of(&named.image) {
+        Ok(image) => Some(LowestLayers {
+            disk: Arc::new(image),
+            layers: usize::try_from(named.layers).unwrap_or(usize::MAX),
+        }),
+        Err(error) => {
+            METRICS.held_bases_total.with(HeldBaseOutcome::Gone).inc();
+            tracing::warn!(%error, "the held image of a chain's lowest layers does not open: the whole chain is read");
+            None
+        }
     }
 }
 

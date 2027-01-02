@@ -161,8 +161,8 @@ stays paused with its files and its row is `quarantined`.
 
 A capture that succeeded is settled by what failed after it. A failure to read the pager's record of what the guest read
 costs only the hint: the checkpoint is sealed without it. A failure of the source's `after_restore` hook is reported, and the
-checkpoint stands. A failure to read the pager's record of the pages the guest gave back, or of any other step that plans or
-prepares the seal, settles the seal as a failed preparation (above): the operation ends `failed`, and the capture's files are
+checkpoint stands. A failure of any step that plans or
+prepares the seal settles the seal as a failed preparation (above): the operation ends `failed`, and the capture's files are
 named by no row. The node's sweep removes them once they are older than `orphan_age_guard_secs` (600). Every failure after
 the VMM's write settles through this path, so no row is left in a capturing state
 ([D-55](../decisions/register.md#deviations-from-sandbox-lab)).

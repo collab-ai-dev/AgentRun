@@ -252,6 +252,7 @@ fn capture(dir: &Path, memory: MemoryForm) -> CaptureRequest<'_> {
     CaptureRequest {
         dir,
         memory,
+        discards: None,
         deadline: Instant::now() + Duration::from_secs(30),
     }
 }

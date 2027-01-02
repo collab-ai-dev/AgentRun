@@ -90,17 +90,23 @@ pub fn find_userfaultfd(pid: i32) -> io::Result<i32> {
     find_link(&format!("/proc/{pid}/fd"), USERFAULTFD_LINK)
 }
 
-/// The one entry of directory `dir` whose link reads `target`.
+/// The one entry of directory `dir` whose link reads `target`. Where none does and a link could not
+/// be read, that is the error: a process that may not trace another is told of no link of its.
 pub(crate) fn find_link(dir: &str, target: &str) -> io::Result<i32> {
-    let mut found = None;
+    let (mut found, mut unread) = (None, None);
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let Ok(number) = entry.file_name().to_string_lossy().parse::<i32>() else {
             continue;
         };
-        // A descriptor closed while the directory is read has no link to read.
-        let Ok(link) = std::fs::read_link(entry.path()) else {
-            continue;
+        let link = match std::fs::read_link(entry.path()) {
+            Ok(link) => link,
+            // A descriptor closed while the directory is read has no link to read.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                unread = Some(error);
+                continue;
+            }
         };
         if link.as_os_str() == target {
             if found.is_some() {
@@ -112,7 +118,9 @@ pub(crate) fn find_link(dir: &str, target: &str) -> io::Result<i32> {
             found = Some(number);
         }
     }
-    found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no userfaultfd"))
+    found.ok_or_else(|| {
+        unread.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no userfaultfd"))
+    })
 }
 
 #[cfg(test)]

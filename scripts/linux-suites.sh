@@ -223,13 +223,13 @@ named_suites=(
     "remote-memory lib|-p agentrun-pager --lib|--test-threads 32"
     "remote-memory pager|-p agentrun-pager --test paging|--test-threads 8"
     "artifact-range|-p agentrun-remote-reads|--test-threads 32"
-    "node pager|-|the remote process opens no userfaultfd memory backing (the pager is built and off; a memory backing needs a memory device), so no backing is armed for the VMM it names"
-    "pager takeover|-|with no userfaultfd memory backing, no replacement remote process takes a guest's fault descriptor over from its VMM"
+    "node pager|-p agentrun-remote --test paged|--test-threads 1"
+    "pager takeover|-p agentrun-remote --test paged goes_on_under_the_next_one|--test-threads 1"
     "memory device|-p agentrun-daemon --test remote_reads restore|a_memory_device --test-threads 1"
     "rootfs backing|-p agentrun-remote --test restart|--test-threads 4"
     "publication|-p agentrun-publication --test publish|--test-threads 4"
     "fill|-p agentrun-daemon --test remote_reads the_node_stores_fills_and_flattens_through_the_remote_process|--test-threads 4"
-    "cross-node create|-|no suite starts a sandbox over a remote root on a real kernel; the acceptance scenarios of a cold restore do, with guests"
+    "cross-node create|-p agentrun-daemon --test remote_reads a_start_stands_on_a_served_root|--test-threads 1"
     "allocator|-p agentrun-allocator --lib|--test-threads 1"
 )
 # The privileged suites' verdicts, by "<package>|<target>|<filter>".

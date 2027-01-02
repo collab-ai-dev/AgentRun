@@ -931,7 +931,15 @@ pub fn firecracker_config(
         ruleset: RulesetInputs {
             vmm_binary: binary.clone(),
             read_only_dirs: inputs.read_only_dirs(settings.kernel.as_deref()),
-            devices: vec![PathBuf::from("/dev/kvm")],
+            devices: [
+                Some("/dev/kvm"),
+                // The VMM of a paged guest makes the descriptor that its pager is given.
+                (features.proofs.pager).then_some("/dev/userfaultfd"),
+            ]
+            .into_iter()
+            .flatten()
+            .map(PathBuf::from)
+            .collect(),
             ..RulesetInputs::default()
         },
         // A VMM spawned before its VM is known gets its own directory in each, and a start lays

@@ -52,6 +52,9 @@ pub const RESTORE_STATE: &str = "restore.vmstate";
 pub const RESTORE_MEMORY: &str = "restore.memory";
 /// The node of a restore's memory device in the run directory.
 pub const RESTORE_MEMORY_DEVICE: &str = "restore.memory-device";
+/// The link of a restore's pager's socket in the run directory: a name of its own there, as the
+/// socket's own path may be longer than an address holds.
+pub const RESTORE_PAGER: &str = "restore.pager";
 
 /// The link name of drive `index` in the run directory.
 pub fn drive_link(index: usize) -> String {

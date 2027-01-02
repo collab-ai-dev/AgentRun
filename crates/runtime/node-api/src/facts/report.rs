@@ -29,7 +29,7 @@ use agentrun_node::{
 };
 use agentrun_placement_actor::PlacementActor;
 use agentrun_scheduling::{SharedMap, standard_catalog};
-use agentrun_vmm_driver::Driver;
+use agentrun_vmm_driver::{Driver, StockDepth};
 use ahash::AHashMap;
 use snafu::ResultExt;
 
@@ -278,6 +278,15 @@ pub(crate) struct Vitals {
     /// a share that moves all the time makes no report of its own; and it is no part of the room,
     /// whose revision a scheduler forgets its refusals by.
     pub(crate) cpu: Option<facts::HostCpu>,
+    /// How full the stocks for the next starts are. Read at the beat as the CPUs are, and in quarters,
+    /// so that a node whose stocks are kept full says nothing of the starts that take from them.
+    pub(crate) stocks: Option<facts::StartStocks>,
+}
+
+/// `depth` in quarters of what the stock keeps ready, rounded up.
+fn quarters(depth: StockDepth) -> u32 {
+    let wanted = depth.wanted.max(1);
+    count((depth.ready.min(wanted) * 4).div_ceil(wanted))
 }
 
 impl Vitals {
@@ -307,6 +316,7 @@ impl Vitals {
             range_provider,
             disk: None,
             cpu: None,
+            stocks: None,
         }
     }
 
@@ -342,6 +352,7 @@ impl Vitals {
                 )
             });
         let stated = |bytes: u64| bytes - bytes % DISK_STEP;
+        let (processes, slots) = engine.start_stocks();
         Ok(Vitals {
             disk: engine.free_disk().map(|free| facts::DiskState {
                 free_sandbox_bytes: stated(free.sandbox_bytes),
@@ -351,6 +362,10 @@ impl Vitals {
                 cpus: cpu.cpus,
                 busy_64ths: u32::try_from(u64::from(cpu.busy_ppm) * 64 / 1_000_000).unwrap_or(64),
                 threads_per_core: cpu.threads_per_core,
+            }),
+            stocks: (processes.is_some() || slots.is_some()).then(|| facts::StartStocks {
+                processes_4ths: processes.map(quarters),
+                slots_4ths: slots.map(quarters),
             }),
             ..Vitals::of(holdings, held_images(engine)?, mounts, range_provider)
         })
@@ -445,6 +460,7 @@ impl StateSnapshot {
                 draining: host.draining,
                 drain_progress: progress as i32,
                 host_cpu: vitals.cpu,
+                start_stocks: vitals.stocks,
             },
             counts: facts::SandboxCounts {
                 running: room.rows.running as u64,

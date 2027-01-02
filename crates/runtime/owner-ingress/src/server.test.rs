@@ -8,7 +8,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::*;
-use crate::service::tests::{forwarded_request, harness};
+use crate::config::IngressConfig;
+use crate::service::tests::{FakeGuest, forwarded_request, harness, harness_with};
 use crate::support::{connect_ticket, ingress_ticket, port_ticket, run, running, sandbox};
 
 async fn start() -> (
@@ -270,6 +271,38 @@ async fn a_websocket_over_http2_gets_the_answer_to_the_key_its_client_sent() {
 async fn a_websocket_over_http2_without_a_key_gets_no_answer_to_the_key_made_here() {
     let response = forwarded_connect(None).await;
     assert!(!response.headers().contains_key("sec-websocket-accept"));
+}
+
+/// The rest of the body may lie in the sockets between, where the sender takes it for read.
+#[tokio::test]
+async fn an_answer_before_the_end_of_the_body_says_that_the_connection_closes() {
+    let guest = FakeGuest {
+        after_the_head: Some(
+            "OK\nHTTP/1.1 413 Content Too Large\r\nconnection: close\r\ncontent-length: 8\r\n\r\ntoo long",
+        ),
+        ..FakeGuest::default()
+    };
+    let h = harness_with(IngressConfig::default(), guest);
+    let (address, h, _accepting) = start_with(ListenerTransport::cleartext(), h).await;
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let forwarded = forwarded_request(&token, 8080, "/refuse", Method::POST);
+    let mut head = format!(
+        "POST {} HTTP/1.1\r\ncontent-length: 1048576\r\n",
+        forwarded.uri()
+    );
+    for (name, value) in forwarded.headers() {
+        head.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
+    }
+    head.push_str("\r\n");
+    let mut stream = TcpStream::connect(address).await.unwrap();
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&[7; 16 * 1024]).await.unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).await.unwrap();
+    let answer = String::from_utf8(answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
+    assert!(answer.contains("connection: close\r\n"), "{answer}");
+    assert!(answer.ends_with("\r\n\r\ntoo long"), "{answer}");
 }
 
 #[tokio::test]

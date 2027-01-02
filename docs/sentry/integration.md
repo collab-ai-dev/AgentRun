@@ -40,7 +40,9 @@ writable disk under the overlay: the kernel writes back and reclaims what a tena
 5. Mount a tmpfs (`nosuid,nodev`) at `/run` with `mode=0755,size=64m`, and one at `/dev/shm` with `mode=1777` and the bound of
 `agentrun_dev_shm` (`size=<MiB>m`; absent, `size=25%`; a value that is not a number of MiB above 0 fails the tree's preparation). With a range, both add `uid=` and `gid=` of the range's first ID, the tenant's root.
 
-6. Bind the guest's `/run/agentrun-tools` at the tree's `/run/agentrun-tools` and remount it `ro,nosuid,nodev`.
+6. Bind the guest's `/run/agentrun-tools`, `/run/agentrun-agent` and `/run/agentrun` at the same paths of the tree and remount each
+`ro,nosuid,nodev`. The last holds the environment file ([guest/linux-agent.md](../guest/linux-agent.md#environment)): mode 0700, and
+the tenant's root's.
 
 7. Replace a `resolv.conf` link by an empty file, which the network init writes; make `/etc/machine-id` a link to the guest's machine
 ID file. A read-only `/etc` keeps what the image shipped.

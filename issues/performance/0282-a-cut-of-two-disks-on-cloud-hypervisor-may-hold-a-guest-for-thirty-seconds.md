@@ -3,11 +3,11 @@ id: 282
 title: "A cut of two disks on Cloud Hypervisor may hold a guest still for 30 s where one of its disk requests hangs"
 type: performance
 labels: [type/performance, area/vmm, priority/p3, needs/x86-kvm]
-status: open
+status: closed
 opened: 2026-12-30
-closed: null
+closed: 2027-01-02
 milestone: none
-resolution: null
+resolution: "the drives end their requests while the vCPUs run, and the guest is paused after; a request that hangs refuses the cut and stops nobody"
 ---
 
 ## Summary
@@ -37,15 +37,15 @@ The stop around two cuts is bounded by `local_cow.settle_wait_ms`, as the cut of
 
 The bound of a cut is the field `settle_ms` of `vm.local-cow-update`, which a patch of this repository added. `vm.pause` is upstream's request and has no body. It pauses the vCPUs first and then each device, and a block device waits for its active requests.
 
-## Proposed next steps
+## What was built
 
-1. Give `vm.pause` an optional bound for the block devices, in a patch of its own; a pause past it resumes what it paused and answers an error.
-2. Send the bound from the driver around a cut of two disks only. A capture keeps the 30 s: its caller waits longer, and a refused capture costs more.
+`vm.pause-settled {"settle_ms": <ms>}`, a request of its own in the patched Cloud Hypervisor. The drives take no new request first, and the active ones of all have that long to end while the vCPUs run. Where one is left the request is refused and the guest never stood still: better than a bound on the stop, which would hold the guest for that long. The driver sends it, with `local_cow.settle_wait_ms`, around a cut of two disks only, and answers `not_applied` where the VMM refuses it and says that the guest runs. A capture keeps `vm.pause` and its 30 s: its caller waits longer, and a refused capture costs more.
 
 ## Acceptance criteria
 
-- [ ] A patch test holds a request of a block device, asks for a bounded pause, and finds the guest running again after the bound.
-- [ ] The driver's test of a cut of two disks reads the bound in the request.
+- [x] A patch test holds a request of one of two drives, has both settle, and finds both serving again after the bound, neither paused.
+- [x] The driver's test of a cut of two disks reads the bound in the request, and a refused one leaves the guest running with no disk cut.
+- [x] A real guest that writes is paused so, and a second such pause is refused without waking its drives.
 
 ## References
 

@@ -54,7 +54,7 @@ that states a class (CPU template, restore format) the checkpoint's memory does 
 decoded image, then the node the sandbox left, then the most guests of the size that still fit, then free memory; a node with no facts yet
 ranks last and its own ledger answers. At most 3 are tried. Not built: the fault board's band as the first key, the debit of this replica's
 own plans before the next report, template locality and the agent wire. A migration takes the first target alone and records it with the
-operation; one its target refuses ends `no_target`, and the evacuation sweep starts it again after 60 s over fresh facts.
+operation; one its target refuses ends `no_target`, and the evacuation sweep starts it again over fresh facts after 60 s, or after half of the time that is left where that is less.
 
 An archived resume runs each attempt within the caller's request (180 s) rather than in a detached task; a target that refuses before any
 effect is reverted and the next tried at a higher tenancy; one whose outcome is unknown leaves the anchor pending for the settler and

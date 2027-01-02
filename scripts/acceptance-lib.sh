@@ -106,6 +106,20 @@ acc_expect() {
   return 1
 }
 
+# acc_vsock_device <firecracker|cloud-hypervisor> <binary> <kernel> <bench> <guest program>: the loads
+# of guests on the VMM's vsock device, on a guest that the bench boots by hand.
+acc_vsock_device() {
+  local log="${ACC_REPORT_DIR}/vsock-device.log"
+  if [[ ! -x "$4" || ! -x "$5" ]]; then
+    acc_fail "the loads on the vsock device: $4, or $5 for the guest, is not built"
+  elif "$4" --vmm "$1" --binary "$(readlink -f "$2")" --kernel "$(readlink -f "$3")" --guest-program "$5" \
+    > "${ACC_REPORT_DIR}/vsock-device.json" 2> "${log}"; then
+    acc_pass "the loads on the vsock device"
+  else
+    acc_fail "the loads on the vsock device: $(grep -m1 -E "WRONG|^agentrun-bench" "${log}" || tail -1 "${log}")"
+  fi
+}
+
 # acc_now_ms: the wall clock in milliseconds, from bash's own clock. `date +%s%3N` is not portable:
 # a coreutils such as uutils ignores the width of %3N.
 acc_now_ms() {
@@ -3010,8 +3024,8 @@ acc_pool_stock() {
 # the network process) and, where the file still names a deployment's address, its peer endpoint
 # on loopback (the port after those). Dies unless acc_slot_claim ran first: a node takes a native
 # plane only through a claim. Also gives the node a drill's stocks (acc_pool_stock), and applies
-# what the environment asks of every node: ACC_NODE_LANDLOCK, ACC_CAPTURE_WRITES and
-# ACC_VMM_LANDLOCK (a step this tree cannot take).
+# what the environment asks of every node: ACC_NODE_LANDLOCK and ACC_CAPTURE_WRITES. A VMM always
+# runs under its Landlock ruleset, so a run that asks for another choice dies.
 acc_native_plane() {
   local config="$1" index="${2:-0}" plane prefix uid profile peer
   [[ "${ACC_SLOT_HELD:-0}" == 1 && "${ACC_SLOT:-}" =~ ^[0-9]+$ ]] \
@@ -3045,10 +3059,8 @@ acc_native_plane() {
   acc_pool_stock "${config}"
   [[ -n "${ACC_NODE_LANDLOCK:-}" ]] && acc_toml_set "${config}" node landlock "\"${ACC_NODE_LANDLOCK}\""
   [[ -n "${ACC_CAPTURE_WRITES:-}" ]] && acc_toml_set "${config}" vmm capture_writes "\"${ACC_CAPTURE_WRITES}\""
-  if [[ -n "${ACC_VMM_LANDLOCK:-}" ]]; then
-    acc_unported "ACC_VMM_LANDLOCK=${ACC_VMM_LANDLOCK}" \
-      "the node file has no per-VMM Landlock choice: node.landlock covers the network and remote processes and egress workers only"
-  fi
+  [[ -z "${ACC_VMM_LANDLOCK:-}" || "${ACC_VMM_LANDLOCK}" == required ]] \
+    || acc_die "ACC_VMM_LANDLOCK=${ACC_VMM_LANDLOCK}: every VMM runs under its Landlock ruleset, and no setting changes that"
   ACC_LAST_PLANE_CONFIG="${config}"
   ACC_LAST_PLANE_INDEX="${index}"
   _acc_add_config "${config}"

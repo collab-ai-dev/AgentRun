@@ -42,4 +42,13 @@ fn what_an_import_installed_is_held_beside_what_the_node_published() {
     assert_eq!(held.objects.len(), 2);
     assert_eq!(held.documents.len(), 2);
     assert_eq!(held.roots, paths(&["/data0/published/roots"]));
+
+    // The objects of a template that the node file declares are read where they lie.
+    let templates = paths(&["/srv/templates/base", "/data0/hydrated"]);
+    let with = held.clone().with_templates(&templates);
+    assert_eq!(
+        with.objects,
+        [held.objects.clone(), paths(&["/srv/templates/base"])].concat()
+    );
+    assert_eq!((with.documents, with.roots), (held.documents, held.roots));
 }

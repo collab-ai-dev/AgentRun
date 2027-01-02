@@ -444,7 +444,12 @@ mod linux {
         let after = guest.await_tick(mark);
         let mark = guest.console_text().len();
         let after = guest.await_tick(mark).max(after);
-        guest.put_empty(endpoint::PAUSE);
+        // This pause has the drives end their requests while the guest still writes. A second one
+        // is refused, and wakes no drive of the paused guest: the seal below finds them parked.
+        let settled = serde_json::json!({ "settle_ms": 10_000 });
+        guest.put(endpoint::PAUSE_SETTLED, &settled);
+        let again = (guest.vmm.client).put(endpoint::PAUSE_SETTLED, &settled, &[], soon());
+        assert!(format!("{again:?}").contains("Paused"), "{again:?}");
         guest.put(
             endpoint::LOCAL_COW_UPDATE,
             &serde_json::to_value(LocalCowUpdate::seal("data")).unwrap(),

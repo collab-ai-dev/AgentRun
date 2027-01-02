@@ -6,12 +6,13 @@
 //! leaves the overlay to this step, which mounts it over copies of the lower and the disk that
 //! carry the layers' namespace (the tenant's range, and the guest's root as the disk's 65536). Then,
 //! in the tree: `/proc`, `/sys`, `/dev`, `/run` and `/tmp` (mode 1777); a tmpfs at `/run` and at
-//! `/dev/shm`, owned by the range's first ID where there is a range; the tools bound read-only; the
+//! `/dev/shm`, owned by the range's first ID where there is a range; the tools, the agent's own
+//! directory and the environment file's bound read-only; the
 //! resolver file and the machine ID link. Every path is taken within the tree: a component that is
 //! a symbolic link refuses the step.
 
 use agentrun_guest_wire::BootArguments;
-use agentrun_guest_wire::boot::{AGENT_RUN_DIR, TOOLS_MOUNT};
+use agentrun_guest_wire::boot::{AGENT_RUN_DIR, ENVIRONMENT_DIR, TOOLS_MOUNT};
 
 /// The tenant's tree.
 pub const TENANT_TREE: &str = "/run/agentrun-tenant";
@@ -56,6 +57,9 @@ pub enum Step {
     Chmod { path: String, mode: u32 },
     /// A tmpfs mounted `nosuid,nodev`.
     Tmpfs { target: String, data: String },
+    /// A directory of the guest's own, made with mode 0700, which the tenant's root owns: `owner`
+    /// of a tenant with a range, else the guest's.
+    MakePrivate { path: String, owner: Option<u32> },
     /// A bind remounted `ro,nosuid,nodev`.
     BindReadOnly { source: String, target: String },
     /// The resolver file and the machine ID link, best effort.
@@ -125,6 +129,15 @@ pub fn plan(boot: &BootArguments) -> Result<Vec<Step>, String> {
     steps.push(Step::BindReadOnly {
         source: AGENT_RUN_DIR.to_string(),
         target: tree(AGENT_RUN_DIR),
+    });
+    // The agent replaces the file by a rename, so the tenant's tree has the directory.
+    steps.push(Step::MakePrivate {
+        path: ENVIRONMENT_DIR.to_string(),
+        owner: sentry.user_namespace.then_some(RANGE_FIRST),
+    });
+    steps.push(Step::BindReadOnly {
+        source: ENVIRONMENT_DIR.to_string(),
+        target: tree(ENVIRONMENT_DIR),
     });
     steps.push(Step::EtcFixes);
     Ok(steps)
@@ -317,6 +330,18 @@ mod linux {
                     options(data)?.as_c_str(),
                 )
                 .map_err(errno(format!("mount a tmpfs at {target}")))?;
+            }
+            Step::MakePrivate { path, owner } => {
+                use std::os::unix::fs::DirBuilderExt as _;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(path)
+                    .map_err(system(format!("make {path}")))?;
+                if let Some(owner) = owner {
+                    std::os::unix::fs::chown(path, Some(*owner), Some(*owner))
+                        .map_err(system(format!("give {path} to the tenant's root")))?;
+                }
             }
             Step::BindReadOnly { source, target } => {
                 within(target)?;

@@ -48,8 +48,8 @@ pub use control::{
 pub use error::Error;
 pub use forward::{ForwardPrelude, ForwardRefusal, ForwardReply};
 pub use frame::{
-    FRAME_HEADER_BYTES, FrameBuffer, MAX_PAYLOAD_BYTES, frame_header, payload_length, read_frame,
-    split_frame,
+    FRAME_HEADER_BYTES, FrameBuffer, MAX_PAYLOAD_BYTES, MAX_STREAMED_ANSWER_BYTES, frame_header,
+    payload_length, read_frame, split_frame,
 };
 pub use handshake::{LowerExpectation, ReadyExpectation, RootExpectation, VolumeExpectation};
 pub use idempotency::IdempotencyKey;

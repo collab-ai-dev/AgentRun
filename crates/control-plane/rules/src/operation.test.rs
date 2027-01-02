@@ -1,10 +1,11 @@
 use agentrun_internal_api::models::{
     ArtifactKind, ArtifactProgress, ArtifactProgressState, ArtifactStageRequest, CoordinatorPlan,
     InternalError, InternalErrorCode, InternalOperationChild, InternalOperationView,
-    NodeForkSourceRequest, NodeMutationRequest, NodePublishStartup, NodeTemplatePrepareRequest,
-    NodeTemplatePublishRequest, OperationChildState, OperationCreateRequest, OperationKind,
-    OperationPhase, OperationStatus, OperationUpdateRequest, PublishedStartupPlan,
-    RequestedCompletion, SandboxProgress, StartupSnapshotOf, TemplatePublishPlan, TemplateStart,
+    NodeForkSourceRequest, NodeMutationRequest, NodeNetworkInput, NodePublishStartup,
+    NodeTemplatePrepareRequest, NodeTemplatePublishRequest, OperationChildState,
+    OperationCreateRequest, OperationKind, OperationPhase, OperationStatus, OperationUpdateRequest,
+    PublishedStartupPlan, RequestedCompletion, SandboxProgress, StartupSnapshotOf,
+    TemplatePublishPlan, TemplateStart,
 };
 
 use super::{check_create, check_step};
@@ -288,6 +289,12 @@ fn the_parts_of_an_operation_agree() {
             }),
             ("another start", |r| {
                 asked(r).start = Some(TemplateStart::default());
+            }),
+            ("another network", |r| {
+                asked(r).network = Some(NodeNetworkInput {
+                    adapter_profile_version: 2,
+                    ..NodeNetworkInput::default()
+                });
             }),
             ("no checkpoint", |r| publish(r).request.startup = None),
             ("a checkpoint not recorded", |r| publish(r).startup = None),

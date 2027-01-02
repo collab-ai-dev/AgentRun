@@ -390,13 +390,15 @@ the first boot, the smoke program in each of the others. A kernel whose configur
 fuzz: 4 threads with the seeds `0x50800001` to `0x50800004` of a 32-bit xorshift (`<< 13`, `>> 17`, `<< 5`), each 100 batches of
 100 operations on a fresh address space; its draws and operations are below.
 
+`scripts/aspace-selftests.sh --firecracker BINARY --kernel VMLINUX` builds the programs from the patch and runs the three boots.
+
 **The test guest of the self-tests**:
 
 | Item | Rule |
 |---|---|
 | Kernel | Its resolved configuration lies beside it and holds `CONFIG_ASPACE_SWITCHER=y` (else the run is refused); `CONFIG_DEVTMPFS` and `CONFIG_FUSE_FS` built in (the `page` program mounts a FUSE file system of one file through `/dev/fuse`, and the initramfs holds no module); the memory controller of cgroup version 2 (`pressure` makes a bounded cgroup and expects an OOM kill). `CONFIG_IA32_EMULATION=y` decides whether the second boot runs |
 | Initramfs | A static busybox as `/bin/busybox` (a dynamic one is refused), the 13 programs at `/<name>`, the bare program `hello` beside the ELF runner, and `/init` |
-| `/init` | Mounts `proc`, `sysfs` and `devtmpfs`. Then by the words of `/proc/cmdline`: without `aspace=on`, runs `smoke disabled`; with `ia32_emulation=on`, runs `smoke ia32`; else runs the 13 programs in the order above (the ELF runner as `elf /hello`). Before each it prints `=== RUN <program>`, after it `=== RESULT <program> <status>` (`/smoke-disabled` and `/smoke-ia32` for the two modes); then `TESTS_DONE` and `reboot -f`, which ends Firecracker |
+| `/init` | Mounts `proc`, `sysfs` and `devtmpfs`, and raises the limit on open files to 65,536 (`lifecycle` holds 3,200 spaces). Then by the words of `/proc/cmdline`: without `aspace=on`, runs `smoke disabled`; with `ia32_emulation=on`, runs `smoke ia32`; else runs the 13 programs in the order above (the ELF runner as `elf /hello`). Before each it prints `=== RUN <program>`, after it `=== RESULT <program> <status>` (`/smoke-disabled` and `/smoke-ia32` for the two modes); then `TESTS_DONE` and `reboot -f`, which ends Firecracker |
 | What the programs set up themselves | `lifecycle` writes `/proc/sys/kernel/core_pattern` (`/tmp/aspace-core.%p`), makes `/tmp` and raises `RLIMIT_CORE` to 8 MiB for its 12 dumps; `page` makes `/tmp` (mode 1777) and its FUSE mount point; `io` needs a writable root for its temporary file, which the initramfs gives |
 | A boot passes | Its log holds `TESTS_DONE`; no line starts `FAIL` or holds `FAIL line`; no line holds `BUG:`, `WARNING:`, `KASAN:`, `possible circular` or `Kernel panic`. The first boot also holds exactly 13 `=== RESULT` lines, each with status 0; the second holds `=== RESULT /smoke-ia32 0`, the third `=== RESULT /smoke-disabled 0` |
 | Modes the runner does not run | `hardening --snapshot` (a capture and restore of the guest around it) and `hardening --injected` (a kernel with a test-only injection): each is a drill of its own, outside the gate |

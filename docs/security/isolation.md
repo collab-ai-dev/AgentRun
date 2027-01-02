@@ -84,7 +84,7 @@ revoke the old ceiling's policy version, which closes every running binding of i
 | Process | Account | Privilege |
 |---|---|---|
 | Control | root | Builds slots and the policy table; spawns VMMs; `NoNewPrivileges` and a `CapabilityBoundingSet` of what it uses (every VMM inherits that bound); no Landlock (it mounts slot namespaces and reaches VMMs an earlier process started) |
-| Remote | root | `NoNewPrivileges`, a bounding set; [a Landlock ruleset of its own](#the-rulesets-of-the-node-processes) |
+| Remote | root | `NoNewPrivileges`, a bounding set; `CAP_SYS_PTRACE` only until it has taken the `userfaultfd`s of the guests that the process before it paged ([takeover](../node/memory/layers.md#takeover)), before its ruleset and its first thread; [a Landlock ruleset of its own](#the-rulesets-of-the-node-processes) |
 | Network | `agentrun-net` | `CAP_NET_BIND_SERVICE`, `CAP_DAC_OVERRIDE`; `NoNewPrivileges`; `@system-service` system-call filter, with the three Landlock calls named beside it ([operations/units-and-manifests.md](../operations/units-and-manifests.md#node-units)); no namespace creation; [a Landlock ruleset of its own](#the-rulesets-of-the-node-processes) |
 | Egress workers | `agentrun-net`, transient units | `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_NET_BIND_SERVICE`; `NoNewPrivileges`; network namespaces only; [a Landlock ruleset each](#the-rulesets-of-the-node-processes) |
 | Public ingress | `agentrun-ingress` | No capability; `NoNewPrivileges`; read-only configuration |
@@ -101,7 +101,7 @@ sockets (ABI 6), but the sockets where the service manager's own is abstract.
 |---|---|---|---|---|
 | Network | The directories of the node file, of the ticket keys, of the forwarding key and of its own TLS files; the run directory (a desktop's framebuffer); `/proc` and the system's memory and CPU facts | `<run_dir>/net` | Its own executable's directory, for a hot upgrade | Binds the data and metrics ports; dials nothing (it reaches a guest over that guest's Unix socket) |
 | Egress worker | `/proc` and the system's facts; it read its settings and the address denials before | Its own directory and the audit file's | Nothing | Open: it dials what its guests dial |
-| Remote | The directories of its keys, credentials and TLS files; the resolver's files; the host's trust store | The system, data and run directories, the sparse cache, the device marks, a filesystem origin; `/dev` and `/sys` | Nothing | Open |
+| Remote | The directories of its keys, credentials and TLS files, and of the templates that the node file declares; the resolver's files; the host's trust store | The system, data and run directories, the sparse cache, the device marks, a filesystem origin; `/dev` and `/sys` | Nothing | Open |
 
 A rule names the directory of a file that is read again, never the file: a rotation replaces the file, and a rule holds the one that was there. So a secret of
 another process that lies beneath such a directory stays in reach, unless the unit hides it (`InaccessiblePaths=`). The shipped drop-in hides each secret the example node file names.

@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use agentrun_artifact_format::{DiskChainDocument, DiskLayer, Extent, ObjectName};
+use snafu::ResultExt;
 
 use crate::decoded::{DecodedBlocks, KeptBlocks};
-use crate::error::{Refusal, Result, refuse};
+use crate::error::{Refusal, Result, SourceSnafu, refuse};
 use crate::lsmt::{LSMT_SLOT, LsmtLayer, MAPPING_BYTES, SECTOR, SegmentMapping};
-use crate::source::{ByteSource, Window, again, read_at, read_held_at, withdraw_at};
+use crate::source::{ByteSource, HeldDisk, Window, again, read_at, read_held_at, withdraw_at};
 use crate::zfile::{self, ReadScratch, ZFile};
 
 const ZFILE_MAGIC: &[u8; 8] = b"ZFile\0\x01\0";
@@ -338,18 +339,29 @@ fn read_decoded<S: ByteSource>(
 /// The view is built in memory, base first: a later layer's mapping overwrites what earlier
 /// layers map under it, and each merged mapping's tag is its layer's position. A guest read is
 /// resolved from the view and fetches only the bytes (or ZFile blocks) that back it; a sector
-/// no layer maps reads as zero.
+/// no layer maps reads as zero, or as the disk that the layers lie on where they have one.
 #[derive(Debug)]
 pub struct ChainReader<S> {
     virtual_size: u64,
     layers: Vec<OpenLayer<S>>,
     view: Vec<SegmentMapping>,
+    base: Option<Arc<dyn HeldDisk>>,
 }
 
 impl<S: ByteSource> ChainReader<S> {
     /// Opens the chain `document` describes; `sources[i]` holds the object of layer `i`, which
     /// must be the layer the document describes ([`OpenLayer::open_described`]).
     pub fn open(document: &DiskChainDocument, sources: Vec<S>) -> Result<Self> {
+        ChainReader::open_over(document, sources, None)
+    }
+
+    /// [`ChainReader::open`] of layers that lie on `base`, the disk that the layers below them
+    /// assemble to: `document` describes those above it alone, and may describe none.
+    pub fn open_over(
+        document: &DiskChainDocument,
+        sources: Vec<S>,
+        base: Option<Arc<dyn HeldDisk>>,
+    ) -> Result<Self> {
         if sources.len() != document.lowers.len() {
             return refuse(
                 "a disk chain",
@@ -369,7 +381,7 @@ impl<S: ByteSource> ChainReader<S> {
                 document.virtual_size,
             )?);
         }
-        ChainReader::from_layers(document.virtual_size, layers)
+        ChainReader::assemble(document.virtual_size, layers, base)
     }
 
     /// [`ChainReader::open`], each ZFile layer keeping its decoded blocks in `cache`, keyed by
@@ -379,20 +391,36 @@ impl<S: ByteSource> ChainReader<S> {
         sources: Vec<S>,
         cache: Arc<dyn DecodedBlocks>,
     ) -> Result<Self> {
-        let mut reader = ChainReader::open(document, sources)?;
-        let layers = std::mem::take(&mut reader.layers);
-        reader.layers = layers
+        Ok(ChainReader::open(document, sources)?.keeping(document, &cache))
+    }
+
+    /// The chain `document` describes, which it was opened from, each ZFile layer keeping its
+    /// decoded blocks in `cache`, keyed by the object the document names.
+    pub fn keeping(mut self, document: &DiskChainDocument, cache: &Arc<dyn DecodedBlocks>) -> Self {
+        let layers = std::mem::take(&mut self.layers);
+        self.layers = layers
             .into_iter()
             .zip(&document.lowers)
-            .map(|(layer, described)| layer.with_blocks(Arc::clone(&cache), described.name))
+            .map(|(layer, described)| layer.with_blocks(Arc::clone(cache), described.name))
             .collect();
-        Ok(reader)
+        self
     }
 
     /// Opens a chain of open layers, base first, for a disk of `virtual_size` bytes.
-    pub fn from_layers(virtual_size: u64, mut layers: Vec<OpenLayer<S>>) -> Result<Self> {
-        if layers.is_empty() || layers.len() > usize::from(u8::MAX) + 1 {
+    pub fn from_layers(virtual_size: u64, layers: Vec<OpenLayer<S>>) -> Result<Self> {
+        ChainReader::assemble(virtual_size, layers, None)
+    }
+
+    fn assemble(
+        virtual_size: u64,
+        mut layers: Vec<OpenLayer<S>>,
+        base: Option<Arc<dyn HeldDisk>>,
+    ) -> Result<Self> {
+        if layers.is_empty() && base.is_none() || layers.len() > usize::from(u8::MAX) + 1 {
             return refuse("a disk chain", Refusal::Layout, "no layer, or above 256");
+        }
+        if let Some(base) = &base {
+            check_disk(base.size(), virtual_size)?;
         }
         let mut views = Vec::with_capacity(layers.len());
         for (position, layer) in layers.iter_mut().enumerate() {
@@ -408,7 +436,30 @@ impl<S: ByteSource> ChainReader<S> {
             virtual_size,
             layers,
             view: merged(views),
+            base,
         })
+    }
+
+    /// Reads what no layer maps.
+    fn read_below(&self, offset: u64, out: &mut [u8]) -> Result<()> {
+        match &self.base {
+            Some(base) => base.read_at(offset, out).context(SourceSnafu),
+            None => {
+                out.fill(0);
+                Ok(())
+            }
+        }
+    }
+
+    /// [`Self::read_below`] where that waits on nothing; answers whether it read.
+    fn read_below_now(&self, offset: u64, out: &mut [u8]) -> Result<bool> {
+        match &self.base {
+            Some(base) => base.read_now(offset, out).context(SourceSnafu),
+            None => {
+                out.fill(0);
+                Ok(true)
+            }
+        }
     }
 
     /// The disk's size.
@@ -432,10 +483,21 @@ impl<S: ByteSource> ChainReader<S> {
         &self.layers
     }
 
+    /// How many of the `length` bytes of the disk at `offset` no layer maps.
+    pub fn unmapped(&self, offset: u64, length: u64) -> u64 {
+        let end = offset.saturating_add(length).min(self.virtual_size);
+        let first = self.view.partition_point(|m| m.end() * SECTOR <= offset);
+        let mapped = (self.view.iter().skip(first))
+            .take_while(|m| m.offset() * SECTOR < end)
+            .map(|m| end.min(m.end() * SECTOR) - offset.max(m.offset() * SECTOR));
+        end.saturating_sub(offset).saturating_sub(mapped.sum())
+    }
+
     /// Where the bytes behind `length` bytes of the disk at `offset` lie, in disk order: for
     /// each piece a layer maps as data, the layer's position and the range of its object that
-    /// holds it (whole frames of a ZFile layer). A piece no layer maps, or that reads as zero,
-    /// lies nowhere. Consecutive pieces of one object that touch are one range.
+    /// holds it (whole frames of a ZFile layer). A piece no layer maps (one of the disk that the
+    /// layers lie on, too), or that reads as zero, lies nowhere. Consecutive pieces of one object
+    /// that touch are one range.
     pub fn object_extents(
         &self,
         offset: u64,
@@ -524,7 +586,7 @@ impl<S: ByteSource> ChainReader<S> {
                 next => {
                     let stop = next.map_or(end, |m| end.min(m.offset() * SECTOR));
                     let n = (stop - pos) as usize;
-                    buf.get_mut(at..at + n).unwrap_or_default().fill(0);
+                    self.read_below(pos, buf.get_mut(at..at + n).unwrap_or_default())?;
                     pos = stop;
                 }
             }
@@ -535,8 +597,8 @@ impl<S: ByteSource> ChainReader<S> {
 
 impl<S: ByteSource> ChainReader<S> {
     /// Whether a read of `length` bytes of the disk at `offset` waits on nothing: every piece
-    /// reads as zero, or its layer holds it. Reads no byte. A range past the disk is held: its
-    /// read fails at once.
+    /// reads as zero, or its layer or the disk below the layers holds it. Reads no byte. A range
+    /// past the disk is held: its read fails at once.
     pub fn holds(&self, offset: u64, length: u64) -> bool {
         let Some(end) = offset
             .checked_add(length)
@@ -616,8 +678,8 @@ impl<S: ByteSource> ChainReader<S> {
         out
     }
 
-    /// Reads the disk's bytes at `offset` only from what its layers hold; answers whether it
-    /// did. On `false` the bytes of `buf` are unspecified.
+    /// Reads the disk's bytes at `offset` only from what its layers and the disk below them hold,
+    /// waiting on nothing; answers whether it did. On `false` the bytes of `buf` are unspecified.
     pub fn read_held(
         &self,
         offset: u64,
@@ -662,7 +724,9 @@ impl<S: ByteSource> ChainReader<S> {
                 next => {
                     let stop = next.map_or(end, |m| end.min(m.offset() * SECTOR));
                     let n = (stop - pos) as usize;
-                    buf.get_mut(at..at + n).unwrap_or_default().fill(0);
+                    if !self.read_below_now(pos, buf.get_mut(at..at + n).unwrap_or_default())? {
+                        return Ok(false);
+                    }
                     pos = stop;
                 }
             }

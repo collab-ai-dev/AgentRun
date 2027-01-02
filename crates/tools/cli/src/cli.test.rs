@@ -297,6 +297,77 @@ fn exec_takes_its_command_after_a_double_dash() {
 }
 
 #[test]
+fn exec_and_pty_confine_their_command_as_asked() {
+    use agentrun_sdk::data_plane::{Confinement, SandboxNetwork, SandboxOptions};
+    use std::time::Duration;
+    let exec = |options: &[&str]| {
+        let line = [&["exec", SANDBOX][..], options, &["--", "make"]].concat();
+        let SandboxCommand::Exec(args) = sandbox_command(&line) else {
+            panic!("exec");
+        };
+        args.request().confinement
+    };
+    assert_eq!(exec(&[]), None);
+    assert_eq!(exec(&["--hardened"]), Some(Confinement::Hardened));
+    assert_eq!(
+        exec(&["--user", "app", "--sandbox"]),
+        Some(Confinement::Sandbox(SandboxOptions::new(
+            Duration::from_secs(60)
+        )))
+    );
+    let line = "--user app --sandbox --share-network --timeout-ms 1500 --workspace w1";
+    let options: Vec<&str> = line.split(' ').collect();
+    let all = Some(Confinement::Sandbox(SandboxOptions {
+        network: SandboxNetwork::Shared,
+        timeout: Duration::from_millis(1_500),
+        workspace: Some("w1".to_string()),
+    }));
+    assert_eq!(exec(&options), all);
+    let line = [&["pty", SANDBOX][..], &options].concat();
+    let SandboxCommand::Pty(args) = sandbox_command(&line) else {
+        panic!("pty");
+    };
+    assert_eq!(args.confine.confinement(), all);
+
+    let refused = |options: &[&str]| {
+        refuse(&[&["sandbox", "exec", SANDBOX][..], options, &["--", "make"]].concat())
+    };
+    let missing = ErrorKind::MissingRequiredArgument;
+    // A sandboxed command runs as a user that the caller names.
+    assert_eq!(refused(&["--sandbox"]), missing);
+    assert_eq!(refused(&["--workspace", "w1"]), missing);
+    assert_eq!(refused(&["--timeout-ms", "5"]), missing);
+    let conflict = ErrorKind::ArgumentConflict;
+    assert_eq!(
+        refused(&["--user", "app", "--sandbox", "--hardened"]),
+        conflict
+    );
+    assert_eq!(refused(&["--android", "--hardened"]), conflict);
+    assert_eq!(
+        refused(&["--user", "app", "--sandbox", "--timeout-ms", "3600001"]),
+        ErrorKind::ValueValidation
+    );
+}
+
+#[test]
+fn a_workspace_is_made_over_a_directory_and_named_in_the_rest() {
+    let cli = parse(&["workspace", "create", SANDBOX, "/srv", "--name", "w1"]);
+    let Command::Workspace(WorkspaceCommand::Create { base, name, .. }) = cli.command else {
+        panic!("create");
+    };
+    assert_eq!((base.as_str(), name.as_deref()), ("/srv", Some("w1")));
+    let cli = parse(&["workspace", "diff", SANDBOX, "w1", "-"]);
+    assert!(matches!(
+        cli.command,
+        Command::Workspace(WorkspaceCommand::Diff { workspace, .. }) if workspace == "w1"
+    ));
+    for verb in ["commit", "delete"] {
+        let cli = parse(&["workspace", verb, SANDBOX, "w1"]);
+        assert!(matches!(cli.command, Command::Workspace(_)), "{verb}");
+    }
+}
+
+#[test]
 fn exec_names_a_command_and_says_how_the_guest_looks_after_it() {
     use agentrun_sdk::data_plane::{LivenessProbe, RestartPolicy};
     let request = |options: &[&str]| {

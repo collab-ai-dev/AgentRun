@@ -20,7 +20,6 @@
 //! the update, and the drive keeps its writer.
 
 use std::sync::atomic::Ordering;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
@@ -62,18 +61,8 @@ impl Block {
     /// drive's resume lets the workers take requests again, and wakes them for
     /// those that came meanwhile, also where this wait ended without success.
     fn drain_within(&self, settle: Duration) -> anyhow::Result<()> {
-        self.draining_active_requests.store(true, Ordering::SeqCst);
-        let started = Instant::now();
-        while self.active_request_count.load(Ordering::SeqCst) > 0 {
-            if started.elapsed() >= settle {
-                return Err(anyhow!(
-                    "the drive {} still has requests after {settle:?}",
-                    self.id
-                ));
-            }
-            thread::yield_now();
-        }
-        Ok(())
+        self.take_no_request();
+        self.await_active(Instant::now(), settle)
     }
 
     /// Serves `change` while the drive's workers are parked.
@@ -97,7 +86,7 @@ impl Block {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
@@ -111,7 +100,7 @@ mod tests {
 
     use super::*;
 
-    fn make_block(dir: &Path) -> Block {
+    pub(in crate::block) fn make_block(dir: &Path) -> Block {
         let path = dir.join("update.raw");
         fs::write(&path, vec![0u8; 1 << 20]).unwrap();
         let options = DiskOpenOptions {

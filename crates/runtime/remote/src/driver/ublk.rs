@@ -10,7 +10,7 @@ use agentrun_node_channel::remote::v1::DeviceRecovery;
 use agentrun_ublk::{
     BackendSlot, BlockBacking, BlockFile, ControlCommands, ControlThread, DeviceCapabilities,
     DeviceShape, DeviceTurns, DiskShape, HeldMarks, MarkFile, QueueThread, ReadPool, RingThreads,
-    ServedDevice, SystemClock, UblkError, Unmade,
+    ServedDevice, SystemClock, UblkError, Unmade, says_no_driver,
 };
 
 use agentrun_ublk_sys::UblkDeviceInfo;
@@ -48,6 +48,16 @@ pub struct UblkPlane {
     mark: MarkFile,
 }
 
+/// What a host lets a process serve as block devices.
+#[derive(Debug)]
+pub enum HostDevices {
+    Served(UblkPlane),
+    /// The host's kernel serves none from user space.
+    None {
+        why: String,
+    },
+}
+
 impl UblkPlane {
     /// A plane of `rings` ring threads and a device I/O pool of `io_threads` under a mark
     /// minted in `mark_dir`, the driver's capabilities decided as `caps`; no node answers for its
@@ -73,8 +83,8 @@ impl UblkPlane {
 
     /// A plane of `rings` ring threads under a mark minted in `mark_dir` for the node that keeps
     /// its state in `home`, the driver's capabilities those `host` decided over the feature word
-    /// the driver reports; a driver that cannot serve read-only devices is refused before any
-    /// device is added.
+    /// the driver reports. A host without a driver that can serve this process's devices is told as
+    /// one, before any device is added; a failure to reach the driver is an error.
     pub fn on_host(
         rings: u32,
         io_threads: u32,
@@ -82,17 +92,35 @@ impl UblkPlane {
         host: &agentrun_capability::HostCapabilities,
         mark_dir: &std::path::Path,
         home: &std::path::Path,
-    ) -> Result<Self> {
-        let control = ControlThread::spawn(control_workers).map_err(device_error)?;
-        let features = control.features().map_err(|errno| {
-            RemoteError::refused(
-                format!("the ublk driver does not report its features: errno {errno}"),
-                false,
-            )
-        })?;
+    ) -> Result<HostDevices> {
+        let none = |why: String| Ok(HostDevices::None { why });
+        let control = match ControlThread::spawn(control_workers) {
+            Err(UblkError::Io { op, error, .. })
+                if error.raw_os_error().is_some_and(says_no_driver) =>
+            {
+                return none(format!("{op}: {error}"));
+            }
+            spawned => spawned.map_err(device_error)?,
+        };
+        let features = match control.features() {
+            Err(errno) if says_no_driver(errno) => {
+                return none(format!(
+                    "no ublk driver answers on its control file: errno {errno}"
+                ));
+            }
+            answered => answered.map_err(|errno| {
+                RemoteError::refused(
+                    format!("the ublk driver does not report its features: errno {errno}"),
+                    false,
+                )
+            })?,
+        };
         let caps = DeviceCapabilities::from_host(host, features);
-        caps.check_serves().map_err(device_error)?;
+        if let Err(error) = caps.check_serves() {
+            return none(error.to_string());
+        }
         Self::with_control(Arc::new(control), rings, io_threads, caps, mark_dir, home)
+            .map(HostDevices::Served)
     }
 
     fn with_control(

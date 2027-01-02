@@ -3,27 +3,7 @@
 # says what is missing. `*` in a step stands for what the drill fills in. A listed step counts as
 # unported, neither passed nor failed; its line goes in the change that makes it run.
 any	the API server asks adapter profile *	0254
-any	ACC_VMM_LANDLOCK=*	0255
-capture-trim-acceptance	a boot of the template on a served root	0257
-cloudhv-acceptance	*: the root is a local writer over a device	0257
-cloudhv-acceptance	*: the root names its device	0257
-cloudhv-acceptance	*: every block descriptor the VMM holds is O_RDONLY	0257
-cloudhv-driver-acceptance	a real VMM on a TAP of the test's own namespace, adopted by a driver that replaces the one that started it, and restored into a second namespace	0260
-linux-kvm-acceptance	the sandboxed-exec level	0099
-linux-kvm-acceptance	the guest * bench	0262
-linux-kvm-acceptance	the address-space switcher's self-tests	0262
-linux-suites	node pager	0276
-linux-suites	pager takeover	0276
-linux-suites	cross-node create	0276
 managed-cell-acceptance	an enforcing round takes both orphans and leaves the archive	0270
-native-egress-acceptance	the worker inventory probe build	0262
-native-egress-acceptance	the egress worker probes	0262
-native-egress-acceptance	egress worker crash recovery and version replacement	0262
-native-egress-acceptance	old worker exits after its last execution ends	0262
-native-egress-acceptance	the 50-guest worker resource population	0262
-native-egress-acceptance	the transport probes' protocol targets	0262
-native-egress-acceptance	guest SSH, MySQL/TLS and QUIC probes at boot	0262
-native-egress-acceptance	guest SSH, MySQL/TLS and QUIC probes after resume	0262
 origin-populations	--prefault-threads *	0264
 origin-populations	--prefault-threads-node *	0264
 origin-populations	--ublk-copy *	0264
@@ -41,6 +21,3 @@ origin-populations	--registered-template	0264
 origin-populations	--aio's registered templates	0264
 origin-populations	memory=*	0264
 origin-populations	*: --*	0264
-sentry-acceptance	the published environment is a file of the tenant's /run	0268
-sentry-acceptance	a hardened command is refused	0099
-sentry-acceptance	a bubblewrap sandbox is refused	0099

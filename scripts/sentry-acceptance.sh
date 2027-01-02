@@ -518,6 +518,35 @@ try:
 except OSError as error:
     print(error.errno)
 '
+rare_py='
+import socket
+
+
+def said(call, *args):
+    try:
+        call(*args)
+        return 0
+    except OSError as error:
+        return error.errno
+
+
+group = socket.inet_aton("224.0.0.251")
+here = socket.inet_aton("127.0.0.1")
+datagram = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+datagram.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, here)
+listener = socket.create_server(("127.0.0.1", 0))
+stream = socket.create_connection(listener.getsockname())
+TCP_CONGESTION, SO_TIMESTAMP = 13, 29
+has = stream.getsockopt(socket.IPPROTO_TCP, TCP_CONGESTION, 16).rstrip(b"\0")
+other = b"cubic" if has == b"reno" else b"reno"
+print(
+    said(datagram.setsockopt, socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, group + here),
+    said(datagram.sendto, b"x", ("224.0.0.251", 9)),
+    said(stream.send, b"x", socket.MSG_OOB),
+    said(stream.setsockopt, socket.IPPROTO_TCP, TCP_CONGESTION, other),
+    said(datagram.setsockopt, socket.SOL_SOCKET, SO_TIMESTAMP, 1),
+)
+'
 pty_py='
 import os
 import pty
@@ -594,6 +623,13 @@ acc_expect "a loopback HTTP server answers itself" 200 \
   "$(tenant exec ${run_as[@]+"${run_as[@]}"} "${id}" -- python3 -c "${http_self_py}" 2>> "${report_dir}/cli.log")"
 acc_expect "accept() on a socket that does not listen fails with errno" 22 \
   "$(tenant exec ${run_as[@]+"${run_as[@]}"} "${id}" -- python3 -c "${accept_unlistened_py}" 2>> "${report_dir}/cli.log")"
+# ENODEV, ENETUNREACH, EOPNOTSUPP, ENOENT and ENOPROTOOPT where the start closes them.
+if [[ "${open_sockets}" == true ]]; then rare="0 0 0 0 0"; else rare="19 101 95 2 92"; fi
+acc_expect "a group's join, a send to it, urgent data, another congestion control and the receive time" "${rare}" \
+  "$(tenant exec ${run_as[@]+"${run_as[@]}"} "${id}" -- python3 -c "${rare_py}" 2>> "${report_dir}/cli.log")"
+if (( network_namespaces > 0 )); then namespace=made; else namespace="Invalid argument"; fi
+acc_expect "a network namespace of a user's own" "${namespace}" \
+  "$(sx "${id}" 'unshare -U -n echo made 2>&1 | grep -oE "made|[^:]*$" | sed "s/^ //"')"
 acc_expect "pty.fork() gives" /dev/pts/0 \
   "$(tenant exec ${run_as[@]+"${run_as[@]}"} "${id}" -- python3 -c "${pty_py}" 2>> "${report_dir}/cli.log")"
 
@@ -627,8 +663,12 @@ fi
 acc_expect "/etc/resolv.conf is a real file" file \
   "$(sx "${id}" 'if [ -L /etc/resolv.conf ]; then echo symlink; elif [ -f /etc/resolv.conf ]; then echo file; else echo absent; fi')"
 if [[ "${tenant_root}" == true ]]; then
-  acc_unported "the published environment is a file of the tenant's /run" \
-    "the agent publishes /run/agentrun/environment.env in the guest's own /run, which the tenant's tree does not bind"
+  acc_expect "the published environment is a file of the tenant's /run" "# agentrun-environment-v1 600 0" \
+    "$(sx "${id}" 'f=/run/agentrun/environment.env; echo "$(head -n 1 $f) $(stat -c "%a %u" $f)"')"
+  acc_expect "the tenant cannot change the published environment" refused \
+    "$(sx "${id}" '(echo >> /run/agentrun/environment.env) 2>/dev/null && echo written || echo refused')"
+  acc_expect "a launcher starts a command with the published environment" started \
+    "$(sx "${id}" '/run/agentrun-tools/bin/agentrun-agent --env-exec -- /bin/echo started')"
 fi
 
 if [[ "${tenant_root}" == false ]]; then
@@ -691,10 +731,19 @@ if [[ "${user_namespace}" == true && "${tenant_root}" == true ]]; then
 fi
 
 acc_note "6. confinement and supervision"
-confinement_why="the agentrun CLI's sandbox exec has no --hardened, --sandbox or --timeout-ms options, and its SDK sends no confinement"
-# The agent refuses any confinement but the sentry's; no client here can ask for one.
-acc_unported "a hardened command is refused" "${confinement_why}"
-acc_unported "a bubblewrap sandbox is refused" "${confinement_why}"
+# The agent refuses any confinement but the sentry's, and says so.
+refuses() { # <step> <exec options...>
+  local step="$1" out; shift
+  out="$(tenant exec "$@" "${id}" -- true 2>&1)" && { acc_fail "${step}: it ran"; return; }
+  printf '%s\n' "${out}" >> "${report_dir}/cli.log"
+  if grep -q "runs every process inside its sentry" <<< "${out}"; then
+    acc_pass "${step}"
+  else
+    acc_fail "${step}: $(tail -n 1 <<< "${out}")"
+  fi
+}
+refuses "a hardened command is refused" ${run_as[@]+"${run_as[@]}"} --hardened
+refuses "a bubblewrap sandbox is refused" --user "${image_user}" --sandbox
 start_supervised "${id}" flaky 'sleep 1; exit 3'
 if await_restarts "${id}" flaky 1 60; then
   acc_pass "a failing command is started again"

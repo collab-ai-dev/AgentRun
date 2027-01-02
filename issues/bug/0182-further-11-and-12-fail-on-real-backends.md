@@ -3,9 +3,11 @@ id: 182
 title: "further.11's publication never ends and further.12's applications stay running, never ready, on both real backends"
 type: bug
 labels: [type/bug, area/harness, area/vmm, area/publication, priority/p2, needs/x86-kvm]
-status: in-progress
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed with issue 0321; both scenarios passed with real guests"
 ---
 
 ## Summary
@@ -90,7 +92,7 @@ now reports the operation's last view (phase and artifact progress).
 
 ## Acceptance criteria
 
-- [ ] `further.11-overlay-templates` runs on a real backend without a fault naming issue 0182.
+- [x] `further.11-overlay-templates` runs on a real backend without a fault naming issue 0182. It passed on 2027-01-01, after issue 0321 was fixed, and so did `further.12-oci-images` on both VMMs.
 - [x] Workspace tests and `python3 scripts/verify.py` stay green.
       Verified on main at e05e29a: the workspace's tests on macOS and in an aarch64 Linux VM (root-only tests included), and
       every `verify.py` gate but cargo-deny, e2b-conformance, doc-commands and store-postgres.

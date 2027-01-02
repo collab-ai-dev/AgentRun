@@ -118,7 +118,16 @@ pub fn check_restore(
                 refuse(format!("{} maps no memory layers", matrix.backend))
             }
         }
-        MemorySource::Pager { .. } => refuse("no plan takes the pager"),
+        MemorySource::Pager { .. } => {
+            if matrix.restore_pager.available(proofs.pager) {
+                Ok(())
+            } else {
+                refuse(format!(
+                    "no pager serves a restore of {} on this host",
+                    matrix.backend
+                ))
+            }
+        }
     }
 }
 

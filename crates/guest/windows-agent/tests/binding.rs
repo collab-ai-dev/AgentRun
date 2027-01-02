@@ -289,10 +289,12 @@ fn a_clone_waits_for_the_desktop_helper_it_captured() {
     std::fs::create_dir_all(&dir).unwrap();
     let helper = dir.join("AgentRun-Desktop-Windows.exe");
     let _ = std::fs::remove_file(&helper);
-    std::os::unix::fs::symlink("/bin/sleep", &helper).unwrap();
+    // A shell runs under any name. Where one program is all of a system's small tools, it knows
+    // by its name which one to be, and ends at once under the helper's.
+    std::os::unix::fs::symlink("/bin/sh", &helper).unwrap();
     let exec = request(json!({
         "operation": "execute",
-        "payload": {"argv": [helper.to_str().unwrap(), "30"]}
+        "payload": {"argv": [helper.to_str().unwrap(), "-c", "exec sleep 30"]}
     }));
     let Ok(AgentResponse::ExecAccepted(running)) = client.call("open", exec) else {
         panic!("not started");

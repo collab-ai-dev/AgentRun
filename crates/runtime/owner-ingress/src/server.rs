@@ -268,9 +268,9 @@ async fn connection<D, S>(
     let unread = Unread::default();
     let stream = LingerIo::new(Prompt::new(stream, within), unread.clone());
     let service = service_fn(move |request| {
-        let ingress = Arc::clone(&ingress);
+        let (ingress, unread) = (Arc::clone(&ingress), unread.clone());
         let request = unread.watch(request);
-        async move { Ok::<_, Infallible>(ingress.handle(request).await) }
+        async move { Ok::<_, Infallible>(unread.answer(ingress.handle(request).await)) }
     });
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder

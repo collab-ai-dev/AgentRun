@@ -137,6 +137,11 @@ pub struct MemoryBackingSpec {
     pub playback_install: Option<bool>,
     #[serde(default)]
     pub playback_budget_pages: u64,
+    /// The first reads, in image pages, that are played back in place of the chain's recorded
+    /// order: those of the run that a checkpoint of this node was captured from, which no
+    /// published chain names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub first_reads: Vec<[u64; 2]>,
 }
 
 /// `pager.owner.json`: the process serving a memory backing.
@@ -258,6 +263,15 @@ pub struct LogicalExtent {
     pub length: u64,
 }
 
+/// A decoded image on this node that the lowest layers of a disk's chain assemble to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldBase {
+    /// The flat file, which nothing writes.
+    pub image: PathBuf,
+    /// How many of the chain's layers it stands for.
+    pub layers: u32,
+}
+
 /// `worker.spec.json`: how the control process opened a root backing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootfsBackingSpec {
@@ -285,6 +299,10 @@ pub struct RootfsBackingSpec {
     /// The image-reads document the images' shared devices play back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_reads: Option<ImageReadsRef>,
+    /// What the disk's chain is read over instead of its lowest layers. Where the file is gone or
+    /// is no disk of the chain's size, the whole chain is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_base: Option<HeldBase>,
     /// The delta root the device base must be in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_root: Option<PathBuf>,

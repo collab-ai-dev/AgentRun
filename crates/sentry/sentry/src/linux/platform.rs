@@ -356,8 +356,10 @@ pub fn uname() -> (Vec<u8>, Vec<u8>) {
     (field(&u.nodename), field(&u.domainname))
 }
 
-/// A received descriptor's status and kind; a pipe or a socket is made non-blocking.
-pub fn describe(fd: i32) -> (u32, AttachedKind) {
+/// A received descriptor's status and kind; a pipe or a socket is made non-blocking, and so is
+/// one a terminal's pump takes (`pumped`): a terminal of the host, which an OCI runtime hands
+/// over, would hold the pump in a read of its input while the tenant's output waits.
+pub fn describe(fd: i32, pumped: bool) -> (u32, AttachedKind) {
     let mask = (libc::O_ACCMODE | libc::O_APPEND | libc::O_DIRECT | libc::O_NOATIME) as u64;
     let status = sys::fcntl(fd, libc::F_GETFL, 0).map_or(0, |f| (f & mask) as u32);
     let kind = match sys::fstat(fd).map(|s| s.st_mode & libc::S_IFMT) {
@@ -365,12 +367,53 @@ pub fn describe(fd: i32) -> (u32, AttachedKind) {
         Ok(libc::S_IFSOCK) => AttachedKind::Socket,
         _ => AttachedKind::File,
     };
-    if kind != AttachedKind::File
+    if (pumped || kind != AttachedKind::File)
         && let Ok(fl) = sys::fcntl(fd, libc::F_GETFL, 0)
     {
         let _ = sys::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK as u64);
     }
     (status, kind)
+}
+
+/// The device that a character device names, its `st_rdev`; None for any other file.
+pub fn device_of(fd: i32) -> Option<u64> {
+    let st = sys::fstat(fd).ok()?;
+    (st.st_mode & libc::S_IFMT == libc::S_IFCHR).then_some(st.st_rdev)
+}
+
+/// The rows and columns of a terminal's window; None where `fd` is no terminal.
+#[allow(unsafe_code)]
+pub fn window_of(fd: i32) -> Option<(u16, u16)> {
+    let mut size = [0u16; 4];
+    // SAFETY: the call writes one 8-byte `struct winsize` at `size`, borrowed mutably for it.
+    unsafe {
+        call(
+            libc::SYS_ioctl,
+            args(&[fd as u64, sys::TIOCGWINSZ, size.as_mut_ptr() as u64]),
+        )
+    }
+    .ok()?;
+    Some((size[0], size[1]))
+}
+
+/// A descriptor that reads the process's `SIGWINCH`, which every thread blocks from the start on
+/// with a console.
+#[allow(unsafe_code)]
+pub fn winch_reader() -> SysResult<i32> {
+    let mask: u64 = 1 << (libc::SIGWINCH - 1);
+    // SAFETY: the mask is one 64-bit word on this stack, borrowed for the call.
+    let fd = unsafe {
+        call(
+            libc::SYS_signalfd4,
+            args(&[
+                u64::MAX,
+                &mask as *const u64 as u64,
+                8,
+                libc::SFD_CLOEXEC as u64,
+            ]),
+        )
+    }?;
+    Ok(fd as i32)
 }
 
 /// The memory watch's four files, opened once and kept.
@@ -473,8 +516,12 @@ fn status_value(text: &str, key: &str) -> Option<u64> {
 }
 
 impl Platform for LinuxPlatform {
-    fn describe(&self, fd: i32) -> (u32, AttachedKind) {
-        describe(fd)
+    fn describe(&self, fd: i32, pumped: bool) -> (u32, AttachedKind) {
+        describe(fd, pumped)
+    }
+
+    fn device(&self, fd: i32) -> Option<u64> {
+        device_of(fd)
     }
 
     fn open_bind(&self, below: &str) -> Result<(i32, u32, Vec<u8>), i32> {
@@ -582,3 +629,7 @@ fn count_fds() -> Option<u64> {
 pub fn number_call(nr: i64, list: &[u64]) -> SysResult<u64> {
     plain(nr, args(list))
 }
+
+#[cfg(test)]
+#[path = "platform.test.rs"]
+mod tests;

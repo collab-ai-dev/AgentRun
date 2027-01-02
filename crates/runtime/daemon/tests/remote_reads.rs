@@ -8,6 +8,7 @@
 //!   the published disk, and a writer laid over its descriptor reads the same through the local
 //!   COW engine; the memory device reads as the guest's memory image; each close takes its
 //!   device away.
+//! - There too: a start over a served root, as the node lays it out, without a guest.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -534,6 +535,7 @@ fn a_cold_restore_stands_on_the_remote_process_devices() {
             owner_path: PathBuf::new(),
             lowers: Vec::new(),
             image_reads: None,
+            held_base: None,
             device_root: None,
         })
         .unwrap();
@@ -612,6 +614,7 @@ fn a_cold_restore_stands_on_the_remote_process_devices() {
         playback: Playback::Off,
         playback_install: None,
         playback_budget_pages: 0,
+        first_reads: Vec::new(),
     };
     let memory = backings.open_memory(memory_spec.clone()).unwrap();
     let mut pages = Vec::new();
@@ -675,6 +678,109 @@ fn a_cold_restore_stands_on_the_remote_process_devices() {
         .unwrap();
     assert!(running.channel.list().unwrap().is_empty());
     assert!(served.hold.ended() && memory.hold.ended());
+}
+
+/// Two starts on a node that holds none of the template: the layout opens the root's device and
+/// puts the guest's writer on it. What the VMM would open reads as the published disk and takes
+/// writes, a second start reads none of them, and the device goes with the run's VMM, or with a
+/// start that ends before it has one. No guest runs here.
+/// Linux: ublk and the block ioctls; root: the ublk control device.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_stands_on_a_served_root_and_gives_it_back() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use agentrun_identity::{BackendId, BackendKind, ExecutionGeneration};
+    use agentrun_node::subsystems::{
+        LocalAssembly, LocalSettings, RemoteBackings, ServedChain, ServedClosure, ServedDisk,
+        StartAssembly,
+    };
+    use agentrun_vmm_ir::{Root, RootBacking, VmSpec};
+
+    let dir = short_dir();
+    let root = dir.path();
+    let Some(plane) = ublk_plane(root) else {
+        return;
+    };
+    let published = publish(root);
+    let running = start(root, Some(plane));
+    let backings = RemoteBackings::new(running.channel.clone(), &root.join("system"), "control-1");
+    let assembly = LocalAssembly::open(LocalSettings::new(
+        root.join("data"),
+        root.join("templates"),
+        "memory.bin",
+    ))
+    .unwrap()
+    .with_backings(Arc::new(backings));
+    let closure = ServedClosure {
+        source: ObjectDigest::of_bytes(&published.disk_document).to_string(),
+        artifact: None,
+        grants: published.grants.clone(),
+        memory: None,
+        disks: vec![ServedDisk {
+            drive: 0,
+            chain: ServedChain {
+                manifest: String::from_utf8(published.disk_document.clone()).unwrap(),
+                document: ObjectDigest::of_bytes(&published.disk_document),
+            },
+        }],
+        images: Vec::new(),
+        image_reads: None,
+    };
+    let mut spec = agentrun_vmm_ir::test_support::linux_spec("/template").unwrap();
+    let Root::Block {
+        backing: RootBacking::LocalChain { size_bytes, .. },
+        ..
+    } = &mut spec.root
+    else {
+        panic!("the template's root is no chain");
+    };
+    *size_bytes = DISK;
+    let writer_of = |spec: &VmSpec| -> PathBuf {
+        match &spec.root {
+            Root::Block {
+                backing: RootBacking::LocalChain { writer, .. },
+                ..
+            } => writer.as_path().to_path_buf(),
+            other => panic!("the run's root is no chain: {other:?}"),
+        }
+    };
+
+    for generation in [1, 2] {
+        let execution = ExecutionGeneration(generation);
+        let laid = assembly
+            .lay_out_served_boot(sandbox(), execution, &closure, spec.clone(), None)
+            .unwrap();
+        assert_eq!(running.channel.list().unwrap().len(), 1, "one root backing");
+        let writer = writer_of(&laid);
+        let mut engine = agentrun_cow::engine::CowEngine::open(
+            &writer,
+            agentrun_cow::engine::EngineOptions::default(),
+        )
+        .unwrap();
+        let mut read = vec![0u8; DISK as usize];
+        engine.read(0, &mut read).unwrap();
+        assert!(read == published.disk, "start {generation} reads the disk");
+        engine.write(4_096, &[0x77u8; 4_096]).unwrap();
+        let mut written = vec![0u8; 4_096];
+        engine.read(4_096, &mut written).unwrap();
+        assert_eq!(written, vec![0x77u8; 4_096]);
+        drop(engine);
+        if generation == 1 {
+            let vmm = BackendId::new(BackendKind::Firecracker, 1, 1).unwrap();
+            assembly.launched(sandbox(), execution, vmm);
+            assembly.release(sandbox(), vmm).unwrap();
+        } else {
+            assembly.unwind(sandbox(), execution).unwrap();
+        }
+        assert!(!assembly.owes_closes(), "the close of start {generation}");
+        assert!(
+            running.channel.list().unwrap().is_empty(),
+            "the device of start {generation} is given back"
+        );
+        assert!(!writer.exists(), "start {generation} leaves no disk");
+    }
 }
 
 /// The lines the process logs, kept for the tests that read them.
@@ -765,6 +871,7 @@ fn a_memory_device_reads_from_the_origin_alone() {
             playback: Playback::NewestGeneration,
             playback_install: None,
             playback_budget_pages: PAGES,
+            first_reads: Vec::new(),
         })
         .unwrap();
     let mut pages = Vec::new();
@@ -922,6 +1029,7 @@ fn a_restore_reads_its_memory_from_the_holder_it_was_told() {
             playback: Playback::Off,
             playback_install: None,
             playback_budget_pages: 0,
+            first_reads: Vec::new(),
         })
         .unwrap();
     let mut pages = Vec::new();

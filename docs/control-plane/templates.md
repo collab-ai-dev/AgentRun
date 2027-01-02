@@ -251,8 +251,9 @@ taken or is moved ([D-58](../decisions/register.md#deviations-from-sandbox-lab))
 
    A build that fails leaves its operation failed with the code and the retryability of the error that ended it: a fill that failed or
 stalled is retryable (`artifact_unavailable`); a refused combination and a failed step or stop are not. The worker does not retry;
-the caller asks again where the error is retryable. A node restart forgets the build: its operation then has no disposition, and
-the caller asks again. `hydrate: false` fills nothing for the build's guests, its recording restore included, and fills no image
+the caller asks again where the error is retryable. A node that restarts forgets the build and has no disposition of its operation:
+the worker then asks it for the same build again, under the same operation. A node that is no longer admitted ends the operation with a retryable
+error. `hydrate: false` fills nothing for the build's guests, its recording restore included, and fills no image
 first: the guests read their origins while the build lasts. Measured (M-292): 20 builds fetched 1,978-2,006 MiB against 5,957 MiB,
 each later build about 0.6 s longer.
 
@@ -280,8 +281,9 @@ the operation with `publication_failed`, and the name keeps its newest version. 
 checkpoint is of no other: one that publishes unchanged content every night adds a version every night, which its owner deletes.
 
 A publication registers its version with a startup checkpoint for the publishing node's class: `memory: none` boots the version on the
-publishing node with its start and cuts it once the application is ready and the commands of its `prime` ran (600 s for the boot, and the
-readiness timeout and the time limits the start declares; no recorder runs); `memory: source` captures the source with its disk in one pause. A version whose
+publishing node with its start, under the network that a startup build's guest has, and cuts it once the application is ready and the
+commands of its `prime` ran (600 s for the boot, and the readiness timeout and the time limits the start declares; the first reads are
+recorded as those of a startup build); `memory: source` captures the source with its disk in one pause. A version whose
 checkpoint carries its source's memory has no other; a prepare of it, a `boot` of it and warm stock of it are refused.
 
 **With `memory: source` whoever may create from the version reads the source's disk block for block**, and a filesystem that deletes a

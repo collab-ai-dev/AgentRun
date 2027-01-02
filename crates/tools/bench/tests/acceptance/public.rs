@@ -48,6 +48,12 @@ pub fn catalog() -> Vec<Scenario> {
             key_change,
         )
         .within(Duration::from_secs(300)),
+        Scenario::run(
+            "r2.ways-to-a-port",
+            "R2",
+            "One list of exchanges with a guest's port is answered alike by the node's ingress alone and by the public ingress before it, in cleartext and over TLS",
+            crate::ways::ways_to_a_port,
+        ),
     ]
 }
 
@@ -82,6 +88,17 @@ node_table_file = "{table}"
             token = cell.root.join("s").join("dp").display(),
             table = cell.root.join("ingress-nodes.json").display(),
         );
+        let text = if cell.owner_tls {
+            let files = cell.identity_for("ingress", &["localhost"])?;
+            format!(
+                "{text}\n[tls]\ncertificate = \"{}\"\nkey = \"{}\"\nca = \"{}\"\n",
+                files.certificate.display(),
+                files.key.display(),
+                files.ca.display()
+            )
+        } else {
+            text
+        };
         let (stop, stopped) = watch::channel(false);
         let ingress = Ingress {
             address,

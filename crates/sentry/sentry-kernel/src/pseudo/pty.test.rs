@@ -207,6 +207,53 @@ fn a_session_leader_takes_its_controlling_terminal_at_an_open() {
     assert!(controlling(&ctx).is_none());
 }
 
+/// A leader of a new PID namespace reads its terminal's group and session as the namespace shows
+/// them, and names a group so.
+#[test]
+fn a_terminals_group_is_named_in_the_callers_namespace() {
+    let world = crate::testhost::World::new();
+    // A process before it, so the table numbers the leader apart from its namespace.
+    let _before = world
+        .made_with(&crate::spawn::SpawnRequest {
+            argv: vec![b"/bin/sh".to_vec()],
+            ..crate::spawn::SpawnRequest::default()
+        })
+        .unwrap();
+    let made = world
+        .made_with(&crate::spawn::SpawnRequest {
+            argv: vec![b"/bin/sh".to_vec()],
+            new_session: true,
+            new_pid_ns: true,
+            ..crate::spawn::SpawnRequest::default()
+        })
+        .unwrap();
+    let mut ctx = crate::context::ThreadContext::new(
+        Arc::clone(&world.kernel),
+        made.thread,
+        made.process,
+        made.space,
+    );
+    assert_ne!(ctx.process.id(), 1);
+    let (_m, s, _) = pair(&mut ctx, 0);
+    for request in [TIOCGPGRP, TIOCGSID] {
+        call(&mut ctx, nr::IOCTL, &[s as u64, u64::from(request), ARG]).unwrap();
+        assert_eq!(peek_i32(&ctx, ARG), 1, "{request:#x}");
+    }
+    poke(&ctx, ARG, &1i32.to_ne_bytes());
+    assert_eq!(
+        call(&mut ctx, nr::IOCTL, &[s as u64, u64::from(TIOCSPGRP), ARG]),
+        Ok(0)
+    );
+    assert_eq!(controlling(&ctx).unwrap().foreground(), ctx.process.id());
+    // The table's number of the leader names no group in its namespace.
+    let table_id = ctx.process.id();
+    poke(&ctx, ARG, &table_id.to_ne_bytes());
+    assert_eq!(
+        call(&mut ctx, nr::IOCTL, &[s as u64, u64::from(TIOCSPGRP), ARG]),
+        Err(Errno::ESRCH)
+    );
+}
+
 #[test]
 fn tiocgptpeer_opens_a_slave_by_its_flags() {
     let (_world, mut ctx) = io_world();

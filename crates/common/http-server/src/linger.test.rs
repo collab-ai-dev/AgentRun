@@ -37,6 +37,29 @@ async fn a_body_is_unread_until_its_end() {
     assert!(!unread.is_unread());
 }
 
+#[tokio::test]
+async fn an_answer_before_the_end_of_a_long_body_says_that_the_connection_closes() {
+    let unread = Unread::default();
+    let said = |status| {
+        let answer = Response::builder().status(status).body(()).unwrap();
+        let answer = unread.answer(answer);
+        answer.headers().get(CONNECTION).cloned()
+    };
+    let refused = StatusCode::PAYLOAD_TOO_LARGE;
+    assert_eq!(said(refused), None, "no request came");
+    let long = Full::new(Bytes::from(vec![7; WITH_ITS_HEAD as usize + 1]));
+    let watched = unread.watch(request(Version::HTTP_11, long.clone()));
+    assert_eq!(said(refused).unwrap(), "close");
+    assert_eq!(said(StatusCode::SWITCHING_PROTOCOLS), None);
+    watched.into_body().collect().await.unwrap();
+    assert_eq!(said(refused), None, "the body was read");
+    // The library takes a body as short as this from the connection.
+    drop(unread.watch(request(Version::HTTP_11, Full::new(Bytes::from("body")))));
+    assert_eq!(said(refused), None);
+    drop(unread.watch(request(Version::HTTP_2, long)));
+    assert_eq!(said(refused), None, "a stream ends alone");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_connection_with_nothing_unread_closes_at_once() {
     let (near, _far) = duplex(64);

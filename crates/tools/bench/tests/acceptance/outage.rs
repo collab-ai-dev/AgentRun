@@ -54,7 +54,7 @@ struct Identity {
 
 /// The devices that the VMM `pid` holds open, opened for this process too.
 #[cfg(target_os = "linux")]
-fn devices(pid: u32) -> Result<Vec<std::fs::File>, String> {
+pub(crate) fn devices(pid: u32) -> Result<Vec<std::fs::File>, String> {
     let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ctx("the VMM's descriptors")?;
     fds.flatten()
         .map(|fd| fd.path())
@@ -65,7 +65,7 @@ fn devices(pid: u32) -> Result<Vec<std::fs::File>, String> {
 
 /// Drops what the host's page cache holds of `devices` and nobody maps.
 #[cfg(target_os = "linux")]
-fn forget_cached(devices: &[std::fs::File]) -> Outcome {
+pub(crate) fn forget_cached(devices: &[std::fs::File]) -> Outcome {
     for device in devices {
         rustix::fs::fadvise(device, 0, None, rustix::fs::Advice::DontNeed)
             .map_err(|e| format!("drop a device's cache: {e}"))?;
@@ -75,12 +75,12 @@ fn forget_cached(devices: &[std::fs::File]) -> Outcome {
 
 /// The devices of a served disk are ublk devices, which Linux alone has.
 #[cfg(not(target_os = "linux"))]
-fn devices(_pid: u32) -> Result<Vec<std::fs::File>, String> {
+pub(crate) fn devices(_pid: u32) -> Result<Vec<std::fs::File>, String> {
     Err("no ublk device is on this host".to_owned())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn forget_cached(_devices: &[std::fs::File]) -> Outcome {
+pub(crate) fn forget_cached(_devices: &[std::fs::File]) -> Outcome {
     Ok(())
 }
 
@@ -157,7 +157,7 @@ fn unix_ms() -> u64 {
 }
 
 /// The slots of guest number `guest` after its round `round`.
-async fn held(client: &Client, id: &SandboxId, guest: usize, round: u64) -> Outcome {
+pub(crate) async fn held(client: &Client, id: &SandboxId, guest: usize, round: u64) -> Outcome {
     let (file, guest) = (format!("{DIR}/slots"), guest.to_string());
     let round = round.to_string();
     let args = [
@@ -179,8 +179,9 @@ async fn held(client: &Client, id: &SandboxId, guest: usize, round: u64) -> Outc
     Ok(())
 }
 
-/// What is wrong with a guest's report.
-fn faults(guest: usize, report: &Value) -> Vec<String> {
+/// What is wrong with a guest's report: a request that failed, that read other bytes or that took
+/// longer than `most`.
+pub(crate) fn faults(guest: usize, report: &Value, most: Duration) -> Vec<String> {
     let mut faults = Vec::new();
     for kind in ["writes", "reads", "disk_reads"] {
         let requests = &report[kind];
@@ -188,7 +189,7 @@ fn faults(guest: usize, report: &Value) -> Vec<String> {
             faults.push(format!("guest {guest}: {kind} went wrong: {requests}"));
         }
         let longest = requests["longest_ms"].as_f64().unwrap_or(f64::MAX);
-        if longest > LONGEST.as_secs_f64() * 1e3 {
+        if longest > most.as_secs_f64() * 1e3 {
             faults.push(format!(
                 "guest {guest}: one of its {kind} took {longest} ms"
             ));
@@ -200,20 +201,22 @@ fn faults(guest: usize, report: &Value) -> Vec<String> {
     faults
 }
 
-pub fn writes_through_an_outage() -> Outcome {
-    crate::real::needs_real("a guest's memory and disk are served by a remote process of its own")?;
-    let mut cell = Cell::new(&CellSetup {
-        nodes: 2,
-        ..CellSetup::default()
-    })?;
-    let (client, template) = crate::r2::prepare_startup(&cell, "base")?;
+/// Starts a few guests from the startup checkpoint of `template` on the node that did not build it,
+/// each with its writer and its readers, one of them of the files below `read`. Answers the node
+/// and the guests.
+pub(crate) fn start_writers(
+    cell: &Cell,
+    client: &Client,
+    template: &agentrun_sdk::TemplateName,
+    read: &str,
+) -> Result<(usize, Vec<SandboxId>), String> {
     let built = cell
         .nodes
         .iter()
         .position(|node| node.control_log_holds("a startup checkpoint's first reads are recorded"))
         .ok_or("no node logged the build's recorded reads")?;
     let name = cell.nodes[built].setup.name.clone();
-    let answer = crate::rest::evacuate(&cell, &name, 30)?;
+    let answer = crate::rest::evacuate(cell, &name, 30)?;
     ensure!(
         answer.status < 300,
         "the evacuation of {name} is refused: {} {}",
@@ -221,7 +224,7 @@ pub fn writes_through_an_outage() -> Outcome {
         answer.body
     );
     let reader = 1 - built;
-    let ids = cell.block_on(async {
+    cell.block_on(async {
         let request: CreateSandboxRequest = model(json!({"source": {
             "kind": "restore", "from": {"kind": "startup"}, "template": template.to_string()
         }}))?;
@@ -233,21 +236,53 @@ pub fn writes_through_an_outage() -> Outcome {
                     .await
                     .ctx("a startup restore")?,
             )?;
-            crate::isolation::install(&client, &id).await?;
-            let disk = written_disk(&client, &id).await?;
+            crate::isolation::install(client, &id).await?;
+            let disk = written_disk(client, &id).await?;
             let script = format!(
                 "(nohup {GUEST_PROGRAM} outage --dir {DIR} --file {DIR}/slots --disk {disk} \
-                 --guest {guest} > {DIR}/report 2> {DIR}/error < /dev/null &)"
+                 --image {read} --guest {guest} > {DIR}/report 2> {DIR}/error < /dev/null &)"
             );
-            let (code, said) = sh(&client, &id, &script).await?;
+            let (code, said) = sh(client, &id, &script).await?;
             ensure!(
                 code == 0,
                 "the writer of guest {guest} did not start: {said}"
             );
             ids.push(id);
         }
-        Ok::<_, String>(ids)
+        Ok((reader, ids))
+    })
+}
+
+/// Ends the writers and the readers of `ids`, and answers each guest's report.
+pub(crate) fn end_writers(
+    cell: &Cell,
+    client: &Client,
+    ids: &[SandboxId],
+) -> Result<Vec<Value>, String> {
+    cell.block_on(async {
+        let mut reports = Vec::new();
+        for (guest, id) in ids.iter().enumerate() {
+            let script = format!(
+                "touch {DIR}/stop; for i in $(seq 1 600); do [ -s {DIR}/report ] && break; \
+                 sleep 0.1; done; cat {DIR}/report {DIR}/error"
+            );
+            let (_, said) = sh(client, id, &script).await?;
+            let report: Value = serde_json::from_str(said.lines().next().unwrap_or_default())
+                .map_err(|e| format!("guest {guest} reported no JSON ({e}): {said}"))?;
+            reports.push(report);
+        }
+        Ok(reports)
+    })
+}
+
+pub fn writes_through_an_outage() -> Outcome {
+    crate::real::needs_real("a guest's memory and disk are served by a remote process of its own")?;
+    let mut cell = Cell::new(&CellSetup {
+        nodes: 2,
+        ..CellSetup::default()
     })?;
+    let (client, template) = crate::r2::prepare_startup(&cell, "base")?;
+    let (reader, ids) = start_writers(&cell, &client, &template, "/usr")?;
     std::thread::sleep(SPELL);
     let all = |cell: &Cell| -> Result<Vec<Identity>, String> {
         cell.block_on(async {
@@ -296,22 +331,9 @@ pub fn writes_through_an_outage() -> Outcome {
         }
     }
 
-    let reports = cell.block_on(async {
-        let mut reports = Vec::new();
-        for (guest, id) in ids.iter().enumerate() {
-            let script = format!(
-                "touch {DIR}/stop; for i in $(seq 1 600); do [ -s {DIR}/report ] && break; \
-                 sleep 0.1; done; cat {DIR}/report {DIR}/error"
-            );
-            let (_, said) = sh(&client, id, &script).await?;
-            let report: Value = serde_json::from_str(said.lines().next().unwrap_or_default())
-                .map_err(|e| format!("guest {guest} reported no JSON ({e}): {said}"))?;
-            reports.push(report);
-        }
-        Ok::<_, String>(reports)
-    })?;
+    let reports = end_writers(&cell, &client, &ids)?;
     for (guest, report) in reports.iter().enumerate() {
-        wrong.extend(faults(guest, report));
+        wrong.extend(faults(guest, report, LONGEST));
         let ended: Vec<u64> = report["rounds_ended_ms"]
             .as_array()
             .into_iter()
@@ -353,7 +375,7 @@ pub fn writes_through_an_outage() -> Outcome {
         }
         Ok::<_, String>(())
     })?;
-    let lost = cell.nodes[reader].log_lines("control", "backing_lost");
+    let lost = cell.nodes[reader].log_lines("control", "a backing was lost");
     if !lost.is_empty() {
         wrong.push(format!("a guest ended for a lost backing: {lost:?}"));
     }

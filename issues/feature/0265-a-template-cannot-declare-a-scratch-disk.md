@@ -3,9 +3,11 @@ id: 265
 title: "A template cannot declare a scratch disk"
 type: feature
 labels: [type/feature, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-24
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 070215c5"
 ---
 
 ## Summary
@@ -22,7 +24,7 @@ A template declares up to four scratch disks, `scratch_disks`, each a size and a
 
 ## Acceptance criteria
 
-- [ ] The three template steps of `scripts/scratch-disk-acceptance.sh` run and pass.
+- [x] The three template steps of `scripts/scratch-disk-acceptance.sh` run and pass.
 - [x] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
 
 ## References

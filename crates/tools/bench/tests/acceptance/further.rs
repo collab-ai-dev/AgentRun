@@ -33,45 +33,33 @@ pub(crate) struct Vmm {
     pub manifest: OwnerManifest,
 }
 
-/// The running VMM of sandbox `id` on `node`: the newest generation's manifest under
-/// `<system_dir>/vms` whose process runs. A pause and resume leaves older run directories.
-pub(crate) fn vmm_of(node: &Node, id: &SandboxId) -> Result<Vmm, String> {
+/// The VMMs of `node` whose processes run, by the manifests under `<system_dir>/vms`. A pause and
+/// resume leaves older run directories.
+pub(crate) fn running(node: &Node) -> Result<Vec<Vmm>, String> {
     let vms = node.configuration.node.system_dir.join("vms");
+    let entries = std::fs::read_dir(&vms).map_err(|e| format!("{}: {e}", vms.display()))?;
+    Ok((entries.flatten())
+        .filter_map(|entry| std::fs::read(entry.path().join(OWNER_MANIFEST_FILE)).ok())
+        .filter_map(|bytes| OwnerManifest::decode(&bytes).ok())
+        .filter(|manifest| std::path::Path::new(&format!("/proc/{}", manifest.pid)).exists())
+        .map(|manifest| Vmm {
+            backend_id: manifest.backend_id,
+            pid: manifest.pid,
+            manifest,
+        })
+        .collect())
+}
+
+/// The running VMM of sandbox `id` on `node`: the newest generation's.
+pub(crate) fn vmm_of(node: &Node, id: &SandboxId) -> Result<Vmm, String> {
     let wanted = id.to_string();
-    let mut best: Option<OwnerManifest> = None;
-    for entry in std::fs::read_dir(&vms)
-        .map_err(|e| format!("{}: {e}", vms.display()))?
-        .flatten()
-    {
-        let Ok(bytes) = std::fs::read(entry.path().join(OWNER_MANIFEST_FILE)) else {
-            continue;
-        };
-        let Ok(manifest) = OwnerManifest::decode(&bytes) else {
-            continue;
-        };
-        if manifest.owner_lease.sandbox_id.to_string() != wanted
-            || !std::path::Path::new(&format!("/proc/{}", manifest.pid)).exists()
-        {
-            continue;
-        }
-        if best
-            .as_ref()
-            .is_none_or(|kept| kept.owner_lease.generation < manifest.owner_lease.generation)
-        {
-            best = Some(manifest);
-        }
-    }
-    let manifest = best.ok_or_else(|| {
-        format!(
-            "no owner manifest under {} names a running VMM of {wanted}",
-            vms.display()
-        )
-    })?;
-    Ok(Vmm {
-        backend_id: manifest.backend_id,
-        pid: manifest.pid,
-        manifest,
-    })
+    (running(node)?.into_iter())
+        .filter(|vmm| vmm.manifest.owner_lease.sandbox_id.to_string() == wanted)
+        .max_by_key(|vmm| vmm.manifest.owner_lease.generation)
+        .ok_or_else(|| {
+            let name = &node.setup.name;
+            format!("no owner manifest of {name} names a running VMM of {wanted}")
+        })
 }
 
 /// A `dev_t`'s major and minor numbers, split the kernel's way.
@@ -916,6 +904,9 @@ pub fn service_classes() -> Outcome {
         faults.extend(
             expect_class(&node, &client, &id, "best_effort", 1, "resumed best_effort").await?,
         );
+        // The file that started the reclaim takes the room of the probe.
+        let (code, out) = sh(&client, &id, "rm -f /var/tmp/grown 2>&1").await?;
+        ensure!(code == 0, "the reclaim's file is not removed: {out}");
         let ceiling = Some((BE_RATE_MIB, BE_BURST_SECS));
         faults.extend(expect_disk_ceiling(&client, &id, ceiling, "resumed best_effort").await?);
         Ok::<_, String>(())

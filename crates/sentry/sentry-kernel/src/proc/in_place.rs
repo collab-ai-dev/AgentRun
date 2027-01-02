@@ -302,7 +302,7 @@ fn later_looks(kernel: &Kernel, process: &Arc<Process>) {
 }
 
 /// A pause of `ns` on a word no one wakes.
-fn pause(kernel: &Kernel, ns: u64) {
+pub(crate) fn pause(kernel: &Kernel, ns: u64) {
     let word = AtomicU32::new(0);
     let until = kernel.now_ns().saturating_add(ns);
     loop {

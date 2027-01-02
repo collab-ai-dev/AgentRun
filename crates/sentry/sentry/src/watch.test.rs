@@ -205,3 +205,39 @@ fn no_second_process_ends_while_the_first_still_holds_its_memory() {
     assert_eq!(w.look(&f, &t), Look::Ended(Cause::Wall));
     assert_eq!(t.ended.borrow().len(), 3);
 }
+
+/// Several allocators at the wall: the end of one does not stop the others, whose charges pass
+/// the memory on its way back. The watch waits for that memory only while nothing else grows.
+#[test]
+fn a_second_process_ends_while_others_still_charge_past_the_first() {
+    let f = fake(10 * MIB, 0);
+    let t = table();
+    t.holds.set(true);
+    let mut w = MemoryWatch::new(Arc::new(AtomicBool::new(false)));
+    w.first_look(&f);
+    set(&f, 99 * MIB, 1);
+    // Held memory grows by more than the margin (1.5625 MiB of 100) while the first exits.
+    *f.on_pause.borrow_mut() = Some(Box::new(|f: &Fake| set(f, 101 * MIB, 1)));
+    let before = f.clock.get();
+    assert_eq!(w.look(&f, &t), Look::Ended(Cause::Wall));
+    assert_eq!(
+        f.clock.get() - before,
+        20,
+        "the growth lifts the gap at the first read"
+    );
+    *f.on_pause.borrow_mut() = None;
+    set(&f, 101 * MIB, 2);
+    assert_eq!(w.look(&f, &t), Look::Ended(Cause::Wall));
+    assert_eq!(t.ended.borrow().len(), 2);
+
+    // The hard limit met with no growth past the margin: the same.
+    *f.events.borrow_mut() = "low 0\nhigh 3\nmax 1\noom 0\noom_kill 0\n".into();
+    assert_eq!(w.look(&f, &t), Look::Ended(Cause::Wall));
+    assert_eq!(t.ended.borrow().len(), 3);
+
+    // Growth within the margin is memory on its way back: nothing more ends.
+    *f.events.borrow_mut() = "low 0\nhigh 4\nmax 1\noom 0\noom_kill 0\n".into();
+    *f.stat.borrow_mut() = format!("anon {}\nfile 0\nshmem 0\nkernel 0\n", 102 * MIB);
+    assert_eq!(w.look(&f, &t), Look::Nothing);
+    assert_eq!(t.ended.borrow().len(), 3);
+}

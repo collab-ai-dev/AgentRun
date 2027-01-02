@@ -28,8 +28,8 @@ use agentrun_vmm_driver::jail::cgroup::owed_weight;
 use agentrun_vmm_driver::timeouts::{RESIZE_POLL, UNPLUG_STALL};
 use agentrun_vmm_driver::{
     Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile, CutBase, DiskCut,
-    DiskCutRequest, DriverError, MemoryForm, ResizeRequest, Resized, Result, RootCut, Round,
-    RoundRequest,
+    DiskCutRequest, DriverError, GuestDiscards, MemoryForm, ResizeRequest, Resized, Result,
+    RootCut, Round, RoundRequest,
 };
 use agentrun_vmm_ir::{DriveRole, DriveSlot, HostPath, MemoryState, VmDescription, WrittenPages};
 
@@ -752,6 +752,33 @@ impl FirecrackerDriver {
                 Disposition::StillRunning,
             ));
         }
+        // A page given back and written before an earlier capture or round is theirs, and no more in
+        // what this one writes: only a run's first capture tells the two apart.
+        let is_first = !state.captured && state.rounds.taken == 0;
+        // Read before anything is written: the guest stands still, and a capture that could not
+        // name them would bring what lies below such a page back.
+        let to_pager = match request
+            .discards
+            .filter(|_| is_first)
+            .map(GuestDiscards::given_back)
+        {
+            None => Vec::new(),
+            Some(Ok(given)) => given,
+            Some(Err(error)) => {
+                cleanup();
+                let _ = delete_checkpoint(request.dir);
+                let error = FirecrackerError::refused(format!(
+                    "the pages that the paged guest gave back were not read: {error}"
+                ));
+                return Err(self.after_failed_capture(
+                    inner,
+                    was_running,
+                    operation,
+                    error,
+                    Disposition::StillRunning,
+                ));
+            }
+        };
         // What a failure from here on gives back: the VMM takes the guest's written pages into the
         // memory file, and keeps no other record of them.
         let taken = HeldCapture {
@@ -808,7 +835,10 @@ impl FirecrackerDriver {
         cleanup();
         let _ = self.host.give(&state_file, None);
         let _ = self.host.give(&target.file, None);
-        let discarded = self.given_back(inner, state, &target, image);
+        let discarded = match request.discards {
+            Some(_) => self.given_to_the_pager(inner, &to_pager, &target, image),
+            None => self.given_back(inner, state, &target, image),
+        };
         // The disks, inside the same pause.
         let mut disks = Vec::new();
         let mut rootfs = None;
@@ -1083,7 +1113,8 @@ impl FirecrackerDriver {
             let maps = fs::read_to_string(format!("/proc/{}/maps", inner.process.pid()))
                 .map_err(|error| FirecrackerError::host("read the VMM's maps", error))?;
             let lines = crate::written::parse_maps(&maps)?;
-            let written = written_ranges(target, image);
+            let written = written_ranges(target, image)
+                .map_err(|error| FirecrackerError::host("read what the capture wrote", error))?;
             crate::written::given_back(&lines, &sources, image, &written)
         })();
         match read {
@@ -1093,6 +1124,31 @@ impl FirecrackerDriver {
                 .collect(),
             Err(error) => {
                 tracing::warn!(backend_id = %inner.backend_id, %error, "the given-back ranges were not read");
+                Vec::new()
+            }
+        }
+    }
+
+    /// The image ranges of `given`, which a paged guest gave back, that it did not write since. None
+    /// where what the capture wrote is not told from its file's holes: the seal would mark a
+    /// written page zero.
+    fn given_to_the_pager(
+        &self,
+        inner: &VmInner,
+        given: &[std::ops::Range<u64>],
+        target: &MemoryTarget,
+        image: u64,
+    ) -> Vec<[u64; 2]> {
+        if given.is_empty() {
+            return Vec::new();
+        }
+        match written_ranges(target, image) {
+            Ok(written) => crate::written::subtract(given, &written)
+                .iter()
+                .map(|range| [range.start, range.end])
+                .collect(),
+            Err(error) => {
+                tracing::warn!(backend_id = %inner.backend_id, %error, "what a paged guest wrote was not told from what it gave back");
                 Vec::new()
             }
         }
@@ -2096,8 +2152,8 @@ fn file_extents(path: &Path, offset: u64, image: u64) -> io::Result<Vec<std::ops
 }
 
 /// The ranges of image a capture wrote: the data extents of its memory file.
-fn written_ranges(target: &MemoryTarget, image: u64) -> Vec<std::ops::Range<u64>> {
-    file_extents(&target.file, target.offset.unwrap_or(0), image).unwrap_or_default()
+fn written_ranges(target: &MemoryTarget, image: u64) -> io::Result<Vec<std::ops::Range<u64>>> {
+    file_extents(&target.file, target.offset.unwrap_or(0), image)
 }
 
 /// The slots of a layout, numbered in file order, where no harvest named the VMM's own.

@@ -103,6 +103,10 @@ fn a_create_answers_its_host_faults_as_capacity_and_its_doubt_as_create_ambiguou
         row(I::RemoteUnavailable, create),
         (W::CapacityUnavailable, 503, true)
     );
+    assert_eq!(
+        row(I::NetworkUnavailable, create),
+        (W::CapacityUnavailable, 503, true)
+    );
     // A guest that never came up: another try boots the same one.
     assert_eq!(
         row(I::GuestNotReady, create),

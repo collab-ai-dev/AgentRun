@@ -153,7 +153,7 @@ at least 1, on a retryable one. Its HTTP mapping:
 | Capacity, the warm ceiling, busy, a spent budget, a create's host fault, `build_spoiled` | `capacity_unavailable` | 503 | yes |
 | An admission cancelled, expired, fenced | `attempt_cancelled`, `attempt_expired`, `lifecycle_conflict` | 409 | no |
 | A fault, an artifact or remote process unavailable, an origin error other than integrity | `artifact_unavailable` | 503 | yes |
-| Recovering, a take in flight, the network unavailable, mounts not reconciled, an archive settling, a store refusing writes | `owner_unavailable` | 503 | yes |
+| Recovering, a take in flight, the network unavailable to another operation than a create, mounts not reconciled, an archive settling, a store refusing writes | `owner_unavailable` | 503 | yes |
 | `guest_not_ready` of a create, whose VM ended with it | `sandbox_not_ready` | 422 | no |
 | `guest_not_ready` of another operation | `operation_outcome_ambiguous` | 503 | yes |
 | `ambiguous` | `operation_outcome_ambiguous` | 500 | no |

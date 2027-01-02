@@ -96,6 +96,11 @@ impl Records {
         Ok((journal, ReadingMark::create(&self.mark())?))
     }
 
+    /// The VMM whose pager kept these records.
+    pub fn vmm(&self) -> Result<PeerIdentity> {
+        VmRecord::load(&self.vm()).map(|record| record.peer)
+    }
+
     /// What the pager of the VMM `expected` left to its successor, for an image of `pages` pages. It
     /// is refused where the reading mark is not clear: what its predecessor read then is lost.
     pub fn inherit(&self, expected: &PeerIdentity, pages: u64) -> Result<Inherited> {
@@ -422,13 +427,16 @@ impl VmRecord {
         write_replacing(path, &body)
     }
 
-    /// Reads the record at `path`, which must name `expected`.
-    pub fn read(path: &Path, expected: &PeerIdentity) -> Result<Self> {
+    fn load(path: &Path) -> Result<Self> {
         let body = std::fs::read(path).context(IoSnafu {
             op: format!("read {}", path.display()),
         })?;
-        let record: VmRecord = serde_json::from_slice(&body)
-            .map_err(|e| PagerError::refused("a VM record", e.to_string()))?;
+        serde_json::from_slice(&body).map_err(|e| PagerError::refused("a VM record", e.to_string()))
+    }
+
+    /// Reads the record at `path`, which must name `expected`.
+    pub fn read(path: &Path, expected: &PeerIdentity) -> Result<Self> {
+        let record = VmRecord::load(path)?;
         if record.peer != *expected {
             return Err(PagerError::refused(
                 "a VM record",

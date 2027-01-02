@@ -214,3 +214,38 @@ fn an_idle_stock_wakes_no_thread() {
     });
     let _ = stock.stop();
 }
+
+#[test]
+fn the_depth_is_of_all_shapes_together_and_counts_nothing_past_a_target() {
+    let stock = stock(2, &[ISOLATED, RESIZABLE]);
+    let depth = |ready, wanted| Some(StockDepth { ready, wanted });
+    assert_eq!(stock.depth(), depth(0, 4));
+    let keeper = Arc::new(Keeper::default());
+    stock
+        .start("test-stock", 2, &Arc::downgrade(&keeper))
+        .unwrap();
+    until(|| stock.depth() == depth(4, 4));
+    // One shape that stands empty is not made up for by the other.
+    keeper.slow.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert!(matches!(stock.take(ISOLATED), Take::Slot(_)));
+    }
+    assert_eq!(stock.depth(), depth(2, 4));
+    keeper.slow.store(false, Ordering::SeqCst);
+    stock.stop();
+    // A stock that keeps none ready is none.
+    let none = Stock::new(
+        ProcessPool::new(
+            PoolConfig {
+                low_watermark: 0,
+                high_watermark: 0,
+                ..PoolConfig::default()
+            },
+            &[ISOLATED],
+            Instant::now(),
+        )
+        .unwrap(),
+    );
+    let none: Arc<Stock<Unit>> = none;
+    assert_eq!(none.depth(), None);
+}

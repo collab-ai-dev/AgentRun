@@ -1,7 +1,7 @@
 //! The `mounts`, `artifact_storage`, `template`, `migration` and `replica` sections.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use agentrun_domain::ProviderName;
 use serde::Deserialize;
@@ -386,6 +386,17 @@ pub struct TemplateSettings {
     pub build_fill_stall_secs: u64,
     /// The access-time mode of writable disks.
     pub disk_atime: Option<String>,
+}
+
+impl TemplateSettings {
+    /// The directories that hold the objects of the node-configured templates, each once: a
+    /// manifest's objects lie beside it.
+    pub fn object_dirs(&self) -> Vec<PathBuf> {
+        let dirs = (self.artifacts.values())
+            .filter_map(|template| template.remote_rootfs.as_ref()?.manifest_path.parent())
+            .map(Path::to_path_buf);
+        dirs.collect::<BTreeSet<_>>().into_iter().collect()
+    }
 }
 
 impl Default for TemplateSettings {

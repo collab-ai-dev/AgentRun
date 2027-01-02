@@ -39,7 +39,7 @@ use snafu::ResultExt;
 
 use crate::engine::{Core, Engine};
 use crate::error::{EngineError, Result, StoreSnafu};
-use crate::subsystems::{ResolvedTemplate, TemplateHooks, chain_documents};
+use crate::subsystems::{HeadDisk, ResolvedTemplate, TemplateHead, TemplateHooks, chain_documents};
 
 /// The longest template name.
 const NAME_MAX_BYTES: usize = 128;
@@ -1533,7 +1533,9 @@ impl<D: Driver + 'static> Engine<D> {
                 .resolve_template(&registration.name)
                 .is_ok_and(|template| {
                     template.spec.tools == kit.tools && images_present(&template.spec)
-                });
+                })
+                && (!core.serves_held(registration)
+                    || (core.assembly.template_chains(&registration.name)).is_some());
             if whole {
                 return Ok(RegisterOutcome::Held(identity));
             }
@@ -1633,8 +1635,11 @@ impl<D: Driver + 'static> Engine<D> {
         if let Some(held) = raced {
             return Ok(RegisterOutcome::Conflict { held });
         }
+        let chains = (core.serves_held(registration))
+            .then(|| told_here(&core.settings.data_dir, &root_digest, &root))
+            .transpose()?;
         core.assembly
-            .install_pulled(&template, Some(&upper.path))
+            .install_pulled(&template, Some(&upper.path), chains)
             .map_err(|error| Core::<D>::subsystem("start assembly", "hold a template", error))?;
         // A peer reads the template's objects by its root manifest, whose blobs the remote
         // process binds from these bytes.
@@ -1648,6 +1653,49 @@ impl<D: Driver + 'static> Engine<D> {
             None => RegisterOutcome::Registered(identity),
         })
     }
+}
+
+impl<D: Driver + 'static> Core<D> {
+    /// Whether boots of the template of `registration` stand on the devices that serve it: the node
+    /// serves what it holds, and the remote process reads the template's objects where they lie.
+    /// Not on a node with a durable origin. A disk that stands on such a device goes there with its
+    /// template's layers by name alone, and the origin has none of these.
+    fn serves_held(&self, registration: &TemplateRegistration) -> bool {
+        self.settings.serve_held_images
+            && self.settings.durable_origin.is_none()
+            && (registration.manifest.parent())
+                .is_some_and(|dir| self.settings.template_dirs.iter().any(|held| held == dir))
+    }
+}
+
+/// The chains of `root`, whose manifest is `digest`, told to the node of `data_dir`: their objects
+/// lie beside the manifest.
+fn told_here(
+    data_dir: &Path,
+    digest: &ContentDigest,
+    root: &ConfiguredRoot,
+) -> Result<TemplateHead> {
+    let copies = std::collections::BTreeMap::new();
+    let held = chain_documents::HeldAt {
+        origin: "",
+        copies: &copies,
+    };
+    let images = std::iter::once(&root.upper)
+        .chain(root.lowers())
+        .map(|(_, document)| {
+            let document = (document.clone().freeze())
+                .map_err(|error| invalid(format!("a template's chain: {error}")))?;
+            let assembly = chain_documents::tell(data_dir, document.bytes(), held)?;
+            Ok(chain_documents::assembly_text(&assembly))
+        })
+        .collect::<Result<_>>()?;
+    Ok(TemplateHead {
+        source: digest.to_string(),
+        disk: HeadDisk::Chain,
+        images,
+        copies,
+        here: true,
+    })
 }
 
 #[cfg(test)]

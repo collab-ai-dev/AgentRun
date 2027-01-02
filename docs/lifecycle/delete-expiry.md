@@ -193,7 +193,8 @@ route first, which cancels the sessions on it.
 
 3. The node releases the network, the launch and the charge, and commits `ended` with
 `end_reason`: `oom_killed` where the VMM's cgroup leaf counts an `oom_kill` in `memory.events`,
-`vmm_exited` otherwise.
+`backing_lost` where a backing that the guest read through had ended
+([the keepers](../node/remote-process.md#the-keepers)), `vmm_exited` otherwise.
 
 **A death that the store does not take** (its disk is full) is asked of it again each second, with its reason: the VMM's handle is gone, so
 nothing else would end the run. Its end is then the time at which it was written, and its charge stays until then. Behind that, the sweep ends a row that runs with no VMM and

@@ -343,6 +343,12 @@ fn templates_and_the_startup_build_are_checked() {
     .unwrap();
     assert!(keys(|c| template.check(c)).is_empty());
     assert!(template.artifacts["base-image"].start.is_some());
+    let mut two = template.clone();
+    (two.artifacts).insert("same".into(), two.artifacts["base-image"].clone());
+    assert_eq!(
+        two.object_dirs(),
+        [std::path::Path::new("/srv/templates/base")]
+    );
     let defaults = TemplateSettings::default();
     assert_eq!(defaults.startup_settle.commands, [vec!["ls", "-al", "/"]]);
     assert_eq!(

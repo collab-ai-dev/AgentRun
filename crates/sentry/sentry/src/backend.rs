@@ -2,7 +2,7 @@
 //! kernel's public interface. What the kernel does not offer answers a refusal, never a success
 //! that changes nothing.
 
-use std::os::fd::{IntoRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ use agentrun_sentry_kernel::fs::{Attached, AttachedKind};
 use agentrun_sentry_kernel::log::{Level, Limit, LogSink, Value};
 use agentrun_sentry_kernel::platform::{Errno, HostFd, Space};
 use agentrun_sentry_kernel::proc::end_in_place;
+use agentrun_sentry_kernel::pseudo::tty::Terminal;
 use agentrun_sentry_kernel::signals::{SI_USER, SIGKILL, SIGWINCH, SigInfo, send_process};
 use agentrun_sentry_kernel::task::{CapSets, Process};
 use agentrun_sentry_kernel::{Kernel, SpawnRequest};
@@ -35,8 +36,9 @@ const ESRCH: i32 = 3;
 /// What the backend asks of the platform beside the kernel.
 pub trait Platform: Send + Sync + std::fmt::Debug {
     /// A received descriptor's status (the access mode, `O_APPEND`, `O_DIRECT`, `O_NOATIME`) and
-    /// kind; a pipe or a socket is made non-blocking.
-    fn describe(&self, fd: i32) -> (u32, AttachedKind);
+    /// kind; a pipe or a socket is made non-blocking, and so is any descriptor that a terminal's
+    /// pump takes (`pumped`), which waits for each of its ends by `poll`.
+    fn describe(&self, fd: i32, pumped: bool) -> (u32, AttachedKind);
     /// Opens `below` under the sentry's copy of the bind point: the descriptor, the `MS_` flags
     /// the view shows, the filesystem's type. `EOPNOTSUPP` with no bind point.
     fn open_bind(&self, below: &str) -> Result<(i32, u32, Vec<u8>), i32>;
@@ -46,6 +48,46 @@ pub trait Platform: Send + Sync + std::fmt::Debug {
     fn host_thread(&self, host_tid: i32) -> (String, i64, Option<u64>);
     /// The call a tenant thread serves and its first three arguments, from its page.
     fn page_call(&self, host_tid: i32) -> Option<(u64, [u64; 3])>;
+    /// The device that a character device names; None for any other file.
+    fn device(&self, fd: i32) -> Option<u64>;
+}
+
+/// The console of `--console-fd` and the terminals whose pump it is: a resize of the console
+/// resizes each of them.
+#[derive(Debug, Default)]
+pub struct Console {
+    /// The console's device; None without a console.
+    device: Option<u64>,
+    terminals: Mutex<Vec<Weak<Terminal>>>,
+}
+
+impl Console {
+    /// The console of `device`, with no terminal yet.
+    pub fn new(device: Option<u64>) -> Console {
+        Console {
+            device,
+            terminals: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Whether `device` is the console's.
+    pub fn is(&self, device: Option<u64>) -> bool {
+        self.device.is_some() && self.device == device
+    }
+
+    /// Adds a terminal on the console, dropping those that ended.
+    pub fn add(&self, terminal: &Arc<Terminal>) {
+        let mut terminals = self.terminals.lock();
+        terminals.retain(|t| t.strong_count() > 0);
+        terminals.push(Arc::downgrade(terminal));
+    }
+
+    /// The terminals on the console that live.
+    pub fn terminals(&self) -> Vec<Arc<Terminal>> {
+        let mut terminals = self.terminals.lock();
+        terminals.retain(|t| t.strong_count() > 0);
+        terminals.iter().filter_map(Weak::upgrade).collect()
+    }
 }
 
 /// The control requests over a kernel.
@@ -61,6 +103,8 @@ pub struct KernelBackend {
     /// The address space of the process that the memory watch ended last: it lives as long as a
     /// thread of the process, or of one that shares the map, does.
     pub ended_space: Mutex<Option<Weak<dyn Space>>>,
+    /// The console and the terminals on it.
+    pub console: Console,
 }
 
 impl std::fmt::Debug for KernelBackend {
@@ -159,6 +203,31 @@ impl KernelBackend {
 
     /// `SIGKILL` to a process from the sentry itself; then a thread of it that sleeps on in a
     /// killable sleep of the guest is ended in its place.
+    /// Sizes `tty` as (rows, columns); a change sends `SIGWINCH` to its foreground group.
+    fn size(&self, tty: &Arc<Terminal>, rows: u16, columns: u16) {
+        let changed = tty.change(|s| {
+            let old = s.winsize;
+            s.winsize[0] = rows;
+            s.winsize[1] = columns;
+            old != s.winsize
+        });
+        if changed {
+            let pgid = tty.foreground();
+            for q in self.processes() {
+                if q.state.lock().pgid == pgid {
+                    let _ = send_process(&self.kernel, &q, user_signal(SIGWINCH), false);
+                }
+            }
+        }
+    }
+
+    /// Sizes every terminal on the console as (rows, columns).
+    pub fn size_console(&self, rows: u16, columns: u16) {
+        for tty in self.console.terminals() {
+            self.size(&tty, rows, columns);
+        }
+    }
+
     pub fn kill(&self, p: &Arc<Process>) {
         if send_process(&self.kernel, p, user_signal(SIGKILL), false).is_ok() {
             end_in_place(&self.kernel, p);
@@ -349,6 +418,11 @@ fn resident_pages(p: &Arc<Process>) -> u64 {
 impl Backend for KernelBackend {
     fn spawn(&self, spawn: &Spawn, fds: Vec<OwnedFd>) -> Result<i32, i32> {
         let host = self.kernel.host();
+        // A terminal whose pump is the console follows its size.
+        let on_console = spawn.terminal.is_some()
+            && fds
+                .first()
+                .is_some_and(|fd| self.console.is(self.platform.device(fd.as_raw_fd())));
         // A terminal spawn's targets are not read: its two pipes go to the pump in order.
         let targets: Vec<i32> = if spawn.terminal.is_some() {
             vec![0, 1]
@@ -360,7 +434,7 @@ impl Backend for KernelBackend {
             .zip(targets)
             .map(|(fd, target)| {
                 let raw = fd.into_raw_fd();
-                let (status, kind) = self.platform.describe(raw);
+                let (status, kind) = self.platform.describe(raw, spawn.terminal.is_some());
                 Attached {
                     target,
                     fd: HostFd::new(raw, Arc::clone(host)),
@@ -371,6 +445,13 @@ impl Backend for KernelBackend {
             .collect();
         let req = spawn_request(spawn, attached)?;
         let pid = self.kernel.spawn(req).map_err(|e: Errno| e.0)?;
+        if on_console
+            && let Some(tty) = self
+                .process(pid)
+                .and_then(|p| p.state.lock().pseudo.tty.clone())
+        {
+            self.console.add(&tty);
+        }
         if spawn.init {
             self.events.set_first(pid);
         }
@@ -408,20 +489,7 @@ impl Backend for KernelBackend {
     fn resize(&self, pid: i32, rows: u16, columns: u16) -> Result<(), i32> {
         let p = self.process(pid).ok_or(ESRCH)?;
         let tty = p.state.lock().pseudo.tty.clone().ok_or(EINVAL)?;
-        let changed = tty.change(|s| {
-            let old = s.winsize;
-            s.winsize[0] = rows;
-            s.winsize[1] = columns;
-            old != s.winsize
-        });
-        if changed {
-            let pgid = tty.foreground();
-            for q in self.processes() {
-                if q.state.lock().pgid == pgid {
-                    let _ = send_process(&self.kernel, &q, user_signal(SIGWINCH), false);
-                }
-            }
-        }
+        self.size(&tty, rows, columns);
         Ok(())
     }
 

@@ -56,8 +56,8 @@ pub use cut::{
     served_by_process, served_by_seal, settle,
 };
 pub use device::{
-    MEMORY_DEVICE_ALIAS, bind_device, bind_memory_device, device_alias, device_descriptor_name,
-    device_stands, identify_device, open_present,
+    MEMORY_DEVICE_ALIAS, bind_device, bind_memory_device, bind_paged_memory, device_alias,
+    device_descriptor_name, device_stands, identify_device, open_present, paged_memory,
 };
 pub use error::{ChainError, Result};
 pub use fold::{FOLD_FANIN, Fold, FoldPolicy, FoldWindow, Folding, fold_apart, place_kept_fold};
@@ -66,7 +66,7 @@ pub use index::Owners;
 pub use metrics::{ChainMetrics, METRICS};
 pub use root::{DataDirectory, DeltaRoot, VmDir};
 pub use shards::{Shards, Tie, Unplaced};
-pub use writer::{Writer, WriterOptions, make_uncached};
+pub use writer::{Writer, WriterOptions, make_uncached, mark_zero};
 
 #[cfg(test)]
 #[path = "testing.test.rs"]

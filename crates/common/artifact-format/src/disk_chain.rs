@@ -491,11 +491,41 @@ impl DiskChainDocument {
         self.write_lowers(&mut w);
         w.end_object();
         let mut hasher = Sha256::new();
-        hasher.update(b"agentrun-disk-assembly\0");
+        hasher.update(ASSEMBLY_DOMAIN);
         hasher.update(w.as_bytes());
         AssemblyDigest(hasher.finalize().into())
     }
+
+    /// The assembly digest of each run of the chain's lowest layers, that of `n` layers at `n - 1`:
+    /// the last is the document's own. Each layer is written and hashed once, however many runs
+    /// it is in.
+    pub fn lowest_assemblies(&self) -> Vec<AssemblyDigest> {
+        let mut w = Writer::with_capacity(128 + 400 * self.lowers.len());
+        w.begin_object();
+        w.key("major");
+        w.u64(CHAIN_MAJOR.into());
+        self.write_geometry(&mut w);
+        w.key("lowers");
+        w.begin_array();
+        let mut hasher = Sha256::new();
+        hasher.update(ASSEMBLY_DOMAIN);
+        let mut hashed = 0;
+        let mut assemblies = Vec::with_capacity(self.lowers.len());
+        for layer in &self.lowers {
+            w.element();
+            layer.write(&mut w);
+            hasher.update(w.as_bytes().get(hashed..).unwrap_or_default());
+            hashed = w.as_bytes().len();
+            let mut whole = hasher.clone();
+            whole.update(b"]}");
+            assemblies.push(AssemblyDigest(whole.finalize().into()));
+        }
+        assemblies
+    }
 }
+
+/// What the input of an assembly digest begins with.
+const ASSEMBLY_DOMAIN: &[u8] = b"agentrun-disk-assembly\0";
 
 fn read_bootstrap(r: &mut Reader<'_>) -> Result<Vec<BootstrapExtent>> {
     let mut out = Vec::new();

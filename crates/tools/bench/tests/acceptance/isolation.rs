@@ -18,14 +18,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use agentrun_sdk::data_plane::{ExecRequest, UploadOptions};
-use agentrun_sdk::models::CreateSandboxRequest;
+use agentrun_sdk::models::{CreateSandboxRequest, ResumeRequest};
 use agentrun_sdk::{Client, ForkOutcome, SandboxId};
 use serde_json::{Value, json};
 
 use crate::ensure;
 use crate::node::{Node, NodeSetup, TEMPLATE};
 use crate::runner::{Outcome, Run, Scenario, Summary};
-use crate::steps::{Ctx, code_of, id_of, model};
+use crate::steps::{Ctx, code_of, id_of, model, state, until_state};
 
 /// The witness's first address, where its banner is read.
 pub const WITNESS: &str = "198.19.0.1";
@@ -51,10 +51,12 @@ pub const HTTP_PORT: u16 = 80;
 pub const UDP_ECHO_PORT: u16 = 7010;
 /// A port nothing listens on: a datagram to it is answered by an ICMP port unreachable.
 pub const CLOSED_PORT: u16 = 7011;
+/// The port whose server keeps the line that each connection sends ([`heard`]).
+pub(crate) const HEARD_PORT: u16 = 7012;
 /// The port another guest listens on.
 const LISTEN_PORT: u16 = 7020;
 /// The port the node-address listener serves on the host.
-const NODE_PORT: u16 = 7040;
+pub(crate) const NODE_PORT: u16 = 7040;
 /// The host vsock listener's port.
 const HOST_VSOCK_PORT: u32 = 7030;
 /// Where the guest program is uploaded.
@@ -156,6 +158,13 @@ pub fn catalog() -> Vec<Scenario> {
             worker_versions,
         )
         .within(Duration::from_secs(420)),
+        Scenario::run(
+            "further.32-guest-network-over-restarts",
+            "R1",
+            "A guest keeps its way out when the next control process adopts it, after a pause by that process, and restored on a TAP of a new hub",
+            network_over_restarts,
+        )
+        .within(Duration::from_secs(300)),
         Scenario::after(
             "r1.isolation",
             "R1",
@@ -414,6 +423,14 @@ pub fn remove_witness() {
     let _ = quiet("ip", &["netns", "delete", WITNESS_NS]);
 }
 
+/// What the witness's server of [`HEARD_PORT`] was told.
+static HEARD: parking_lot::Mutex<Vec<String>> = parking_lot::Mutex::new(Vec::new());
+
+/// The line that each connection to [`HEARD_PORT`] of the witness sent, in the order they ended.
+pub(crate) fn heard() -> Vec<String> {
+    HEARD.lock().clone()
+}
+
 /// Brings the witness up once per run: its namespace, link, addresses and servers.
 pub(crate) fn witness() -> Outcome {
     static UP: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
@@ -503,10 +520,13 @@ fn start_witness() -> Outcome {
 mod witness {
     //! The witness's servers: threads of this process inside its namespace.
 
-    use std::io::{Read as _, Write as _};
+    use std::io::{BufRead as _, Read as _, Write as _};
     use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+    use std::time::Duration;
 
-    use super::{BANNER_PORT, ECHO_PORTS, HTTP_PORT, NAMES, UDP_ECHO_PORT, WITNESS_NS};
+    use super::{
+        BANNER_PORT, ECHO_PORTS, HEARD, HEARD_PORT, HTTP_PORT, NAMES, UDP_ECHO_PORT, WITNESS_NS,
+    };
     use crate::runner::Outcome;
 
     /// Starts a thread inside the witness's namespace that binds with `bind`, then serves with
@@ -535,7 +555,7 @@ mod witness {
             }
         });
         answer
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(10))
             .map_err(|_| "the witness's server did not bind".to_owned())?
     }
 
@@ -571,6 +591,18 @@ mod witness {
                         }
                     }
                     let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n");
+                });
+            }
+        })?;
+        inside(tcp(HEARD_PORT), |listener| {
+            for stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let mut line = String::new();
+                    let read = std::io::BufReader::new(stream.take(1024)).read_line(&mut line);
+                    if read.is_ok_and(|bytes| bytes > 0) {
+                        HEARD.lock().push(line.trim().to_owned());
+                    }
                 });
             }
         })?;
@@ -695,13 +727,13 @@ impl Drop for OwnLink {
 }
 
 /// A host listener on the node's own address, and the peers it accepted.
-struct OwnAddress {
+pub(crate) struct OwnAddress {
     _link: OwnLink,
     accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl OwnAddress {
-    fn add(address: &str) -> Result<OwnAddress, String> {
+    pub(crate) fn add(address: &str) -> Result<OwnAddress, String> {
         let own = OwnAddress {
             _link: OwnLink::add(address)?,
             accepted: std::sync::Arc::default(),
@@ -723,7 +755,7 @@ impl OwnAddress {
         Ok(own)
     }
 
-    fn accepted(&self) -> usize {
+    pub(crate) fn accepted(&self) -> usize {
         self.accepted.load(std::sync::atomic::Ordering::Acquire)
     }
 }
@@ -954,6 +986,82 @@ fn guest_network() -> Outcome {
                 "a guest whose policy allows only 203.0.113.0/24 read the witness at dial {dial}"
             ));
         }
+        Ok::<_, String>(())
+    })?;
+    ensure!(faults.is_empty(), "{}", faults.join("; "));
+    Ok(())
+}
+
+/// How long what a restart or a pause leaves takes to settle.
+const SETTLE: Duration = Duration::from_secs(30);
+
+/// The namespace of a node's hub, open.
+fn hub_of(node: &Node) -> Result<std::fs::File, String> {
+    let id = agentrun_identity::NodeId::parse(&node.setup.name).ctx("the node's name")?;
+    let hub = agentrun_net::HostNames::new(id).hub();
+    std::fs::File::open(std::path::Path::new("/run/netns").join(hub)).ctx("the hub's namespace")
+}
+
+/// One guest and its TAP over what replaces either: the control process that made the TAP dies and
+/// the next adopts the guest's VMM, which alone holds the queue; that process captures the guest
+/// and restores it; then the node finds the host without its network names, as after a restart of
+/// the host, and restores the guest on a TAP of the hub that it makes anew.
+fn network_over_restarts() -> Outcome {
+    use std::os::unix::fs::MetadataExt as _;
+    crate::real::needs_real(
+        "a guest's network is a TAP in the VMM's namespace and the node's egress; the simulated backend runs none",
+    )?;
+    witness()?;
+    let mut node = Node::standalone("node-a")?;
+    let client = node.client()?;
+    let open = boot_with(Some(network("packet", unrestricted(), None)))?;
+    let mut faults: Vec<String> = Vec::new();
+    let id = node.block_on(async {
+        let id = create(&client, &open).await?;
+        faults.extend(start_checked(&client, &id, "boot", 30).await?);
+        Ok::<_, String>(id)
+    })?;
+    let pause = async |client: &Client| {
+        let paused = crate::r1::pause(client, &id, json!({})).await?;
+        ensure!(paused == "paused", "the pause answers `{paused}`");
+        Ok::<_, String>(())
+    };
+    let resume = async |client: &Client| {
+        let request = model::<ResumeRequest>(json!({}))?;
+        let resumed = client.resume_sandbox(&id, &request).await.ctx("resume")?;
+        let state = state(&resumed);
+        ensure!(state == "running", "the resume answers `{state}`");
+        Ok::<_, String>(())
+    };
+
+    node.restart()?;
+    let client = node.client()?;
+    node.block_on(async {
+        until_state(&client, &id, &["running"], SETTLE).await?;
+        faults.extend(start_checked(&client, &id, "adopted", 30).await?);
+        pause(&client).await?;
+        resume(&client).await?;
+        faults.extend(start_checked(&client, &id, "restored by the adopter", 30).await?);
+        pause(&client).await
+    })?;
+    crate::node::until("the pause's VMM is gone", SETTLE, || node.live_vmms() == 0)?;
+
+    // Its open file keeps the number of the first hub's namespace from being given again.
+    let first = hub_of(&node)?;
+    node.stop();
+    crate::real::stop_worker_units(&node.root);
+    crate::real::remove_network_names(&node.setup.name);
+    node.start()?;
+    let hubs = [&first, &hub_of(&node)?].map(|hub| hub.metadata().map(|file| file.ino()));
+    let [Ok(first), Ok(next)] = hubs else {
+        return Err("a hub's namespace is not read".to_owned());
+    };
+    ensure!(first != next, "the node serves from the hub it lost");
+    let client = node.client()?;
+    node.block_on(async {
+        resume(&client).await?;
+        faults.extend(start_checked(&client, &id, "restored in a new hub", 30).await?);
+        let _ = client.delete_sandbox(&id).await;
         Ok::<_, String>(())
     })?;
     ensure!(faults.is_empty(), "{}", faults.join("; "));

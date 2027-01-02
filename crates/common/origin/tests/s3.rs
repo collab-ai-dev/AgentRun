@@ -4,6 +4,8 @@
 //! multipart uploads and their resume, conditional creates and deletes, listings, retries of
 //! transient failures and refused credentials.
 
+#[path = "support/contract.rs"]
+mod contract;
 mod support;
 
 use std::collections::BTreeMap;
@@ -1324,4 +1326,65 @@ async fn a_listed_part_without_a_size_is_left_out() {
     let parts = origin.list_parts("k", "u").await.unwrap().unwrap();
     let told: Vec<_> = parts.iter().map(|part| (part.number, part.size)).collect();
     assert_eq!(told, [(1, 7), (3, 9)]);
+}
+
+/// A store whose objects are as old as the contract wants them: the fake names one fixed day.
+fn as_of_now(request: &Request, store: &Arc<Mutex<Store>>) -> Response {
+    const DAY: &str = "Mon, 30 Nov 2026 10:00:00 GMT";
+    let mut answer = handle(store, request);
+    let now = jiff::Timestamp::now().strftime("%a, %d %b %Y %H:%M:%S GMT");
+    for (_, value) in answer.headers.iter_mut().filter(|(_, v)| v == DAY) {
+        *value = now.to_string();
+    }
+    answer
+}
+
+#[tokio::test]
+async fn the_contract_tells_a_store_that_does_everything_from_one_that_knows_no_condition() {
+    for conditional in [true, false] {
+        let store = Arc::new(Mutex::new(Store {
+            conditional,
+            ..Store::default()
+        }));
+        let shared = Arc::clone(&store);
+        let server = Server::start(move |request| as_of_now(request, &shared)).await;
+        let fake = Fake { server, store };
+        let table = contract::ask(&s3(&fake, "cell/")).await.unwrap();
+        assert!(table.missing().is_empty(), "{table}");
+        for what in [
+            "a write where no object is leaves one that is there",
+            "a write over the object of another tag is refused",
+            "an upload where no object is leaves one that is there",
+        ] {
+            assert_eq!(
+                table.instead(what).is_none(),
+                conditional,
+                "{what}\n{table}"
+            );
+        }
+        let store = fake.store.lock();
+        assert!(store.objects.is_empty(), "{:?}", store.objects.keys());
+        assert_eq!(store.bad_signatures, 0);
+    }
+}
+
+/// The store that a file names, as an `s3` origin of a node's configuration without its `kind`.
+const STORE: &str = "AGENTRUN_ORIGIN_CONTRACT";
+
+/// Prints what a store does that is not of this repository. It is left out of the other tests: it
+/// needs the store, a bucket and a credential that may write there.
+#[tokio::test]
+#[ignore = "asks the store that AGENTRUN_ORIGIN_CONTRACT names"]
+async fn the_store_that_the_environment_names_keeps_the_contract() {
+    let file = std::env::var(STORE).expect("AGENTRUN_ORIGIN_CONTRACT names a file");
+    let config: S3Config = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let settings = ClientSettings::default();
+    let client = match config.endpoint.starts_with("http://") {
+        true => OriginClient::plain(settings),
+        false => OriginClient::new(settings),
+    };
+    let store = S3Origin::new(&config, client.unwrap()).unwrap();
+    let table = contract::ask(&store).await.unwrap();
+    println!("{table}");
+    assert!(table.missing().is_empty(), "{:#?}", table.missing());
 }

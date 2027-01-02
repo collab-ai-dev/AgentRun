@@ -117,9 +117,8 @@ FAIL until the step exists; today these are:
 |---|---|
 | The tree's Firecracker and Cloud Hypervisor builds, their source digests, `--tree` | an installer beside `scripts/upstream.py` |
 | The guest kernel's recipe digest without a build | a digest mode of `scripts/guest/build-kernel.sh` |
-| The address space switcher's self-tests | `scripts/aspace-selftests.sh` |
 | The `sandboxed-exec` level | confinement in `ExecRequest` |
-| The guest confinement, exec and transfer benches | their binaries |
+| The guest confinement bench | a confinement above the default |
 | The e2b tools drive from `--envd` | its version and commit inputs |
 | `ACC_VMM_LANDLOCK` | a per-VMM Landlock setting |
 

@@ -65,7 +65,7 @@ impl Default for SessionConfig {
             output_window: 256 << 10,
             output_bytes: 4 << 20,
             watch_events: 1024,
-            max_answer_bytes: 16 << 20,
+            max_answer_bytes: agentrun_guest_wire::MAX_STREAMED_ANSWER_BYTES,
             chunk_bytes: 256 << 10,
         }
     }

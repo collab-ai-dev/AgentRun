@@ -47,7 +47,7 @@ use agentrun_node_store::{
 };
 use agentrun_vmm_driver::cpu_template::{CpuTemplateCatalog, CpuTemplateSet};
 use agentrun_vmm_driver::jail::run_dir::RunDir;
-use agentrun_vmm_driver::{Driver, Vm};
+use agentrun_vmm_driver::{Driver, StockDepth, Vm};
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use snafu::ResultExt;
@@ -1072,6 +1072,12 @@ impl<D: Driver + 'static> Engine<D> {
         self.core.assembly.offers_remote()
     }
 
+    /// Whether a restore reads its memory through the remote process now: from a device of its, or
+    /// by a pager where it presents none. As [`Engine::offers_remote`], it may block.
+    pub fn offers_remote_memory(&self) -> bool {
+        self.offers_remote() || self.core.assembly.pages_memory()
+    }
+
     /// The launches the launch ledger holds.
     pub fn launches_admitted(&self) -> usize {
         self.core.launch_ledger.lock().len()
@@ -1161,6 +1167,20 @@ impl<D: Driver + 'static> Engine<D> {
     /// How busy the host's CPUs are; none before the sampler's second reading.
     pub fn host_cpu(&self) -> Option<crate::host_cpu::HostCpu> {
         *self.core.host_cpu.lock()
+    }
+
+    /// How deep the stocks are that the node keeps for its next starts: its VMM processes and its
+    /// network slots. One that it does not keep is none.
+    pub fn start_stocks(&self) -> (Option<StockDepth>, Option<StockDepth>) {
+        let slots = self.core.network.network_state().map(|state| StockDepth {
+            ready: state.stock.ready.min(state.stock.target),
+            wanted: state.stock.target,
+        });
+        let kept = |depth: &StockDepth| depth.wanted > 0;
+        (
+            self.core.driver.process_stock().filter(kept),
+            slots.filter(kept),
+        )
     }
 
     /// The pressure level the node reports.
@@ -1522,6 +1542,8 @@ impl<D: Driver + 'static> Core<D> {
                 backend_id,
                 generation,
                 status,
+                // Its exit may have given its backings back before this.
+                backing_ended: self.assembly.backing_ended(sandbox, generation),
             });
         }
         before
@@ -1923,6 +1945,7 @@ impl<D: Driver + 'static> Core<D> {
                     backend_id,
                     generation,
                     status,
+                    backing_ended: false,
                 });
             }
         });
@@ -2055,8 +2078,8 @@ impl<D: Driver + 'static> Core<D> {
     }
 
     /// The directories that hold the objects of the node's memory chains: its publication
-    /// store's, where an encode writes, the published store a fetch fills, and the remote
-    /// process's hydration stores.
+    /// store's, where an encode writes, the published store a fetch fills, the remote
+    /// process's hydration stores, and where the templates that the node file declares lie.
     pub(crate) fn chain_object_dirs(&self) -> Vec<std::path::PathBuf> {
         let artifacts = self
             .settings
@@ -2067,7 +2090,7 @@ impl<D: Driver + 'static> Core<D> {
             artifacts.join("published").join("objects"),
             self.settings.data_dir.join("published").join("objects"),
         ];
-        for dir in &self.settings.hydration_dirs {
+        for dir in (self.settings.hydration_dirs.iter()).chain(&self.settings.template_dirs) {
             if !dirs.contains(dir) {
                 dirs.push(dir.clone());
             }

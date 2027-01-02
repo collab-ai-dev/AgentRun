@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use agentrun_agent_core::{
-    Agent, BoxFuture, ConnectionSlot, DownloadSource, ExitInfo, FileChange, FileWatcher,
-    GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation, ProcessControl, ReadyEvidence,
-    Signal, SpawnError, SpawnedProcess, UploadOpen, UploadSink,
+    Agent, AnswerData, BoxFuture, ConnectionSlot, DownloadSource, ExitInfo, FileChange,
+    FileWatcher, GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation, ProcessControl,
+    ReadyEvidence, Signal, SpawnError, SpawnedProcess, UploadOpen, UploadSink,
 };
 use agentrun_agent_state::{AgentBounds, SeedPlan};
 use agentrun_guest_wire::agent::v1::output_credit::Process as Credited;
@@ -25,7 +25,7 @@ use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, ApplicationPhase, ApplicationStatus, BootMarks, FileStatRequest,
     FileStatResponse, FileWatchRequest, GuestFrame, HostFrame, IdleReclaim, MemoryMetricScope,
     MetricsResponse, OutputStream, QuiesceGuestResponse, Ready, RootfsState, RootfsTransport,
-    ThawGuestResponse,
+    ThawGuestResponse, WorkspaceDiffResponse,
 };
 use agentrun_guest_wire::{
     AgentError, AgentErrorCode, GuestWireVersion, Hello, HelloAck, RestoreSeed, encode_control,
@@ -535,6 +535,29 @@ impl GuestPlatform for FakePlatform {
         })
     }
 
+    fn operate_streaming(
+        &self,
+        operation: PlatformOperation,
+        mut data: AnswerData,
+    ) -> BoxFuture<Result<AgentResponse, AgentError>> {
+        Box::pin(async move {
+            let AgentRequest::DiffWorkspace(request) = operation.request else {
+                return Err(agentrun_agent_core::unsupported("no such stream"));
+            };
+            // In two parts, the first of which fills more than one frame.
+            let first = vec![b'a'; AnswerData::CHUNK + 1];
+            data.send(first.into()).await.unwrap();
+            data.send(Bytes::from_static(b"end")).await.unwrap();
+            if request.workspace_id == "breaks-off" {
+                return Err(agentrun_agent_core::internal("it broke off"));
+            }
+            Ok(AgentResponse::WorkspaceDiff(WorkspaceDiffResponse {
+                bytes: AnswerData::CHUNK as u64 + 4,
+                workspace_id: request.workspace_id,
+            }))
+        })
+    }
+
     fn operate_blocking(&self, operation: PlatformOperation) -> Result<AgentResponse, AgentError> {
         let thread = std::thread::current().name().unwrap_or("").to_string();
         self.record
@@ -600,6 +623,11 @@ pub enum Event {
     FileCredit {
         id: u64,
         up_to: u64,
+    },
+    ResponseData {
+        id: u64,
+        offset: u64,
+        data: Bytes,
     },
 }
 
@@ -919,6 +947,11 @@ fn event_of(payload: guest_envelope::Payload) -> Event {
         guest_envelope::Payload::FileCredit(credit) => Event::FileCredit {
             id: credit.transfer_id,
             up_to: credit.up_to,
+        },
+        guest_envelope::Payload::ResponseData(data) => Event::ResponseData {
+            id: data.request_id,
+            offset: data.offset,
+            data: data.data,
         },
         other => panic!("unexpected frame {other:?}"),
     }

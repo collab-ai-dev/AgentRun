@@ -1,7 +1,7 @@
 //! The VMM's side of a pager on Linux: the handshake that brings its `userfaultfd` and regions,
 //! a replacement's takeover of the descriptor, and the descriptor as a pager's fault source.
 
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -61,7 +61,8 @@ pub struct HandshakeSocket {
 }
 
 impl HandshakeSocket {
-    /// Binds the socket at `path` for the VMM `expected`; a stale file is removed first.
+    /// Binds the socket at `path` for the VMM `expected`; a stale file is removed first. The path may
+    /// be longer than a socket's address: it is bound through its directory.
     pub fn bind(path: &Path, expected: PeerIdentity) -> Result<Self> {
         let name = path
             .file_name()
@@ -71,7 +72,10 @@ impl HandshakeSocket {
         let op = |what: &str| format!("{what} {}", staging.display());
         let _ = std::fs::remove_file(&staging);
         let _ = std::fs::remove_file(path);
-        let listener = UnixListener::bind(&staging).context(IoSnafu { op: op("bind") })?;
+        let dir = staging.parent().unwrap_or(Path::new("/"));
+        let dir = std::fs::File::open(dir).context(IoSnafu { op: op("bind") })?;
+        let near = format!("/proc/self/fd/{}/{}", dir.as_raw_fd(), staging_name(name));
+        let listener = UnixListener::bind(near).context(IoSnafu { op: op("bind") })?;
         std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600))
             .context(IoSnafu { op: op("chmod") })?;
         std::os::unix::fs::chown(&staging, Some(expected.uid), None)

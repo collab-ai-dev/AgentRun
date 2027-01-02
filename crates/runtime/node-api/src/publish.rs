@@ -18,8 +18,11 @@
 //!    one pause, and runs on; no build sandbox boots.
 //! 4. The outcome is journaled as the source sandbox's `template_publish` operation.
 //!
-//! A node that restarts forgets a publication in flight: its operation has no disposition, and
-//! the cell asks again, which starts from a fresh cut.
+//! A node that restarts ends the thread of a publication in flight: its operation has no
+//! disposition, and the cell asks again under the same operation. What was done stands on the
+//! node's disk, so the publication goes on behind its last whole step: the sandbox is cut once, an
+//! object is uploaded as one copy, and a checkpoint that was sealed is not made again. A build
+//! sandbox that the restart ended is booted again.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,8 +31,8 @@ use agentrun_domain::{SandboxClass, SandboxLimits};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::{
-    CreateRequest, Engine, Mutation, PublishTools, SnapshotRequest, StartOptions, StartSource,
-    TemplateOrder,
+    CreateRequest, Engine, Mutation, NetworkBinding, PublishTools, SnapshotRequest, StartOptions,
+    StartSource, TemplateOrder,
 };
 use agentrun_vmm_driver::Driver;
 use parking_lot::Mutex;
@@ -176,7 +179,8 @@ impl Publications {
     }
 
     /// Starts the publication `request` asks of `sandbox`, or answers the one its operation
-    /// started.
+    /// started. The guest that it boots for the version is bound to `network`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start<D: Driver + 'static>(
         self: &Arc<Self>,
         engine: Engine<D>,
@@ -185,6 +189,7 @@ impl Publications {
         sandbox: SandboxId,
         mutation: Mutation,
         request: internal::NodeTemplatePublishRequest,
+        network: Option<NetworkBinding>,
     ) -> Result<Started> {
         let operation = mutation.operation_id.uuid();
         if !self.admit(operation)? {
@@ -203,6 +208,7 @@ impl Publications {
                     sandbox,
                     mutation,
                     &request,
+                    network,
                     deadline,
                 );
                 let recorded = match &outcome {
@@ -210,7 +216,10 @@ impl Publications {
                     Err(NodeApiError::Engine { source, .. }) => {
                         engine.record_publication(sandbox, mutation, Err(source))
                     }
-                    Err(_) => Ok(()),
+                    Err(_) => {
+                        engine.forget_publication(mutation.operation_id);
+                        Ok(())
+                    }
                 };
                 if let Err(error) = recorded {
                     tracing::warn!(%sandbox, %error, "a publication's outcome was not journaled; it is answered from memory");
@@ -261,6 +270,7 @@ fn publish<D: Driver + 'static>(
     sandbox: SandboxId,
     mutation: Mutation,
     request: &internal::NodeTemplatePublishRequest,
+    network: Option<NetworkBinding>,
     deadline: Instant,
 ) -> Result<internal::NodeTemplatePublished> {
     let Some(startup) = request.startup.as_ref() else {
@@ -290,7 +300,7 @@ fn publish<D: Driver + 'static>(
         .context(crate::error::ResolveSnafu {
             what: "the source version's documents",
         })?;
-    let size = engine.get(sandbox)?.entry().record.size;
+    let size = engine.publication_size(sandbox, mutation.operation_id)?;
     let order = TemplateOrder {
         sandbox,
         mutation,
@@ -302,6 +312,11 @@ fn publish<D: Driver + 'static>(
         deadline,
     };
     let mut published = engine.publish_template(&order, tools)?;
+    // A process that ended after the seal left the whole checkpoint.
+    if let Ok(descriptor) = crate::cell::sealed_descriptor(engine, owner, &checkpoint) {
+        published.startup = Some(staged_under(descriptor, &mutation));
+        return Ok(published);
+    }
     if source_memory {
         // The version's one startup checkpoint: the source, captured once with its disks. The
         // version is of the images that the source runs over, as the checkpoint is.
@@ -341,7 +356,10 @@ fn publish<D: Driver + 'static>(
         startup.start.as_ref(),
         deadline.saturating_duration_since(Instant::now()),
     );
-    let options = build_options(startup.start.as_ref())?;
+    let options = StartOptions {
+        network,
+        ..build_options(startup.start.as_ref())?
+    };
     let prime = crate::prepare::prime_of(options.start.as_ref())?;
     let work = agentrun_node::build_work(options.start.as_ref(), prime.as_ref());
     let create = CreateRequest {

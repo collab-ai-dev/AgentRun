@@ -7,6 +7,8 @@
 //! - `echo`: a TCP or UDP echo server, the far end of a round trip or a hop.
 //! - `answer`: an HTTP/1.0 service that answers each request and closes, the far end of a port
 //!   stream whose end is checked; a WebSocket's bytes come back.
+//! - `bytes-serve`, `bytes-ask`: either end of a bulk transfer over TCP; the side that dials says how
+//!   many bytes go which way, and answers one JSON line.
 //! - `first-packet`: the time until a first TCP connect succeeds, after a restore.
 //! - `vsock-connect`, `dns-query`, `sweep`, `udp-ask`: what the guest reaches (isolation checks);
 //!   each answers one JSON line, the last one written.
@@ -14,10 +16,13 @@
 //!   line for each, until killed.
 //! - `selfcheck`: the self-check's writer: acknowledged values on a direct-I/O disk file and in
 //!   anonymous memory, scanned on request; one line per write and no report.
+//! - `vsock-serve`: the guest's end of the vsock device's loads; it can be the guest's first and only
+//!   process.
+//! - `freeze`: a filesystem that stands still for a time; one JSON line once it does.
 //! - `disk-fill`, `disk`: a file of random bytes, and a load of synced writes or of mixed direct
 //!   I/O over it, whose longest request is named; one JSON line.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
@@ -30,14 +35,19 @@ use agentrun_allocator as _;
 use clap::{Parser, Subcommand};
 use snafu::ResultExt;
 
+mod bytes;
 mod disk;
 mod error;
+mod freeze;
 mod outage;
 mod probe;
 mod reach;
 mod report;
 mod selfcheck;
 mod serve;
+// Only Linux has vsock; the logic is tested on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod streams;
 
 use error::{IoSnafu, ReportSnafu, Result};
 use report::GuestReport;
@@ -100,6 +110,21 @@ enum Command {
         #[arg(long)]
         listen: SocketAddr,
     },
+    /// Give or take the bytes that each TCP peer asks for, until killed.
+    BytesServe {
+        /// Where to listen.
+        #[arg(long)]
+        listen: SocketAddr,
+    },
+    /// Dial a `bytes-serve` and move bytes.
+    BytesAsk {
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long, value_enum)]
+        way: bytes::Way,
+        #[arg(long)]
+        bytes: u64,
+    },
     /// Dial a vsock port.
     VsockConnect {
         /// The context ID: 2 is the host.
@@ -110,6 +135,11 @@ enum Command {
         /// The bound, in milliseconds.
         #[arg(long, default_value_t = 3_000)]
         bound_ms: u64,
+    },
+    /// Serve the streams of the vsock device's loads until killed.
+    VsockServe {
+        #[arg(long)]
+        port: u32,
     },
     /// Ask a resolver one question over UDP.
     DnsQuery {
@@ -171,6 +201,14 @@ enum Command {
         /// The sleep after each pair of random writes, in microseconds.
         #[arg(long, default_value_t = 4000)]
         pace_us: u64,
+    },
+    /// Freeze a filesystem for a time.
+    Freeze {
+        /// Directories: the filesystem of the first that takes a freeze is held.
+        #[arg(required = true)]
+        places: Vec<std::path::PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        seconds: u64,
     },
     /// Fill a file with random bytes and sync it.
     DiskFill {
@@ -277,6 +315,7 @@ fn one_line(command: &Command, stop: &Arc<AtomicBool>) -> Option<Result<()>> {
             *port,
             Duration::from_millis(*bound_ms),
         )),
+        Command::VsockServe { port } => streams::serve(*port),
         Command::DnsQuery {
             resolver,
             name,
@@ -324,6 +363,14 @@ fn one_line(command: &Command, stop: &Arc<AtomicBool>) -> Option<Result<()>> {
                 *all,
             ))
         }
+        Command::BytesServe { listen } => TcpListener::bind(listen)
+            .context(IoSnafu {
+                what: "binding the listener",
+            })
+            .and_then(|listener| bytes::serve(listener, stop)),
+        Command::BytesAsk { target, way, bytes } => {
+            bytes::ask(*target, *way, *bytes).and_then(|moved| line(&moved))
+        }
         Command::UdpAsk { target, timeout_ms } => {
             line(&reach::ask_udp(*target, Duration::from_millis(*timeout_ms)))
         }
@@ -353,6 +400,9 @@ fn one_line(command: &Command, stop: &Arc<AtomicBool>) -> Option<Result<()>> {
                     })
             },
         ),
+        Command::Freeze { places, seconds } => {
+            freeze::run(places, Duration::from_secs(*seconds), |frozen| line(frozen))
+        }
         Command::DiskFill { file, mib } => disk::fill(file, mib << 20),
         Command::Disk {
             file,
@@ -464,11 +514,15 @@ fn run(args: Args) -> Result<()> {
             }
         }
         Command::VsockConnect { .. }
+        | Command::VsockServe { .. }
         | Command::DnsQuery { .. }
         | Command::Sweep { .. }
         | Command::UdpAsk { .. }
         | Command::Listen { .. }
         | Command::Selfcheck { .. }
+        | Command::Freeze { .. }
+        | Command::BytesServe { .. }
+        | Command::BytesAsk { .. }
         | Command::DiskFill { .. }
         | Command::Disk { .. }
         | Command::Outage { .. }

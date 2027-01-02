@@ -2,13 +2,15 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use agentrun_artifact_format::{DiskLayer, Extent};
+use agentrun_error::BoxError;
 
 use super::{ChainReader, OpenLayer, merged, overlay};
 use crate::error::Refusal;
 use crate::lsmt::{LayerEncoder, SegmentMapping};
-use crate::source::{ByteSource, SliceError};
+use crate::source::{ByteSource, HeldDisk, SliceError};
 use crate::zfile::{ReadScratch, ZFileEncoder};
 
 const DISK: u64 = 4 << 20;
@@ -147,6 +149,108 @@ fn a_chain_reads_as_its_merged_disk() {
         let mut past = [0u8; 1];
         assert!(chain.read(DISK, &mut past, &mut scratch).is_err());
     }
+}
+
+/// A disk in memory, which may say that a read of it would wait.
+#[derive(Debug)]
+struct Held {
+    bytes: Vec<u8>,
+    waits: AtomicBool,
+}
+
+impl HeldDisk for Held {
+    fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), BoxError> {
+        (self.bytes.as_slice())
+            .read_exact_at(offset, buf)
+            .map_err(BoxError::new)
+    }
+
+    fn read_now(&self, offset: u64, buf: &mut [u8]) -> Result<bool, BoxError> {
+        if self.waits.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        self.read_at(offset, buf).map(|()| true)
+    }
+}
+
+#[test]
+fn a_chain_over_the_disk_of_its_lowest_layers_reads_as_the_whole_chain() {
+    let layers = [
+        layer(&[(0, Some(1), 1 << 20), (2 << 20, Some(2), 65_536)]),
+        layer(&[(8192, Some(3), 4096), (768 << 10, None, 4096)]),
+        // Its zeroed runs hide data of both layers below it.
+        layer(&[
+            (4096, Some(4), 512),
+            (8192, None, 2048),
+            (512 << 10, None, 8192),
+            (3 << 20, Some(5), 4096),
+        ]),
+    ];
+    let open = |from: usize, to: usize| -> Vec<_> {
+        (layers[from..to].iter())
+            .map(|raw| OpenLayer::open(zfile(raw, 4096)).unwrap())
+            .collect()
+    };
+    let mut scratch = ReadScratch::new();
+    let mut read = |chain: &ChainReader<Vec<u8>>| {
+        let mut disk = vec![0xffu8; DISK as usize];
+        chain.read(0, &mut disk, &mut scratch).unwrap();
+        disk
+    };
+    let whole = ChainReader::from_layers(DISK, open(0, 3)).unwrap();
+    let expected = read(&whole);
+    for under in 1..=3 {
+        let held = Arc::new(Held {
+            bytes: read(&ChainReader::from_layers(DISK, open(0, under)).unwrap()),
+            waits: AtomicBool::new(false),
+        });
+        let base = Arc::clone(&held) as Arc<dyn HeldDisk>;
+        let chain = ChainReader::assemble(DISK, open(under, 3), Some(base)).unwrap();
+        assert!(read(&chain) == expected, "over {under} layers");
+        let mut piece = vec![0xffu8; 12_000];
+        let mut scratch = ReadScratch::new();
+        chain.read(4000, &mut piece, &mut scratch).unwrap();
+        assert_eq!(piece, expected[4000..16_000], "over {under} layers");
+
+        // What lies below the layers is fetched from nowhere, and read at once where it is at hand.
+        let below = 2 << 20;
+        assert!(chain.holds(below, 65_536));
+        assert!(chain.lacking(below, 65_536).is_empty());
+        assert!(chain.object_extents(below, 65_536).unwrap().is_empty());
+        assert_eq!(chain.unmapped(below, 65_536), 65_536);
+        // A zero that a layer wrote is that layer's.
+        assert_eq!(
+            chain.unmapped(512 << 10, 16_384),
+            if under < 3 { 8192 } else { 16_384 }
+        );
+        let mut now = vec![0xffu8; 65_536];
+        assert!(chain.read_held(below, &mut now, &mut scratch).unwrap());
+        assert_eq!(now, expected[2 << 20..(2 << 20) + 65_536]);
+        held.waits.store(true, Ordering::SeqCst);
+        assert!(!chain.read_held(below, &mut now, &mut scratch).unwrap());
+    }
+}
+
+#[test]
+fn a_disk_of_another_size_than_the_chain_s_lies_under_no_layer() {
+    let base = |size: u64| {
+        Some(Arc::new(Held {
+            bytes: vec![1; size as usize],
+            waits: AtomicBool::new(false),
+        }) as Arc<dyn HeldDisk>)
+    };
+    let layers = || vec![OpenLayer::open(layer(&[(0, Some(2), 4096)])).unwrap()];
+    for size in [DISK - 4096, DISK + 4096] {
+        let refused = ChainReader::assemble(DISK, layers(), base(size)).unwrap_err();
+        assert_eq!(refused.refusal(), Some(Refusal::VirtualSize));
+    }
+    assert!(ChainReader::assemble(DISK, layers(), base(DISK)).is_ok());
+    // With nothing below it, a chain has a layer.
+    assert!(ChainReader::<Vec<u8>>::assemble(DISK, Vec::new(), None).is_err());
 }
 
 /// An object's bytes that note each read made of them.

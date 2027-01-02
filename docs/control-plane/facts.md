@@ -40,7 +40,7 @@ dial at most 64 nodes at a time, and a replica that starts above 256 nodes sprea
 ## State reports
 
 One publisher builds the node's state for every stream: at every beat (`node.heartbeat_interval_secs`, 5), and when what placement goes by moves (the room held or
-offered, a tenant's part of it, the drain, the pressure, the queue, the warm stock), from memory and at most every 5 ms. What the node holds, its free disk (stated in steps of 64 MiB) and the busy share of its CPUs are read at the beat, beside
+offered, a tenant's part of it, the drain, the pressure, the queue, the warm stock), from memory and at most every 5 ms. What the node holds, its free disk (stated in steps of 64 MiB), the busy share of its CPUs and the depth of its start stocks are read at the beat, beside
 the publisher, so a slow read delays no report. Each stream sends the state it finds when it reads it, encoded against its own last report, so a burst between two reads
 is one report. **The capacity revision** rises where a create refused for want of room could succeed now: with each change of the held room, where offered room is
 given back, and with each change of the host's standing. Room set aside for an offer keeps it, and is told all the same: a scheduler asks a node that refused it

@@ -222,3 +222,37 @@ fn a_restore_takes_only_what_its_backend_maps() {
         .is_err()
     );
 }
+
+/// A backend that loads over a pager does so where the host was proved to have one, and the others
+/// nowhere.
+#[test]
+fn a_restore_over_a_pager_needs_its_backend_and_the_host_s_proof() {
+    #[derive(Debug)]
+    struct Nobody;
+    impl crate::GuestPager for Nobody {
+        fn arrive(
+            &self,
+            _vmm: crate::PagedVmm,
+            _deadline: std::time::Instant,
+        ) -> Result<std::path::PathBuf, agentrun_error::BoxError> {
+            Ok(std::path::PathBuf::new())
+        }
+
+        fn armed(&self, _deadline: std::time::Instant) -> Result<(), agentrun_error::BoxError> {
+            Ok(())
+        }
+    }
+    let paged = MemorySource::Pager {
+        pager: &Nobody,
+        base: std::path::Path::new("/srv/memory"),
+    };
+    let proved = HostProofs {
+        pager: true,
+        ..HostProofs::default()
+    };
+    let fc = CapabilityMatrix::firecracker(IoEngine::Sync);
+    check_restore(&paged, RestoreMode::Mmap, &fc, &proved).unwrap();
+    assert!(check_restore(&paged, RestoreMode::Mmap, &fc, &HostProofs::default()).is_err());
+    let ch = CapabilityMatrix::cloud_hypervisor();
+    assert!(check_restore(&paged, RestoreMode::OnDemand, &ch, &proved).is_err());
+}

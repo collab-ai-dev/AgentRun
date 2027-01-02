@@ -72,8 +72,8 @@
 #                         its builds. Every account can enter it: its tests run VMMs and a database
 #                         server under other accounts, and a home directory often admits its owner alone
 #   --exec-samples N      the exec level's samples in linux-kvm (AGENTRUN_EXEC_SAMPLES)
-#   --transfer-bytes N    accepted and not used here: this tree builds no guest transfer bench,
-#                         which linux-kvm counts as unported
+#   --transfer-bytes N    the bytes of one transfer of the guest bench in linux-kvm
+#                         (AGENTRUN_TRANSFER_BYTES)
 #   --handoff-stops SPEC  cell-migration's stop table (AGENTRUN_HANDOFF_STOPS)
 #   --pool-stock S,D      what each node keeps ready: S network slots and as many idle VMM processes,
 #                         and D ublk devices (default 8,64: ACC_POOL_STOCK); `shipped` keeps the
@@ -556,8 +556,6 @@ acc_note "regression of ${tree} at ${commit}: ${#selected[@]} item(s), report in
 [[ -z "${source_file}" ]] || acc_note "the inputs default from the profile ${source_file}"
 [[ -z "${busybox_set_aside}" ]] \
   || acc_note "NOTE AGENTRUN_BUSYBOX ${busybox_set_aside} is not used: --tools ${tools} was given without --busybox"
-[[ -z "${transfer_bytes}" ]] \
-  || acc_note "NOTE --transfer-bytes ${transfer_bytes} is not used here: this tree builds no guest transfer bench, which linux-kvm counts as unported"
 [[ -z "${kernel_source_dir}" || "${tree}" != "${self_tree}" ]] \
   || acc_note "NOTE --kernel-source-dir ${kernel_source_dir} is not used here: it serves a --tree whose kernel is not built yet, and the tree under test is this one"
 while IFS= read -r other; do
@@ -1093,6 +1091,7 @@ reg_run_item() {
   [[ "${slot}" != - ]] && env_args+=("ACC_SLOT=${slot}")
   [[ "${item}" == linux-kvm* ]] && env_args+=("AGENTRUN_COMMIT=${commit}")
   [[ "${item}" == linux-kvm* && -n "${exec_samples}" ]] && env_args+=("AGENTRUN_EXEC_SAMPLES=${exec_samples}")
+  [[ "${item}" == linux-kvm* && -n "${transfer_bytes}" ]] && env_args+=("AGENTRUN_TRANSFER_BYTES=${transfer_bytes}")
   [[ "${item}" == ci && -n "${ci_tmpdir}" ]] && env_args+=("TMPDIR=${ci_tmpdir}")
   local planes
   planes="$(drill_planes "${item}")"

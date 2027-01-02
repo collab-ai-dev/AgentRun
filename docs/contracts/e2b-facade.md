@@ -457,8 +457,8 @@ installed release unless it is run as a candidate, and refuses to run with `E2B_
 
 Both targets run the same files, those of `agentrun-cp-e2b`, so a case cannot be in one and missing from the other. A target
 states what it can do beside the facade, by name: `guest`, `clock` (the run moves it), `native` (the run reads the native creates), `tenants` (other
-tenants' keys), `rate`, `refusals`, `snapshot`, `ipv4` and `ipv6` (an address its guests reach), `volume` and `volume-write`, `native-api`, `archive`. A
-case names what it needs, and a need that the target does not state is the one way to skip a case: the run says how many each absent capability cost, never
+tenants' keys), `rate`, `refusals`, `snapshot`, `ipv4` and `ipv6` (an address its guests reach), `volume` and `volume-write`, `native-api`, `archive`, `file-metadata` (the
+daemon keeps what an upload says of a file: 0.8.0 does, 0.5.28 does not). A case names what it needs, and a need that the target does not state is the one way to skip a case: the run says how many each absent capability cost, never
 calls a skipped case passed, and refuses a capability that comes without its variables. The number of cases is recorded, so a case that is lost ends the run
 too. A run of a part of the suite says so and qualifies nothing.
 
@@ -477,7 +477,7 @@ where the two lists differ otherwise.
 
 A change of the pinned daemon release or of the SDK release runs the live target before it lands. The acceptance scenario
 `r2.e2b.conformance`, or `r2.e2b.conformance-js` for the JavaScript SDK, is that target on one host: a cell whose node boots real guests, the public ingress behind a TLS front, and a
-root image with what the SDK's commands need. It mounts no provider volume and its guests have no IPv6, so it skips the cases of both.
+root image with what the SDK's commands need. It mounts no provider volume and its guests have no IPv6, so it skips the cases of both, and with daemon 0.5.28 the one of a file's metadata.
 `r2.e2b.refused-pause` pauses, through the facade, a sandbox whose own hook refuses it, on the simulated backend and over real guests.
 
 Who installs the SDK gets its newest release. So the merge gate runs the Python suite with two releases, and both must pass every

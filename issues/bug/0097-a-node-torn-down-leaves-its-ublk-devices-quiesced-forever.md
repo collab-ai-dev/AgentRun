@@ -3,9 +3,11 @@ id: 97
 title: "A node removed after its remote process stopped leaves its ublk devices quiesced forever, and every whole-host sync hangs on them"
 type: bug
 labels: [type/bug, area/remote, area/node, platform/x86_64, priority/p2]
-status: in-progress
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "a started device of a node whose directory was removed is deleted by the next node that starts on the host"
 ---
 
 ## Summary
@@ -46,14 +48,15 @@ Devices whose mark was written before that change name no directory and stay unt
 
 ## Proposed next steps
 
-- Run it once on a real kernel: stop a remote process with a served device, remove the node's directories, start another node,
-  and see the device go.
+None. The scenario `further.37-node-retired-for-good` does it on a real kernel: the guest and the processes of a node end with
+nothing closed, its directory goes, and the next node that starts on the host deletes the device.
 
 ## Acceptance criteria
 
 - [x] The behaviour holds in a unit test that fails without the fix.
-- [ ] It holds on a real kernel.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] It holds on a real kernel: `further.37-node-retired-for-good` on both VMMs, Linux 6.8, 2027-01-01. The next node's remote process
+  deleted the device 1.4 and 4.8 s after the start of its node.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References
 

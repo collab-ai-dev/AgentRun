@@ -45,9 +45,10 @@ use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::{VMM_LOG_FILE, warn_tail};
 use agentrun_vmm_driver::{
     BalloonRequest, Capture, CaptureForm, CaptureRequest, CreateRequest, Driver, DriverError,
-    Ended, ExitStatus, ExitWatch, GivenBack, HandleBack, MemorySource, ProbeLine, ProbeReport,
-    ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round, RoundRequest, ShedRequest,
-    SnapshotDescription, StartRequest, StartStep, StepLaps, UsageRead, VmShape,
+    Ended, ExitStatus, ExitWatch, GivenBack, HandleBack, MemorySource, PagedVmm, ProbeLine,
+    ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round, RoundRequest,
+    ShedRequest, SnapshotDescription, StartRequest, StartStep, StepLaps, StockDepth, UsageRead,
+    VmShape,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerManifest, RestoreFormatKey,
@@ -63,7 +64,7 @@ use crate::layers::MemoryLayer;
 use crate::manifest::CheckpointManifest;
 use crate::plan::{
     self, BootInputs, DriveOptions, LoadMemory, RESTORE_MEMORY, RESTORE_MEMORY_DEVICE,
-    RESTORE_STATE, RestoreInputs,
+    RESTORE_PAGER, RESTORE_STATE, RestoreInputs,
 };
 use crate::process::{LaunchRequest, Launched, VmmHost, VmmProcess};
 use crate::rounds::{LentSet, Rounds, read_journal};
@@ -943,8 +944,12 @@ impl FirecrackerDriver {
         // A guest the memory device serves is layered over it, as one over a base file.
         let layered = matches!(
             request.memory,
-            MemorySource::Layers { .. } | MemorySource::Device { .. }
+            MemorySource::Layers { .. } | MemorySource::Device { .. } | MemorySource::Pager { .. }
         );
+        let pager = match &request.memory {
+            MemorySource::Pager { pager, .. } => Some(*pager),
+            _ => None,
+        };
         let (memory_state, load_path, runs_of, lent) = match &request.memory {
             MemorySource::LocalImage { path, .. } => (
                 MemoryState::Booted {
@@ -1012,15 +1017,21 @@ impl FirecrackerDriver {
                     None,
                 )
             }
-            MemorySource::Pager { .. } => {
-                return Err(DriverError::unsupported(
-                    "restore",
-                    "no plan takes the pager",
-                ));
-            }
+            MemorySource::Pager { base, .. } => (
+                MemoryState::Layered {
+                    base: HostPath::from_path(base)
+                        .map_err(|error| DriverError::unsupported("restore", error.to_string()))?,
+                    top: None,
+                    devices: Vec::new(),
+                },
+                LoadPath::Pager,
+                None,
+                None,
+            ),
         };
-        // Pagemap takes a VM's written pages only where it loads with tracking on.
-        let pagemap = self.config.features.pagemap && self.tracking(layered);
+        // Pagemap takes a VM's written pages only where it loads with tracking on. A page that a
+        // pager installed looks there as one that the guest wrote.
+        let pagemap = self.config.features.pagemap && self.tracking(layered) && pager.is_none();
         let written = Some(if pagemap {
             WrittenPages::Pagemap
         } else {
@@ -1073,9 +1084,16 @@ impl FirecrackerDriver {
         };
         let state_link = delta_dir.join(RESTORE_STATE);
         let memory_link = delta_dir.join(RESTORE_MEMORY);
+        let pager_link = inner.run_dir.path().join(RESTORE_PAGER);
         let unlink = || {
             let _ = fs::remove_file(&state_link);
             let _ = fs::remove_file(&memory_link);
+            if pager.is_some() {
+                let _ = fs::remove_file(&pager_link);
+            }
+        };
+        let paged = |what: &str, error: agentrun_error::BoxError| {
+            FirecrackerError::refused(format!("{what}: {error}"))
         };
         let linked = (|| {
             link_into(&request.checkpoint.join(&saved.state_path), &state_link)?;
@@ -1112,6 +1130,22 @@ impl FirecrackerDriver {
                             FirecrackerError::host("share the memory device's node", error)
                         })?;
                 }
+                // The pager binds its socket for this process alone, once it is told of it.
+                LoadPath::Pager => {
+                    if let Some(pager) = pager {
+                        let vmm = PagedVmm {
+                            pid: inner.process.pid(),
+                            start_ticks: inner.process.start_ticks(),
+                            uid: (inner.account.as_ref())
+                                .map_or_else(|| rustix::process::geteuid().as_raw(), |a| a.uid),
+                        };
+                        let socket = (pager.arrive(vmm, start.deadline))
+                            .map_err(|error| paged("the pager listens for no VMM", error))?;
+                        fs::hard_link(&socket, &pager_link).map_err(|error| {
+                            FirecrackerError::host("link the pager's socket", error)
+                        })?;
+                    }
+                }
             }
             Ok::<_, FirecrackerError>(())
         })();
@@ -1119,17 +1153,21 @@ impl FirecrackerDriver {
             unlink();
             return Err(fail(error));
         }
-        let memory = LoadMemory::File {
-            path: match &load_path {
-                LoadPath::Link(_) => memory_link.to_string_lossy().into_owned(),
-                LoadPath::Absolute(path) if is_block_device(path) => {
-                    RESTORE_MEMORY_DEVICE.to_string()
-                }
-                LoadPath::Absolute(path) => path.to_string_lossy().into_owned(),
+        let memory = match &load_path {
+            LoadPath::Link(_) => LoadMemory::File {
+                path: memory_link.to_string_lossy().into_owned(),
+                runs,
             },
-            runs: match &load_path {
-                LoadPath::Absolute(path) if is_block_device(path) => None,
-                _ => runs,
+            LoadPath::Absolute(path) if is_block_device(path) => LoadMemory::File {
+                path: RESTORE_MEMORY_DEVICE.to_string(),
+                runs: None,
+            },
+            LoadPath::Absolute(path) => LoadMemory::File {
+                path: path.to_string_lossy().into_owned(),
+                runs,
+            },
+            LoadPath::Pager => LoadMemory::Uffd {
+                path: RESTORE_PAGER.to_string(),
             },
         };
         let pagemap_fd: Option<OwnedFd> = if pagemap {
@@ -1195,6 +1233,12 @@ impl FirecrackerDriver {
                 result = Err(error);
                 break;
             }
+        }
+        // The load itself may have touched pages that the pager answered: it served before, or the
+        // load would not have ended. Its receipt says so, and no vCPU runs without it.
+        if let (Ok(()), Some(pager)) = (&result, pager) {
+            result = (pager.armed(start.deadline))
+                .map_err(|error| paged("the pager serves no fault of the guest", error));
         }
         laps.lap(StartStep::Load);
         unlink();
@@ -1272,6 +1316,8 @@ enum LoadPath {
     Link(PathBuf),
     /// A file the VMM opens where it is.
     Absolute(PathBuf),
+    /// The pager's socket.
+    Pager,
 }
 
 /// Makes `node` a block device node of the device `device` names (the same device number),
@@ -1510,6 +1556,10 @@ impl Driver for FirecrackerDriver {
     fn usage_of_all(&self) -> Option<UsageRead> {
         let host = Arc::clone(&self.host);
         Some(UsageRead::new(move || host.usage_of_all()))
+    }
+
+    fn process_stock(&self) -> Option<StockDepth> {
+        self.host.stock_depth()
     }
 
     fn vm_oom_kills(&self, vm: &FirecrackerVm) -> Option<u64> {

@@ -381,6 +381,20 @@ pub trait StartAssembly: Send + Sync {
         process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError>;
 
+    /// Lays out a boot of a template held at its head: as [`StartAssembly::lay_out_boot`] does,
+    /// over the devices that serve `closure`, the template's disk and those of its images that
+    /// this node does not hold decoded. The drive that `closure` names for the disk is set here.
+    fn lay_out_served_boot(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+        _closure: &ServedClosure,
+        _spec: VmSpec,
+        _process: Option<BackendId>,
+    ) -> Result<VmSpec, BoxError> {
+        Err(no_chains("a boot over served devices"))
+    }
+
     /// Lays out a boot whose data disk that keeps versions begins as the version `version`
     /// holds: the run lands where the hold is, has the version's files by links of its own and
     /// a writer over the newest. A version that is named is the one source of that disk: a
@@ -567,6 +581,12 @@ pub trait StartAssembly: Send + Sync {
         false
     }
 
+    /// Whether a pager of the remote process serves the whole memory chain of a run laid out now,
+    /// in place of a device: so it may where the process presents no device at all.
+    fn pages_memory(&self) -> bool {
+        false
+    }
+
     /// Whether a further start may stand on the remote process's devices now: it serves, and the
     /// host has room for its devices.
     fn offers_remote(&self) -> bool {
@@ -597,6 +617,11 @@ pub trait StartAssembly: Send + Sync {
     /// its layout opened and nothing has given back yet: a start or a restore holds them
     /// before its row runs.
     fn holds_backings(&self, _sandbox: SandboxId, _generation: ExecutionGeneration) -> bool {
+        false
+    }
+
+    /// Whether a backing that the run of `sandbox` at `generation` holds has ended.
+    fn backing_ended(&self, _sandbox: SandboxId, _generation: ExecutionGeneration) -> bool {
         false
     }
 
@@ -662,6 +687,26 @@ pub trait StartAssembly: Send + Sync {
         None
     }
 
+    /// The pager of the memory that the restore laid out for the run of `sandbox` at `generation`
+    /// runs on, where its closure's memory is served so; none maps it.
+    fn memory_pager(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Option<Box<dyn agentrun_vmm_driver::GuestPager>> {
+        None
+    }
+
+    /// Where the next capture of the run of `sandbox` at `generation` reads what its guest gave
+    /// back: none where no pager serves the run, or an earlier capture took its pages.
+    fn memory_discards(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Option<Box<dyn agentrun_vmm_driver::GuestDiscards>> {
+        None
+    }
+
     /// Has each restore of the recorder `sandbox` stand on `closure` in place of its checkpoint's
     /// own record, playing nothing back; none forgets it. A startup build's recorder restores the
     /// build's checkpoint over the chain the build encoded, so the device records its reads.
@@ -706,11 +751,13 @@ pub trait StartAssembly: Send + Sync {
     }
 
     /// Holds a template the node pulled: its VM and wire as `template` names them, its
-    /// writable disk over `disk_base` (holes where none), read again after a restart.
+    /// writable disk over `disk_base` (holes where none), read again after a restart. `chains` is
+    /// what a boot that stands on served devices all the same reads, where the node knows it.
     fn install_pulled(
         &self,
         _template: &ResolvedTemplate,
         _disk_base: Option<&Path>,
+        _chains: Option<super::local::TemplateHead>,
     ) -> Result<(), BoxError> {
         Err(BoxError::new(crate::error::EngineError::Unsupported {
             what: "a pulled template on a node that holds no template".to_owned(),
@@ -718,9 +765,9 @@ pub trait StartAssembly: Send + Sync {
         }))
     }
 
-    /// Holds `template` at its head: its record kept apart from the templates held whole, so
-    /// no start resolves it, beside `head`, what the head jobs of its images read; read again
-    /// after a restart. Holding the template whole lets the head record go.
+    /// Holds `template` at its head: its record kept apart from the templates held whole, beside
+    /// `head`, what the head jobs of its images read and a boot over served devices stands on;
+    /// read again after a restart. Holding the template whole lets the head record go.
     fn install_template_head(
         &self,
         _template: &ResolvedTemplate,
@@ -760,6 +807,21 @@ pub trait StartAssembly: Send + Sync {
         _beside: &Path,
     ) -> Result<Option<std::path::PathBuf>, BoxError> {
         Ok(None)
+    }
+
+    /// The template `reference` as it is held at its head: its VM and what its images are read
+    /// by; none where the node holds no head of it.
+    fn template_head(
+        &self,
+        _reference: &str,
+    ) -> Option<(ResolvedTemplate, super::local::TemplateHead)> {
+        None
+    }
+
+    /// What the chains of the template `reference`, held whole, are read by; none where its record
+    /// does not say it.
+    fn template_chains(&self, _reference: &str) -> Option<super::local::TemplateHead> {
+        None
     }
 
     /// Whether the template `reference` is held at its head.

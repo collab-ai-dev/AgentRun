@@ -499,12 +499,7 @@ impl<D: Driver + 'static> Puller for EnginePuller<D> {
             None => Ok(()),
             Some(pull) => {
                 // Held at its head where a restore maps its images; otherwise pulled whole.
-                let head = at_head
-                    && self.engine.hold_template_head(
-                        &pull,
-                        &template.manifest_digest,
-                        PULL_BUDGET,
-                    )?;
+                let head = at_head && self.engine.hold_template_head(&pull, PULL_BUDGET)?;
                 if head {
                     tracing::info!(template = %template.artifact_id, "a pushed template is held at its head");
                     Ok(())

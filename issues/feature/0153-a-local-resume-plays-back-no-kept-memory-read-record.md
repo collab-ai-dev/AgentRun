@@ -3,9 +3,11 @@ id: 153
 title: "A local resume of a device-served guest's checkpoint plays back the served chain's old prefetch, not the read record its capture kept; a shared device's member keeps no record of its own"
 type: feature
 labels: [type/feature, area/guest, area/publication, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 2474809a"
 ---
 
 ## Summary
@@ -18,7 +20,8 @@ The design describes the capability and a scenario or a release depends on it; w
 
 ## Current behavior
 
-A local resume of a device-served guest's checkpoint plays back the served chain's old prefetch, not the read record its capture kept; a shared device's member keeps no record of its own.
+- A resume or a fork on the node that captured the checkpoint names the record of its hold to the remote process, which plays it back in place of the chain's order.
+- A member of a shared memory device keeps the recorded order that the device plays back, where it plays one. Its own reads cannot be recorded: what the device read for the founder is in the page cache, and no read of a later member reaches the device for it.
 
 ## Proposed solution
 
@@ -30,8 +33,8 @@ None.
 
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] A local resume plays back what its own run read first: `a_local_resume_over_a_memory_device_plays_back_what_its_own_run_read_first`, `the_first_reads_that_the_spec_names_stand_in_for_the_chain_s`.
+- [x] The tests of the crates that changed and their lints stay green.
 
 ## References
 

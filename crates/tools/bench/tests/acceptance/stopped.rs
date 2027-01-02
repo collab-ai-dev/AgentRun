@@ -284,6 +284,7 @@ pub fn stopped_remote_process() -> Outcome {
     let cell = Cell::new(&CellSetup {
         nodes: 2,
         replicas: 1,
+        node: crate::node::disk_room(),
         ..CellSetup::default()
     })?;
     let client = cell.client_once(0)?;

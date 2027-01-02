@@ -453,8 +453,9 @@ impl hyper::service::Service<Request<Incoming>> for Requests {
         let mut request = self.unread.watch(request).map(Body::new);
         request.extensions_mut().insert(self.peer.clone());
         let answer = self.router.clone().oneshot(request);
+        let unread = self.unread.clone();
         Box::pin(async move {
-            let mut answer = answer.await?;
+            let mut answer = unread.answer(answer.await?);
             if leaving.is_some_and(|leaving| leaving.is_cancelled()) {
                 answer
                     .headers_mut()

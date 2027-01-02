@@ -610,7 +610,7 @@ fn run_burst(
     );
     let before = reading(node);
     let load = Arc::new(load(client, templates, ports, CREATE_BOUND));
-    let (connected, wall, mut all) = node.block_on(async {
+    let (connected, wall, mut all, hung) = node.block_on(async {
         // A connection for each create stands before the clock starts.
         let connected = crate::steps::open_connections(client, CREATES).await;
         let start = tokio::time::Instant::now();
@@ -622,9 +622,24 @@ fn run_burst(
                 follow(&load, template, start).await
             });
         }
-        let all: Vec<Followed> = sent.join_all().await;
-        (connected, start.elapsed(), all)
+        let mut all: Vec<Followed> = Vec::with_capacity(CREATES);
+        let ended = std::cell::RefCell::new(BTreeSet::new());
+        let ends = async {
+            while let Some(done) = sent.join_next().await {
+                let done = done.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+                (ended.borrow_mut()).extend(done.held.as_ref().map(|held| held.id.to_string()));
+                all.push(done);
+            }
+        };
+        // Each guest has its own bound, which ends before this one.
+        let bound = CREATE_BOUND + 2 * USABLE_BOUND;
+        let look = || crate::hung::look([node], &ended.borrow());
+        let (_, hung) = crate::hung::watched(USABLE_BOUND, bound, ends, look).await;
+        (connected, start.elapsed(), all, hung)
     });
+    for what in &hung {
+        println!("burst {label}: {what}");
+    }
     if connected < CREATES {
         faults.push(format!(
             "{label}: {connected} of {CREATES} connections were open before the clock"

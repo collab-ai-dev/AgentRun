@@ -263,9 +263,13 @@ mod linux {
             reader.join().unwrap();
         }
         assert_eq!(pager.served().count(), PAGES);
+        let read: Vec<_> = (pager.read_record().runs().iter())
+            .map(|run| run.first_page..run.first_page + run.pages)
+            .collect();
         for page in 0..PAGES {
             let data_page = matches!(chain.resolve(page), PageSource::Data { .. });
-            assert_eq!(pager.read_record().contains(page), data_page, "page {page}");
+            let read = read.iter().any(|run| run.contains(&page));
+            assert_eq!(read, data_page, "page {page}");
         }
 
         // A discarded data page: the removal event reaches the pager before the discard

@@ -1,7 +1,8 @@
 //! The device backings' driver: a root backing serves its disk chain as one read-only block
 //! device, and a memory backing its memory chain as a memory device; each device is brought up
-//! by a [`DevicePlane`] (ublk on Linux, a fake in tests). The userfaultfd pager is built off by
-//! default and no plan takes it, so a memory backing without a device is refused here.
+//! by a [`DevicePlane`] (ublk on Linux, a fake in tests). A memory backing that names no device
+//! is served by a pager of its guest's page faults ([`paged`]), where the node allows one; a host
+//! with no device plane serves those alone ([`Paging`]).
 //!
 //! Every device is an instance in a table of the node ([`instances`]), which backings join and
 //! leave. A new process takes the devices back by the records of the instances, a few at a time
@@ -29,9 +30,11 @@ pub mod disks;
 pub mod hand;
 pub mod images;
 pub mod instances;
+mod paged;
 mod plane;
 pub mod playback;
 pub mod read_ahead;
+mod reading;
 pub mod reads;
 pub mod shared;
 pub mod stock;
@@ -52,8 +55,7 @@ use agentrun_identity::CopyId;
 use agentrun_layer_codec::ByteSource;
 use agentrun_pager::{DecodedGeneration, DeviceKind, DeviceSource, PlaybackFetch, ReadRecord};
 use agentrun_remote_reads::{
-    BrokerConfig, BrokerKind, BrokerObject, BrokerSettings, CompleteDirectory, CompleteObjects,
-    Naming, ObjectRef, RangeBroker, ReadKind, ReadTerms, RequestClass, SettlingHold,
+    BrokerKind, BrokerObject, ObjectRef, RangeBroker, ReadKind, ReadTerms, SettlingHold,
 };
 use agentrun_ublk::{BlockBacking, BlockFile, DeviceShape};
 use parking_lot::Mutex;
@@ -64,11 +66,10 @@ use crate::backing::{
     BackingDriver, ExpectedVmm, Liveness, OpenContext, PresentedDevice, ServedBacking,
 };
 use crate::chains::{
-    Bootstrapped, ChainBacking, WaitingReads, Wanted, open_disk_kept_with, open_memory_with,
+    Bootstrapped, ChainBacking, LowestLayers, WaitingReads, Wanted, open_disk_kept_with,
 };
 use crate::error::{ReadSnafu, RemoteError, Result};
 use crate::fill::FillSources;
-use crate::generations::Generations;
 use crate::metrics::{METRICS, WaitingKind};
 use crate::records::backing::{
     BackingDevices, DevicePart, Grant, LowerSpec, MemoryBackingSpec, Playback, RootfsBackingSpec,
@@ -79,6 +80,8 @@ use instances::{
 };
 use shared::{DeviceReads, Membership};
 
+pub use agentrun_pager::LeftGuests;
+pub use paged::{PagerTerms, Paging, left_guests};
 pub use plane::{DeviceIdentity, DevicePlane, LeftDevice, PlaneDevice, Stands, Unserved};
 
 /// The threads on which a new process takes devices back: each opens a chain, waits for the
@@ -341,6 +344,9 @@ pub struct DriverSettings {
     /// The disk bases, and as many image devices, that stay started with nobody using them
     /// (`pool.ublk.disk.started_high_watermark`, `started_idle_secs`).
     pub idle: IdleDevices,
+    /// How it serves a memory backing that names no device; none refuses it
+    /// (`remote_memory.userfaultfd`).
+    pub pager: Option<PagerTerms>,
 }
 
 impl Default for DriverSettings {
@@ -353,6 +359,7 @@ impl Default for DriverSettings {
             memory_read_ahead_kib: agentrun_ublk::MEMORY_READ_AHEAD_KIB,
             image_read_ahead_kib: agentrun_ublk::IMAGE_READ_AHEAD_KIB,
             idle: IdleDevices::default(),
+            pager: None,
         }
     }
 }
@@ -362,9 +369,8 @@ pub struct DeviceDriver<P> {
     plane: P,
     /// Notified as a device of the plane fails.
     failures: Arc<tokio::sync::Notify>,
-    sources: FillSources,
-    /// The complete stores: each backing's broker reads them beside the others.
-    complete: Vec<CompleteDirectory>,
+    /// What its backings read their chains through.
+    reading: reading::Reading,
     settings: DriverSettings,
     runtime: Handle,
     /// The node's memory devices, keyed by [`shared::device_key`].
@@ -373,7 +379,6 @@ pub struct DeviceDriver<P> {
     images: Arc<SharedDevices>,
     /// The node's disk bases, keyed by [`disks::disk_key`].
     disks: Arc<SharedDevices>,
-    peers: Option<Arc<crate::peer::PeerClient>>,
     /// The node's prefault reads: a pool of `NODE_PREFAULT_READS` threads.
     prefault: Arc<agentrun_pager::PrefaultPool>,
     /// Where a device's guest reads that must fetch run, and nothing else: no playback fetch,
@@ -386,8 +391,8 @@ pub struct DeviceDriver<P> {
     image_threads: tokio::sync::Semaphore,
     /// The process's decoded block cache, where it keeps one.
     decoded: Option<Arc<dyn agentrun_layer_codec::DecodedBlocks>>,
-    /// The generations of the chains its memory devices serve, each decoded once.
-    generations: Generations,
+    /// The guests that an earlier process paged.
+    left: Arc<agentrun_pager::LeftGuests>,
 }
 
 impl<P: fmt::Debug> fmt::Debug for DeviceDriver<P> {
@@ -472,10 +477,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         DeviceDriver {
             plane,
             failures,
-            sources,
-            complete: (complete.iter())
-                .map(|dir| CompleteDirectory::new(dir, Naming::Name))
-                .collect(),
+            reading: reading::Reading::new(sources, &complete, settings.reads, runtime.clone()),
             settings,
             runtime,
             memory: SharedDevices::new(instances::shared_dir(run_dir, "memory")),
@@ -489,7 +491,6 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 usize::MAX,
                 settings.idle,
             ),
-            peers: None,
             prefault: agentrun_pager::PrefaultPool::new(
                 agentrun_pager::NODE_PREFAULT_READS,
                 agentrun_pager::POOL_IDLE,
@@ -498,7 +499,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             rooms: crate::rooms::ReadRooms::default(),
             image_threads: tokio::sync::Semaphore::new(IMAGE_THREADS),
             decoded: None,
-            generations: Generations::default(),
+            left: Arc::default(),
         }
     }
 
@@ -520,7 +521,13 @@ impl<P: DevicePlane> DeviceDriver<P> {
     /// The same driver reading the holders discovery and seeds name through `client`, after its
     /// local sources and its origins; none reads no peer.
     pub fn with_peers(mut self, client: Option<Arc<crate::peer::PeerClient>>) -> Self {
-        self.peers = client;
+        self.reading.set_peers(client);
+        self
+    }
+
+    /// The same driver, taking the guests that an earlier process paged over from `left`.
+    pub fn with_left(mut self, left: Arc<agentrun_pager::LeftGuests>) -> Self {
+        self.left = left;
         self
     }
 
@@ -546,57 +553,6 @@ impl<P: DevicePlane> DeviceDriver<P> {
 
     fn kinds(&self) -> [&Arc<SharedDevices>; 3] {
         [&self.memory, &self.disks, &self.images]
-    }
-
-    /// A broker of one backing's chain: its holders found by `source` (the manifest digest a
-    /// seed names) and read for `tenant` and `artifact`.
-    fn broker_for(
-        &self,
-        kind: BrokerKind,
-        source: Option<&str>,
-        tenant: Option<&agentrun_identity::TenantId>,
-        artifact: Option<agentrun_identity::ArtifactId>,
-    ) -> Result<RangeBroker> {
-        let holder_source = source
-            .and_then(|text| agentrun_identity::ContentDigest::parse(text).ok())
-            .map(|digest| agentrun_identity::ObjectDigest::from_bytes(*digest.as_bytes()));
-        let peers: Option<Arc<dyn agentrun_remote_reads::PeerSources>> =
-            match (&self.peers, holder_source) {
-                (Some(client), Some(digest)) => Some(Arc::new(crate::peer::client::PeerSet::new(
-                    Arc::clone(client),
-                    crate::peer::client::ReadContext {
-                        artifact_id: artifact.map(|a| a.to_string()).unwrap_or_default(),
-                        manifest_digest: *digest.as_bytes(),
-                        blob: String::new(),
-                        tenant: tenant.map(ToString::to_string).unwrap_or_default(),
-                    },
-                ))),
-                _ => self.sources.peers.clone(),
-            };
-        let complete: Vec<Arc<dyn CompleteObjects>> = self
-            .complete
-            .iter()
-            .map(|dir| Arc::new(dir.beside()) as Arc<dyn CompleteObjects>)
-            .collect();
-        RangeBroker::new(
-            Arc::clone(&self.sources.engine),
-            BrokerConfig {
-                settings: BrokerSettings {
-                    kind,
-                    background_class: RequestClass::Startup,
-                    holder_source,
-                    tenant: tenant.copied(),
-                    artifact,
-                    ..BrokerSettings::under(&self.settings.reads)
-                },
-                complete,
-                cache: self.sources.cache.clone(),
-                sources: self.sources.sources.clone(),
-                peers,
-            },
-            self.runtime.clone(),
-        )
-        .context(ReadSnafu)
     }
 
     fn member(ctx: &OpenContext) -> Member {
@@ -629,10 +585,13 @@ impl<P: DevicePlane> DeviceDriver<P> {
         })
     }
 
-    /// Opens the disk chain `manifest` under `grants`, its reads that wait counted as `kind`.
+    /// Opens the disk chain `manifest` under `grants`, over the disk that `lowest` holds of its
+    /// lowest layers where there is one, its reads that wait counted as `kind`. The document
+    /// answered is that of the layers it reads.
     fn open_chain(
         &self,
         manifest: &str,
+        lowest: Option<LowestLayers>,
         grants: &[Grant],
         broker: &RangeBroker,
         kind: crate::metrics::WaitingKind,
@@ -640,8 +599,9 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let copies = copies(grants);
         let (document, reader, room) = open_disk_kept_with(
             manifest,
+            lowest,
             self.decoded.as_ref(),
-            &self.sources.indexes,
+            &self.reading.sources.indexes,
             |wanted| read_granted_at_once(broker, &copies, wanted),
             |object| broker.byte_source(granted(object, &copies), ReadKind::Guest),
         )?;
@@ -669,7 +629,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
     }
 
     fn disk_broker(&self, spec: &RootfsBackingSpec) -> Result<RangeBroker> {
-        self.broker_for(
+        self.reading.broker_for(
             BrokerKind::Disk,
             Some(&spec.source),
             Some(&spec.tenant_id),
@@ -677,15 +637,33 @@ impl<P: DevicePlane> DeviceDriver<P> {
         )
     }
 
-    /// Opens what the shared base of `spec`'s disk serves: its chain, its reads recorded in units
-    /// of the disk's logical block.
+    /// Opens what the shared base of `spec`'s disk serves: its chain, over the decoded image of its
+    /// lowest layers that `spec` names, its reads recorded in units of the disk's logical block.
     fn open_base(
         &self,
         spec: &RootfsBackingSpec,
         broker: &RangeBroker,
     ) -> Result<(images::FoundedImage, Box<dyn BlockBacking>, DeviceReads)> {
         let kind = WaitingKind::Disk;
-        let (document, backing) = self.open_chain(&spec.manifest, &spec.grants, broker, kind)?;
+        let lowest = spec.held_base.as_ref().and_then(images::lowest_layers);
+        let (document, backing) =
+            self.open_chain(&spec.manifest, lowest, &spec.grants, broker, kind)?;
+        if let Some(held) = &spec.held_base
+            && tracing::enabled!(tracing::Level::DEBUG)
+        {
+            let first_reads = document.prefetch.iter();
+            let (read, below) = first_reads.fold((0, 0), |(read, below), extent| {
+                let held = backing.reader().unmapped(extent.offset, extent.length);
+                (read + extent.length, below + held)
+            });
+            tracing::debug!(
+                layers = held.layers,
+                layers_read = document.lowers.len(),
+                first_read_bytes = read,
+                first_read_bytes_below = below,
+                "a disk is opened whose chain's lowest layers are held as one image"
+            );
+        }
         let map: Arc<dyn crate::hot::DiskMap> = Arc::clone(backing.reader()) as _;
         let block_bytes = read_block_bytes(document.logical_block_size);
         let record = Arc::new(ReadRecord::new(backing.size().div_ceil(block_bytes)));
@@ -850,7 +828,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         let Some(path) = &lower.decoded else {
             let kind = WaitingKind::Image;
             let (document, backing) =
-                self.open_chain(&lower.manifest, &lower.grants, broker, kind)?;
+                self.open_chain(&lower.manifest, None, &lower.grants, broker, kind)?;
             let map: Arc<dyn crate::hot::DiskMap> = Arc::clone(backing.reader()) as _;
             let map = Some(map);
             return Ok((images::FoundedImage { document, map }, Box::new(backing)));
@@ -993,6 +971,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             source: SharedSource::Memory {
                 spec: Box::new(MemoryBackingSpec {
                     playback: Playback::Off,
+                    first_reads: Vec::new(),
                     ..spec.clone()
                 }),
                 below: match presents {
@@ -1100,29 +1079,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
         spec: &MemoryBackingSpec,
         presents: Presents<'_>,
     ) -> Result<OpenedGenerations> {
-        let broker = self.broker_for(
-            BrokerKind::Memory,
-            Some(&spec.source),
-            Some(&spec.tenant_id),
-            spec.artifact,
-        )?;
-        let copies = copies(&spec.grants);
-        let opened = open_memory_with(
-            &spec.manifest,
-            Some(&self.generations),
-            |objects| {
-                let wanted: Vec<Wanted> = objects
-                    .iter()
-                    .map(|object| (*object, 0, object.size as usize))
-                    .collect();
-                read_granted_at_once(&broker, &copies, &wanted)
-            },
-            // Each generation's data object is named under its grant's copy once, here: every
-            // read and warm of it after (waiting reads, the playback's warms) carries the copy,
-            // so bytes only the durable origin holds can be fetched.
-            |object| granted(object, &copies),
-            |object| broker.byte_source(object, ReadKind::Guest),
-        )?;
+        let (broker, opened) = self.reading.open_memory(spec)?;
         let pager = |source| RemoteError::Pager {
             source,
             location: snafu::location!(),
@@ -1283,10 +1240,7 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
         ctx: OpenContext,
     ) -> Result<Box<dyn ServedBacking>> {
         let Some(device) = &spec.device else {
-            return Err(RemoteError::refused(
-                "the userfaultfd pager is off: a memory backing needs a memory device",
-                false,
-            ));
+            return paged::open(&self.reading, self.settings.pager, &self.left, spec, ctx);
         };
         if let Some(devices) = &ctx.resume {
             let enter = |name: &String| self.memory.enter(name, Self::member(&ctx));
@@ -1399,6 +1353,10 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
         }))
     }
 
+    fn pages_memory(&self) -> bool {
+        cfg!(target_os = "linux") && self.settings.pager.is_some()
+    }
+
     fn device_recovery(&self) -> Option<agentrun_node_channel::remote::v1::DeviceRecovery> {
         Some(self.plane.recovery())
     }
@@ -1408,7 +1366,7 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
     }
 
     fn check_devices(&self) {
-        self.generations.sweep();
+        self.reading.generations.sweep();
         let is_full = self.plane.room_low();
         let mut idle = 0;
         for devices in self.kinds() {
@@ -1491,6 +1449,7 @@ impl<P: DevicePlane + 'static> BackingDriver for DeviceDriver<P> {
         for devices in self.kinds() {
             devices.end_reopen(members_unknown);
         }
+        self.left.clear();
         self.plane.reopened();
     }
 
@@ -1569,7 +1528,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
 
     /// Opens what the device of `spec` serves, for the process that takes it back.
     fn open_again(&self, spec: &SharedSpec, served: Arc<Served>) -> Result<TakeBack> {
-        let (backing, reads, read_ahead) = match &spec.source {
+        let (backing, reads, part_map, read_ahead) = match &spec.source {
             SharedSource::Memory { spec, below } => {
                 let part = spec.device.as_ref().and_then(|device| device.part.as_ref());
                 let presents = match (below, part) {
@@ -1579,11 +1538,16 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 };
                 let opened = self.open_generations(spec, presents)?;
                 let read_ahead = (self.memory_read_ahead_sectors(), self.runtime.clone());
-                (opened.backing, opened.reads, Some(read_ahead))
+                (
+                    opened.backing,
+                    opened.reads,
+                    opened.part_map,
+                    Some(read_ahead),
+                )
             }
             SharedSource::Disk { spec } => {
                 let (_, backing, reads) = self.open_base(spec, &self.disk_broker(spec)?)?;
-                (backing, Some(reads), None)
+                (backing, Some(reads), None, None)
             }
             SharedSource::Image { spec } => {
                 let lower = spec.lowers.first().ok_or_else(|| {
@@ -1591,12 +1555,13 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 })?;
                 let (_, backing) = self.open_image(lower, &self.disk_broker(spec)?)?;
                 let read_ahead = (self.image_read_ahead_sectors(), self.runtime.clone());
-                (backing, None, Some(read_ahead))
+                (backing, None, None, Some(read_ahead))
             }
         };
         Ok(TakeBack {
             backing: Box::new(Counted::new(backing, served, spec.founder)),
             reads,
+            part_map,
             read_ahead,
         })
     }

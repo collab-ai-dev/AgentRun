@@ -2,10 +2,12 @@
 id: 181
 title: "v18.unknown-transfer-commit fails once under a whole-workspace test run: the migration never held the source's VM"
 type: test-infra
-labels: [type/test-infra, area/harness, priority/p3, needs/x86-kvm]
-status: open
+labels: [type/test-infra, area/harness, priority/p3]
+status: closed
 opened: 2026-12-11
+closed: 2027-01-02
 milestone: none
+resolution: "each move waits until the cell knows every node's peer endpoint; 20 of 20 pass on two processors that up to six other programs want"
 ---
 
 ## Summary
@@ -14,29 +16,23 @@ On the simulated backend, `v18.unknown-transfer-commit` failed once in `cargo te
 
 ## What is not validated
 
-v18.unknown-transfer-commit fails once under a whole-workspace test run: the migration never held the source's VM.
+Whether a move of the simulated cell still fails to begin where the host is slow.
 
 ## Current environment and why it falls short
 
-The development Mac runs only the simulated backend; the real-backend runs need the x86_64 KVM acceptance host, one scenario at a time under the acceptance lock.
-
-## Required environment
-
-The x86_64 KVM acceptance host with the kit environment (`kit-fc.sh` or `kit-ch.sh`), and the host tools the scenario names.
+The scenario runs on the simulated backend alone: its late target execution is a spawn failure that the simulated host injects. A real backend has nothing to add to it.
 
 ## Evidence
 
-The scenario reports the gap as a fault naming this issue.
+A node registers before its peer endpoint is open and states it up to a second later. Until then no sandbox moves from the node or to it, so a move that was asked for at once had no candidate and its source was never held. A slow host makes that second likely. Since `be92aa18` (2026-12-23) each move of the harness waits first until the cell knows every node's peer endpoint.
 
 ## Proposed next steps
 
-- Build or fix what the summary names, in the crate it points to.
-- Remove the fault string that names this issue from the scenario once it holds.
+Run the scenario again and again on two processors beside programs that want the same two, which is as slow as a loaded host and loads nobody else's. (A node of one processor has nothing to sell and does not start.)
 
 ## Acceptance criteria
 
-- [ ] `v18.unknown-transfer-commit` runs on a real backend without a fault naming issue 0181.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] `v18.unknown-transfer-commit` passes ten times in a row on two processors, beside one program for each that wants it too, and ten times beside three for each (2027-01-02).
 
 ## References
 

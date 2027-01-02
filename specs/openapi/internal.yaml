@@ -7178,6 +7178,7 @@ components:
         start: {$ref: "#/components/schemas/TemplateStart"}
         memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
         tools: {$ref: "#/components/schemas/TemplateTools"}
+        network: {$ref: "#/components/schemas/NodeNetworkInput", description: "The network of the guest that the node boots for a checkpoint of the version. Absent for a checkpoint of the source, which runs already."}
     NodePeerEndpoint:
       type: object
       additionalProperties: false
@@ -8773,7 +8774,7 @@ components:
     SandboxEndReason:
       type: string
       enum: [disk_pressure, oom_killed, vmm_exited, hook_aborted, expiry_pause_refused, backing_lost, host_lost]
-      description: "Why a node or the cell ended a sandbox. expiry_pause_refused: its mounts refused the pause its expiry asks, for good or for too long. backing_lost: the memory or disk backing the VM read through ended or stopped answering while its remote process served (written by the keepers). host_lost: the admin worker's retirement round tombstoned an unprotected sandbox of a retired incarnation."
+      description: "Why a node or the cell ended a sandbox. expiry_pause_refused: its mounts refused the pause its expiry asks, for good or for too long. backing_lost: the memory or disk backing the VM read through ended or stopped answering while its remote process served (written by the keepers, and at its VMM's exit). host_lost: the admin worker's retirement round tombstoned an unprotected sandbox of a retired incarnation."
     SandboxEnvdUsage:
       type: object
       additionalProperties: false

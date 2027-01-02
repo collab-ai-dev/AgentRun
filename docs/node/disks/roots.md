@@ -59,7 +59,7 @@ of a checkpoint's portable state.
 | Store | Holds | Named by |
 |---|---|---|
 | Image pool (`<artifact_root>/tools`) | The tools drives and other content-addressed flat images | SHA-256 of the bytes, checked at import |
-| Decoded store (`decoded/` of each data directory) | Flat files decoded from disk chains the node holds whole, for one host incarnation. An image is decoded by at most 8 threads: its caller's, and helpers from a quarter of the host's CPUs that all decodes share. Every image of a template is decoded in the template's home ([Data directories](#data-directories)). The node holds one decode of an assembly, in one shard: a decode that finds another shard published the assembly first takes that file and removes its own | The chain's assembly digest ([artifacts/formats.md](../../artifacts/formats.md#assembly-digest)) |
+| Decoded store (`decoded/` of each data directory) | Flat files decoded from disk chains the node holds whole, for one host incarnation. An image is decoded by at most 8 threads: its caller's, and helpers from a quarter of the host's CPUs that all decodes share with the copies that lay a disk out or import one. Every image of a template is decoded in the template's home ([Data directories](#data-directories)). The node holds one decode of an assembly, in one shard: a decode that finds another shard published the assembly first takes that file and removes its own | The chain's assembly digest ([artifacts/formats.md](../../artifacts/formats.md#assembly-digest)) |
 | Assembled images (`materialized/bases/` of each data directory) | Images assembled from the durable origin, for one host boot | Their digest |
 
 At start the node removes, on a thread of its own, the decoded disks that an artifact root still holds
@@ -75,8 +75,30 @@ whose every object is complete on the node, opens the chain through a broker tha
 complete local objects, decodes the mapped runs into a staging file (at most 120 s per chunk),
 publishes it read-only under its assembly digest (no read-back, no sync), and records it. A finished
 fill or a pull of a held template wakes the pass. A later boot of that image lays a delta over the
-file and starts no backing. No setting turns this off: `remote_block.serve_held_images = true`, which
-would keep every start on a served root, is refused until a boot can be served.
+file and starts no backing, but for what `remote_block.serve_held_images` says
+([below](#a-boot-over-served-devices)).
+
+### A boot over served devices
+
+The first boot of a registered template that the node does not hold waits for its tools files alone. The node holds the template at
+its head ([../remote-process.md](../remote-process.md#pushed-templates)) and opens one root backing for the run: the device of the
+disk's chain, on which the guest's writer stands, and beside it the device of each image that the node does not hold decoded. A disk
+of holes has no chain, and its writer stands on holes. The hydration loop pulls the template behind the boot, and later boots stand on the decoded files.
+
+- The run's directory records what it stands on, as a restore's does: the copies stay claimed, a capture references the layers, and a
+  checkpoint of the run is served or laid out like any other.
+- The boot waits for the whole pull where it needs the files: it builds warm stock, a disk of it keeps versions, or the template's
+  disk is a flat image; and where a restore would wait too (no devices served now, or a layer of no known copy).
+- A start whose allowed root realizations exclude `served` is refused, as before: the node does not hold the template.
+
+**A template that the node holds** boots this way too where `remote_block.serve_held_images` is set. Only its disk's chain is served:
+the images that the node holds decoded are attached as files. The remote process reads the objects where they lie, which for a
+template of the node file is the directory of its manifest (`manifest_path`).
+
+- The boot uses the template's files where the start allows no served root, a disk of it keeps versions, warm stock is built, or no
+  device opens (the remote process is down, or the host has no room for its devices). So does a startup build.
+- On a node with a durable origin, a template of the node file boots from its files: a disk over the device goes to the origin with
+  the template's layers by name alone, and the origin has none of these.
 
 **No copy shares extents.** Every file copy of the node (an import, a publication, an export, a
 handoff's image) copies data extents through `splice` or a buffer; it never clones and never calls
@@ -235,8 +257,8 @@ Where the node does not hold a chain whole, the base is a **served** read-only d
 process ([node/ublk-devices.md](../ublk-devices.md)):
 
 1. The control process freezes the chain manifest, grants each layer by name, and sends the remote
-process a root backing specification: the source, the undecoded overlay images, and the document of
-the images' recorded first reads where the checkpoint has one.
+process a root backing specification: the source, the undecoded overlay images, the decoded image of the chain's
+lowest layers where the node holds one, and the document of the images' recorded first reads where the checkpoint has one.
 
 2. The remote process joins the shared immutable device of that chain and source, which opens and
 checks the chain before it presents the device. The device is keyed by the source, the chain's
@@ -252,6 +274,16 @@ shape is reused only after its previous members are gone.
 device incarnation while the VM lives, and longer while a publication of a cut above it encodes: a
 sandbox killed meanwhile closes its memory backing at once and its root backing with the
 publication's pin. A capture into a hold keeps the device record, which retains no device.
+
+**A device reads a template that the node holds from the template's file.** The image is found as a
+[laid-out disk](#laying-out-a-published-disk) finds it: by the assembly digest of the chain's lowest *n* layers, the most
+layers first, at the disk's size. The device then opens the layers above it alone. Where one of them owns a block, or a
+zero, it is read from there; everything else is read from the file, and nothing of the lowest layers is fetched, indexed
+or decoded (test `a_disk_over_a_held_image_reads_nothing_of_the_layers_below_it`). The bytes are the same either way, so
+the image is no part of the device's key, and an open that knows of no image joins a device that reads one. A
+replacement of the remote process opens the file again. A file that is gone by then, or is of another size, costs only
+the saving: the whole chain is opened under the same grants, and `agentrun_remote_held_bases_total{outcome}` counts it.
+The disk guard keeps the image while a run or a checkpoint of the node stands on such a disk.
 
 A guest read consults the local deltas first. An inherited read goes to the device's queue. The
 device reads, in order, the hydration store, the sparse cache, the publication store, configured

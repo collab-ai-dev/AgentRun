@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use agentrun_artifact_format::{AgentVersion, FilesystemProfile, RootRole};
+use agentrun_artifact_format::{AgentVersion, DiskChainDocument, FilesystemProfile, RootRole};
 use agentrun_domain::Size;
 use agentrun_error::{ErrorExt as _, InternalCode, StatusCode};
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest};
@@ -219,6 +219,85 @@ fn a_registered_template_boots_and_a_second_registration_is_idempotent() {
         )]
     );
     assert!(script.probes >= 1);
+}
+
+/// A node that serves what it holds boots a template of its own file on the device of the disk's
+/// chain. The remote process reads the objects where they lie, so the boot names no copy of them.
+/// A template whose objects lie elsewhere boots from its files, and so does a start that allows no
+/// device or that keeps versions of its disk.
+#[test]
+fn a_template_of_the_node_s_file_is_served_from_where_its_objects_lie() {
+    let (work, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let origin = work.path().join("origin");
+    let manifest = overlay_root(work.path(), &origin, 2, 0x41);
+    let other = overlay_root(elsewhere.path(), &elsewhere.path().join("origin"), 1, 0x42);
+    let node = FakeNode::served_with(|settings| {
+        settings.guest = Some(kit(&settings.system_dir));
+        settings.serve_held_images = true;
+        settings.template_dirs = vec![origin.clone()];
+    });
+    let engine = node.engine();
+    let options = crate::StartOptions::default();
+    let served =
+        |name: &str, options: &crate::StartOptions| engine.core.served_held_template(name, options);
+    let declared = registration(&node, "py", manifest);
+    engine.register_template(&declared).unwrap();
+    (engine.register_template(&registration(&node, "other", other))).unwrap();
+
+    let closure = served("py", &options).unwrap();
+    assert_eq!(closure.disks.len(), 1);
+    assert!(closure.grants.is_empty());
+    assert_eq!(
+        closure.images.len(),
+        3,
+        "the metadata image, then each layer"
+    );
+    for (text, objects) in (closure.disks.iter().map(|disk| &disk.chain.manifest))
+        .chain(closure.images.iter().map(|image| &image.manifest))
+        .map(|text| (text, DiskChainDocument::decode(text.as_bytes()).unwrap()))
+    {
+        for layer in &objects.into_parts().0.lowers {
+            assert!(origin.join(layer.name.to_string()).is_file(), "{text}");
+        }
+    }
+    assert!(served("other", &options).is_none());
+    let assembled = crate::StartOptions {
+        roots: crate::RootSet {
+            served: false,
+            assembled: true,
+        },
+        ..crate::StartOptions::default()
+    };
+    assert!(served("py", &assembled).is_none());
+
+    // A template that was held before the node served what it holds says it from its next
+    // registration on.
+    let base = node.local.as_ref().unwrap();
+    let held = base.resolve_template("py").unwrap();
+    let image = base.template("py").unwrap().disk_base.clone();
+    base.install_pulled(&held, image.as_deref(), None).unwrap();
+    assert!(served("py", &options).is_none());
+    engine.register_template(&declared).unwrap();
+    assert_eq!(served("py", &options), Some(closure));
+}
+
+/// A node that does not serve what it holds says of no template how it would.
+#[test]
+fn a_template_boots_from_its_files_where_the_node_serves_none_that_it_holds() {
+    let work = tempfile::tempdir().unwrap();
+    let origin = work.path().join("origin");
+    let manifest = overlay_root(work.path(), &origin, 1, 0x41);
+    let node = FakeNode::served_with(|settings| {
+        settings.guest = Some(kit(&settings.system_dir));
+        settings.template_dirs = vec![origin.clone()];
+    });
+    let engine = node.engine();
+    (engine.register_template(&registration(&node, "py", manifest))).unwrap();
+    let options = crate::StartOptions::default();
+    assert!(engine.core.served_held_template("py", &options).is_none());
+    let base = node.local.as_ref().unwrap();
+    assert!(base.resolve_template("py").is_ok());
+    assert!(base.template_chains("py").is_none());
 }
 
 #[test]

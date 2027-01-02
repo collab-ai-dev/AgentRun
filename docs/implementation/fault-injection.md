@@ -35,7 +35,7 @@ test drives a kill point by one of these means, never by a hook compiled into a 
 
 | Means | How |
 |---|---|
-| Breakpoint | A debugger stops a debug build of the same source at the named boundary (a VMM driver operation of [vmm/README.md](../vmm/README.md#operations), a channel request of [contracts/node-channels.md](../contracts/node-channels.md), a node-control verb or node-to-cell call, or the commit of a named writer use of [node/store.md](../node/store.md#write-path)), then sends `SIGKILL` |
+| Breakpoint | A debugger stops the process at the named boundary (a VMM driver operation of [vmm/README.md](../vmm/README.md#operations), a channel request of [contracts/node-channels.md](../contracts/node-channels.md), a node-control verb or node-to-cell call, or the commit of a named writer use of [node/store.md](../node/store.md#write-path)), then sends `SIGKILL` |
 | Signal | `SIGKILL` at a time; `SIGSTOP` for a stall past a lease, a deadline or a request timeout, then `SIGCONT` |
 | Network | A network namespace with `tc` (`netem` loss, delay) between two processes |
 | Fault device | `dm-error`, `dm-flakey` or `dm-delay` under a delta root, the node store or a data directory |
@@ -56,12 +56,16 @@ release.
 stops itself and then replaces itself with the process (`bash -c 'kill -STOP "$$"; exec "$@"'`), attaches with the breakpoint
 pending, and continues it with `SIGCONT`; the breakpoint resolves at the `exec`. A stall is never a debugger's hold: it is the
 Signal means, `SIGSTOP` of the whole process and `SIGCONT` within the bound of whatever waits on it (an adoption waits on a
-VMM's API socket for one control request, 2 s on Firecracker and 10 s on Cloud Hypervisor, before it refuses the VMM).
+VMM's API socket for one control request, 2 s on Firecracker and 10 s on Cloud Hypervisor, before it refuses the VMM). To stall a
+process at a boundary, the debugger sends the `SIGSTOP` at the breakpoint and lets go of the process: another process acts meanwhile,
+and the `SIGCONT` lets the first one go on from there.
 
 3. A boundary that several operations reach at once is conditioned on the operation ID the test started, read from the
 function's argument.
 
-4. A test that names a symbol the binary lacks fails: the table and the code cannot drift apart.
+4. A test that names a symbol the binary lacks fails: the table and the code cannot drift apart. The program that ships carries no
+symbols. The harness takes them from the file kept beside it, where both have one build ID ([build.md](build.md#build-profiles)); with
+neither, the scenario is reported as `needs-symbols`.
 
 After each kill the run verifies the existing VM, the execution and the file contents, then a fresh create, exec and kill.
 
@@ -149,7 +153,7 @@ Processes: `CP` control process, `EW` egress worker, `RP` remote process, `NP` n
 | RS1 | VMM | Local resume, step 7 | `running` commit | Where the node proves no VM of the resume runs, the row returns to `paused` on its checkpoint; an unproven VM quarantines it; the checkpoint is never deleted (`pause-resume.md#local-resume`) | `SIGKILL` the VMM at BP in `restore` |
 | RS2 | CP | Local resume, after step 6 | `running` commit | `resuming` found; the VM adopted where its lease verifies; with no VM restore again at the next generation | BP after the `resuming` commit |
 | RS3 | RP | Restore of remote memory, device start | backing | Guests with remote memory stall; starts that need a backing are refused retryably; the device is taken back (`ublk-devices.md#recovery-by-a-new-remote-process`) | `SIGKILL` the RP at `START_DEV` |
-| RS4 | RP | Shared device fails with members | device state | `ended` before its last record write; keepers end each member; no new start joins (`ublk-devices.md#failure-of-a-shared-device`) | Test double fails the queue's ring |
+| RS4 | RP | Shared device fails with members | device state | `ended` before its last record write; keepers end each member; no new start joins (`ublk-devices.md#failure-of-a-shared-device`) | The test stops the device as another program of the host would: the driver ends its queues |
 | K1 | CP | Kill, after `killing` | `ended` commit | The kill is finished | BP after the `killing` commit |
 | K2 | store | `killing` write refused | — | The VM is stopped anyway; recorded under `unrecorded-kills/`; the sweep records it | Read-only remount of the shard filesystem |
 | K3 | API | Node killed, tombstone not written, tenancy above 0 | tombstone | The client's retry replays the kill; the tombstone is written by its operation | `SIGKILL` the replica |
@@ -202,14 +206,16 @@ was written.
 | L1 | A scenario of partial writes that ends the VMM at the header write, on a KVM host |
 | P8 | A scenario of the record of first reads, whose double fails `FlushMemory` |
 | K3 | Crashed in the API server's tests: each call of a kill is once the last that its replica makes, and another replica repeats the kill (test `whatever_call_goes_wrong_a_repeat_ends_the_sandbox`), and scenario `r2.killed-replica.kill` over a real store |
-| SL1, SL2, SL3, SL4, SL5, SL6 | Crashed in the control process's tests after each change that its network's work makes, one after the other, over a hub kernel that is a double: a first process, a second one over what the first left, and one over the record of a stop (tests `a_process_killed_at_any_step_leaves_what_the_next_one_puts_in_order`, `a_process_killed_over_what_a_killed_one_left_leaves_no_less`, `a_process_killed_over_the_record_of_a_stop_loses_no_run`). Some half-built hubs also stand in the tests over the real kernel, which wrote them by hand |
+| SL1, SL2, SL3, SL4, SL5, SL6 | Crashed in the control process's tests after each change that its network's work makes, one after the other, over a hub kernel that is a double: a first process, a second one over what the first left, and one over the record of a stop (tests `a_process_killed_at_any_step_leaves_what_the_next_one_puts_in_order`, `a_process_killed_over_what_a_killed_one_left_leaves_no_less`, `a_process_killed_over_the_record_of_a_stop_loses_no_run`). A few of the same kills meet a real hub, its TAPs and its tables, in a network namespace of the test's own (`on_a_hub_of_its_own_a_killed_process_leaves_what_the_next_one_puts_in_order`, `on_a_hub_of_its_own_a_start_that_is_killed_loses_no_run`, as root); some half-built hubs also stand in the tests over the real kernel, which wrote them by hand |
 | W1 | The holder among real admin workers over the real store is stopped until its lease is over, and goes on (test `a_holder_that_hangs_or_dies_loses_the_tenure_with_its_lease`). A write it still sends is refused by its fence (test `an_old_holder_s_tombstone_is_refused_by_its_fence`) |
 | W3 | A tombstone is stopped between the admin worker and the store until its evidence is older than 5 s, and ends nothing (test `a_tombstone_that_arrives_after_its_evidence_is_old_ends_nothing`); the store judges the evidence in its transaction (test `the_lost_node_reap_carries_its_evidence_into_the_tombstone_transaction`) |
 | W2 | Crashed in the admin worker's tests: each call of a fork is once the last that its worker makes, and another replica goes on (test `a_worker_may_die_at_any_call_of_a_fork`). The passes of builds and publications are ended in the same way |
 | AR1 | Crashed in the API server's tests: each call of a resume is once the last that its replica makes, and another replica repeats the resume (test `whatever_call_goes_wrong_a_repeat_has_the_sandbox_run`); the settler's tests start from an anchor whose restore was never sent (test `pending_resumes_settle_by_their_target_s_answer`), and scenarios `r2.killed-replica.resume` and `r2.killed-replica.resume-settled` over a real store |
 | CL1, CL2, CL3 | Crashed in the collector's tests, or stopped at the read before a batch until its lease was over (tests `the_next_collector_finishes_a_condemnation_that_was_half_delivered`, `the_delayed_old_collector_deletes_nothing_it_should_not`, `a_republication_during_a_delete_keeps_its_new_copy`) |
 | AP1 | The scenario `r2.killed-replica.create`: the replica is a process of its own, killed while a node makes the sandbox |
+| RS3 | The scenario `further.35-held-at-a-device-start`: the remote process stands there while the control process is killed and started again, and goes on. Nothing kills it there |
+| RS4 | The scenario `named.shared-device-failure`: another program of the host stops the memory device that several guests read through, while they read and write |
 | A3 | The scenario `r2.killed-replica.archive`: as above, killed while the store's answer to the commit is held on its link |
 | S0 | Crashed in the engine's tests with every other point of a snapshot (test `an_application_that_prepared_is_told_that_it_runs_on_wherever_the_process_died`) |
 | P6, P7, S3, S4, C3, C4, C5, L2, L3, L4, F2, F3, R1, R2, M1, M2, RD1, RD2, E5, B1, B2, B3, B4, B5, B6, A4, A5 | Nothing stops at the point: it needs the VMM, the guest agent, the remote process or a fault device of a KVM host, and no scenario names it |
-| AR2, AR3, AR4, H1, H5, H6, H7, H8, H9, RP2, RS1, RS3, RS4, K2, K4, N1, N2, N3, G1, G2, V1 | Nothing, as above |
+| AR2, AR3, AR4, H1, H5, H6, H7, H8, H9, RP2, RS1, K2, K4, N1, N2, N3, G1, G2, V1 | Nothing, as above |

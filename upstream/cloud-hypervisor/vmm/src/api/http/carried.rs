@@ -27,7 +27,7 @@ use crate::device_manager::rate_limit;
 use crate::memory_manager::read_advice;
 use crate::seccomp_filters::ahead as threads_ahead;
 #[cfg(feature = "local-cow")]
-use crate::vm::local_cow;
+use crate::vm::{local_cow, settled_pause};
 use crate::vm::{ahead, memory_round, written_pages};
 
 /// Work for the VMM thread: it answers a body, or none.
@@ -74,6 +74,9 @@ const ENDPOINTS: &[(&str, Accept)] = &[
     // A seal or a switch of a drive the local COW engine serves.
     #[cfg(feature = "local-cow")]
     ("vm.local-cow-update", local_cow::accept),
+    // A pause whose drives end their requests before the vCPUs stop.
+    #[cfg(feature = "local-cow")]
+    ("vm.pause-settled", settled_pause::accept),
 ];
 
 /// Parses a body that must be present; unknown fields are the type's to

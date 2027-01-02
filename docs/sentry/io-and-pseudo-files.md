@@ -810,7 +810,7 @@ other name `ENOENT`, and every name in a network namespace a process made. **cgr
 where the sentry's cgroup has them: `cgroup.controllers cgroup.type cpu.max cpu.pressure cpu.stat cpu.weight cpuset.cpus.effective cpuset.mems.effective io.pressure memory.current memory.events memory.high memory.low memory.max memory.min memory.peak memory.pressure memory.stat memory.swap.current memory.swap.max pids.current pids.max`.
 
 **`/proc/<pid>/stat`**, 52 fields: pid; `(comm)`; state (`R`, `S`, `T`, `t` or `Z` only; a first thread that ended while others run is
-`Z`); ppid; pgrp; session; `tty_nr` (`136` major and the index, else 0); `tpgid` (the foreground group or -1); flags (4 for a zombie,
+`Z`); ppid; pgrp; session; `tty_nr` (`136` major and the index, else 0); `tpgid` (the foreground group in the reader's PID namespace, or -1); flags (4 for a zombie,
 else 0); 4 fault counts 0; `utime`, `stime`, `cutime`,
 `cstime` in ticks of 10 ms (a group sums its threads); priority (`20 + nice`, or `-1 - priority` for `SCHED_FIFO` and `SCHED_RR`); nice;
 threads; `itrealvalue` 0; start time in ticks since the guest's boot (the guest's `CLOCK_BOOTTIME` at the first thread's creation); virtual bytes; resident pages (from the guest kernel); `rsslim` 2^64 - 1 (18446744073709551615);
@@ -990,8 +990,8 @@ gets none: the kernel's terminal holds the group, not its number. Setting a fore
 | `TCGETS`, `TCGETS2` | 36 and 44 bytes |
 | `TCSETS`, `TCSETSW`, `TCSETSF` and the `2` forms | Job control first, through the master too; then set (the `2` forms set the speeds); no drain wait |
 | `TIOCGWINSZ`, `TIOCSWINSZ` | A change sends `SIGWINCH` to the foreground group |
-| `TIOCGPGRP`, `TIOCGSID` | On a slave only when it is the controlling terminal, else `ENOTTY`; a session of 0 `ENOTTY` |
-| `TIOCSPGRP` | Job control (an orphaned group's `EIO` reads as `ENOTTY`); then the argument (a negative group `EINVAL`); then not controlling or another session `ENOTTY`; an unknown or empty group `ESRCH`; a group with no member in the session `EPERM` |
+| `TIOCGPGRP`, `TIOCGSID` | On a slave only when it is the controlling terminal, else `ENOTTY`; a session of 0 `ENOTTY`; the ID in the caller's PID namespace, 0 where that namespace does not show it |
+| `TIOCSPGRP` | Job control (an orphaned group's `EIO` reads as `ENOTTY`); then the argument (a negative group `EINVAL`); then not controlling or another session `ENOTTY`; then the group, by its ID in the caller's PID namespace: one that namespace does not show, or an unknown or empty group, `ESRCH`; a group with no member in the session `EPERM` |
 | `TIOCSCTTY` | A leader that holds it: 0; not a leader, or already with a terminal: `EPERM`; another session's terminal needs argument 1 (read as an `int`) and `CAP_SYS_ADMIN`, and that session loses it; a descriptor not open for reading needs `CAP_SYS_ADMIN` (`EPERM`) |
 | `TIOCNOTTY` | On a master or a terminal that is not controlling `ENOTTY`; a leader sends `SIGHUP` and `SIGCONT` to the foreground group and clears the session |
 | `TIOCPKT`, `TIOCGPTN` | Master only |

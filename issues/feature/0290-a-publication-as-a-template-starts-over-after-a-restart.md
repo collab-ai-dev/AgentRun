@@ -3,9 +3,11 @@ id: 290
 title: "A publication of a sandbox as a template version starts over when its node restarts"
 type: feature
 labels: [type/feature, area/node, area/control-plane, priority/p3]
-status: open
+status: closed
 opened: 2026-12-31
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 08293e55"
 ---
 
 ## Summary
@@ -32,8 +34,8 @@ Keep it: a restart during a publication is rare, and the caller learns of it. Th
 
 ## Acceptance criteria
 
-- [ ] A node killed at each step completes the publication after its start, with one stop of the guest and one copy of each object.
-- [ ] A sandbox whose root is served from devices is published.
+- [x] A node killed at each step completes the publication after its start, with one stop of the guest and one copy of each object.
+- [x] A sandbox whose root is served from devices is published.
 
 ## References
 

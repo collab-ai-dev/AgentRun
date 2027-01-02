@@ -32,9 +32,9 @@ mod linux {
     use agentrun_cow::{DirtySet, DirtySlot};
     use agentrun_vmm_firecracker::api::model::{
         BootSource, DirtyBitmap, Drive, DriveEngine, DriveUpdate, HugePages, InstanceInfo,
-        MachineConfig, MemBackend, MemBackendType, MemoryReadAdvice, ReadAdvice, SnapshotCreate,
-        SnapshotLoad, SnapshotType, Topology, VcpuCgroup as VcpuCgroupBody, VmRunState, Vsock,
-        VsockOverride, WrittenPages, WrittenPagesSource,
+        MachineConfig, MemBackend, MemBackendType, MemoryReadAdvice, Pmem, ReadAdvice,
+        SnapshotCreate, SnapshotLoad, SnapshotType, Topology, VcpuCgroup as VcpuCgroupBody,
+        VmRunState, Vsock, VsockOverride, WrittenPages, WrittenPagesSource,
     };
     use agentrun_vmm_firecracker::api::{ApiCall, ApiClient};
     use agentrun_vmm_firecracker::config::{BinaryFacts, DIRECT_IO_FLAG, STATE_FORMAT};
@@ -219,6 +219,28 @@ mod linux {
         /// Starts the binary with the flags a node starts it with, in `dir`; `cgroup_threads`, a
         /// threaded cgroup's `cgroup.threads`, is lent as descriptor 3 for the vCPU threads.
         fn start(binary: &Path, dir: &Path, name: &str, cgroup_threads: Option<&Path>) -> Vmm {
+            Self::start_under(Command::new("/bin/sh"), binary, dir, name, cgroup_threads)
+        }
+
+        /// The same, its `ioctl` calls written to `<name>.ioctls` in `dir` by `strace`, which runs
+        /// beside the VMM: the child is the VMM itself.
+        fn start_traced(binary: &Path, dir: &Path, name: &str) -> Vmm {
+            let mut shell = Command::new("strace");
+            // With no signal shown, the trace does not tell of a process that was killed either.
+            shell.args(["-D", "-f", "-q", "-e", "trace=ioctl", "-e", "signal=kill"]);
+            shell.arg("-o").arg(dir.join(format!("{name}.ioctls")));
+            shell.arg("/bin/sh");
+            Self::start_under(shell, binary, dir, name, None)
+        }
+
+        /// The same, by `shell`.
+        fn start_under(
+            mut shell: Command,
+            binary: &Path,
+            dir: &Path,
+            name: &str,
+            cgroup_threads: Option<&Path>,
+        ) -> Vmm {
             let socket = dir.join(format!("{name}.sock"));
             let log = dir.join(format!("{name}.log"));
             let console = dir.join(format!("{name}.console"));
@@ -244,7 +266,7 @@ mod linux {
                 script.push_str(&format!(" 3>'{}'", threads.display()));
                 args.extend(["--vcpu-cgroup-fd".into(), "3".into()]);
             }
-            let child = Command::new("/bin/sh")
+            let child = shell
                 .arg("-c")
                 .arg(script)
                 .arg(binary)
@@ -255,7 +277,7 @@ mod linux {
                 .stderr(Stdio::null())
                 .spawn()
                 .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(5);
             while std::os::unix::net::UnixStream::connect(&socket).is_err() {
                 assert!(Instant::now() < deadline, "the VMM did not listen");
                 std::thread::sleep(Duration::from_millis(5));
@@ -410,6 +432,155 @@ mod linux {
             let _ = fs::remove_dir(&self.threads);
             let _ = fs::remove_dir(&self.domain);
         }
+    }
+
+    /// What a traced VMM asked of KVM, in order, once it ended: its memory slots, its vCPUs and
+    /// its I/O events.
+    fn registrations(vmm: Vmm, dir: &Path, name: &str) -> Vec<&'static str> {
+        // The VMM's first thread is the last whose end the tracer tells.
+        let last = format!("{} +++", vmm.pid());
+        drop(vmm);
+        let trace = dir.join(format!("{name}.ioctls"));
+        let deadline = Instant::now() + BOUND;
+        loop {
+            let text = fs::read_to_string(&trace).unwrap_or_default();
+            if text.lines().any(|line| line.starts_with(&last)) {
+                return text
+                    .lines()
+                    .filter_map(|line| {
+                        [
+                            "KVM_SET_USER_MEMORY_REGION",
+                            "KVM_CREATE_VCPU",
+                            "KVM_IOEVENTFD",
+                        ]
+                        .into_iter()
+                        .find(|asked| line.contains("ioctl(") && line.contains(asked))
+                    })
+                    .collect();
+            }
+            assert!(Instant::now() < deadline, "the trace never ended:\n{text}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The memory slots and vCPUs that were asked for after the first I/O event.
+    fn behind_an_io_event<'a>(asked: &[&'a str]) -> Vec<&'a str> {
+        let events = asked.iter().skip_while(|asked| **asked != "KVM_IOEVENTFD");
+        let behind = events.filter(|asked| **asked != "KVM_IOEVENTFD");
+        behind.copied().collect()
+    }
+
+    /// Each change of a VM's memory slots waits for the kernel once the VM has an I/O event, so a
+    /// restore keeps its events until the last slot is set. What KVM is asked for is read from
+    /// outside the VMM. A boot keeps none back: its own order shows that the check would see it.
+    #[test]
+    fn a_restore_sets_every_memory_slot_before_its_first_io_event() {
+        let binary = need!(binary());
+        let kernel = need!(env_path("AGENTRUN_FIRECRACKER_KERNEL"));
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let rootfs = need!(proof_root(dir));
+        if std::env::var_os("AGENTRUN_FIRECRACKER_MMIO").is_some() {
+            eprintln!("skipped: only the devices of a PCI guest have their events kept back");
+            return;
+        }
+        if Command::new("strace").arg("-V").output().is_err() {
+            eprintln!("skipped: strace is not installed");
+            return;
+        }
+        let vmm = Vmm::start_traced(&binary, dir, "boot");
+        vmm.call(ApiCall::MachineConfig(MachineConfig {
+            vcpu_count: 1,
+            mem_size_mib: MEM_MIB,
+            smt: false,
+            track_dirty_pages: true,
+        }));
+        vmm.call(ApiCall::BootSource(BootSource {
+            kernel_image_path: kernel.display().to_string(),
+            boot_args: "console=ttyS0 reboot=k panic=1 quiet init=/init".into(),
+        }));
+        // The guest ticks on its second drive.
+        let data = dir.join("data.img");
+        fs::File::create(&data).unwrap().set_len(DATA_SIZE).unwrap();
+        for (id, path) in [("root", &rootfs), ("data", &data)] {
+            vmm.call(ApiCall::Drive(Drive {
+                drive_id: id.into(),
+                path_on_host: path.display().to_string(),
+                is_root_device: id == "root",
+                is_read_only: id == "root",
+                io_engine: DriveEngine::Async,
+                rate_limiter: None,
+                num_queues: None,
+                discard: false,
+                blk_size: 4096,
+                topology: Topology {
+                    physical_block_exp: 0,
+                    alignment_offset: 0,
+                    min_io_size: 0,
+                    opt_io_size: 128,
+                },
+            }));
+        }
+        vmm.call(ApiCall::Vsock(Vsock {
+            guest_cid: 3,
+            uds_path: "vsock".into(),
+        }));
+        // Each has a memory slot of its own, set when its device is made.
+        for lower in ["lower_0", "lower_1"] {
+            let image = dir.join(lower);
+            fs::File::create(&image).unwrap().set_len(2 << 20).unwrap();
+            vmm.call(ApiCall::Pmem(Pmem {
+                id: lower.into(),
+                path_on_host: image.display().to_string(),
+                root_device: false,
+                read_only: true,
+            }));
+        }
+        vmm.call(ApiCall::InstanceStart);
+        vmm.await_console(0, "memory 1 ok", BOOT_WAIT);
+        vmm.call(ApiCall::PatchVm(VmRunState::Paused));
+        let (state, memory) = (dir.join("vm.state"), dir.join("memory"));
+        fs::File::create(&memory)
+            .unwrap()
+            .set_len(MEM_MIB << 20)
+            .unwrap();
+        vmm.call(ApiCall::SnapshotCreate(SnapshotCreate {
+            snapshot_type: SnapshotType::Diff,
+            snapshot_path: state.display().to_string(),
+            mem_file_path: memory.display().to_string(),
+            sync_snapshot_files: false,
+            mem_file_offset: None,
+            mem_file_direct: false,
+            mem_file_skip_zero: false,
+        }));
+        let booted = registrations(vmm, dir, "boot");
+        assert!(!behind_an_io_event(&booted).is_empty(), "{booted:?}");
+
+        let vmm = Vmm::start_traced(&binary, dir, "restore");
+        vmm.call(ApiCall::SnapshotLoad(SnapshotLoad {
+            snapshot_path: state.display().to_string(),
+            mem_backend: MemBackend {
+                backend_type: MemBackendType::File,
+                backend_path: memory.display().to_string(),
+            },
+            track_dirty_pages: false,
+            resume_vm: true,
+            huge_pages: HugePages::None,
+            vsock_override: VsockOverride {
+                uds_path: "vsock.restored".into(),
+            },
+            network_overrides: Vec::new(),
+            mem_runs: None,
+        }));
+        assert_eq!(vmm.state(), InstanceInfo::RUNNING);
+        vmm.await_console(0, "memory ", TICK_WAIT);
+        let restored = registrations(vmm, dir, "restore");
+        let count = |what: &str| restored.iter().filter(|asked| **asked == what).count();
+        assert!(
+            count("KVM_SET_USER_MEMORY_REGION") > 2 && count("KVM_IOEVENTFD") > 2,
+            "{restored:?}"
+        );
+        assert!(behind_an_io_event(&restored).is_empty(), "{restored:?}");
     }
 
     const MEM_MIB: u64 = 256;

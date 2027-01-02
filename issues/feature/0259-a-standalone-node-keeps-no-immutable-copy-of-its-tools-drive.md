@@ -3,9 +3,11 @@ id: 259
 title: "A standalone node boots its configured tools drive in place and keeps no immutable copy of it"
 type: feature
 labels: [type/feature, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-24
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 3caeb597"
 ---
 
 ## Summary
@@ -15,7 +17,7 @@ milestone: none
 ## Current behavior
 
 - At its start a node takes the configured drive into the pool of its tools store under the drive's digest, and its guests open that file (`hold_configured`, `crates/runtime/node/src/entry/pushed_tools.rs`). A drive that the operator replaces changes nothing for the guests that run.
-- The step of `scripts/cloudhv-acceptance.sh` is written. It has not run on a host with KVM since, so this issue stays open.
+- The step of `scripts/cloudhv-acceptance.sh` passes on a host with KVM.
 
 ## Proposed solution
 
@@ -23,8 +25,8 @@ The import of the configured drive into the tools store at the start of the node
 
 ## Acceptance criteria
 
-- [ ] The step "the tools drive shares its immutable store inode" of `scripts/cloudhv-acceptance.sh` runs and passes.
-- [ ] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
+- [x] The step "the tools drive shares its immutable store inode" of `scripts/cloudhv-acceptance.sh` runs and passes.
+- [x] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
 
 ## References
 

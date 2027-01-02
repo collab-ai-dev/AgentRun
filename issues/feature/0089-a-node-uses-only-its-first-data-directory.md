@@ -3,9 +3,11 @@ id: 89
 title: "A node uses only its first data directory: one delta root, no shard placement, no root_full or split_roots, no template home, no paused relief"
 type: feature
 labels: [type/feature, area/harness, area/control-plane, area/publication, priority/p2]
-status: in-progress
+status: closed
 opened: 2026-12-11
+closed: 2027-01-02
 milestone: M8
+resolution: "Each data directory is a shard, templates have a home and relief works across filesystems (v08.relief-across-filesystems passed on both VMMs on 2027-01-01). The whole workspace's tests and the gates of verify.py pass at a7bfbd20 on 2027-01-02. No node with two real disks has run it: the tests use two directories of one filesystem."
 ---
 
 ## Summary
@@ -55,8 +57,8 @@ None.
 
 ## Acceptance criteria
 
-- [ ] `v08.relief-across-filesystems` runs on a real backend without a fault naming issue 0089.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] `v08.relief-across-filesystems` runs on a real backend without a fault naming issue 0089. It passed on both VMMs on 2027-01-01.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green. Run on 2027-01-02 at a7bfbd20; the tests of Firecracker's carried patches, unchanged since the last merge, were not run again.
 
 ## References
 

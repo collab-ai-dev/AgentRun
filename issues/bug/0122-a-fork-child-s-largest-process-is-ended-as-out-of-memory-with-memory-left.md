@@ -3,9 +3,11 @@ id: 122
 title: "Unconfirmed: a fork child's largest process is ended as out of memory while a quarter of the guest is available"
 type: bug
 labels: [type/bug, area/guest, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-02
 milestone: M8
+resolution: "Not reproduced: 48 fork children of 1 GiB guests, three runs on each VMM, kept their writers. To be opened again with a log if it is seen."
 ---
 
 ## Summary
@@ -31,6 +33,8 @@ Unconfirmed: a fork child's largest process is ended as out of memory while a qu
 ## Logs and evidence
 
 None: the evidence is the code path the summary names.
+
+On 2027-01-02 `named.guest-self-check` ran with guests of 1 GiB in place of its 2 GiB, three times on each VMM, on a host of 12 CPUs that is itself a VM. No writer was ended: the source and all 48 children held every value.
 
 ## Analysis
 

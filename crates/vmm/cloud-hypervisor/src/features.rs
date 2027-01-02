@@ -19,7 +19,7 @@ pub const RELEASE_LINE: u64 = 55;
 pub const BUILD_FEATURES: [&str; 3] = ["io_uring", "kvm", "local-cow"];
 
 /// The features of the changes every node needs.
-pub const REQUIRED_FEATURES: [&str; 23] = [
+pub const REQUIRED_FEATURES: [&str; 24] = [
     "mapped_memory_chain",
     "direct_memory_snapshot",
     "memory_layers",
@@ -43,6 +43,7 @@ pub const REQUIRED_FEATURES: [&str; 23] = [
     "memory_skip_zero",
     "local_cow_settle_bound",
     "no_guest_flush",
+    "pause_settled",
 ];
 
 /// The features a macOS guest needs of its devices. Without the last three the guest boots with no

@@ -26,6 +26,7 @@ fn template(reference: &str, identity: Option<serde_json::Value>) -> TemplateRec
         after_restore: false,
         agent_wire: 1,
         network_adapter_profile_version: 1,
+        chains: None,
     }
 }
 
@@ -399,8 +400,10 @@ fn a_template_held_at_its_head_is_stated_and_one_held_whole_states_its_own_recor
             template: template(reference, Some(serde_json::json!({ "root": root }))),
             head: agentrun_node::subsystems::TemplateHead {
                 source: "sha256:manifest".to_owned(),
+                disk: agentrun_node::subsystems::HeadDisk::Holes,
                 images: Vec::new(),
                 copies: BTreeMap::new(),
+                here: false,
             },
         })
         .unwrap()

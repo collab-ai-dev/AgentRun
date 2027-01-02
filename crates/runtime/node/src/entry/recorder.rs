@@ -50,7 +50,7 @@ use agentrun_publication::memory::{SeedInput, encode_seed, with_prefetch};
 use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
-use crate::engine::Engine;
+use crate::engine::{Engine, Patience};
 use crate::entry::admit::NetworkBinding;
 use crate::entry::create::{load_checkpoint, wait_ready};
 use crate::entry::prime::{PrimeRun, StartupPrime};
@@ -511,7 +511,16 @@ impl<D: Driver + 'static> Engine<D> {
             entry.record.execution_id,
             core.settings.max_create_budget,
         );
-        wait_ready(core, &target, application, attempt.patience())
+        let ended = (core.live).with(&sandbox, |live| core.driver.when_ended(&live.vm));
+        let waiting = match ended {
+            Some(ended) => attempt.cancel_flag().or_exit(ended),
+            None => attempt.cancel_flag().clone(),
+        };
+        let patience = Patience {
+            until: attempt.deadline(),
+            cancel: &waiting,
+        };
+        wait_ready(core, &target, application, patience)
     }
 
     /// The overlay images a recorder of the checkpoint in `directory` maps from recording

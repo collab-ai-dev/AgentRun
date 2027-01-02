@@ -90,6 +90,8 @@ fn internal_row(
                 (W::ArtifactUnavailable, 503, true)
             }
         }
+        // Another node may have the network that this one cannot give.
+        I::NetworkUnavailable if create => (W::CapacityUnavailable, 503, true),
         I::NetworkUnavailable | I::MountsUnreconciled | I::ArchiveSettling => {
             (W::OwnerUnavailable, 503, true)
         }

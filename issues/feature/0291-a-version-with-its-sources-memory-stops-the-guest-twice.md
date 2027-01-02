@@ -3,9 +3,11 @@ id: 291
 title: "A template version with its source's memory stops the guest twice, minutes apart"
 type: feature
 labels: [type/feature, area/node, area/control-plane, priority/p3]
-status: open
+status: closed
 opened: 2026-12-31
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in fdc7d278"
 ---
 
 ## Summary
@@ -14,11 +16,11 @@ A publication "with the running state" publishes the files first and then takes 
 
 ## Motivation
 
-The guest stops twice. The version's layers hold the files of the first moment and its checkpoint those of the second. The layer of the first is built and sent although a start of the version restores the checkpoint, whose disk is its own.
+The guest stopped twice. The version's layers held the files of the first moment and its checkpoint those of the second. The layer of the first was built and sent although a start of the version restores the checkpoint, whose disk is its own.
 
 ## Current behavior
 
-`crates/runtime/node-api/src/publish.rs` calls `publish_template` and then `snapshot_named`.
+Fixed in fdc7d278: such a version names the images and the writable disk that its source runs over, under the copies that the origin has. Nothing is cut, encoded, built or uploaded, and the one stop is the capture, which takes the memory and the disks together. A test with a fake guest covers it. The scenario `further.36-version-with-its-memory` has a guest's process count in memory and on its disk while the version is published, and compares the two in the source and in a start from the version. It passed on Firecracker. Cloud Hypervisor refuses the publication of a guest that runs on, by design.
 
 ## Proposed solution
 
@@ -30,8 +32,8 @@ Keep both: a version that boots and restores needs the frozen files too. Then th
 
 ## Acceptance criteria
 
-- [ ] One stop in the guest's clock, and no layer built.
-- [ ] A process that writes a counter to a file and to memory finds equal values after a start from the version.
+- [x] One stop in the guest's clock, and no layer built.
+- [x] A process that writes a counter to a file and to memory finds equal values after a start from the version.
 
 ## References
 

@@ -5,8 +5,8 @@
 //! The node records a chain when it decodes one it pulled from the durable origin into the
 //! decoded store, and when a restore stands a disk on a device the remote process serves. A
 //! capture over such a chain reads its document back to reference the chain's layers by name
-//! instead of encoding them again. Only a chain whose layers the durable origin holds is
-//! recorded: a template the node registers from a local directory is not.
+//! instead of encoding them again. A template that the node registers from a local directory is
+//! recorded only where the node serves it and has no durable origin, which would lack its layers.
 //!
 //! The origin holds an object under copies, and a reader asks for one of them. So beside a
 //! document stands, for each origin that the node was told it from, the copy of each of its
@@ -364,17 +364,17 @@ pub fn template_base<P: AsRef<Path>>(
     let whole = |path: &Path| {
         fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == document.virtual_size)
     };
-    let mut lowest = document.clone();
-    (1..=document.lowers.len()).rev().find_map(|count| {
-        lowest.lowers.truncate(count);
-        let assembly = lowest.assembly_digest();
-        let path = (data_dirs.iter())
-            .map(|dir| decoded_image(dir.as_ref(), assembly.as_bytes()))
-            .find(|path| whole(path))?;
-        // Told of before the look that counts: the disk guard takes it no more.
-        crate::entry::image_uses::uses(&path);
-        whole(&path).then_some((path, count))
-    })
+    let assemblies = document.lowest_assemblies();
+    (assemblies.iter().enumerate())
+        .rev()
+        .find_map(|(below, assembly)| {
+            let path = (data_dirs.iter())
+                .map(|dir| decoded_image(dir.as_ref(), assembly.as_bytes()))
+                .find(|path| whole(path))?;
+            // Told of before the look that counts: the disk guard takes it no more.
+            crate::entry::image_uses::uses(&path);
+            whole(&path).then_some((path, below + 1))
+        })
 }
 
 /// The document of the chain of `assembly` the map of `data_dir` holds, checked: none where the

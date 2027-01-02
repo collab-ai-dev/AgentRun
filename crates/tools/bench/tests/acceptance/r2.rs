@@ -593,7 +593,7 @@ fn startup_hot() -> Outcome {
         let background = || {
             node.log_lines(
                 "control",
-                "a template a restore maps from served devices is pulled in the background",
+                "a template that restores map from served devices is held whole",
             )
         };
         crate::node::until(
@@ -606,7 +606,7 @@ fn startup_hot() -> Outcome {
                 "{error}; its background pulls: {:?}",
                 node.log_lines(
                     "control",
-                    "a template a restore maps from served devices was not pulled"
+                    "a template that restores map from served devices was not pulled"
                 )
             )
         })?;
@@ -1982,7 +1982,7 @@ pub(crate) fn hydration_survives() -> Outcome {
             crate::steps::until_running(&client, &id, BOUND).await?;
             answers(&client, &id, "echo adopted-again", "adopted-again", BOUND).await
         })?;
-        let lost = cell.nodes[reader].log_lines("control", "backing_lost");
+        let lost = cell.nodes[reader].log_lines("control", "a backing was lost");
         ensure!(
             lost.is_empty(),
             "a guest ended for a lost backing: {lost:?}"

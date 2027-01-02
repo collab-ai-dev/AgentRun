@@ -82,7 +82,7 @@ answered `202` once the node journals it; if that API server dies before the nod
 only re-drive is the client's retry with the same idempotency key**: the operation ID derives from the key, a terminal operation answers at once, and
 a non-terminal one forwards the pause again, which the node journals once however often it comes. A migration's same-key repeat starts its driver
 again while the handoff has not committed and no driver runs; after the commit only `advance` steps it. Every mutation carries a key: the E2B
-facade mints one for each native mutation it makes ([D-11](../decisions/register.md#deviations-from-sandbox-lab)). The evacuation keys each start per 60 s window and does not start again a migration still running.
+facade mints one for each native mutation it makes ([D-11](../decisions/register.md#deviations-from-sandbox-lab)). The evacuation keys each start per 60 s window, and another try after the failure that it follows, and does not start again a migration still running. A sandbox whose migration failed waits 60 s, then twice as long each time up to 600 s, and never longer than half of the time that its evacuation had left at the failure, though 5 s at least.
 
 An **operation lease** fences every side effect of one pass: the pass renews it every third of `lease_ttl_secs` beside its work, and after a renewal without an answer again
 after 0.5, 1 and 2 s. The holder counts its TTL from the send, on its monotonic clock, and compares no clock with the store's. While a renewal is unanswered, or once the TTL ran out, the pass sends

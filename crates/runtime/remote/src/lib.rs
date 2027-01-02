@@ -47,6 +47,7 @@ pub mod hot;
 pub mod indexes;
 pub mod inventory;
 pub mod keeper;
+mod kp;
 pub mod lag;
 pub mod metrics;
 pub mod missing;

@@ -927,8 +927,15 @@ fn served_memory_plan<D: Driver + 'static>(
     })?;
     let mut chain = encoded.identity();
     // The device's first reads, kept at the seal, are the chain's prefetch list.
-    if let Some(prefetch) = kept_memory_reads(&holds.join(crate::subsystems::MEMORY_READS)) {
-        match agentrun_publication::memory::with_prefetch(&store, chain, prefetch) {
+    let reads = crate::subsystems::kept_memory_reads(&holds.join(crate::subsystems::MEMORY_READS));
+    if !reads.is_empty() {
+        let prefetch = reads
+            .iter()
+            .map(|[first_page, pages]| agentrun_artifact_format::PageRun {
+                first_page: *first_page,
+                pages: *pages,
+            });
+        match agentrun_publication::memory::with_prefetch(&store, chain, prefetch.collect()) {
             Ok(recorded) => chain = recorded.identity(),
             Err(error) => {
                 tracing::warn!(%artifact, %error, "a kept memory read record is not the chain's prefetch list");
@@ -944,32 +951,6 @@ fn served_memory_plan<D: Driver + 'static>(
         },
         chain,
     )))
-}
-
-/// The page runs of the memory read record kept at `path`, at most the prefetch list's bound;
-/// none where no record is kept, or it is empty or does not read.
-pub(crate) fn kept_memory_reads(
-    path: &std::path::Path,
-) -> Option<Vec<agentrun_artifact_format::PageRun>> {
-    let bytes = std::fs::read(path).ok()?;
-    let record: agentrun_node_channel::records::backing::MemoryReadRecord =
-        match serde_json::from_slice(&bytes) {
-            Ok(record) => record,
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "a kept memory read record does not read");
-                return None;
-            }
-        };
-    let runs: Vec<agentrun_artifact_format::PageRun> = record
-        .runs
-        .iter()
-        .take(agentrun_artifact_format::MAX_MEMORY_PREFETCH)
-        .map(|[first_page, pages]| agentrun_artifact_format::PageRun {
-            first_page: *first_page,
-            pages: *pages,
-        })
-        .collect();
-    (!runs.is_empty()).then_some(runs)
 }
 
 /// The memory's encode plan of a checkpoint whose hold keeps memory layers over a base that is a

@@ -34,9 +34,47 @@ fn a_client_s_requests_are_the_wire_s_operations() {
     out_of_range.oom_score_adj = Some(1001);
     assert!(out_of_range.to_wire().is_err());
     assert_eq!(
-        serde_json::to_value(SessionRequest::pty(["sh"], 24, 80).to_wire()).unwrap(),
+        serde_json::to_value(SessionRequest::pty(["sh"], 24, 80).to_wire().unwrap()).unwrap(),
         json!({"argv": ["sh"], "kind": "pty", "rows": 24, "columns": 80})
     );
+}
+
+#[test]
+fn a_confinement_is_the_wire_s_and_one_that_no_guest_takes_is_refused_before_it_is_sent() {
+    let confined = |confinement| ExecRequest {
+        run_as: Some(RunAs::User {
+            name: "app".to_string(),
+        }),
+        confinement: Some(confinement),
+        ..ExecRequest::new(["true"])
+    };
+    let wired = |request: &ExecRequest| {
+        serde_json::to_value(request.to_wire().unwrap()).unwrap()["confinement"].clone()
+    };
+    assert_eq!(
+        wired(&confined(Confinement::Hardened)),
+        json!({"kind": "hardened"})
+    );
+    assert_eq!(
+        wired(&confined(Confinement::Kernel)),
+        json!({"kind": "kernel"})
+    );
+    let mut options = SandboxOptions::new(Duration::from_millis(1_500));
+    options.workspace = Some("w1".to_string());
+    assert_eq!(
+        wired(&confined(Confinement::Sandbox(options.clone()))),
+        json!({"kind": "sandbox", "network": "private", "timeout_ms": 1_500, "workspace_id": "w1"})
+    );
+
+    let mut of_root = confined(Confinement::Sandbox(options.clone()));
+    of_root.run_as = None;
+    assert!(of_root.to_wire().is_err());
+    options.timeout = SandboxOptions::TIMEOUT_MOST + Duration::from_millis(1);
+    assert!(confined(Confinement::Sandbox(options)).to_wire().is_err());
+    // Root may be hardened.
+    let mut root = confined(Confinement::Hardened);
+    root.run_as = None;
+    assert!(root.to_wire().is_ok());
 }
 
 #[test]

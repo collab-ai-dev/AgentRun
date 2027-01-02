@@ -883,10 +883,16 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         };
         let beside = application.is_some() && run.is_some();
+        let waiting = attempt
+            .cancel_flag()
+            .or_exit(core.driver.when_ended(&live.vm));
+        let patience = Patience {
+            until: attempt.deadline(),
+            cancel: &waiting,
+        };
         let launch = || match &application {
             None => Ok(live),
             Some(application) => {
-                let patience = attempt.patience();
                 match start_application(core, &target, admitted.operation, application, patience) {
                     Ok(()) => Ok(live),
                     Err(error) => Err(self.end_failed(admitted, live, error)),
@@ -924,7 +930,7 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let daemon = || {
             let before = run?;
-            let cut = || attempt.cancel_flag().is_set();
+            let cut = || waiting.is_cancelled();
             let (run, up) = crate::envd::bring_up_unless(&core.guest, &target, &before, &ask, &cut);
             Some((before, run, up))
         };
@@ -943,7 +949,7 @@ impl<D: Driver + 'static> Engine<D> {
                 session: Some(up.session),
             }),
             Some((_, _, Err(error))) if admitted.options.archived.is_none() => {
-                let error = attempt.patience().check(sandbox).err().unwrap_or(error);
+                let error = patience.check_guest(sandbox).err().unwrap_or(error);
                 return Err(self.end_failed(admitted, live, error));
             }
             Some((before, tried, Err(error))) => {
@@ -1063,15 +1069,42 @@ impl<D: Driver + 'static> Engine<D> {
         let operation = request
             .placement_operation_id
             .unwrap_or_else(OperationId::new_create);
-        let template = core.assembly.resolve_template(reference).map_err(|error| {
-            EngineError::refused(
-                Refusal::new(
-                    RefusalCode::NodeInfeasible,
-                    format!("the template is not held here: {error}"),
-                )
-                .with_subject(RefusalSubject::Template(reference.to_owned())),
-            )
-        })?;
+        // Whether the template's files are here too, for a boot that stands on devices all the same.
+        let mut whole = false;
+        let (template, served) = match core.assembly.resolve_template(reference) {
+            Ok(template) => {
+                whole = true;
+                let served = (warm.is_none())
+                    .then(|| core.served_held_template(reference, options))
+                    .flatten();
+                (template, served)
+            }
+            Err(error) => {
+                // Held at its head, it boots over the devices that serve it.
+                let served = (warm.is_none() && self.boots_template(reference, options))
+                    .then(|| core.served_template(reference))
+                    .flatten()
+                    .ok_or_else(|| {
+                        EngineError::refused(
+                            Refusal::new(
+                                RefusalCode::NodeInfeasible,
+                                format!("the template is not held here: {error}"),
+                            )
+                            .with_subject(RefusalSubject::Template(reference.to_owned())),
+                        )
+                    })?;
+                (served.template, Some(served.closure))
+            }
+        };
+        // What the devices read stays claimed until the run's own record of it does that: a copy
+        // that a condemnation took is refused here.
+        let _reading = match &served {
+            Some(closure) => Some(
+                core.reads
+                    .admit(crate::engine::ObjectRead::of_closure(closure))?,
+            ),
+            None => None,
+        };
         // A sentry guest on the node's own kernel boots only where the node's tools pairing serves
         // the sentry now (a restore keeps its snapshot's guest and is not checked).
         if template.spec.sentry
@@ -1352,7 +1385,21 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         };
-        let laid_out = if root_origin.is_some() || origin.is_some() {
+        let laid_out = if let Some(closure) = &served {
+            crate::METRICS.served_boots_total.inc();
+            let files = whole.then(|| spec.clone());
+            let laid =
+                core.assembly
+                    .lay_out_served_boot(sandbox, generation, closure, spec, process.id());
+            match (laid, files) {
+                (Err(error), Some(spec)) => {
+                    tracing::warn!(%sandbox, template = %template.reference, %error, "a boot found no device that serves its template: it uses the files");
+                    core.assembly
+                        .lay_out_boot(sandbox, generation, &template, spec, process.id())
+                }
+                (laid, _) => laid,
+            }
+        } else if root_origin.is_some() || origin.is_some() {
             core.assembly.lay_out_boot_from(
                 sandbox,
                 generation,
@@ -1674,6 +1721,7 @@ impl<D: Driver + 'static> Engine<D> {
             let planned = crate::flat::PlannedMemory {
                 image: mapped.as_ref(),
                 part: template_part.as_ref(),
+                paged: None,
             };
             if !options.roots.assembled
                 || core
@@ -1855,6 +1903,7 @@ impl<D: Driver + 'static> Engine<D> {
             class: Some(request.class),
             limits: Some(request.limits),
             part: template_part,
+            artifact: Some(artifact_id),
             idle_reclaim: options.idle_reclaim,
             admit: &|| self.admit_network(&admitted, generation, &mounted, warm),
         };
@@ -2542,6 +2591,7 @@ impl<D: Driver + 'static> Engine<D> {
         kp::kp_fz1(&operation);
         // A VMM that dies meanwhile keeps its layout until the seal took the disks.
         let release = core.hold_release(backend);
+        let discards = core.assembly.memory_discards(sandbox, generation);
         let sealed = core
             .driver
             .checkpoint(
@@ -2550,6 +2600,7 @@ impl<D: Driver + 'static> Engine<D> {
                 agentrun_vmm_driver::CaptureRequest {
                     dir: &staging,
                     memory: core.assembly.memory_form(sandbox, generation),
+                    discards: discards.as_deref(),
                     deadline: Instant::now() + core.settings.hook_bound,
                 },
             )
@@ -3054,9 +3105,9 @@ const FIRST_LOOK: Duration = Duration::from_millis(50);
 const LONGEST_LOOK: Duration = Duration::from_secs(1);
 
 /// Waits for the readiness check of the guest's application: the probe every period, within the
-/// readiness timeout and what `patience` allows. A probe that does not pass in time fails the
-/// start, and so does an application that ended meanwhile, at once: nothing answers its probe
-/// again.
+/// readiness timeout and what `patience` allows, whose flag follows the guest's VMM. A probe that
+/// does not pass in time fails the start, and so does an application or a VMM that ended
+/// meanwhile, at once: nothing answers its probe again.
 pub(crate) fn wait_ready<D: Driver + 'static>(
     core: &Core<D>,
     target: &crate::subsystems::GuestTarget,
@@ -3071,6 +3122,7 @@ pub(crate) fn wait_ready<D: Driver + 'static>(
     let until = deadline.min(timeout);
     let mut last = "was not tried";
     loop {
+        patience.check_guest(sandbox)?;
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             // The start's own time is no fault of the application.
@@ -3099,7 +3151,7 @@ pub(crate) fn wait_ready<D: Driver + 'static>(
         let next = until.min(Instant::now() + period);
         let mut look = FIRST_LOOK;
         loop {
-            patience.check(sandbox)?;
+            patience.check_guest(sandbox)?;
             still_runs(core, target, until)?;
             let left = next.saturating_duration_since(Instant::now());
             if left.is_zero() {

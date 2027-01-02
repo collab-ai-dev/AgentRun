@@ -166,7 +166,7 @@ sdk() { # <label value> <python arguments...>: the SDK's Python under the suite'
     # A guest port other than the daemon's is reached under a ticket the native API mints.
     export AGENTRUN_API_URL="${api}" AGENTRUN_TENANT_TOKEN_FILE="${CELL_TENANT_TOKEN_FILE}"
     # What the cell can do: a case that needs more is skipped, and every other one has to pass.
-    E2B_COMPAT_CAPABILITIES=guest,snapshot,native-api,archive
+    E2B_COMPAT_CAPABILITIES=guest,snapshot,native-api,archive,file-metadata
     [[ -n "${reach_v4}" ]] && export E2B_COMPAT_REACH_V4="${reach_v4}" && E2B_COMPAT_CAPABILITIES+=,ipv4
     [[ -n "${reach_v6}" ]] && export E2B_COMPAT_REACH_V6="${reach_v6}" && E2B_COMPAT_CAPABILITIES+=,ipv6
     if [[ -n "${CELL_E2B_VOLUME:-}" ]]; then

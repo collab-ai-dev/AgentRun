@@ -215,3 +215,31 @@ fn a_runtime_runs_no_more_work_at_once_than_the_bound_counts() {
         DEVICE_READS_BLOCKING
     );
 }
+
+// Only Linux has capabilities.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_thread_that_gave_up_tracing_has_every_other_right_it_had() {
+    use rustix::thread::{CapabilitySet, capabilities};
+
+    use super::give_up_tracing;
+
+    // A right is a thread's own: this one's ends with it.
+    let (before, after) = std::thread::spawn(|| {
+        let before = capabilities(None).unwrap();
+        give_up_tracing().unwrap();
+        (before, capabilities(None).unwrap())
+    })
+    .join()
+    .unwrap();
+    assert!(!after.permitted.contains(CapabilitySet::SYS_PTRACE));
+    assert!(!after.effective.contains(CapabilitySet::SYS_PTRACE));
+    assert_eq!(
+        before.permitted.difference(CapabilitySet::SYS_PTRACE),
+        after.permitted
+    );
+    assert_eq!(
+        before.effective.difference(CapabilitySet::SYS_PTRACE),
+        after.effective
+    );
+}

@@ -172,41 +172,48 @@ async fn creates_a_node_does_not_answer_hold_up_neither_questions_nor_cancels() 
         address: format!("localhost:{port}"),
     };
     let service = dialer.dial(&target).await.unwrap();
-    let client = NodeClient::new(node.key(), service, None, Duration::from_secs(5)).unwrap();
-    // More than one connection carries.
-    let creates: Vec<_> = (0..300)
-        .map(|_| {
-            let client = client.clone();
-            tokio::spawn(async move {
-                client
-                    .try_create(wire::TryCreateRequest {
-                        operation_id: OperationId::new_create().to_string(),
-                        budget_ms: 2_000,
-                        ..wire::TryCreateRequest::default()
-                    })
-                    .await
+    let client = NodeClient::new(node.key(), service, None, Duration::from_secs(50)).unwrap();
+    let creates = |count: usize, budget_ms: u64| -> Vec<_> {
+        (0..count)
+            .map(|_| {
+                let client = client.clone();
+                tokio::spawn(async move {
+                    client
+                        .try_create(wire::TryCreateRequest {
+                            operation_id: OperationId::new_create().to_string(),
+                            budget_ms,
+                            ..wire::TryCreateRequest::default()
+                        })
+                        .await
+                })
             })
+            .collect()
+    };
+    let arrived = || {
+        node.seen(|seen| {
+            let creates = seen.bounds.iter().filter(|(call, _)| *call == "try_create");
+            creates.count()
         })
-        .collect();
-    eventually(|| node.seen(|seen| seen.bounds.len() >= 160)).await;
+    };
+    // As many as may be out keep their places for the whole test, however slow the host is.
+    let out = creates(160, 50_000);
+    eventually(|| arrived() == 160).await;
+    // With these, more than one connection carries.
+    let past = creates(140, 1_000);
     let operation = OperationId::new_create();
-    tokio::time::timeout(Duration::from_millis(1_000), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         client.query_operation(operation).await.unwrap();
         client.cancel_create(operation, tenant()).await.unwrap();
     })
     .await
     .expect("behind the creates");
     // The creates past the bound were never sent, and say so.
-    let mut unsent = 0;
-    for create in creates {
-        match create.await.unwrap() {
-            CallOutcome::NotSent => unsent += 1,
-            CallOutcome::Unknown(_) => {}
-            CallOutcome::Answered(reply) => panic!("{reply:?}"),
-        }
+    for create in past {
+        let outcome = create.await.unwrap();
+        assert!(matches!(outcome, CallOutcome::NotSent), "{outcome:?}");
     }
-    // A place freed as the first ones time out may still go to one of them.
-    assert!((1..=140).contains(&unsent), "{unsent}");
+    assert_eq!(arrived(), 160);
+    assert!(out.iter().all(|create| !create.is_finished()));
 }
 
 #[tokio::test]

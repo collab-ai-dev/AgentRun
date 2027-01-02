@@ -212,12 +212,14 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
     let operation = run.operation.operation_id;
     let backend = live.backend_id;
     let stopped = Instant::now();
+    let discards = core.assembly.memory_discards(sandbox, live.generation);
     let held = core.driver.checkpoint_held(
         operation,
         &live.vm,
         CaptureRequest {
             dir: &run.staging,
             memory: core.assembly.memory_form(sandbox, live.generation),
+            discards: discards.as_deref(),
             deadline: Instant::now() + core.settings.hook_bound,
         },
     );

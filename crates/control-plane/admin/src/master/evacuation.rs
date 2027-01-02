@@ -11,10 +11,12 @@
 //! 6. Each sandbox has one rule by state: running or paused is moved; pausing or archiving is in
 //!    flight; another operation waits; quarantined is a failure with no call; idle stock stays.
 //! 7. A move that failed, or that no API server began, is not asked for again where its reason is
-//!    final, and else after a pause that doubles from 60 s to 600 s. The row holds the last reason
-//!    of each sandbox that the node still holds.
+//!    final, and else after a pause that doubles from 60 s to 600 s and is no longer than half of
+//!    the time that was left. The row holds the last reason of each sandbox that the node still
+//!    holds.
 //! 8. At most 16 sandboxes of the node are on their way; the rest start in ID order, each request's
-//!    idempotency key naming the incarnation, the sandbox and the 60 s window.
+//!    idempotency key naming the incarnation, the sandbox, the 60 s window and, where a try failed,
+//!    when it did.
 //!
 //! What is on its way is read from the store's open migrations and the node's roster, not from
 //! what this process started: the next holder of the tenure goes on where this one stopped.
@@ -44,6 +46,9 @@ pub const MAX_IN_FLIGHT: usize = 16;
 /// How long a sandbox whose migration failed for a reason that is not final waits, the first time
 /// and at most.
 pub const RETRY_MS: (i64, i64) = (60_000, 600_000);
+
+/// How long it waits at least, near the end of its evacuation.
+pub const RETRY_AT_LEAST_MS: i64 = 5_000;
 
 /// How often the row of an evacuation that does not change is written, as a sign of life.
 pub const SIGN_OF_LIFE_MS: i64 = 30_000;
@@ -294,12 +299,15 @@ pub struct EvacuationMemory {
     last: Option<Uuid>,
 }
 
-/// How long a sandbox waits after its `tries`th failure in a row.
-fn pause_ms(tries: u32) -> i64 {
+/// How long a sandbox waits after its `tries`th failure in a row, which left its evacuation
+/// `left_ms`. Half of that at most: one that is short has several tries, and so has the end of a
+/// long one, when what stays behind stays there.
+fn pause_ms(tries: u32, left_ms: i64) -> i64 {
     let doubled = RETRY_MS
         .0
         .saturating_mul(1 << tries.saturating_sub(1).min(8));
-    doubled.min(RETRY_MS.1)
+    let soon = (left_ms / 2).max(RETRY_AT_LEAST_MS);
+    doubled.min(RETRY_MS.1).min(soon)
 }
 
 impl Remembered {
@@ -317,6 +325,14 @@ impl Remembered {
         self.learned(vec![failure]);
     }
 
+    /// When the last move of `sandbox_id` failed, as `row` says or is about to say: the next
+    /// holder of the tenure reads the same.
+    fn failed_at(&self, row: &Evacuation, sandbox_id: &str) -> Option<i64> {
+        let known = self.failures.get(sandbox_id);
+        let failure = known.or_else(|| row.failures.iter().find(|f| f.sandbox_id == sandbox_id));
+        failure.map(|f| f.at)
+    }
+
     /// What the failures of the row, and those that it does not name yet, say by `now_ms` of the
     /// sandboxes with no open migration.
     fn judge(&self, row: &Evacuation, now_ms: i64) -> Moves {
@@ -327,7 +343,9 @@ impl Remembered {
             let tries = self.tries.get(&f.sandbox_id).copied().unwrap_or(1);
             if final_reason(f.reason, on_timeout(row)) {
                 moves.final_failed.insert(f.sandbox_id.clone());
-            } else if now_ms.saturating_sub(f.at) < pause_ms(tries) {
+            } else if now_ms.saturating_sub(f.at)
+                < pause_ms(tries, row.deadline_at.saturating_sub(f.at))
+            {
                 moves.cooling.insert(f.sandbox_id.clone());
             }
         }
@@ -652,9 +670,10 @@ impl<P: Ports> Step<'_, P> {
     async fn start(&self, sandboxes: Vec<String>, remembered: &mut Remembered, now: i64) -> usize {
         let instance = InstanceId::from_uuid(self.row.instance_uid);
         let now_secs = u64::try_from(now / 1000).unwrap_or(0);
-        let calls = sandboxes.into_iter().filter_map(|sandbox_id| {
+        let asks = sandboxes.into_iter().filter_map(|sandbox_id| {
             let parsed = SandboxId::parse(&sandbox_id).ok()?;
-            let key = OperationId::evacuation_key(instance, parsed, now_secs);
+            let failed_at = remembered.failed_at(&self.row, &sandbox_id);
+            let key = OperationId::evacuation_key(instance, parsed, now_secs, failed_at);
             let request = MigrationRequest {
                 sandbox_id: sandbox_id.clone(),
                 target_node_id: None,
@@ -669,12 +688,16 @@ impl<P: Ports> Step<'_, P> {
                 Some((sandbox_id, answer))
             })
         });
+        // Each has its key before the first answer changes what is remembered.
+        let calls: Vec<_> = asks.collect();
         let mut started = 0;
         each(calls, MAX_IN_FLIGHT, |answer| match answer {
             None => {}
             // It ended before its answer.
             Some((sandbox_id, Ok(view))) if view.status == OperationStatus::Failed => {
-                remembered.failed(self.failure_of(&sandbox_id, &view, now));
+                let failure = self.failure_of(&sandbox_id, &view, now);
+                tracing::debug!(sandbox_id, reason = ?failure.reason, "a migration failed as it was asked for");
+                remembered.failed(failure);
             }
             Some((sandbox_id, Ok(view))) => {
                 self.ctx.metrics.evacuation_starts_total.inc();

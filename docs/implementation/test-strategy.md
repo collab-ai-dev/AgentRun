@@ -67,7 +67,8 @@ A stand-in registers as the cell's node, so it needs Docker and no KVM; it is no
 `scripts/seed-sweep.py`, the property tests with 5,120 cases each, and the store's tests on PostgreSQL 14 and 17, since
 only 17 and later bound a transaction by themselves. The seeds move each night, since a fixed range finds nothing after its first pass. A seed that breaks an invariant turns the
 night red; the run's artifact holds a page for it with the invariant, the command that replays it and the end of its trace, and the seed
-becomes a test beside the fix. What the budget left out is reported as not run. No job runs a guest: the drills run on a Linux/KVM host by
+becomes a test beside the fix. The property tests run in a bound of 12 GiB of memory: a program that takes more is ended alone and named in
+the log, where a runner without memory would lose its log. What the budget left out is reported as not run. No job runs a guest: the drills run on a Linux/KVM host by
 hand, with the regression runner.
 
 A CI runner lacks what a node has, a VMM binary for one. `scripts/runner-skips.tsv` lists the skips of the privileged suites that it may have;
@@ -96,6 +97,14 @@ retried to pass: a range broker test that failed 5 runs of 15 on one host was a 
 9. **A check states a value and its opposite**: before and after, with and without. A check that is only the absence of a log line, or that reads
 back what the same guest just wrote, passes on a broken product. The change that adds a drill step says which break of the product it was seen to
 fail on.
+
+10. **Work that costs a round trip is counted by a test.** A restore that asks its origin for twice as much still restores, and no gate of
+correctness sees it. The test `a_restore_asks_its_origin_for_what_it_always_did_and_for_no_byte_twice` holds one restore, and three at once, to
+the requests, bytes and devices it names. A change that moves them changes the figures, and its commit says why.
+
+11. **A guest that hangs is described while it hangs.** At half of a burst's bound, and again 2 s later, the harness reads the state and the
+kernel stack of each thread of its VMM, the end of the VMM's log, and what the remote process has open for it (scenario
+`further.34-guest-that-hangs`). After the teardown only a timeout is left.
 
 ## Hostile bytes
 

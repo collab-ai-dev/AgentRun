@@ -14,6 +14,9 @@ pub const FRAME_HEADER_BYTES: usize = 4;
 /// The largest payload a frame carries.
 pub const MAX_PAYLOAD_BYTES: u32 = 1 << 20;
 
+/// The most bytes that an agent streams before one answer: a caller holds them all until it comes.
+pub const MAX_STREAMED_ANSWER_BYTES: usize = 16 << 20;
+
 /// The payload length a frame header announces: 1 byte to [`MAX_PAYLOAD_BYTES`].
 pub fn payload_length(header: [u8; FRAME_HEADER_BYTES]) -> Result<usize, Error> {
     let length = u32::from_be_bytes(header);

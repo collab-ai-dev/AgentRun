@@ -278,25 +278,26 @@ impl Node {
         argv: &[String],
         user: Option<&str>,
     ) -> Result<Duration> {
+        self.run(id, &exec_request(argv, user)).await
+    }
+
+    /// Runs a command in `id` as `request` says; answers its span as [`Node::exec`] does.
+    pub async fn run(&self, id: &SandboxId, request: &ExecRequest) -> Result<Duration> {
         let agent = self
             .client
             .agent(id)
             .await
             .map_err(|error| node_error("the guest agent", &error))?;
-        let mut request = ExecRequest::new(argv.iter().map(String::as_str));
-        request.run_as = user.map(|name| RunAs::User {
-            name: name.to_owned(),
-        });
         let start = Instant::now();
         let output = agent
-            .run(&request)
+            .run(request)
             .await
             .map_err(|error| node_error("an exec", &error))?;
         let span = start.elapsed();
         if output.exit_code != 0 {
             return NodeSnafu {
                 what: "an exec",
-                reason: format!("{argv:?} exited {}", output.exit_code),
+                reason: format!("{:?} exited {}", request.argv, output.exit_code),
             }
             .fail();
         }
@@ -524,6 +525,15 @@ pub fn decode_answer(bytes: &[u8]) -> Result<(u16, Vec<u8>), String> {
         decoded.extend_from_slice(chunk);
         rest = rest.get(size + 2..).ok_or("a chunk has no end")?;
     }
+}
+
+/// The request to run `argv`, as `user` where named.
+pub fn exec_request(argv: &[String], user: Option<&str>) -> ExecRequest {
+    let mut request = ExecRequest::new(argv.iter().map(String::as_str));
+    request.run_as = user.map(|name| RunAs::User {
+        name: name.to_owned(),
+    });
+    request
 }
 
 /// A create request of the level's source: the guest's shape, the native network where asked, no

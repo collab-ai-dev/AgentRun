@@ -1,9 +1,9 @@
 //! A memory device's playback: the plan of image pages a restore over the device fetches behind
 //! its guest, and the prefault that reads the plan through the device.
 //!
-//! - **The plan** is the spec's choice over the chain: its recorded order (the document's
-//!   prefetch list), the newest generation's data runs, or the first where it holds runs, cut at
-//!   the spec's budget. A part device's plan is clipped to the part and read at its packed pages.
+//! - **The plan** is the spec's choice over the chain: its recorded order (the first reads that
+//!   the spec names, else the document's prefetch list), the newest generation's data runs, or
+//!   the first where it holds runs, cut at the spec's budget. A part device's plan is clipped to the part and read at its packed pages.
 //!   A device a recorder founds, and one a replacement takes back, play back nothing.
 //! - **The fetch** starts as the device's source opens, before the device is up: the prefault's
 //!   reads named in object space (a generation's data runs lie end to end there, where zero
@@ -23,11 +23,12 @@
 //!   read that fails ends it with a warning, and the guest fills a fault at a time what it did
 //!   not fill.
 
+use std::borrow::Cow;
 use std::io;
 use std::ops::Range;
 use std::sync::Arc;
 
-use agentrun_artifact_format::{MemoryChainDocument, PAGE_SIZE};
+use agentrun_artifact_format::{MemoryChainDocument, PAGE_SIZE, PageRun};
 use agentrun_layer_codec::ByteSource;
 pub use agentrun_pager::Prefaulted;
 use agentrun_pager::{
@@ -58,6 +59,16 @@ fn mode(playback: SpecPlayback) -> Playback {
     }
 }
 
+/// The recorded order of a device founded over `document`: the first reads that the spec names,
+/// else the document's.
+fn recorded<'a>(spec: &MemoryBackingSpec, document: &'a MemoryChainDocument) -> Cow<'a, [PageRun]> {
+    if spec.first_reads.is_empty() {
+        Cow::Borrowed(&document.prefetch)
+    } else {
+        Cow::Owned(super::shared::page_runs(&spec.first_reads))
+    }
+}
+
 /// The image pages a device founded over `chain` (the chain, or a part's window of it) plays
 /// back, in plan order; `part` is what a part above it presents, for the device below one.
 /// `plays_back` is false for a device a replacement takes back.
@@ -68,7 +79,7 @@ pub fn plan(
     part: Option<&GenerationChain>,
     plays_back: bool,
 ) -> Vec<Range<u64>> {
-    let (mode, prefetch) = (mode(spec.playback), &document.prefetch);
+    let (mode, prefetch) = (mode(spec.playback), &*recorded(spec, document));
     let budget_mib = spec.playback_budget_pages.div_ceil(PAGES_PER_MIB);
     match part {
         Some(part) if plays_back => playback_plan_below(mode, chain, part, prefetch, budget_mib),
@@ -80,10 +91,10 @@ pub fn plan(
 pub const RECORDED: &str = "recorded";
 
 /// What the plan of a device founded over `document` plays back, as its log names it: the
-/// recorded order where the spec takes it and the document holds one, else the newest
+/// recorded order where the spec takes it and there is one, else the newest
 /// generation's data.
 pub fn order(spec: &MemoryBackingSpec, document: &MemoryChainDocument) -> &'static str {
-    match (mode(spec.playback), document.prefetch.is_empty()) {
+    match (mode(spec.playback), recorded(spec, document).is_empty()) {
         (Playback::Off, _) => "off",
         (Playback::NewestGeneration, _) | (Playback::RecordedOrNewest, true) => "newest_generation",
         (Playback::Recorded, _) | (Playback::RecordedOrNewest, false) => RECORDED,

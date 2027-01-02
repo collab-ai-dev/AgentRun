@@ -621,6 +621,7 @@ impl Bed {
             Ok(TakeBack {
                 backing: Box::new(crate::testkit::stock::Empty(size)),
                 reads: None,
+                part_map: None,
                 read_ahead: None,
             })
         };
@@ -887,34 +888,70 @@ fn a_device_that_nobody_used_for_its_time_goes() {
     assert_eq!(bed.log.says("gone 11"), 1);
 }
 
+/// A grant of a copy of its own.
+fn grant() -> Grant {
+    Grant {
+        blob: "layer".to_owned(),
+        copy: agentrun_identity::CopyId::new_v7(),
+    }
+}
+
+impl Bed {
+    /// Opens the device of the key `k` under `grants`: the started device `dev_id` where it founds.
+    fn open_under(&self, backing: u64, dev_id: u32, grants: &[Grant]) -> Opened {
+        let mut asked = self.asked("k", true);
+        if let SharedSource::Memory { spec, .. } = &mut asked.source {
+            spec.grants = grants.to_vec();
+        }
+        let (member, opening) = self.member(backing, OpenPlace::none());
+        let founds = |_| self.found("k", dev_id);
+        opening.opened(self.devices.found_or_join(asked, member, founds).unwrap())
+    }
+}
+
 /// The copies that a device's founder read under may be deleted once nobody uses it.
 #[test]
 fn an_open_that_names_other_copies_joins_no_device_that_nobody_uses() {
     let mut bed = Bed::new();
     keeping(&mut bed, usize::MAX, 2, LONG);
-    let grant = || Grant {
-        blob: "layer".to_owned(),
-        copy: agentrun_identity::CopyId::new_v7(),
-    };
-    let open = |backing: u64, dev_id: u32, grants: &[Grant]| {
-        let mut asked = bed.asked("k", true);
-        if let SharedSource::Memory { spec, .. } = &mut asked.source {
-            spec.grants = grants.to_vec();
-        }
-        let (member, opening) = bed.member(backing, OpenPlace::none());
-        let founds = |_| bed.found("k", dev_id);
-        opening.opened(bed.devices.found_or_join(asked, member, founds).unwrap())
-    };
     let (own, other) = (grant(), grant());
-    drop(open(1, 10, std::slice::from_ref(&own)));
-    let both = open(2, 11, &[other.clone(), own]);
+    drop(bed.open_under(1, 10, std::slice::from_ref(&own)));
+    let both = bed.open_under(2, 11, &[other.clone(), own]);
     assert_eq!(both.membership.record().device_id, 10);
     // One that is in use is joined whatever copies are named: its members claim their names.
-    let joined = open(3, 12, std::slice::from_ref(&other));
+    let joined = bed.open_under(3, 12, std::slice::from_ref(&other));
     assert_eq!(joined.membership.record().device_id, 10);
     drop((both, joined));
-    let next = open(4, 13, &[other]);
+    let next = bed.open_under(4, 13, &[other]);
     assert_eq!(next.membership.record().device_id, 13);
+    until("the one nobody used goes", || bed.log.says("gone 10") == 1);
+}
+
+/// A process that takes a device back knows the copies its founder read under, as the one that
+/// founded it did.
+#[test]
+fn an_open_that_names_other_copies_joins_no_unused_device_of_a_gone_process() {
+    let mut bed = Bed::new();
+    keeping(&mut bed, usize::MAX, 2, LONG);
+    let (own, other) = (grant(), grant());
+    let opened = bed.open_under(1, 10, std::slice::from_ref(&own));
+    let name = opened.membership.name().to_owned();
+    bed.devices.stopping();
+    bed.devices.leave_devices();
+    drop(opened);
+    bed.restart();
+    keeping(&mut bed, usize::MAX, 2, LONG);
+    bed.devices.begin_reopen();
+    let (taking, _) = bed.enter_left(&name, false);
+    let first = bed.enter(&name, 1).unwrap();
+    bed.take_back(&taking, 4096);
+    bed.devices.end_reopen(false);
+    drop(first);
+    assert_eq!(bed.devices.idle(), 1);
+    drop(bed.open_under(2, 11, &[own]));
+    assert_eq!((bed.devices.idle(), bed.log.says("gone 10")), (1, 0));
+    let next = bed.open_under(3, 12, &[other]);
+    assert_eq!(next.membership.record().device_id, 12);
     until("the one nobody used goes", || bed.log.says("gone 10") == 1);
 }
 

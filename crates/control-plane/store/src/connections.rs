@@ -115,7 +115,9 @@ where
         let (asked, router) = (asked.clone(), TowerToHyperService::new(router));
         service_fn(move |request| {
             asked.cancel();
-            router.call(unread.watch(request))
+            let answer = router.call(unread.watch(request));
+            let unread = unread.clone();
+            async move { answer.await.map(|answer| unread.answer(answer)) }
         })
     };
     let mut builder = auto::Builder::new(TokioExecutor::new());

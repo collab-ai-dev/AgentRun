@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use agentrun_sdk::data_plane::{ExecOutput, FileStat, TransferResult};
+use agentrun_sdk::data_plane::{ExecOutput, FileStat, TransferResult, WorkspaceCommit};
 use agentrun_sdk::models::{
     ConnectTicket, DiskVersion, DiskVersionList, DiskVersionPage, DiskVersionUsage,
     DiskVersionUsageList, NetworkBindingStatus, NetworkPolicyVersion, Operation, Sandbox, Snapshot,
@@ -96,6 +96,14 @@ pub enum Output {
     Transfer {
         path: String,
         result: TransferResult,
+    },
+    /// The ID of a workspace that was made.
+    Workspace(String),
+    WorkspaceCommit(WorkspaceCommit),
+    WorkspaceDeleted {
+        workspace: String,
+        /// Whether there was one.
+        deleted: bool,
     },
     /// A desktop, and the file that holds its login.
     Desktop {
@@ -418,6 +426,11 @@ impl Output {
             Output::Stat(stat) => value(stat),
             Output::Transfer { path, result } => {
                 json!({"path": path, "bytes": result.bytes, "sha256": result.sha256})
+            }
+            Output::Workspace(workspace) => json!({"workspace_id": workspace}),
+            Output::WorkspaceCommit(done) => value(done),
+            Output::WorkspaceDeleted { workspace, deleted } => {
+                json!({"workspace_id": workspace, "deleted": deleted})
             }
             Output::Desktop {
                 descriptor,
@@ -918,6 +931,16 @@ impl Output {
                 }
                 pairs(&rows)
             }
+            Output::Workspace(workspace) => pairs(&[("workspace_id", workspace.clone())]),
+            Output::WorkspaceCommit(done) => pairs(&[
+                ("workspace_id", done.workspace_id.clone()),
+                ("files_changed", done.files_changed.to_string()),
+                ("bytes_written", done.bytes_written.to_string()),
+            ]),
+            Output::WorkspaceDeleted { workspace, deleted } => pairs(&[
+                ("workspace_id", workspace.clone()),
+                ("deleted", deleted.to_string()),
+            ]),
             Output::Exec(output) => {
                 let mut out = String::new();
                 out.push_str(&String::from_utf8_lossy(&output.stdout));

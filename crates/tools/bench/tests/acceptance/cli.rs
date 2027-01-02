@@ -82,7 +82,10 @@ fn binary() -> Result<PathBuf, String> {
                 Some("debug") | None => "dev",
                 Some(name) => name,
             };
-            let cargo = option_env!("CARGO").unwrap_or("cargo");
+            // The cargo that runs this test, or the one that the source tree asks for. The path of
+            // the cargo that built this test would do alone only under the toolchain's own name:
+            // a dependency with a toolchain file would have another toolchain installed for it.
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
             println!("building the CLI for the CLI scenarios ({built_in} profile)");
             let status = Command::new(cargo)
                 .args([

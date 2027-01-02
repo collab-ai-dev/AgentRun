@@ -31,6 +31,9 @@ fn pause() {
     std::thread::sleep(Duration::from_millis(2));
 }
 
+/// Far more than a busy host keeps a thread from running: a time below it holds no such pause.
+const LONG: Duration = Duration::from_millis(200);
+
 #[test]
 fn the_edges_run_from_100_us_to_30_s_and_none_is_far_from_the_next() {
     assert_eq!(PHASE_EDGES[0], 0.000_1);
@@ -122,9 +125,9 @@ fn a_failed_operation_is_counted_apart_from_those_that_succeeded() {
 fn what_an_operation_waited_for_before_its_first_line_is_a_part_of_it() {
     static METRICS: Metrics = Metrics::new();
     let received = Instant::now();
-    pause();
+    std::thread::sleep(LONG);
     let submitted = Instant::now();
-    pause();
+    std::thread::sleep(LONG);
     let mut timer = METRICS.start_at(Operation::VmmRestore, received);
     let queued = timer.lap_until(Phase::Boot, submitted);
     assert_eq!(queued, submitted - received);
@@ -135,7 +138,7 @@ fn what_an_operation_waited_for_before_its_first_line_is_a_part_of_it() {
     timer.say("process", "stocked");
     let timed = timer.finish();
     assert!(timed.total >= queued + waited);
-    assert!(timed.unattributed < Duration::from_millis(2), "{timed:?}");
+    assert!(timed.unattributed < LONG, "{timed:?}");
     assert_eq!(
         timed.facts_text().to_string(),
         "memory=flat process=stocked"
@@ -148,12 +151,12 @@ fn a_lap_after_a_measured_phase_starts_at_its_end() {
     static METRICS: Metrics = Metrics::new();
     let mut timer = METRICS.start(Operation::VmmCreate);
     let measured = timer.measure(Phase::Boot, || {
-        pause();
+        std::thread::sleep(LONG);
         7
     });
     assert_eq!(measured, 7);
     let lap = timer.lap(Phase::Restore);
-    assert!(lap < Duration::from_millis(2), "{lap:?}");
+    assert!(lap < LONG, "{lap:?}");
     assert!(timer.elapsed() >= timer.attributed());
     assert!(format!("{timer:?}").contains("vmm_create"));
 }

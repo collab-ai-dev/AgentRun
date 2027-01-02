@@ -262,7 +262,9 @@ wake at once for ever.
 5. If early kills are off, go to step 9.
 
 6. If the process that the watch ended last, less than 10 s ago, still holds its address space, wait as step 8 does and go to step 9:
-its memory is on its way back, and a second end frees nothing sooner.
+its memory is on its way back, and a second end frees nothing sooner. **Unless others still charge past it**: held memory grew by
+more than the margin since that end, or `max_events` rose past its value there. Several allocators at the wall then go on while the
+first exits, the hard limit comes, and the guest kernel's OOM killer would end the sentry; go on to step 7.
 
 7. Read `memory.max`; the choice weighs against its pages, or against `memory.high` where the hard limit is `max` or its read fails.
 End the chosen process (below). If no process is worth ending, go to step 9.
@@ -270,8 +272,8 @@ End the chosen process (below). If no process is worth ending, go to step 9.
 The judge's answer of step 4 already counts as an end: where step 5, 6 or 7 ends nothing, the gap of 2 s still starts.
 
 8. Wait for the memory to come back, at most 2 s, reading every 20 ms. When held memory plus the margin is below `memory.high`, or
-`max_events` rose past its value at the look, **lift the gap**: the next look may end another process at once. Go to step 1 with no
-pause.
+others still charge past the last end as step 6 says (held memory more than the margin above its value at that end, or `max_events`
+past it), **lift the gap**: the next look may end another process at once. Go to step 1 with no pause.
 
 9. Pause 50 ms, then go to step 1. Past the soft limit the events change at each charge, and the guest kernel's OOM killer acts
 within a second of the hard limit.

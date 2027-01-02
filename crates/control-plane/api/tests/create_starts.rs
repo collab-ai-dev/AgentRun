@@ -718,6 +718,14 @@ async fn an_accepted_publication_says_what_is_captured_and_until_when() {
         assert_eq!(request["startup"]["snapshot_of"], of);
         let release = &request["startup"]["tools"]["release"];
         assert_eq!(release, "r1", "{request}");
+        // A guest boots for the version's own checkpoint, and has the network of any start of it.
+        let booted = &request["startup"]["network"];
+        assert_eq!(booted.is_object(), of == "version", "{request}");
+        if of == "version" {
+            for part in ["egress_mode", "adapter_profile_version"] {
+                assert_eq!(booted[part], startup["network"][part], "{held}");
+            }
+        }
     }
 }
 

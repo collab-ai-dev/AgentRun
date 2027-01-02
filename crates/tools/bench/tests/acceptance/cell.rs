@@ -259,6 +259,9 @@ pub struct Cell {
     /// Each node's links, where the cell was set up with them.
     pub links: Vec<NodeLinks>,
     own_sources: bool,
+    /// Whether the nodes serve their data plane over TLS alone.
+    pub owner_tls: bool,
+    no_devices: bool,
 }
 
 /// The links between one node and its cell: its calls to the cell, and the cell's calls and
@@ -314,6 +317,10 @@ pub struct CellSetup {
     /// The nodes fetch what a request names from servers whose certificates the cell's CA signed
     /// ([`Cell::identity_for`]), and from no other.
     pub own_sources: bool,
+    /// The nodes serve their data plane over TLS alone, and not in cleartext.
+    pub owner_tls: bool,
+    /// The remote processes of the nodes find no device driver on the host.
+    pub no_devices: bool,
 }
 
 impl Default for CellSetup {
@@ -332,6 +339,8 @@ impl Default for CellSetup {
             node: String::new(),
             later: 0,
             own_sources: false,
+            owner_tls: false,
+            no_devices: false,
         }
     }
 }
@@ -348,6 +357,13 @@ fn sdk_start() -> serde_json::Value {
         "readiness": {"probe": {"kind": "exec", "argv": ["/bin/true"]}, "period_ms": 100, "timeout_secs": 60},
         "envd": true
     })
+}
+
+/// The start of a template whose image cannot run the SDK's commands, on a real backend.
+pub(crate) fn plain_start() -> serde_json::Value {
+    let mut start = sdk_start();
+    start["envd"] = json!(false);
+    start
 }
 
 /// How a registered template starts over the simulated backend: the guest double answers the
@@ -764,6 +780,8 @@ impl Cell {
             tenant: None,
             links: Vec::new(),
             own_sources: setup.own_sources,
+            owner_tls: setup.owner_tls,
+            no_devices: setup.no_devices,
         };
         for index in 0..cell.replicas.len() {
             cell.start_replica(index)?;
@@ -801,6 +819,15 @@ impl Cell {
     pub fn register_hooked_template(&self, name: &str, hooks: &serde_json::Value) -> Outcome {
         let mut start = sdk_start();
         start["hooks"] = hooks.clone();
+        self.register_root(name, None, Some(start))
+    }
+
+    /// Registers a template as [`Cell::register_envd_template`] does, whose application is the shell
+    /// script `runs`, and which is ready once the script `ready` succeeds.
+    pub fn register_running_template(&self, name: &str, runs: &str, ready: &str) -> Outcome {
+        let mut start = sdk_start();
+        start["argv"] = json!(["/bin/sh", "-c", runs]);
+        start["readiness"]["probe"]["argv"] = json!(["/bin/sh", "-c", ready]);
         self.register_root(name, None, Some(start))
     }
 
@@ -1296,17 +1323,24 @@ impl Cell {
             Some(links) => format!("http://{}", links.to_cell.address),
             None => format!("http://{}", self.replicas[0].address),
         };
-        let extra = format!(
-            "\n[tls]\ncert_file = \"{}\"\nkey_file = \"{}\"\nca_file = \"{}\"\n{lines}",
+        let identity = format!(
+            "cert_file = \"{}\"\nkey_file = \"{}\"\nca_file = \"{}\"\n",
             files.certificate.display(),
             files.key.display(),
             files.ca.display()
         );
+        let mut extra = format!("\n[tls]\n{identity}{lines}");
+        if self.owner_tls {
+            extra.push_str("\n[network.ingress]\ntransport = \"tls\"\n\n[network.ingress.tls]\n");
+            extra.push_str(&identity);
+        }
         let setup = NodeSetup {
             name: name.clone(),
             cell: Some(cell),
             extra,
             trusts: self.own_sources.then(|| files.ca.clone()),
+            origin: true,
+            no_devices: self.no_devices,
         };
         let mut node = Node::managed(
             setup,
@@ -1572,6 +1606,11 @@ impl Cell {
             .retry_policy(agentrun_sdk::RetryPolicy::NONE)
             .build()
             .ctx("a cell client")
+    }
+
+    /// The cell's runtime, for who changes its nodes meanwhile.
+    pub fn runtime(&self) -> tokio::runtime::Handle {
+        self.runtime.handle().clone()
     }
 
     /// Runs `future` on the cell's runtime.

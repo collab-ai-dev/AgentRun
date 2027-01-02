@@ -535,6 +535,16 @@ pub fn thread_bound(
             ("launch release", 32),
             ("guests asked at the settling", 16),
             ("handoff publications", 16),
+            (
+                "helpers with images",
+                count(agentrun_node::image_helpers(
+                    usize::try_from(cpus).unwrap_or(usize::MAX),
+                )),
+            ),
+            (
+                "uploads of template publications",
+                count(agentrun_node::PUBLICATIONS_AT_ONCE),
+            ),
             // Each capture or move waits for its guest or its target on one thread more, which a
             // kill leaves behind; the last few are the captures of builds and of the sweep.
             (
@@ -767,8 +777,9 @@ fn memory_settings(configuration: &NodeConfiguration, lower_dax: bool) -> String
 }
 
 /// How a restore opens the memory that the remote process serves: a device of the shape that
-/// process keeps started ahead, which it reads from the same settings.
-fn memory_open(configuration: &NodeConfiguration) -> MemoryOpen {
+/// process keeps started ahead, which it reads from the same settings; or, with `pager`, no device
+/// where that process has a pager.
+fn memory_open(configuration: &NodeConfiguration, pager: bool) -> MemoryOpen {
     use agentrun_node_channel::records::backing::Playback as Played;
     use agentrun_node_config::Playback;
     let memory = &configuration.remote_memory;
@@ -792,6 +803,9 @@ fn memory_open(configuration: &NodeConfiguration) -> MemoryOpen {
             Playback::RecordedOrNewest => Played::RecordedOrNewest,
         },
         playback_budget_pages: playback_mib.saturating_mul((1 << 20) / 4_096),
+        playback_install: memory.playback_install,
+        prefetch_pages: memory.prefetch_pages,
+        pager,
     }
 }
 
@@ -1422,6 +1436,8 @@ impl<B: Backend> ControlProcess<B> {
         // The remote process keeps its named-peer imports beside its first hydration directory.
         let remote = crate::remote::settings(&configuration);
         settings.hydration_dirs = crate::remote::hydration_dirs(&configuration, &remote);
+        settings.template_dirs = configuration.template.object_dirs();
+        settings.serve_held_images = configuration.remote_block.serve_held_images;
         settings.hydration_automatic = configuration.hydration.automatic;
         settings.hydration_max_fills =
             usize::try_from(configuration.hydration.max_fills).unwrap_or(usize::MAX);
@@ -1665,7 +1681,14 @@ impl<B: Backend> ControlProcess<B> {
         local.data_dirs = settings.data_dirs.clone();
         apply_disk_settings(&mut local, &configuration)
             .map_err(|error| DaemonError::component("read [local_cow]", BoxError::new(error)))?;
-        local.served_memory = memory_open(&configuration);
+        let pager = match agentrun_vmm_driver::Driver::capabilities(&driver).restore_pager {
+            agentrun_vmm_ir::Support::Yes => true,
+            agentrun_vmm_ir::Support::AfterProof => {
+                (qualified.capabilities).is_enabled(HostCapability::Userfaultfd)
+            }
+            agentrun_vmm_ir::Support::No => false,
+        };
+        local.served_memory = memory_open(&configuration, pager);
         local.probe_file_systems = real;
         let assembly: Arc<dyn StartAssembly> = Arc::new(
             LocalAssembly::open(local)

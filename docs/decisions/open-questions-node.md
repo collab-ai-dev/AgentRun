@@ -116,18 +116,12 @@ the node does not hold answers `dropped: false`.
 artifact that cannot be read now to `artifact_unavailable`, while the node answered both as capacity. **Meanwhile**: a create answers
 `artifact_unavailable` as it is; a remote process or a backing that failed stays a create's host fault (`capacity_unavailable`).
 
-### A boot over a served root
+### A startup build over a served root
 
-[node/disks/roots.md](../node/disks/roots.md) serves a boot whose template's disk the node does not hold from a device under the
-guest's local writer, keeps every boot there where `remote_block.serve_held_images` is on, and
-[node/disks/README.md](../node/disks/README.md) names the setting. **Meanwhile**: a restore over a published closure is served so, and
-no boot is. The node refuses `true` for both settings, `serve_held_images` and `serve_overlay_startup_builds`; a
-boot always lays its delta over a file the node holds, so a template whose disk is not held is pulled before its first boot. **What it
-takes**, in order: the remote process reads the objects of a template the node file configures (a `complete-local` origin, since
-today it reads the hydration and publication stores, peers and the durable origin); the template's record keeps its disk's chain
-document and where its objects are; the launch planner is told the realizations it may take and reserves their devices; the boot's
-layout opens the backing, stands the writer over the device and records the served closure; and startup builds, the settle of a
-served disk, publication and adoption take a boot's served root as they take a restore's.
+[node/disks/roots.md](../node/disks/roots.md#a-boot-over-served-devices) serves the boot of a registered template that the node does
+not hold, and of one that it holds where `remote_block.serve_held_images` is set. **Meanwhile**: a startup build boots from the
+template's files, and the node refuses `true` for `serve_overlay_startup_builds`. **What it takes**: a startup checkpoint whose disk
+names the chain that a device served, and restores of it that open that device.
 
 ### A sentry start of a node-configured template
 
@@ -634,7 +628,7 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   that drops the guest's caches before the capture would make the drive record something, but every restore would then read it
   back. A build that boots over a served root (the node holds no realization of the template's disk, or
   `remote_block.serve_overlay_startup_builds` is on, which the node refuses while no boot is served,
-  [above](#a-boot-over-a-served-root)) keeps its served drive with its hold above it, and its capture carries the
+  [above](#a-startup-build-over-a-served-root)) keeps its served drive with its hold above it, and its capture carries the
   boot's record as any cut does (below). Nothing records the images' first reads
   ([open-questions.md](open-questions.md#first-reads-of-overlay-images)). **Reading taken** on a cut: the seal of a capture of a
   run over exactly one served drive flushes the root's record and keeps it in the checkpoint's hold beside the deltas
@@ -767,7 +761,8 @@ that digest to a chain document. **Reading taken**:
   document's canonical bytes. An entry is written once (staged, renamed, not synced) and checked on read (it decodes and is of
   that assembly). It is written where the node is told a chain whose layers the durable origin holds: a pull that decodes a
   chain into the decoded store, and a restore that stands a disk on a device the remote process serves. A template registered
-  from a local directory is not recorded, since the origin does not hold its layers. A lost entry costs a capture its
+  from a local directory is recorded only where the node serves it and has no durable origin, which would lack its layers. A capture
+  over a file names the chain's layers only where the node knows a copy of each at its origin. A lost entry costs a capture its
   reference, never its correctness. A pull also records, by origin, the copy of each layer (`<assembly>.copies`), without which no
   other node could read a layer that a publication only names. A served restore's descriptor names the assembly digest of the chain, as the design says;
   the code named the document's digest before.
@@ -1117,13 +1112,10 @@ failed one at its retry, at most 5 minutes after the failure.
 The pass derives "each held template target" a head job or its whole images, but "a template whose images are all decoded here
 makes no job". **Reading taken**: a `disk` or `full` target is pulled whole, so its images are decoded here and it makes no
 job. A `head` or `hot` target is held at its head: its images' chains told, its tools files held, its record kept apart where
-no start resolves it, nothing decoded; it makes its head job, and a restore of its checkpoints maps the images from served
+no record of a whole template lies, nothing decoded; it makes its head job, and a restore of its checkpoints maps the images from served
 devices and pulls it whole in the background. Where such a restore would wait for the pull, the target is pulled whole ahead
-of its creates. A boot of a template held at its head pulls it whole first: the levels say what a node holds ahead of its
-starts ([control-plane/templates.md](../control-plane/templates.md#distribution)), and only `disk` and `full` name the disk
-whole. Holding whole a `head` or `hot` template with no startup checkpoint of the node's class, so that its boots need not
-wait, would hold every template whole on every node: a first registration pushes `hot` before any checkpoint exists, and
-nothing gives a whole hold back. An earlier reading pulled every target whole, which held every pushed template's images
+of its creates. A boot of a template held at its head stands on served devices too, and pulls it whole behind it
+([node/disks/roots.md](../node/disks/roots.md#a-boot-over-served-devices)). An earlier reading pulled every target whole, which held every pushed template's images
 decoded on every node whatever its level asked.
 
 ### What a hot fill warms, and how the ledger measures its entries

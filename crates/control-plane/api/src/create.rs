@@ -1845,6 +1845,17 @@ impl CreateBoundary {
         }
     }
 
+    /// The network of a guest that is booted for a startup checkpoint of `caller`: that of a
+    /// create that names none, as the starts of the checkpoint have it.
+    pub(crate) async fn build_network(
+        &self,
+        caller: &TenantCaller,
+    ) -> Result<internal::NodeNetworkInput> {
+        let network = &self.settings.default_network;
+        let resolved = self.network(caller.tenant, &caller.policy, network).await?;
+        Ok(resolved.input)
+    }
+
     /// The build a startup checkpoint request of `template` asks, under `mutation`, staged as
     /// `artifact`: the version (named, else the latest) booted under its owner at the request's
     /// shape and class on one node that has room, chosen by [`pick_build_node`] from the table
@@ -1880,9 +1891,7 @@ impl CreateBoundary {
         check_plan(policy, vcpus, mem_mib)?;
         let class = self.class(policy, request.class)?;
         let limits = self.limits(&class, vcpus, None)?;
-        let network = self
-            .network(caller.tenant, policy, &self.settings.default_network)
-            .await?;
+        let network = self.build_network(caller).await?;
         let budget = wait::build_time(
             Duration::from_secs(self.settings.wait_ceiling_secs),
             record.start.as_ref(),
@@ -1899,7 +1908,7 @@ impl CreateBoundary {
             rootfs: &policy.rootfs,
         };
         let mut needs = boot_needs(&record)?;
-        needs.network = targets::named(&network.input.required_capabilities);
+        needs.network = targets::named(&network.required_capabilities);
         let asked = BuildAsk {
             room: Room::of(&resources)
                 .request()
@@ -1939,7 +1948,7 @@ impl CreateBoundary {
             }),
             budget_ms: millis(budget),
             effective_lifecycle: self.lifecycle(None)?,
-            network: network.input,
+            network,
             labels: std::collections::HashMap::new(),
             class: same_shape("class", &class)?,
             limits,

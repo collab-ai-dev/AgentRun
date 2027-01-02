@@ -3,9 +3,11 @@ id: 20
 title: "Code never run on a real kernel: guest DAMON reclaim, fstrim, /proc diagnostics, sentry dump and file answers"
 type: test-infra
 labels: [type/test-infra, area/guest, area/sentry, area/kernel, priority/p2, needs/real-kernel, needs/x86-kvm]
-status: open
+status: closed
 opened: 2026-12-04
+closed: 2027-01-02
 milestone: none
+resolution: "each row ran against a real kernel; the sentry's dump named no caller of a contended lock, repaired"
 ---
 
 ## Summary
@@ -53,8 +55,8 @@ context and pacer with unit tests only.
 
 ## Acceptance criteria
 
-- [ ] Each row of the table has a run against a real kernel, its result linked here.
-- [ ] Differences found are fixed or recorded in the design's open questions.
+- [x] Each row of the table has a run against a real kernel, its result linked here.
+- [x] Differences found are fixed or recorded in the design's open questions.
 
 ## Review against sandbox-lab (2026-12-08)
 
@@ -138,6 +140,11 @@ in `/proc/<pid>/stat`, so a small process read 3.8 MiB against 23 MiB of `VmRSS`
 touches 64 MiB first (issue 0060). The product reads the same field: a guest with many vCPUs may see
 per-process RSS short by tens of MiB.
 
-Still without a real run:
-- Sentry dump and file answers: the switcher host (issue 0017).
+On 2027-01-02 the two sentry rows ran in a guest of the switcher kernel (revision 30, x86_64, nested KVM on a virtual
+machine of 12 processors that others use too):
+
+| Row | Test | Result |
+|---|---|---|
+| Sentry dump | A sentry whose eight threads wait for a lock that a debugger holds, dumped and read by `gdb` at once | The first comparison found a defect. The waiters stand in the C library's `syscall`, which has no unwind tables and uses `rbp` for itself; the walk past it began with no base pointer, ended at the contended lock's own frame, and the list of locks said `from ?` for every waiter. The walk now takes the caller's `rbp` from the word below the first return address, where it names a frame of the same stack (`first_caller` in `crates/sentry/sentry-control/src/scan.rs`). After it every frame of all 10 threads is `gdb`'s (7 to 9 frames a thread), the known lock is listed with its 8 waiters, and each names the function that takes the lock |
+| Sentry file answers | The census's `answer-probe`, and a program that makes each call 200,000 times | The probe's output is the native one. `/proc/self/io` counts each of the program's 800,000 reads. One call took, native and in the sentry: `pread64` 270 and 241 ns, a seek with a `read` 315 and 376, `lseek` 91 and 112, `fstat` 190 and 214. Calls of the same kind that always go to the sentry took 1,588 ns (`preadv`), 1,749 (a seek with a `readv`) and 1,701 (`statx`) there |
 

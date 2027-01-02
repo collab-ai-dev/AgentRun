@@ -3,9 +3,11 @@ id: 315
 title: "A publication encodes and uploads in turn, and a served disk's import runs on one thread"
 type: performance
 labels: [type/performance, area/publication, area/node, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 13dbc2fe"
 ---
 
 ## Summary
@@ -18,10 +20,9 @@ A version is usable by the cell only after its last upload, so the time is the s
 
 ## Current behavior
 
-- `crates/runtime/node/src/entry/publish_template.rs` calls `uploads.put` after each `encode`, on one thread.
-- `write_disk` (`crates/runtime/node/src/subsystems/disk_import.rs`) copies the runs of a chain in steps of 1 MiB through one engine.
+- A publication encodes the next image while a thread of its own uploads the one before (`beside`, `crates/runtime/node/src/entry/publish_template.rs`). Each object leaves the disk once it is stored, so no more than two encoded images lie there. The root is uploaded after all the others.
+- The copies that lay a disk out or import one share their work among several threads (`copy_stretches`, `crates/runtime/node/src/subsystems/disk_import.rs`), each with an engine of its own over the file. The helpers are the ones that the decode of a template's image has (`crates/runtime/node/src/subsystems/shared_work.rs`).
 - `settle_disks` (`crates/runtime/node/src/entry/disk_settle.rs`) takes one closure after another.
-- The decode of a template's image has worked with several threads since the start-up work, with helpers shared by the whole node (`crates/runtime/node/src/entry/decoded.rs`).
 
 ## Proposed solution
 
@@ -33,9 +34,9 @@ Upload each encoded image on a second thread, with at most two encoded images on
 
 ## Acceptance criteria
 
-- [ ] A publication of several changed images takes about the longer of its encode and its upload.
-- [ ] An upload that fails leaves no root and no files of the publication.
-- [ ] An import with helpers writes the same bytes as one without, for chains with holes, zero runs and unaligned layers.
+- [x] While one image of a publication uploads, the next is encoded.
+- [x] An upload that fails leaves no root and no files of the publication.
+- [x] An import with helpers writes the same bytes as one without, for chains with holes, zero runs and unaligned layers.
 
 ## References
 

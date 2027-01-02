@@ -10,9 +10,9 @@ use agentrun_identity::{SandboxId, TenantId};
 use agentrun_net::channel::frames::{FrameReader, send_frame};
 use agentrun_node_channel::records::RecordVersion;
 use agentrun_node_channel::records::backing::{
-    DiskReadRecord, MEMORY_DEVICE, MEMORY_READS, MemoryBackingOwner, MemoryBackingSpec,
-    MemoryDeviceSpec, MemoryReadRecord, Playback, PresentedMemoryDevice, ROOT_READS,
-    RootfsBackingOwner, RootfsBackingSpec,
+    DiskReadRecord, MEMORY_DEVICE, MEMORY_OWNER, MEMORY_READS, MemoryBackingOwner,
+    MemoryBackingSpec, MemoryDeviceSpec, MemoryReadRecord, Playback, PresentedMemoryDevice,
+    ROOT_OWNER, ROOT_READS, RootfsBackingOwner, RootfsBackingSpec,
 };
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, frame_length};
@@ -58,6 +58,7 @@ fn root_spec(system: &Path) -> RootfsBackingSpec {
         owner_path: dir.join("owner.json"),
         lowers: Vec::new(),
         image_reads: None,
+        held_base: None,
         device_root: None,
     }
 }
@@ -90,6 +91,7 @@ fn memory_spec(system: &Path) -> MemoryBackingSpec {
         playback: Playback::Off,
         playback_install: None,
         playback_budget_pages: 0,
+        first_reads: Vec::new(),
     }
 }
 
@@ -405,4 +407,91 @@ fn a_root_read_record_is_flushed_by_its_kind_then_read_from_the_root_backing_s_r
         server.join().unwrap(),
         (sandbox().to_string(), 4, wire::BackingKind::Rootfs as i32)
     );
+}
+
+/// A memory open that asks for no device is answered by a pager: the socket that it takes the VMM at,
+/// its receipt once it is armed, and what its guest gave back.
+#[test]
+fn a_memory_open_without_a_device_is_a_pager_s() {
+    let dir = tempfile::Builder::new().prefix("bk").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let wire::request::Request::OpenMemory(open) = read_request(&mut stream) else {
+            panic!("an open of memory");
+        };
+        let spec: MemoryBackingSpec = serde_json::from_slice(&open.spec).unwrap();
+        assert!(spec.device.is_none());
+        std::fs::create_dir_all(&spec.state_dir).unwrap();
+        let owner = MemoryBackingOwner {
+            version: RecordVersion::CURRENT,
+            backing: 13,
+            pid: 77,
+            start_time: 5,
+            sandbox: spec.sandbox,
+            execution: spec.execution,
+            incarnation: spec.incarnation.clone(),
+            listener_path: spec.listener_path.clone(),
+            ended: false,
+        };
+        let opened = wire::answer::Answer::Opened(wire::Record {
+            json: serde_json::to_vec(&owner).unwrap(),
+        });
+        send_frame(&mut stream, &envelope(opened), None).unwrap();
+        (stream, spec)
+    });
+    let backings = RemoteBackings::new(RemoteChannel::new(&socket), dir.path(), "epoch");
+    let spec = MemoryBackingSpec {
+        device: None,
+        ..memory_spec(dir.path())
+    };
+    let served = backings.open_memory(spec).unwrap();
+    let (_stream, asked) = server.join().unwrap();
+    assert!(served.paged);
+    assert_eq!(served.node, asked.listener_path);
+    assert_eq!(served.hold.armed_for().unwrap(), None);
+    let receipt = agentrun_node_channel::records::backing::ArmedPagerReceipt {
+        version: RecordVersion::CURRENT,
+        sandbox: asked.sandbox,
+        execution: asked.execution,
+        vmm: 4_321,
+        image_bytes: 1 << 20,
+        generations: 1,
+    };
+    let armed = (asked.state_dir).join(agentrun_node_channel::records::backing::MEMORY_ARMED);
+    std::fs::write(&armed, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    assert_eq!(served.hold.armed_for().unwrap(), Some(4_321));
+    // No pager kept records there: the capture is told so, and not that nothing was given back.
+    assert!(
+        backings
+            .given_back(asked.sandbox, asked.execution, 256)
+            .is_err()
+    );
+}
+
+/// The remote process writes a backing's end in its owner's record, and its channel is not asked.
+#[test]
+fn the_records_of_a_backing_say_that_it_ended() {
+    let dir = tempfile::Builder::new().prefix("bk").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let backings = RemoteBackings::new(RemoteChannel::new(&socket), dir.path(), "i");
+    for (kind, owner) in [
+        (BackingKind::Memory, MEMORY_OWNER),
+        (BackingKind::Rootfs, ROOT_OWNER),
+    ] {
+        let has_ended = || backings.has_ended(kind, sandbox(), 4);
+        assert!(!has_ended(), "it has no records");
+        let records = records_dir(dir.path(), kind, sandbox(), 4);
+        std::fs::create_dir_all(&records).unwrap();
+        for (written, ended) in [
+            (r#"{"ended":false,"backing":1}"#, false),
+            (r#"{"ended":true,"backing":1}"#, true),
+            (r#"{"backing":1}"#, false),
+            ("{", false),
+        ] {
+            std::fs::write(records.join(owner), written).unwrap();
+            assert_eq!(has_ended(), ended, "{written}");
+        }
+    }
 }

@@ -400,7 +400,8 @@ serves, laid out where `assembled` is allowed, and refused before any fetch othe
 ([lifecycle/create.md](../lifecycle/create.md#the-pulls-refusals)). A disk the closure holds as a file starts under either.
 **Reading taken**: a node states the realizations `remote_block.realizations` lists and the `device` memory backend; while
 its remote process does not serve (no answer, recovering, no device), `served` and `device` are stated withdrawn and `assembled` stays
-served. The inventory's revision is the process's start plus one for each change of that state, and a stream sends the moved inventory
+served. A node that pages its guests for want of a device ([node/memory/layers.md](../node/memory/layers.md#when-a-pager-serves)) states
+`device` served all the same: a start names the one way to read memory from elsewhere that there is, and how the node does it is its own. The inventory's revision is the process's start plus one for each change of that state, and a stream sends the moved inventory
 at its next beat. Its template holdings are the start assembly's template records whose identity resolves (identity
 digest: the canonical digest of the record's identity), every readiness flag false (no remote root); a node with no such records states
 none, and a node composed without a holdings source sends no holdings section, so a placement does not require it to hold a template. The

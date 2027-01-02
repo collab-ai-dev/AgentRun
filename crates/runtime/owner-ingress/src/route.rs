@@ -234,22 +234,24 @@ impl Route {
                     Meets::Held
                 }
             }
-            Lifecycle::PausedLocalReady => match (self.resume_mode, self.run) {
-                (Some(ResumeMode::MemoryRestore), Some(run)) if self.auto_resume != Some(false) => {
-                    Meets::Wake(run)
+            // An archive in flight is settled by the resume first, on the node.
+            Lifecycle::PausedLocalReady | Lifecycle::Archiving => {
+                match (self.resume_mode, self.run) {
+                    (Some(ResumeMode::MemoryRestore), Some(run))
+                        if self.auto_resume != Some(false) =>
+                    {
+                        Meets::Wake(run)
+                    }
+                    _ => Meets::ExplicitResume,
                 }
-                _ => Meets::ExplicitResume,
-            },
+            }
             Lifecycle::Creating
             | Lifecycle::CreatingFromArtifact
             | Lifecycle::Resuming
             | Lifecycle::RollingBack => Meets::OnItsWay,
             Lifecycle::TerminalLocal => Meets::Ended,
-            Lifecycle::Pausing
-            | Lifecycle::Killing
-            | Lifecycle::Archiving
-            | Lifecycle::Quarantined
-            | Lifecycle::Unspecified => Meets::State,
+            Lifecycle::Pausing => Meets::Pausing,
+            Lifecycle::Killing | Lifecycle::Quarantined | Lifecycle::Unspecified => Meets::State,
         }
     }
 
@@ -298,6 +300,9 @@ pub enum Meets {
     ExplicitResume,
     /// A route on its way to running: the request waits for the next.
     OnItsWay,
+    /// A pause that runs: the request waits for the next route, `paused`, which it may wake, or
+    /// `running`.
+    Pausing,
     /// A state that takes no session.
     State,
     /// A reachable state whose data plane the control process holds.

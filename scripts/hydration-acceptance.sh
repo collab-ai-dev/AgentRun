@@ -753,7 +753,8 @@ EOF
   # The template is the image as an overlay root, whose objects sit in a directory every node of
   # a cell would read the template from: the node reads them beside the manifest as the root's
   # complete-local origin, so no origin of its own is named for them.
-  acc_overlay_template "${f}" acceptance "${mount_dir}/rootfs.ext4" "${mount_dir}" "${bin}"
+  acc_overlay_template "${f}" acceptance "${mount_dir}/rootfs.ext4" "${mount_dir}" "${bin}" \
+    || acc_die "cannot make the acceptance overlay template"
 }
 
 # ---------------------------------------------------------------------------------------------

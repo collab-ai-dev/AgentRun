@@ -928,6 +928,7 @@ fn snapshot_of(entry: &NodeEntry) -> Option<NodeSnapshot> {
         capacity_revision: state.totals().map_or(0, |totals| totals.capacity_revision),
         host_memory: host.host_memory,
         host_cpu: host.host_cpu,
+        start_stocks: host.start_stocks,
         warm_stock: state.warm().clone(),
         refusals: Arc::clone(&entry.refusals),
     })

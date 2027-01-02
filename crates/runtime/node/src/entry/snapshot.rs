@@ -400,12 +400,14 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
         )?);
     }
     kp::kp_s1(&operation);
+    let discards = core.assembly.memory_discards(sandbox, live.generation);
     let captured = core.driver.snapshot(
         operation,
         &live.vm,
         CaptureRequest {
             dir: &run.staging,
             memory: core.assembly.memory_form(sandbox, live.generation),
+            discards: discards.as_deref(),
             deadline: Instant::now() + core.settings.hook_bound,
         },
     );

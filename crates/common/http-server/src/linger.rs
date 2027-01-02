@@ -5,17 +5,22 @@
 //! close, resets the connection, and the peer that still writes may lose the answer that was on
 //! its way. It cannot tell that from a request that ran. So the server closes its own side first,
 //! and takes and drops what still comes until the peer closes too.
+//!
+//! The answer says that the connection ends with it. The peer's whole body may lie in the sockets
+//! between: to the peer the connection is then idle, and its next request would be lost on it.
 
 use std::io;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use http::HeaderValue;
+use http::header::CONNECTION;
 use hyper::body::{Body, Frame, SizeHint};
-use hyper::{Request, Version};
+use hyper::{Request, Response, StatusCode, Version};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep};
 
@@ -28,9 +33,20 @@ pub const LINGER_QUIET: Duration = Duration::from_secs(2);
 /// What is taken in one read, and dropped.
 const PIECE: usize = 8 * 1024;
 
+/// The longest body that counts as one that came with its head: the HTTP library takes such a body
+/// from a connection whose service left it, and the connection serves on.
+const WITH_ITS_HEAD: u64 = 4 * 1024;
+
+/// The body was read to its end, or there is none.
+const ENDED: u8 = 0;
+/// Not ended, and no longer than [`WITH_ITS_HEAD`].
+const SHORT: u8 = 1;
+/// Not ended, and longer or of an unknown length.
+const LONG: u8 = 2;
+
 /// Whether the body of a connection's last request is still on its way.
 #[derive(Clone, Debug, Default)]
-pub struct Unread(Arc<AtomicBool>);
+pub struct Unread(Arc<AtomicU8>);
 
 impl Unread {
     /// `request`, whose body tells this connection when it ended. A stream of HTTP/2 ends without
@@ -39,7 +55,13 @@ impl Unread {
         let watched = request.version() != Version::HTTP_2;
         request.map(|body| {
             if watched {
-                self.0.store(!body.is_end_stream(), Ordering::Relaxed);
+                let length = body.size_hint().exact();
+                let state = match length {
+                    _ if body.is_end_stream() => ENDED,
+                    Some(length) if length <= WITH_ITS_HEAD => SHORT,
+                    _ => LONG,
+                };
+                self.0.store(state, Ordering::Relaxed);
             }
             UnreadBody {
                 body,
@@ -48,8 +70,20 @@ impl Unread {
         })
     }
 
+    /// `response` as this connection gives it: before its request's body ended, it says that the
+    /// connection closes after it.
+    pub fn answer<B>(&self, mut response: Response<B>) -> Response<B> {
+        if self.0.load(Ordering::Relaxed) == LONG
+            && response.status() != StatusCode::SWITCHING_PROTOCOLS
+        {
+            let headers = response.headers_mut();
+            headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        }
+        response
+    }
+
     fn is_unread(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(Ordering::Relaxed) != ENDED
     }
 }
 
@@ -73,7 +107,7 @@ impl<B: Body + Unpin> Body for UnreadBody<B> {
         if (!matches!(polled, Some(Ok(_))) || self.body.is_end_stream())
             && let Some(unread) = self.unread.take()
         {
-            unread.0.store(false, Ordering::Relaxed);
+            unread.0.store(ENDED, Ordering::Relaxed);
         }
         Poll::Ready(polled)
     }

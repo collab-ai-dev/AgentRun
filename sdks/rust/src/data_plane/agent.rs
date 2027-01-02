@@ -13,6 +13,7 @@ use agentrun_guest_client::{DownloadEvent, GuestSession, OpenedStream, SessionCo
 use agentrun_guest_client::{Error as SessionError, ProcessStream};
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, AttachRequest, FileStatRequest, OpenTransferRequest, ProcessKind,
+    WorkspaceCreateRequest, WorkspaceRequest,
 };
 use agentrun_guest_wire::{GuestWireVersion, Hello, IdempotencyKey};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -23,7 +24,7 @@ use tokio::time::Instant;
 use super::process::{ExecOutput, Execution, RunOptions, Session, StreamCursor, millis};
 use super::wire::{
     DownloadOptions, ExecRequest, FileStat, SessionKind, SessionRequest, TransferResult,
-    UploadOptions,
+    UploadOptions, WorkspaceCommit,
 };
 use crate::error::{
     AgentSnafu, ConnectionClosedSnafu, Error, InputEndedSnafu, InputRefusedSnafu,
@@ -368,7 +369,7 @@ impl AgentConnection {
     /// Opens a session: a pseudo-terminal or a shell with pipes.
     pub async fn open_session(&self, request: &SessionRequest) -> Result<Session> {
         named(&request.argv, "a session names at least its program")?;
-        let create = AgentRequest::CreateSession(request.to_wire());
+        let create = AgentRequest::CreateSession(request.to_wire()?);
         match self.ask(fresh_agent_key()?, create).await? {
             (AgentResponse::SessionCreated(created), Some(OpenedStream::Process(stream))) => {
                 let cursor = StreamCursor::default();
@@ -405,6 +406,53 @@ impl AgentConnection {
         match self.ask(fresh_agent_key()?, stat).await?.0 {
             AgentResponse::FileStat(stat) => Ok(stat),
             other => Err(unexpected(&other, "file_stat")),
+        }
+    }
+
+    /// Makes a workspace over the guest's directory `base`, which no link may lead to: what
+    /// sandboxed commands write into it reaches `base` only with
+    /// [`AgentConnection::commit_workspace`]. Answers its ID: `id`, or a fresh one.
+    pub async fn create_workspace(&self, base: &str, id: Option<&str>) -> Result<String> {
+        let create = AgentRequest::CreateWorkspace(WorkspaceCreateRequest {
+            base_path: base.to_string(),
+            workspace_id: id.map(str::to_string),
+        });
+        match self.ask(fresh_agent_key()?, create).await?.0 {
+            AgentResponse::WorkspaceCreated(made) => Ok(made.workspace_id),
+            other => Err(unexpected(&other, "workspace_created")),
+        }
+    }
+
+    /// What the workspace `id` changed, as an image layer: an uncompressed tar with a whiteout for
+    /// each name that is gone. One of more than 16 MiB is refused.
+    pub async fn diff_workspace(&self, id: &str) -> Result<Bytes> {
+        let diff = AgentRequest::DiffWorkspace(workspace(id));
+        let answer = (self.session)
+            .request(fresh_agent_key()?, diff, self.deadline())
+            .await?;
+        match answer.response {
+            AgentResponse::WorkspaceDiff(diff) if diff.bytes == answer.data.len() as u64 => {
+                Ok(answer.data)
+            }
+            other => Err(unexpected(&other, "workspace_diff with all of its bytes")),
+        }
+    }
+
+    /// Writes what the workspace `id` changed into its base, and ends the workspace.
+    pub async fn commit_workspace(&self, id: &str) -> Result<WorkspaceCommit> {
+        let commit = AgentRequest::CommitWorkspace(workspace(id));
+        match self.ask(fresh_agent_key()?, commit).await?.0 {
+            AgentResponse::WorkspaceCommitted(done) => Ok(done),
+            other => Err(unexpected(&other, "workspace_committed")),
+        }
+    }
+
+    /// Drops the workspace `id` and what it changed; answers whether there was one.
+    pub async fn delete_workspace(&self, id: &str) -> Result<bool> {
+        let delete = AgentRequest::DeleteWorkspace(workspace(id));
+        match self.ask(fresh_agent_key()?, delete).await?.0 {
+            AgentResponse::WorkspaceDeleted(done) => Ok(done.deleted),
+            other => Err(unexpected(&other, "workspace_deleted")),
         }
     }
 
@@ -548,6 +596,12 @@ pub(super) async fn within<T>(
     (tokio::time::timeout(timeout, work).await)
         .ok()
         .context(TimeoutSnafu { timeout })?
+}
+
+fn workspace(id: &str) -> WorkspaceRequest {
+    WorkspaceRequest {
+        workspace_id: id.to_string(),
+    }
 }
 
 #[cfg(test)]

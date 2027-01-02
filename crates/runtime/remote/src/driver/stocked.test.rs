@@ -584,6 +584,7 @@ impl Process {
                         Ok(TakeBack {
                             backing: Box::new(Empty(SIZE)),
                             reads: None,
+                            part_map: None,
                             read_ahead: None,
                         })
                     };
@@ -668,6 +669,15 @@ impl Process {
         self.devices.leave_devices();
         self.stock.close();
         self.life.kill();
+    }
+
+    /// The process is killed: nothing it began reaches the host any more, and no thread of it is
+    /// left.
+    fn killed(self) {
+        self.life.kill();
+        // Else what stops a device asks the dead process's driver for it without end.
+        self.devices.stopping();
+        self.stock.close();
     }
 
     /// Every guest that ran on has its own disk, served by this process, and nothing else is
@@ -771,7 +781,7 @@ fn live(runs: Vec<Run>) -> std::result::Result<(), TestCaseError> {
             process.check(&mut backings)?;
             process.end();
         } else {
-            process.life.kill();
+            process.killed();
         }
     }
     Ok(())

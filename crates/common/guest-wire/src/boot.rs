@@ -31,6 +31,8 @@ pub const STORAGE_ROOT: &str = "/run/agentrun-storage/root";
 pub const STORAGE_LOWER: &str = "/run/agentrun-storage/lower";
 /// The environment file every process's launcher reads.
 pub const ENVIRONMENT_FILE: &str = "/run/agentrun/environment.env";
+/// Its directory, which holds nothing else.
+pub const ENVIRONMENT_DIR: &str = "/run/agentrun";
 /// The cgroup of the SDK daemon and of what it starts, inside the workload's. The agent makes it at
 /// its start, and the daemon's own start moves in. No controller is on in it, so what runs there
 /// counts to the workload's limit like everything else.

@@ -633,6 +633,8 @@ fn a_pause_with_disk_versions_weighs_them_and_they_end_with_it() {
         .unwrap();
     // Three versions, each with a megabyte that the guest wrote before it.
     for round in 0..3u8 {
+        // The compaction that the take before asked for exchanges the files under this lock.
+        let lock = (engine.core.lock(id, crate::engine::Access::Mutate)).unwrap();
         let disk = engine.core.running_disk(id).unwrap();
         agentrun_chains::capture::ensure_parent_index(&disk.drive).unwrap();
         let mut writer = agentrun_cow::CowEngine::open(
@@ -644,6 +646,7 @@ fn a_pause_with_disk_versions_weighs_them_and_they_end_with_it() {
             .write(u64::from(round) << 20, &vec![round + 1; 1 << 20])
             .unwrap();
         drop(writer);
+        drop(lock);
         let take = crate::TakeVersion {
             mutation: mutation(),
             labels: BTreeMap::new(),
@@ -656,6 +659,8 @@ fn a_pause_with_disk_versions_weighs_them_and_they_end_with_it() {
     }
     let store = engine.store_dir(id).unwrap();
     engine.pause(id, pause_request()).unwrap();
+    // The relief passes a sandbox by while a compaction holds its lock.
+    crate::entry::disk_versions::tests::wait_for_compactions(&node);
     let mut weighed = BTreeMap::new();
     super::add_store(&store, &mut weighed);
     let versions: u64 = weighed.values().sum();
@@ -663,7 +668,7 @@ fn a_pause_with_disk_versions_weighs_them_and_they_end_with_it() {
 
     read_at(&node, 970_000);
     let report = engine.relieve_disk();
-    assert_eq!(report.paused_deleted, 1);
+    assert_eq!(report.paused_deleted, 1, "{report:?}");
     // What came back is the checkpoint and the versions.
     assert!(
         report.paused_deleted_bytes >= versions,

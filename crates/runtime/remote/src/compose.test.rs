@@ -92,6 +92,7 @@ fn composition(root: &Path, origin: bool) -> Composition {
         start_time: 1,
         hydration_dirs: vec![root.join("data").join("hydrated")],
         artifact_root: root.join("data").join("artifacts"),
+        template_dirs: Vec::new(),
         sparse_cache_dir: root.join("system").join("sparse-chunks"),
         origin: origin.then(|| {
             OriginConfig::Filesystem(FilesystemConfig {
@@ -105,6 +106,7 @@ fn composition(root: &Path, origin: bool) -> Composition {
         cell: None,
         device_reads: None,
         background: None,
+        left_guests: Arc::default(),
     }
 }
 

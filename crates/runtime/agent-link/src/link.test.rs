@@ -40,3 +40,27 @@ fn a_restored_guest_is_told_the_time_of_the_attempt_and_not_of_the_first() {
     };
     assert_eq!(told, Hello::restore(later, Some(5)));
 }
+
+#[test]
+fn a_dial_that_the_end_of_the_wait_cuts_short_does_not_speak_for_the_guest() {
+    let refused = || {
+        crate::error::VmmRefusedSnafu {
+            port: 1026u32,
+            reason: "the VMM closed the socket",
+        }
+        .build()
+    };
+    let cut = || {
+        crate::error::TimedOutSnafu {
+            what: "the vsock dial",
+        }
+        .build()
+    };
+    let short = Duration::from_micros(300);
+    let cause = |last, before, left| telling(last, before, left).unready();
+    assert_eq!(cause(cut(), Some(refused()), short), Unready::VmmRefused);
+    // A dial that had its time and no answer is the newest word, and so is any other failure.
+    assert_eq!(cause(cut(), Some(refused()), TELLING_DIAL), Unready::Silent);
+    assert_eq!(cause(cut(), None, short), Unready::Silent);
+    assert_eq!(cause(refused(), Some(cut()), short), Unready::VmmRefused);
+}

@@ -3,9 +3,11 @@ id: 301
 title: "A launch with a user, a terminal or an OOM score forks the whole agent"
 type: performance
 labels: [type/performance, area/guest, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 8ebeed1d"
 ---
 
 ## Summary
@@ -18,12 +20,19 @@ A fork copies the agent's page tables and write-protects its memory, on every CP
 
 ## Current behavior
 
-- `crates/guest/linux-agent/src/spawn.rs` sets `pre_exec` for a user, a terminal, a filter and an OOM score.
-- The cost against `posix_spawn` is not measured here.
+- `crates/guest/linux-agent/src/launch.rs` starts every child: `clone` with `CLONE_VM`, `CLONE_VFORK` and `CLONE_PIDFD`, on a stack of its own. The child makes system calls only.
+- Start and end of a command, at the median, on a host of 12 CPUs (test `as_another_user_what_a_start_costs`, two runs):
+
+| Memory the agent holds | As | Before | After |
+|---|---|---|---|
+| 4 MiB, about an idle agent's | a user | 0.95 to 1.06 ms, by a fork | 0.61 to 0.69 ms |
+| 4 MiB | root | 0.56 to 0.69 ms, by `posix_spawn` | 0.59 to 0.66 ms |
+| 64 MiB | a user | 4.2 to 4.8 ms, by a fork | 0.60 to 0.76 ms |
+| 64 MiB | root | 0.58 to 0.73 ms, by `posix_spawn` | 0.57 to 0.83 ms |
 
 ## Proposed solution
 
-Launch with `clone3` and `CLONE_VM | CLONE_VFORK`, the pidfd and the cgroup in the same call; the child makes system calls only. All of it in one module with one safe function.
+Launch with `clone` and `CLONE_VM | CLONE_VFORK`, the pidfd and the cgroup in the same call; the child makes system calls only. All of it in one module with one safe function.
 
 ## Alternatives considered
 
@@ -31,8 +40,8 @@ A helper process that forks in the agent's place: one more process in every gues
 
 ## Acceptance criteria
 
-- [ ] The time of a start as root and as a user is measured, before and after.
-- [ ] A start as a user allocates nothing and takes no lock in the child.
+- [x] The time of a start as root and as a user is measured, before and after.
+- [x] A start as a user allocates nothing and takes no lock in the child.
 
 ## References
 

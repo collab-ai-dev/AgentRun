@@ -247,7 +247,8 @@ pub struct RemoteBlockSettings {
     pub realizations: Vec<Realization>,
     /// Serve a startup build over a DAX-mapped lower, so its reads are recorded.
     pub serve_overlay_startup_builds: bool,
-    /// Keep every start on a served root.
+    /// Boot a template on the device that serves its disk's chain where the node holds the
+    /// template's files too.
     pub serve_held_images: bool,
     /// Attach overlay images as DAX pmem.
     pub lower_dax: Choice,
@@ -433,17 +434,13 @@ impl RemoteBlockSettings {
             "remote_block.device.max_io_bytes",
             "a power of two from 4 KiB to 1 GiB",
         );
-        // No boot stands on a served disk yet: a node that asks for one would boot from a file
-        // it holds, and say nothing.
-        for (key, asked) in [
-            ("remote_block.serve_held_images", self.serve_held_images),
-            (
-                "remote_block.serve_overlay_startup_builds",
-                self.serve_overlay_startup_builds,
-            ),
-        ] {
-            check.rule(!asked, key, "false: a boot over a served disk is not built");
-        }
+        // A startup build boots from the template's files: a node that asks for more would do so
+        // all the same, and say nothing.
+        check.rule(
+            !self.serve_overlay_startup_builds,
+            "remote_block.serve_overlay_startup_builds",
+            "false: a startup build uses the template's files",
+        );
         check.at_least("remote_block.max_pending_cuts", self.max_pending_cuts, 1);
         check.at_least(
             "remote_block.maintenance_interval_secs",
@@ -540,7 +537,7 @@ pub struct RemoteMemorySettings {
     pub prefetch_pages: u32,
     /// A replacement remote process takes a pager's guest over.
     pub pager_recovery: bool,
-    /// The pager: no plan takes it while it is off.
+    /// The pager: it serves a guest's memory where the remote process presents no device.
     pub userfaultfd: Choice,
     /// The sparse chunk cache; shares `remote_block`'s where unset.
     pub sparse_cache_dir: Option<PathBuf>,

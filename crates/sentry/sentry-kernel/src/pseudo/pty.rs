@@ -1022,7 +1022,10 @@ fn ioctl(
             if request == TIOCGSID && v == 0 {
                 return Err(Errno::ENOTTY);
             }
-            put_i32(ctx, arg, v)
+            // As the caller's namespace shows it: an interactive shell compares it with its own
+            // group, and stops itself until the two are equal.
+            let shown = crate::proc::ids::local(ctx, v);
+            put_i32(ctx, arg, shown)
         }
         TIOCSPGRP => {
             match job_control(ctx, t, false) {
@@ -1038,6 +1041,8 @@ fn ioctl(
             if !is_controlling(ctx, t) || t.session() != sid {
                 return Err(Errno::ENOTTY);
             }
+            // The group as the caller's namespace names it.
+            let pgid = ctx.process.pidns().global_id(pgid).ok_or(Errno::ESRCH)?;
             let members = crate::io::sig::group_members(&ctx.kernel, pgid);
             if members.is_empty() {
                 return Err(Errno::ESRCH);

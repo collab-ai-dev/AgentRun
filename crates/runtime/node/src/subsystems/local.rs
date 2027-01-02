@@ -43,6 +43,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use agentrun_artifact_format::MemoryChainDocument;
 use agentrun_chains::capture::link_base_into;
 use agentrun_chains::cut::{BaseSource, Drive, DriveUpdater, Served, served_by_seal};
 use agentrun_chains::index::{build_owners, index_fits, write_index};
@@ -80,7 +81,7 @@ use crate::subsystems::disk_import::{AskRoom, DiskContent, write_disk};
 use crate::subsystems::lookups::{RunNames, StoreImages};
 use crate::subsystems::run_tables::{DerivedTable, LayerPlace, RunTables};
 use crate::subsystems::runs;
-use crate::subsystems::served::{MemoryOpen, ServedRuns};
+use crate::subsystems::served::{MemoryOpen, MemoryPlay, ServedRuns};
 
 /// The name of a layered guest's memory writer in its chain directory.
 pub const MEMORY_WRITER: &str = "memory.cow";
@@ -194,6 +195,10 @@ pub struct TemplateRecord {
     pub agent_wire: u32,
     /// The guest's network profile.
     pub network_adapter_profile_version: u32,
+    /// What its chains are read by, for a boot that stands on the devices that serve them though
+    /// the node holds the files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chains: Option<TemplateHead>,
 }
 
 impl TemplateRecord {
@@ -236,6 +241,7 @@ impl TemplateRecord {
             after_restore: template.hooks.after_restore,
             agent_wire: template.agent_wire,
             network_adapter_profile_version: template.network_adapter_profile_version,
+            chains: None,
         }
     }
 }
@@ -253,14 +259,32 @@ pub fn template_heads_dir(templates_dir: &Path) -> PathBuf {
 pub struct TemplateHead {
     /// The template's manifest digest: what its head jobs read under.
     pub source: String,
-    /// Each image's assembly (`sha256:` and 64 hex digits), in root order.
+    /// What its writable disk stands on.
+    pub disk: HeadDisk,
+    /// Each image's assembly (`sha256:` and 64 hex digits), in root order: the disk's chain, where
+    /// it has one, leads them.
     pub images: Vec<String>,
     /// The copy at the origin of each object, by object name.
     pub copies: std::collections::BTreeMap<String, String>,
+    /// Its objects lie whole on this node, where the remote process reads them: none has a copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub here: bool,
+}
+
+/// What the writable disk of a template held at its head stands on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeadDisk {
+    /// Nothing: the disk is holes.
+    Holes,
+    /// The chain that leads the template's images.
+    Chain,
+    /// A flat image, which no device serves: a boot waits for the pull.
+    Image,
 }
 
 /// A template held at its head: the record a whole pull would install (with no disk base), and
-/// what its head jobs read. No start resolves it.
+/// what its head jobs read. A boot stands on the devices that serve it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TemplateHeadRecord {
@@ -520,12 +544,30 @@ fn held_part(hold: &Hold, head: &str) -> Option<HeldPart> {
     remote_part_of(&hold.chain(head).ok()?)
 }
 
-/// A restore's run: its sandbox, its generation and its memory's playback.
-type RestoreRun = (
-    SandboxId,
-    ExecutionGeneration,
-    agentrun_node_channel::records::backing::Playback,
-);
+/// A restore's run: its sandbox, its generation and what its memory reads ahead.
+type RestoreRun<'a> = (SandboxId, ExecutionGeneration, &'a MemoryPlay);
+
+/// The page runs of the memory read record kept at `path`, at most the prefetch list's bound;
+/// none where no record is kept, or it does not read.
+pub(crate) fn kept_memory_reads(path: &Path) -> Vec<[u64; 2]> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
+    };
+    match serde_json::from_slice::<agentrun_node_channel::records::backing::MemoryReadRecord>(
+        &bytes,
+    ) {
+        Ok(mut record) => {
+            record
+                .runs
+                .truncate(agentrun_artifact_format::MAX_MEMORY_PREFETCH);
+            record.runs
+        }
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "a kept memory read record does not read");
+            Vec::new()
+        }
+    }
+}
 
 /// The part device a restore opened before its disks, with what it asked: the layout after
 /// them takes it where it opens that part.
@@ -1163,10 +1205,9 @@ impl LocalAssembly {
 
     /// The same assembly serving published closures it does not hold whole from `backings`.
     pub fn with_backings(mut self, backings: Arc<dyn ServedBackings>) -> Self {
-        self.served = Some(Arc::new(ServedRuns::new(
-            backings,
-            self.settings.served_memory,
-        )));
+        let runs = ServedRuns::new(backings, self.settings.served_memory)
+            .over_images_in(self.settings.shard_dirs());
+        self.served = Some(Arc::new(runs));
         self
     }
 
@@ -1261,13 +1302,6 @@ impl LocalAssembly {
                 location: snafu::location!(),
             })
         })
-    }
-
-    /// Whether a backing of the run of `sandbox` at `generation` ended.
-    pub fn backing_ended(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
-        self.served
-            .as_ref()
-            .is_some_and(|served| served.ended(sandbox, generation))
     }
 
     /// Holds a template: writes its record (whole, by rename) and keeps it.
@@ -1486,10 +1520,87 @@ impl LocalAssembly {
         }
     }
 
+    /// Lays out the boot of a template held at its head: its writable disk over the device that
+    /// serves the disk's chain, where it has one, and each image that this node does not hold
+    /// decoded over the device that serves it. The closure is recorded in `vm`, as a restore's is:
+    /// a capture of the run references its layers, and the run claims their copies.
+    fn lay_out_served_boot_in(
+        &self,
+        vm: &VmDir,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        closure: &ServedClosure,
+        mut spec: VmSpec,
+    ) -> Result<VmSpec, BoxError> {
+        let dirs = self.settings.shard_dirs();
+        // An image that another template brought here may lie in any data directory.
+        crate::entry::registered::localize_overlay(spec.overlay.as_mut(), &dirs);
+        let images = super::served::images_to_serve(
+            closure,
+            spec.overlay.as_ref(),
+            &dirs,
+            self.settings.served_pmem_images,
+        )?;
+        let description =
+            VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
+        let root = (description.layout().drives().iter())
+            .find(|slot| !slot.read_only && slot.role == DriveRole::TemplateDisk)
+            .and_then(|slot| u32::try_from(slot.index).ok());
+        // The chain is named for the drive that the template's disk is in this VM.
+        let mut closure = closure.clone();
+        for disk in &mut closure.disks {
+            disk.drive = root.ok_or_else(|| invalid("a template's disk and no drive of it"))?;
+        }
+        let mut nodes = None;
+        let base = match closure.disks.first() {
+            None => None,
+            Some(disk) => {
+                self.recorded.record_or_warn(self.data.path(), &disk.chain);
+                let (base, images) = self.served_runs()?.open_disk(
+                    vm,
+                    sandbox,
+                    generation,
+                    &closure,
+                    disk,
+                    images.as_ref(),
+                )?;
+                nodes = Some(images);
+                Some(base)
+            }
+        };
+        let none = BootVersions {
+            root: None,
+            data: None,
+        };
+        let root = match &base {
+            Some(base) => BootRoot::Device(base),
+            None => BootRoot::Holes,
+        };
+        let mut spec = self.lay_out_boot_in(vm, root, spec, none)?;
+        write_served(&closure, vm.path())?;
+        if let Some(images) = &images {
+            let nodes = match nodes {
+                Some(nodes) => nodes,
+                None => self
+                    .served_runs()?
+                    .open_lowers(sandbox, generation, &closure, images)?,
+            };
+            self.map_served_images(vm, images, &nodes, &mut spec)?;
+        }
+        tracing::info!(
+            %sandbox,
+            disk = base.is_some(),
+            images = images.as_ref().map_or(0, |images| images.places.len()),
+            "a boot stands on the devices that serve its template"
+        );
+        VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
+        Ok(spec)
+    }
+
     fn lay_out_boot_in(
         &self,
         vm: &VmDir,
-        record: &TemplateRecord,
+        root: BootRoot<'_>,
         mut spec: VmSpec,
         versions: BootVersions<'_>,
     ) -> Result<VmSpec, BoxError> {
@@ -1501,9 +1612,28 @@ impl LocalAssembly {
             let index = u32::try_from(slot.index).map_err(|_| invalid("a drive index"))?;
             let (base, delta) = match slot.role {
                 DriveRole::TemplateDisk => {
-                    let base = match &record.disk_base {
-                        Some(base) => base.clone(),
-                        None => holes(self.data_dir_holding(vm.path()), slot.size_bytes)?,
+                    let base = match root {
+                        BootRoot::File(base) => base.to_path_buf(),
+                        BootRoot::Holes => {
+                            holes(self.data_dir_holding(vm.path()), slot.size_bytes)?
+                        }
+                        BootRoot::Device(base) => {
+                            let writer = drive_of(vm, index)
+                                .create(
+                                    BaseSource::Device(base),
+                                    slot.size_bytes,
+                                    self.settings.writer,
+                                )
+                                .map_err(chain_error("create a writer over a served disk"))?;
+                            let own = DeltaSlot {
+                                index,
+                                path: PathBuf::new(),
+                                root: true,
+                                data_disk: None,
+                            };
+                            name_writer(&mut spec, &own, &writer.path)?;
+                            continue;
+                        }
                     };
                     (
                         base,
@@ -1751,6 +1881,7 @@ impl LocalAssembly {
         let crate::flat::PlannedMemory {
             image: memory,
             part,
+            paged: whole,
         } = planned;
         // A recorder restores over the closure it was given, with no playback: it would record
         // its own playback.
@@ -1760,10 +1891,15 @@ impl LocalAssembly {
             None => self.settings.served_memory.playback,
         };
         let records = recording.is_some();
-        let served = match recording {
+        let mut served = match recording {
             Some(closure) => Some(closure),
             None => ServedClosure::read(checkpoint)?,
         };
+        // The run stands on the chain that has the checkpoint's own layers in it, and its next
+        // capture lies over that one.
+        if let (Some(closure), Some(chain)) = (&mut served, whole) {
+            closure.memory = Some(chain.clone());
+        }
         // A recorder maps its images as the build did; any other restore maps each image it does
         // not hold decoded from the device that serves it.
         let images = match &served {
@@ -1780,9 +1916,19 @@ impl LocalAssembly {
         let hold = self.open_hold(&name).ok();
         // The remote part the held memory chain holds, where it holds one: the run maps it from
         // its filled copy or its own device, never from the whole chain's.
-        let held = hold
-            .as_ref()
+        let held = (hold.as_ref().filter(|_| whole.is_none()))
             .and_then(|hold| held_part(hold, &memory_head(&name)));
+        // What the captured run read first is what the next one reads first. The chain's own order
+        // is that of whoever its publication recorded.
+        let play = MemoryPlay {
+            playback,
+            first_reads: match (&hold, &served) {
+                (Some(hold), Some(closure)) if !records && closure.memory.is_some() => {
+                    kept_memory_reads(&hold.dir().join(MEMORY_READS))
+                }
+                _ => Vec::new(),
+            },
+        };
         laps.lap("hold");
         // An image of the generations below the held chain's part lies under the held chain;
         // any other is the run's whole memory.
@@ -1811,7 +1957,7 @@ impl LocalAssembly {
                 sandbox,
                 generation,
                 closure,
-                playback,
+                &play,
                 open.as_ref(),
             )?,
             None => None,
@@ -1836,20 +1982,22 @@ impl LocalAssembly {
         laps.lap("part");
         let spec = disks?;
         let mut early: EarlyMemory = None;
-        let mut device = None;
+        let (mut device, mut paged) = (None, None);
         if let Some((open, nodes)) = opened {
             let nodes = nodes?;
             match open {
                 Some(open) => early = Some((open, nodes)),
                 None => {
-                    device = served
-                        .as_ref()
-                        .and_then(|closure| closure.memory.as_ref())
-                        .map(|chain| (nodes.node, chain));
+                    let chain = (served.as_ref()).and_then(|closure| closure.memory.as_ref());
+                    if nodes.paged {
+                        paged = chain;
+                    } else {
+                        device = chain.map(|chain| (nodes.node, chain));
+                    }
                 }
             }
         }
-        let run = (sandbox, generation, playback);
+        let run = (sandbox, generation, &play);
         // A guest with a live filesystem maps its memory shared, as a vhost-user device does:
         // it restores an image by a copy, with no layer over it.
         let shared = !saved.spec().filesystems.is_empty();
@@ -1940,6 +2088,27 @@ impl LocalAssembly {
                 UnderPart::Device(Path::new(""), *part.chain.as_bytes()),
                 part,
             )?;
+            self.layered.lock().insert((sandbox, generation.0), layered);
+            return Ok(LaidOutRestore {
+                spec,
+                memory: RestoreMemory {
+                    image,
+                    lineage: Vec::new(),
+                },
+                mode: RestoreMode::Mmap,
+            });
+        }
+        // The pager gives a guest its chain's pages alone: layers that a hold keeps over the chain
+        // are to be a generation of the chain before its restore is laid out.
+        if let Some(chain) = paged {
+            if (hold.as_ref().filter(|_| whole.is_none())).is_some_and(|hold| {
+                fs::symlink_metadata(hold.dir().join(memory_head(&name))).is_ok()
+            }) {
+                return Err(invalid(format!(
+                    "the checkpoint {name} keeps layers over a chain that a pager serves"
+                )));
+            }
+            let layered = self.stand_on_pages(vm, chain)?;
             self.layered.lock().insert((sandbox, generation.0), layered);
             return Ok(LaidOutRestore {
                 spec,
@@ -2228,6 +2397,33 @@ impl LocalAssembly {
             self.settings.writer,
         )
         .map_err(chain_error("create a memory writer over a served device"))?;
+        Ok(LayeredMemory {
+            base: vm.file(agentrun_chains::MEMORY_DEVICE_ALIAS),
+            layers: Vec::new(),
+            runs: None,
+        })
+    }
+
+    /// Names `chain`, which a pager serves, as the memory base of `vm`, with a writer over it for
+    /// the next capture. Nothing is mapped: no layer, and a base that leads nowhere.
+    fn stand_on_pages(&self, vm: &VmDir, chain: &ServedChain) -> Result<LayeredMemory, BoxError> {
+        let document = MemoryChainDocument::decode(chain.manifest.as_bytes())
+            .map_err(|error| invalid(format!("a memory chain does not decode: {error}")))?;
+        let size = document
+            .total_pages()
+            .saturating_mul(agentrun_artifact_format::PAGE_SIZE);
+        let content = *chain.document.as_bytes();
+        agentrun_chains::bind_paged_memory(vm, MEMORY_BASE, size, content)
+            .map_err(chain_error("name a paged memory chain"))?;
+        agentrun_chains::Writer::create(
+            vm.path(),
+            MEMORY_WRITER,
+            ParentKind::DeviceDescriptor,
+            MEMORY_BASE,
+            size,
+            self.settings.writer,
+        )
+        .map_err(chain_error("create a memory writer over a paged chain"))?;
         Ok(LayeredMemory {
             base: vm.file(agentrun_chains::MEMORY_DEVICE_ALIAS),
             layers: Vec::new(),
@@ -2571,7 +2767,7 @@ impl LocalAssembly {
     /// which the part's device presents.
     fn open_part_device(
         &self,
-        (run, early): (RestoreRun, &mut EarlyMemory),
+        (run, early): (RestoreRun<'_>, &mut EarlyMemory),
         served: Option<&ServedClosure>,
         part: &crate::flat::RemotePart,
         base: Option<PathBuf>,
@@ -2595,7 +2791,7 @@ impl LocalAssembly {
                     part.first, part.last, part.chain
                 ))
             })?;
-        let (sandbox, generation, playback) = run;
+        let (sandbox, generation, play) = run;
         let open = crate::subsystems::served::PartOpen {
             first: part.first,
             last: part.last,
@@ -2618,13 +2814,10 @@ impl LocalAssembly {
         };
         let opened = match opened {
             Some(nodes) => Some(nodes),
-            None => self.served_runs()?.open_memory(
-                sandbox,
-                generation,
-                closure,
-                playback,
-                Some(&open),
-            )?,
+            None => {
+                self.served_runs()?
+                    .open_memory(sandbox, generation, closure, play, Some(&open))?
+            }
         };
         opened
             .filter(|nodes| nodes.descriptor.is_some())
@@ -2668,7 +2861,7 @@ impl LocalAssembly {
     fn stand_on_part_device(
         &self,
         vm: &VmDir,
-        run: (RestoreRun, &mut EarlyMemory),
+        run: (RestoreRun<'_>, &mut EarlyMemory),
         served: Option<&ServedClosure>,
         base: UnderPart<'_>,
         part: &crate::flat::RemotePart,
@@ -2754,7 +2947,7 @@ impl LocalAssembly {
     fn lay_out_over_part(
         &self,
         vm: &VmDir,
-        (run, early): (RestoreRun, &mut EarlyMemory),
+        (run, early): (RestoreRun<'_>, &mut EarlyMemory),
         served: Option<&ServedClosure>,
         over: HeldOver<'_>,
         checkpoint: &Path,
@@ -3221,6 +3414,13 @@ impl LocalAssembly {
         given_back: &[std::ops::Range<u64>],
     ) -> Result<Option<runs::RunPlan>, BoxError> {
         let is_over_device = memory_on_device(dir);
+        if agentrun_chains::paged_memory(&VmDir::at(dir), MEMORY_BASE).is_some() {
+            // The pages below are the pager's alone. What the guest gave back is zero in the layer,
+            // or the next restore would find in it what the chain holds of the page.
+            agentrun_chains::mark_zero(writer, given_back)
+                .map_err(chain_error("mark the pages that a guest gave back"))?;
+            return Ok(None);
+        }
         if is_over_device
             && !agentrun_chains::device_stands(&VmDir::at(dir), MEMORY_BASE)
                 .map_err(chain_error("look for a memory chain's device"))?
@@ -3520,7 +3720,8 @@ fn add_layers(staged: &mut StagedDelta, disk: &PublishedDisk) -> Result<(), BoxE
         .map(|path| FileSource::open(path).map_err(BoxError::new))
         .collect::<Result<Vec<_>, BoxError>>()
         .map_err(import_error("open a layer"))?;
-    let reader = ChainReader::open_kept(&above, sources, PassBlocks::for_a_pass())
+    let blocks = PassBlocks::for_a_pass_of(crate::subsystems::shared_work::THREADS);
+    let reader = ChainReader::open_kept(&above, sources, blocks)
         .map_err(|error| import_error("open a chain")(BoxError::new(error)))?;
     let mut engine = open_import(staged)?;
     crate::subsystems::disk_import::copy_layers(&reader, &mut engine, staged.size)?;
@@ -3712,6 +3913,23 @@ fn link_part(from: &Path, to: &Path) -> Result<(), BoxError> {
     }))
 }
 
+/// What the writable disk of a boot stands on.
+#[derive(Clone, Copy, Debug)]
+enum BootRoot<'a> {
+    /// The template's decoded image.
+    File(&'a Path),
+    /// Nothing: the disk is holes.
+    Holes,
+    /// The device of the run, by its name in the VM's directory.
+    Device(&'a str),
+}
+
+impl<'a> BootRoot<'a> {
+    fn of(record: &'a TemplateRecord) -> Self {
+        (record.disk_base.as_deref()).map_or(BootRoot::Holes, BootRoot::File)
+    }
+}
+
 /// The file a boot of `record` over `spec` stands on, which ties it to its shard: the
 /// template's disk base, else the first data directory's base of holes; none for a boot with
 /// no writable template disk.
@@ -3787,7 +4005,7 @@ impl StartAssembly for LocalAssembly {
         let vm = self.fresh_run(root, sandbox, generation, process)?;
         let laid = self.lay_out_boot_in(
             &vm,
-            &record,
+            BootRoot::of(&record),
             spec,
             BootVersions {
                 root: None,
@@ -3795,6 +4013,32 @@ impl StartAssembly for LocalAssembly {
             },
         );
         if laid.is_err() {
+            self.discard_run(sandbox, generation, &vm);
+        }
+        laid
+    }
+
+    fn lay_out_served_boot(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        closure: &ServedClosure,
+        spec: VmSpec,
+        process: Option<BackendId>,
+    ) -> Result<VmSpec, BoxError> {
+        let root = self.place(
+            "a boot over served devices",
+            &[],
+            sandbox,
+            generation,
+            process,
+        )?;
+        let vm = self.fresh_run(root, sandbox, generation, process)?;
+        let laid = self.lay_out_served_boot_in(&vm, sandbox, generation, closure, spec);
+        if laid.is_err() {
+            if let Some(served) = &self.served {
+                served.close_run(sandbox, generation.0);
+            }
             self.discard_run(sandbox, generation, &vm);
         }
         laid
@@ -3825,7 +4069,7 @@ impl StartAssembly for LocalAssembly {
             process,
         )?;
         let vm = self.fresh_run(root, sandbox, generation, process)?;
-        let laid = self.lay_out_boot_in(&vm, &record, spec, versions);
+        let laid = self.lay_out_boot_in(&vm, BootRoot::of(&record), spec, versions);
         if laid.is_err() {
             self.discard_run(sandbox, generation, &vm);
         }
@@ -4114,6 +4358,10 @@ impl StartAssembly for LocalAssembly {
         self.served.as_ref().is_some_and(|served| served.serves())
     }
 
+    fn pages_memory(&self) -> bool {
+        self.settings.layered_memory && self.served.as_ref().is_some_and(|served| served.pages())
+    }
+
     fn remote_withdrawn(&self) -> Option<String> {
         self.served.as_ref()?.withdrawn()
     }
@@ -4197,6 +4445,30 @@ impl StartAssembly for LocalAssembly {
         self.served
             .as_ref()
             .and_then(|served| served.memory_node(sandbox, generation))
+    }
+
+    fn memory_pager(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Option<Box<dyn agentrun_vmm_driver::GuestPager>> {
+        let pager = self.served.as_ref()?.memory_pager(sandbox, generation)?;
+        Some(Box::new(pager))
+    }
+
+    fn memory_discards(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Option<Box<dyn agentrun_vmm_driver::GuestDiscards>> {
+        let served = self.served.as_ref()?;
+        let dir = self.run_dir(sandbox, generation);
+        let size = agentrun_chains::paged_memory(&VmDir::at(&dir), MEMORY_BASE)?;
+        // A layer below the writer is an earlier capture's: a page that the guest gave back and
+        // wrote before it is in that layer.
+        let chain = DiskChain::from_writer(&dir, MEMORY_WRITER).ok()?;
+        (chain.sealed().is_empty())
+            .then(|| Box::new(served.discards(sandbox, generation, size)) as _)
     }
 
     fn running_closures(&self) -> Vec<crate::subsystems::RunningClosure> {
@@ -4303,6 +4575,12 @@ impl StartAssembly for LocalAssembly {
             .is_some_and(|served| served.holds(sandbox, generation))
     }
 
+    fn backing_ended(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
+        self.served
+            .as_ref()
+            .is_some_and(|served| served.ended(sandbox, generation))
+    }
+
     fn owes_closes(&self) -> bool {
         self.served.as_ref().is_some_and(|served| served.owes())
     }
@@ -4385,8 +4663,12 @@ impl StartAssembly for LocalAssembly {
         &self,
         template: &ResolvedTemplate,
         disk_base: Option<&Path>,
+        chains: Option<TemplateHead>,
     ) -> Result<(), BoxError> {
-        self.install_template(TemplateRecord::pulled(template, disk_base))
+        self.install_template(TemplateRecord {
+            chains,
+            ..TemplateRecord::pulled(template, disk_base)
+        })
     }
 
     fn install_template_head(
@@ -4507,6 +4789,17 @@ impl StartAssembly for LocalAssembly {
 
     fn template_heads(&self) -> Vec<TemplateHeadRecord> {
         self.with_heads(|heads| heads.values().cloned().collect())
+    }
+
+    fn template_head(&self, reference: &str) -> Option<(ResolvedTemplate, TemplateHead)> {
+        self.with_heads(|heads| {
+            let held = heads.get(reference)?;
+            Some((held.template.resolved(), held.head.clone()))
+        })
+    }
+
+    fn template_chains(&self, reference: &str) -> Option<TemplateHead> {
+        self.template(reference).ok()?.chains.clone()
     }
 
     fn holds_template_head(&self, reference: &str) -> bool {

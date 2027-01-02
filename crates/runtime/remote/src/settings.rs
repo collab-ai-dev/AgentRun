@@ -6,13 +6,13 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agentrun_node_config::{RemoteSection, Switch};
+use agentrun_node_config::{Choice, RemoteSection, Switch};
 use agentrun_remote_reads::{EngineSettings, FloorRules, ReadTerms, SchedulerSettings};
 use agentrun_ublk::DeviceShape;
 
 use crate::bound::BoundSettings;
-use crate::driver::DriverSettings;
 use crate::driver::instances::IdleDevices;
+use crate::driver::{DriverSettings, PagerTerms};
 use crate::keeper::KeeperSettings;
 use crate::peer::{AdmissionLimits, ProviderSettings};
 use crate::process::RemoteUnit;
@@ -182,6 +182,9 @@ impl ProcessSettings {
                     most: section.pool.ublk.disk.started_high_watermark as usize,
                     time: Duration::from_secs(section.pool.ublk.disk.started_idle_secs),
                 },
+                pager: (section.remote_memory.userfaultfd != Choice::Off).then_some(PagerTerms {
+                    takes_over: section.remote_memory.pager_recovery,
+                }),
             },
             provider_enabled: provider.enabled,
             provider_bind: provider.bind_addr,

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use agentrun_vmm_ir::JailShape;
 use parking_lot::{Condvar, Mutex};
 
+use crate::driver::StockDepth;
 use crate::exit::ExitWatch;
 use crate::pool::{BuildOutcome, ProcessPool, Reservation, Take};
 use crate::pool_metrics::METRICS;
@@ -119,6 +120,18 @@ impl<S: StockUnit> Stock<S> {
             state.pool.target(shape).unwrap_or(0),
             state.pool.building(shape),
         )
+    }
+
+    /// How deep the stock is, all its shapes together; none where it keeps none ready.
+    pub fn depth(&self) -> Option<StockDepth> {
+        let state = self.state.lock();
+        let mut depth = StockDepth::default();
+        for shape in state.pool.shapes() {
+            let target = state.pool.target(shape).unwrap_or(0);
+            depth.ready += state.pool.ready(shape).min(target);
+            depth.wanted += target;
+        }
+        (depth.wanted > 0).then_some(depth)
     }
 
     /// Marks the start of hot work ([`ProcessPool::begin_hot_work`]).

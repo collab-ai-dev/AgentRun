@@ -295,6 +295,7 @@ impl RemoteService {
                 .map(|recovery| recovery as i32),
             unanswered_ms,
             device_room_low: self.backings.driver().device_room_low(),
+            pages_memory: self.backings.driver().pages_memory(),
         }
     }
 

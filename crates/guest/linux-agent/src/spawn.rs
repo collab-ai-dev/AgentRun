@@ -8,15 +8,15 @@
 //!   with the PTY as its terminal. A kill reaches the group, or every process of the session.
 //! - A child whose end must reach everything it started is also put in a cgroup of its own. Any
 //!   other child pays nothing for it.
-//! - The hook between fork and exec makes a fixed list of system calls and allocates nothing:
-//!   the cgroup, the session or group, the terminal, the OOM score, the groups and the IDs.
+//! - What a child does before it runs its program is a fixed list of system calls
+//!   ([`crate::launch`]): the cgroup, the session or group, the terminal, the OOM score, the
+//!   groups and the IDs, and what a confined one gives up ([`crate::confine`]). A sandboxed one
+//!   runs bubblewrap, which runs the command ([`crate::bubble`]).
 //! - On Linux, each child's pidfd tells when the leader ended, with a wait that does not consume
 //!   the status: the leader stays unreaped until its output drains.
 
 use std::os::fd::OwnedFd;
-use std::os::unix::process::CommandExt as _;
 use std::pin::Pin;
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::task::{Context, Poll, ready};
@@ -26,15 +26,18 @@ use agentrun_agent_core::{
     BoxFuture, ExitInfo, LaunchKind, LaunchSpec, ProcessControl, ProcessInput, ProcessOutput,
     Signal, SpawnError, SpawnedProcess, WholeTree, WriteTries,
 };
-use agentrun_guest_wire::operations::{Confinement, OutputStream};
+use agentrun_guest_wire::operations::{Confinement, OutputStream, SandboxConfinement};
 use parking_lot::{Condvar, Mutex};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
+use crate::confine::Confine;
+use crate::launch::{Child, Hook, Ids, Launch, NOT_ENTERED};
 use crate::oom::OomRecord;
 use crate::run_tree::{RunTree, RunTrees};
 use crate::users::{Identity, environment, resolve};
+use crate::workspaces::Held;
 
 /// The birth threads.
 pub(crate) const BIRTH_THREADS: usize = 4;
@@ -328,6 +331,10 @@ pub struct Launcher {
     /// The cgroups of the commands that end with everything they started, in an agent that has
     /// the guest's cgroups.
     pub trees: Option<Arc<RunTrees>>,
+    /// The program that makes a sandbox.
+    pub bubblewrap: std::path::PathBuf,
+    /// What a sandbox may write into.
+    pub workspaces: Option<Arc<crate::workspaces::Workspaces>>,
 }
 
 /// The refusal of a start that failed before a child existed.
@@ -359,62 +366,6 @@ fn spawn_refusal(error: &std::io::Error, program: &str) -> SpawnError {
     SpawnError::refused(refusal)
 }
 
-/// The IDs a child takes, as the kernel's types, made before the fork.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-struct Ids {
-    uid: rustix::process::Uid,
-    gid: rustix::process::Gid,
-    groups: Vec<rustix::process::Gid>,
-}
-
-/// What the hook between fork and exec does, prepared before the fork so it allocates nothing.
-struct Hook {
-    /// The file through which the child enters its command's cgroup.
-    door: Option<OwnedFd>,
-    /// A child that cannot enter does not run.
-    must_enter: bool,
-    pty: bool,
-    oom_score_adj: Option<Vec<u8>>,
-    ids: Option<Ids>,
-}
-
-/// What a child that could not enter its command's cgroup answers: only a number comes back from
-/// it, and no step of a start fails with this one.
-const NOT_ENTERED: i32 = libc::EOWNERDEAD;
-
-impl Hook {
-    /// Runs in the child between fork and exec: system calls only.
-    fn run(&self) -> std::io::Result<()> {
-        if let Some(door) = &self.door {
-            let entered = rustix::io::write(door, b"0");
-            if self.must_enter && entered.is_err() {
-                return Err(std::io::Error::from_raw_os_error(NOT_ENTERED));
-            }
-        }
-        if self.pty {
-            rustix::process::setsid()?;
-            rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
-        }
-        if let Some(value) = &self.oom_score_adj {
-            let fd = rustix::fs::open(
-                c"/proc/self/oom_score_adj",
-                rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )?;
-            rustix::io::write(&fd, value)?;
-        }
-        #[cfg(target_os = "linux")]
-        if let Some(ids) = &self.ids {
-            // The groups are set before the IDs drop the right to change them. In the forked
-            // child the calling thread is the whole process.
-            rustix::thread::set_thread_groups(&ids.groups)?;
-            rustix::thread::set_thread_res_gid(ids.gid, ids.gid, ids.gid)?;
-            rustix::thread::set_thread_res_uid(ids.uid, ids.uid, ids.uid)?;
-        }
-        Ok(())
-    }
-}
-
 /// Starts a process: in the agent's sentry in a sentry guest (the sentry's start and the request
 /// on a birth thread), else on a birth thread of its own.
 pub fn start(
@@ -433,40 +384,26 @@ pub fn start(
     Box::pin(async move { drive(started.await??) })
 }
 
-/// The file that a look for `program` in the directories of `path` finds first, as `execvp` would.
-/// None for a name with a slash, where none is found, and past a directory that is not absolute:
-/// that one is the child's to look in, from its own directory.
-fn on_path(program: &str, path: &str) -> Option<std::path::PathBuf> {
-    if program.is_empty() || program.contains('/') {
-        return None;
-    }
-    for dir in path.split(':') {
-        if !dir.starts_with('/') {
-            return None;
-        }
-        let file = std::path::Path::new(dir).join(program);
-        if file.is_file() && rustix::fs::access(&file, rustix::fs::Access::EXEC_OK).is_ok() {
-            return Some(file);
-        }
-    }
-    None
-}
-
 /// Builds and starts a process, on a birth thread.
 pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, SpawnError> {
-    match &spec.confinement {
-        None | Some(Confinement::None(_)) => {}
+    let unsupported = |why| SpawnError::refused(agentrun_agent_core::unsupported(why));
+    let (confine, sandbox) = match &spec.confinement {
+        None | Some(Confinement::None(_)) => (Confine::Free, None),
         Some(Confinement::Kernel(_)) => {
-            return Err(SpawnError::refused(agentrun_agent_core::unsupported(
-                "this guest was not built with the sentry",
-            )));
+            return Err(unsupported("this guest was not built with the sentry"));
         }
-        Some(_) => {
-            return Err(SpawnError::refused(agentrun_agent_core::unsupported(
-                "this agent confines no process yet",
-            )));
+        Some(_) if !cfg!(target_os = "linux") => {
+            return Err(unsupported("only a Linux kernel confines a process"));
         }
-    }
+        Some(Confinement::Hardened(_)) => {
+            let hardened = Confine::Hardened {
+                filter: crate::confine::filter(),
+                privileged: launcher.privileged,
+            };
+            (hardened, None)
+        }
+        Some(Confinement::Sandbox(asked)) => (Confine::NoNewPrivileges, Some(asked.clone())),
+    };
     // Two looks at the files' versions: their text is read again only once it changed.
     let (passwd, group) = launcher.users.read();
     let identity: Identity =
@@ -476,29 +413,16 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
             "this agent cannot change a process's user",
         )));
     }
+    if sandbox.is_some() && identity.is_root() {
+        return Err(SpawnError::refused(agentrun_agent_core::invalid(
+            "a sandboxed process runs as a user other than root",
+        )));
+    }
     let program = spec.argv[0].clone();
     let environment = environment(std::env::vars(), &spec.env, &identity);
-    // Root's program is found here, by its path: the standard library starts a child of its own
-    // environment without a copy of the agent's page tables only where it has no name to look
-    // up. Another user's is looked up by the child, as that user.
-    let found = (identity.is_root())
-        .then(|| environment.iter().find(|(name, _)| name == "PATH"))
-        .flatten()
-        .and_then(|(_, path)| on_path(&program, path));
-    let mut command = match &found {
-        Some(path) => {
-            let mut command = Command::new(path);
-            command.arg0(&program);
-            command
-        }
-        None => Command::new(&program),
-    };
-    command.args(&spec.argv[1..]);
-    command.env_clear();
-    command.envs(environment);
     // The home where the agent can enter it (the child changes directory before it takes the
     // identity's IDs), else the root.
-    let cwd = spec.cwd.clone().unwrap_or_else(|| {
+    let directory = spec.cwd.clone().unwrap_or_else(|| {
         let home = std::path::Path::new(&identity.home);
         if home.is_dir() && rustix::fs::access(home, rustix::fs::Access::EXEC_OK).is_ok() {
             identity.home.clone()
@@ -506,7 +430,6 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
             "/".to_string()
         }
     });
-    command.current_dir(&cwd);
     let (tree, door) = tree_of(launcher, &spec)?.unzip();
     let hook = Hook {
         door,
@@ -522,61 +445,156 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
                 .map(|gid| rustix::process::Gid::from_raw(*gid))
                 .collect(),
         }),
+        confine,
     };
-    let mut master = None;
-    match spec.kind {
-        LaunchKind::Pipes => {
-            command
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            command.process_group(0);
-        }
+    let refused = |error: std::io::Error| spawn_refusal(&error, &program);
+    let (stdio, streams) = match spec.kind {
+        LaunchKind::Pipes => pipes().map_err(refused)?,
         LaunchKind::Pty { rows, columns } => {
             // Root's terminal is root's already.
             let owner = (launcher.privileged && !identity.is_root())
                 .then(|| rustix::process::Uid::from_raw(identity.uid));
-            let (pty_master, slave) =
-                open_pty(rows, columns, owner).map_err(|error| spawn_refusal(&error, &program))?;
-            let clone = |fd: &OwnedFd| {
-                fd.try_clone()
-                    .map_err(|error| spawn_refusal(&error, &program))
-            };
-            command
-                .stdin(Stdio::from(clone(&slave)?))
-                .stdout(Stdio::from(clone(&slave)?))
-                .stderr(Stdio::from(slave));
-            master = Some(pty_master);
+            let (master, slave) = open_pty(rows, columns, owner).map_err(refused)?;
+            let clone = || slave.try_clone().map_err(refused);
+            ([clone()?, clone()?, slave], Streams::Pty { master })
         }
-    }
-    let needs_hook =
-        hook.door.is_some() || hook.pty || hook.oom_score_adj.is_some() || hook.ids.is_some();
-    if needs_hook {
-        install_hook(&mut command, hook);
-    }
-    let born = Instant::now();
-    let mut child = command
-        .spawn()
-        .map_err(|error| spawn_refusal(&error, &program))?;
-    let pid = child.id();
-    let watch = ExitWatch::new(pid);
-    let streams = match master {
-        None => Streams::Pipes {
-            stdin: child.stdin.take().map(OwnedFd::from),
-            stdout: child.stdout.take().map(OwnedFd::from),
-            stderr: child.stderr.take().map(OwnedFd::from),
-        },
-        Some(master) => Streams::Pty { master },
     };
+    let boxed = match sandbox {
+        Some(asked) => {
+            // A command of a workspace works in it, unless it names another place.
+            let directory = match (&spec.cwd, &asked.workspace_id) {
+                (None, Some(_)) => crate::bubble::WORKSPACE.to_owned(),
+                _ => directory,
+            };
+            sandboxed(launcher, &asked, &hook, directory, spec.argv)?
+        }
+        None => Boxed {
+            argv: spec.argv,
+            kept: Vec::new(),
+            directory,
+            sandbox: None,
+            workspace: None,
+        },
+    };
+    let born = Instant::now();
+    let launch = Launch {
+        argv: boxed.argv,
+        environment,
+        directory: boxed.directory,
+        stdio,
+        kept: boxed.kept,
+        hook,
+    };
+    let (child, watch) = crate::launch::start(launch).map_err(refused)?;
     Ok(Started {
-        pid,
+        pid: child.id(),
         streams,
         child: Newborn(Some(child)),
-        watch: watch.map_err(undriven)?,
+        watch: ExitWatch(watch),
         born,
         oom: Arc::clone(&launcher.oom),
         tree,
+        sandbox: boxed.sandbox,
+        workspace: boxed.workspace,
     })
+}
+
+/// A command as the child runs it.
+struct Boxed {
+    argv: Vec<String>,
+    kept: Vec<OwnedFd>,
+    directory: String,
+    sandbox: Option<Sandbox>,
+    workspace: Option<Held>,
+}
+
+/// What is kept of a sandbox while its process runs.
+#[derive(Debug)]
+struct Sandbox {
+    /// What bubblewrap tells of the command.
+    #[cfg(target_os = "linux")]
+    status: crate::bubble::Status,
+    /// How long the process may run.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    most: Duration,
+}
+
+/// `argv` in the sandbox that `asked` names.
+#[cfg(target_os = "linux")]
+fn sandboxed(
+    launcher: &Launcher,
+    asked: &SandboxConfinement,
+    hook: &Hook,
+    directory: String,
+    argv: Vec<String>,
+) -> Result<Boxed, SpawnError> {
+    let unsupported = |why| SpawnError::refused(agentrun_agent_core::unsupported(why));
+    if !launcher.bubblewrap.is_file() {
+        return Err(unsupported("the guest's tools have no bubblewrap"));
+    }
+    let workspace = match (&asked.workspace_id, &launcher.workspaces) {
+        (None, _) => None,
+        (Some(id), Some(workspaces)) => Some(
+            workspaces
+                .hold_for_process(id)
+                .map_err(SpawnError::refused)?,
+        ),
+        (Some(_), None) => return Err(unsupported("this guest has no workspaces")),
+    };
+    let wrapped = crate::bubble::wrap(
+        &launcher.bubblewrap,
+        &crate::bubble::Asked {
+            network: asked.network,
+            workspace: workspace.as_ref().map(|held| held.view.as_str()),
+            pty: hook.pty,
+            directory: &directory,
+        },
+        argv,
+    )
+    .map_err(|error| {
+        let refusal = format!("cannot make a sandbox ready: {error}");
+        SpawnError::refused(agentrun_agent_core::internal(refusal))
+    })?;
+    Ok(Boxed {
+        argv: wrapped.argv,
+        kept: wrapped.kept,
+        // bubblewrap enters the command's own directory, in the sandbox.
+        directory: "/".to_owned(),
+        sandbox: Some(Sandbox {
+            status: wrapped.status,
+            most: Duration::from_millis(asked.timeout_ms.into()),
+        }),
+        workspace,
+    })
+}
+
+/// Another system's start refuses every sandbox before this.
+#[cfg(not(target_os = "linux"))]
+fn sandboxed(
+    _launcher: &Launcher,
+    _asked: &SandboxConfinement,
+    _hook: &Hook,
+    _directory: String,
+    _argv: Vec<String>,
+) -> Result<Boxed, SpawnError> {
+    Err(SpawnError::refused(agentrun_agent_core::unsupported(
+        "only a Linux kernel confines a process",
+    )))
+}
+
+/// A child's input, output and errors as pipes: the child's ends, and the agent's.
+fn pipes() -> std::io::Result<([OwnedFd; 3], Streams)> {
+    let (child_input, stdin) = std::io::pipe()?;
+    let (stdout, child_output) = std::io::pipe()?;
+    let (stderr, child_errors) = std::io::pipe()?;
+    Ok((
+        [child_input.into(), child_output.into(), child_errors.into()],
+        Streams::Pipes {
+            stdin: stdin.into(),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        },
+    ))
 }
 
 /// The cgroup of a command whose end reaches everything it started, and the way into it. Where
@@ -613,11 +631,11 @@ fn not_held(why: &str) -> SpawnError {
 
 /// A child that nobody drives yet. One that nobody comes to drive is ended with its group and
 /// reaped: it would run unseen, and nobody else waits for a child of the agent's own.
-struct Newborn(Option<std::process::Child>);
+struct Newborn(Option<Child>);
 
 impl Newborn {
     /// The child, which is watched from now on.
-    fn taken(mut self) -> Option<std::process::Child> {
+    fn taken(mut self) -> Option<Child> {
         self.0.take()
     }
 }
@@ -629,8 +647,8 @@ impl Drop for Newborn {
         };
         if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
         }
-        let _ = child.kill();
         let reaped = std::thread::Builder::new()
             .name("agentrun-reap".to_owned())
             .spawn(move || {
@@ -647,9 +665,9 @@ impl Drop for Newborn {
 /// A child's descriptors, as the birth thread hands them over.
 enum Streams {
     Pipes {
-        stdin: Option<OwnedFd>,
-        stdout: Option<OwnedFd>,
-        stderr: Option<OwnedFd>,
+        stdin: OwnedFd,
+        stdout: OwnedFd,
+        stderr: OwnedFd,
     },
     Pty {
         master: OwnedFd,
@@ -665,6 +683,8 @@ pub struct Started {
     born: Instant,
     oom: Arc<OomRecord>,
     tree: Option<RunTree>,
+    sandbox: Option<Sandbox>,
+    workspace: Option<Held>,
 }
 
 impl std::fmt::Debug for Started {
@@ -691,6 +711,8 @@ pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
         born,
         oom,
         tree,
+        sandbox,
+        workspace,
     } = started;
     let watched = watch.on_runtime().map_err(undriven)?;
     let mut pty = None;
@@ -701,10 +723,7 @@ pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
             stdout,
             stderr,
         } => {
-            let stream = |fd: Option<OwnedFd>| -> Result<FdStream, SpawnError> {
-                let fd = fd.ok_or_else(|| undriven(std::io::ErrorKind::NotFound.into()))?;
-                FdStream::new(fd, false).map_err(undriven)
-            };
+            let stream = |fd: OwnedFd| FdStream::new(fd, false).map_err(undriven);
             (
                 Some(Box::new(stream(stdin)?)),
                 vec![
@@ -743,19 +762,10 @@ pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
             born,
             oom,
             tree: Mutex::new(tree),
+            sandbox: Mutex::new(sandbox),
+            workspace: Mutex::new(workspace),
         }),
     })
-}
-
-#[allow(unsafe_code)]
-fn install_hook(command: &mut Command, hook: Hook) {
-    use std::os::unix::process::CommandExt;
-    // SAFETY: the hook runs in the forked child before exec. It makes system calls only through
-    // rustix's raw calls on data prepared before the fork, takes no lock and allocates nothing,
-    // so it is async-signal-safe.
-    unsafe {
-        command.pre_exec(move || hook.run());
-    }
 }
 
 /// Opens a PTY of `rows` by `columns`: its master and its slave, which is `owner`'s where one is
@@ -823,11 +833,12 @@ pub fn exit_code(exited: Option<i32>, signal: Option<i32>) -> i64 {
 }
 
 /// Watches a leader's end: its pidfd on Linux.
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
-struct ExitWatch {
-    #[cfg(target_os = "linux")]
-    pidfd: OwnedFd,
-}
+struct ExitWatch(OwnedFd);
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct ExitWatch(());
 
 /// A watch the runtime wakes: a start is answered only once its end is sure to be seen.
 #[cfg(target_os = "linux")]
@@ -838,25 +849,14 @@ struct Watched;
 
 #[cfg(target_os = "linux")]
 impl ExitWatch {
-    fn new(pid: u32) -> std::io::Result<ExitWatch> {
-        let pid = rustix::process::Pid::from_raw(pid as i32)
-            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
-        let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())?;
-        Ok(ExitWatch { pidfd })
-    }
-
     /// Must run on the runtime.
     fn on_runtime(self) -> std::io::Result<Watched> {
-        register(self.pidfd, tokio::io::Interest::READABLE)
+        register(self.0, tokio::io::Interest::READABLE)
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 impl ExitWatch {
-    fn new(_pid: u32) -> std::io::Result<ExitWatch> {
-        Ok(ExitWatch {})
-    }
-
     fn on_runtime(self) -> std::io::Result<Watched> {
         Ok(Watched)
     }
@@ -878,7 +878,7 @@ enum Leader {
 /// A started process's handle.
 struct LinuxProcess {
     pid: u32,
-    child: Mutex<Option<std::process::Child>>,
+    child: Mutex<Option<Child>>,
     watch: Mutex<Option<Watched>>,
     pty: Option<OwnedFd>,
     /// Held over each signal: once the leader is reaped, its PID may be another process's.
@@ -889,6 +889,11 @@ struct LinuxProcess {
     /// The cgroup of a command that ends with everything it started, until nothing is left in it.
     /// Taken under `leader`'s lock.
     tree: Mutex<Option<RunTree>>,
+    /// The sandbox it runs in, until somebody waits for its end.
+    sandbox: Mutex<Option<Sandbox>>,
+    /// The workspace it has, until it is reaped. What a sandbox that was killed still has running
+    /// dies with it, and writes no more than the call it is in.
+    workspace: Mutex<Option<Held>>,
 }
 
 impl LinuxProcess {
@@ -940,9 +945,12 @@ impl ProcessControl for LinuxProcess {
     fn exited(&self) -> BoxFuture<ExitInfo> {
         let watch = self.watch.lock().take();
         let child = self.child.lock().take();
+        let sandbox = self.sandbox.lock().take();
+        let born = self.born;
         Box::pin(async move {
-            match (watch, child) {
-                (Some(watch), Some(child)) => wait_leader(watch, child).await,
+            match (watch, child, sandbox) {
+                (Some(watch), Some(child), None) => wait_leader(watch, child).await,
+                (Some(watch), Some(_), Some(sandbox)) => wait_sandbox(watch, sandbox, born).await,
                 _ => std::future::pending().await,
             }
         })
@@ -981,6 +989,7 @@ impl ProcessControl for LinuxProcess {
         }
         left |= tree.is_some();
         *leader = Leader::Reaped { left };
+        drop(self.workspace.lock().take());
     }
 
     fn end_left(&self) -> bool {
@@ -1014,11 +1023,60 @@ impl ProcessControl for LinuxProcess {
 }
 
 #[cfg(target_os = "linux")]
-async fn wait_leader(readable: Watched, child: std::process::Child) -> ExitInfo {
+async fn wait_leader(readable: Watched, _child: Child) -> ExitInfo {
+    match leader_ended(&readable).await {
+        Ok(status) => ExitInfo::ended(exit_code(status.exit_status(), status.terminating_signal())),
+        Err(lost) => lost,
+    }
+}
+
+/// Waits for the end of a sandbox's process and ends one that runs at its deadline. The end of
+/// bubblewrap is the command's only where the command ran: it says so itself, and one that was
+/// killed says nothing.
+#[cfg(target_os = "linux")]
+async fn wait_sandbox(readable: Watched, sandbox: Sandbox, born: Instant) -> ExitInfo {
+    let deadline = tokio::time::Instant::from_std(born + sandbox.most);
+    let status = match tokio::time::timeout_at(deadline, leader_ended(&readable)).await {
+        Ok(ended) => ended,
+        Err(_) => {
+            // Everything in the sandbox dies with its bubblewrap.
+            let _ = rustix::process::pidfd_send_signal(
+                readable.get_ref(),
+                rustix::process::Signal::KILL,
+            );
+            leader_ended(&readable).await
+        }
+    };
+    let status = match status {
+        Ok(status) => status,
+        Err(lost) => return lost,
+    };
+    if let Some(signal) = status.terminating_signal() {
+        return ExitInfo::ended(exit_code(None, Some(signal)));
+    }
+    match sandbox.status.command_ended() {
+        Some(code) => ExitInfo::ended(code),
+        None => ExitInfo::unknown(format!(
+            "the sandbox did not run the command: bubblewrap ended with {} and says why in the \
+             process's errors",
+            status.exit_status().unwrap_or(-1)
+        )),
+    }
+}
+
+/// Another system starts no sandbox.
+#[cfg(not(target_os = "linux"))]
+async fn wait_sandbox(_watch: Watched, _sandbox: Sandbox, _born: Instant) -> ExitInfo {
+    ExitInfo::unknown("only a Linux kernel confines a process")
+}
+
+/// Waits for a leader's end and leaves its status to be taken; an error is what to tell of an end
+/// that is not known.
+#[cfg(target_os = "linux")]
+async fn leader_ended(readable: &Watched) -> Result<rustix::process::WaitIdStatus, ExitInfo> {
     use rustix::process::{WaitId, WaitIdOptions, waitid};
 
-    // The child's status is ours: std never reaps a child it is not asked to wait for.
-    drop(child);
+    // The pidfd tells of its end; its status is taken once its output drained.
     loop {
         let Ok(mut guard) = readable.readable().await else {
             // The runtime ends, and the agent with it: the process may still run.
@@ -1029,21 +1087,19 @@ async fn wait_leader(readable: Watched, child: std::process::Child) -> ExitInfo 
             WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
         );
         match looked {
-            Ok(Some(status)) => {
-                let code = exit_code(status.exit_status(), status.terminating_signal());
-                return ExitInfo::ended(code);
-            }
+            Ok(Some(status)) => return Ok(status),
             Ok(None) => guard.clear_ready(),
             Err(rustix::io::Errno::INTR) => {}
             Err(error) => {
-                return ExitInfo::unknown(format!("the exit status is lost: {error}"));
+                let lost = ExitInfo::unknown(format!("the exit status is lost: {error}"));
+                return Err(lost);
             }
         }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
-async fn wait_leader(_watch: Watched, mut child: std::process::Child) -> ExitInfo {
+async fn wait_leader(_watch: Watched, mut child: Child) -> ExitInfo {
     // Without pidfds a thread waits for the child, which consumes its status at once.
     let (done, result) = oneshot::channel();
     let spawned = std::thread::Builder::new()

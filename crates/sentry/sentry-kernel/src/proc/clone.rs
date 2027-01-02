@@ -705,7 +705,10 @@ fn start(
     super::sched::start_thread(&*host, &thread);
     let mut ctx = ThreadContext::new(kernel, Arc::clone(&thread), process, space);
     ctx.regs = regs;
-    let _ = host.fpu_set(fpu.as_deref());
+    if host.fpu_set(fpu.as_deref()).is_err() {
+        // The sentry thread may have served another task, whose state it still holds.
+        let _ = host.fpu_set(None);
+    }
     run(&mut ctx);
     thread.old_space.let_go();
     thread.set_host_tid(0);

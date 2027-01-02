@@ -87,11 +87,14 @@ suites=(
     "agentrun-image-tools|--lib|the_build_makes_the_writable_disk"
     "agentrun-linux-agent|--lib|in_a_mount_namespace"
     "agentrun-linux-agent|--lib|in_a_cgroup_of_its_own"
+    "agentrun-linux-agent|--lib|as_another_user"
     "agentrun-capability|--lib|probe"
+    "agentrun-daemon|--lib|on_a_hub_of_its_own"
     "agentrun-daemon|--test children|"
     "agentrun-daemon|--test pings|"
     "agentrun-daemon|--test datagrams|"
     "agentrun-daemon|--test connections|"
+    "agentrun-daemon|--test remote_reads|"
 )
 
 # unlisted_skips <suite> <list> < <log>: the skips of the log that no line of the list names.

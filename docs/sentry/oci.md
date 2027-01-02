@@ -747,6 +747,13 @@ that run natively alone, in the guest's own namespaces and outside every sentry.
 `/sys/fs/cgroup` for its run where the guest has none, and the CRI drill starts containerd itself, in the background, and waits up
 to 10 s for its socket. Nothing reaches a registry: the assets come as one archive beside the workloads.
 
+The drills are one program, `scripts/sentry-census/oci/files/oci_drills.py`, and a workload for each: `oci-commands`, `oci-console`,
+`oci-unfinished-create`, `oci-places`, `oci-memory-limit`, `oci-user-namespace` and `oci-cri-pod`. The census's runner takes them with
+`--extra scripts/sentry-census/oci --oci <runtime>`, and the archive, which `scripts/guest/build-oci-drill-assets.sh` builds, with
+`--oci-assets`; `--workloads` names the ones to run. A check prints `<label>: ok` or `<label>: FAIL (<detail>)`, and any `FAIL` is the
+status 1 of its drill, which the census's gate judges as it does every workload. A drill's containers share a root that is an overlay
+over the guest's own, its writes in memory, and each drill ends by finding no sentry, mount, cgroup or index entry left.
+
 | Item | Rule |
 |---|---|
 | The assets | containerd 2.2.2's static release (`containerd`, `ctr`, the runc v2 shim `containerd-shim-runc-v2`), crictl 1.37.0, the CNI plugins `bridge`, `host-local`, `loopback` and `portmap` of 1.10.0 in `/opt/cni/bin`, and an image archive of `registry.k8s.io/pause:3.10` and `docker.io/library/alpine:3.20`, imported with `ctr -n k8s.io images import` before the pod. Each build records the digests |

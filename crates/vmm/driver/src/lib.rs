@@ -59,9 +59,10 @@ pub use boot_line::{BootLine, GuestFamily, GuestNetwork, KernelFeatures};
 pub use driver::{
     BalloonRequest, ByteRun, Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile,
     CreateRequest, CutBase, DiskCut, DiskCutRequest, DiskFate, Driver, Ended, GivenBack,
-    HandleBack, JailClaim, MemoryForm, MemoryImageLayout, MemorySource, ProbeLine, ProbeReport,
-    ResizeRequest, Resized, RestoreRequest, RootCut, Round, RoundRequest, ShadowPages, ShedRequest,
-    SnapshotDescription, StartRequest, UsageRead, Vm, VmIo, VmShape, VmUsage,
+    GuestDiscards, GuestPager, HandleBack, JailClaim, MemoryForm, MemoryImageLayout, MemorySource,
+    PagedVmm, ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, RootCut, Round,
+    RoundRequest, ShadowPages, ShedRequest, SnapshotDescription, StartRequest, StockDepth,
+    UsageRead, Vm, VmIo, VmShape, VmUsage,
 };
 pub use endpoint::{
     BorrowedEndpoint, EndpointKind, EndpointOwner, FileIdentity, NetworkAttachment,

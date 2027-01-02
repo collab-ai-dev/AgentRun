@@ -64,12 +64,12 @@ DR-467, DR-476 and DR-488, and its issues 088, 094, 471, 483, 526, 528, 530, 533
 | Qualification | Capture room tests |
 | Reversal | A quiet-host measurement where the write dominates the stop after rounds |
 
-### MM-5. A restore maps local files or a shared memory device; the pager is off
+### MM-5. A restore maps local files or a shared memory device; the pager is off by default
 
 | Field | Record |
 |---|---|
 | Problem | Restores must share pages and start without a user-space fault server on the path |
-| Baseline | A restore maps the base file and local layers, or a ublk memory device for remote parts ([decisions/ublk.md](ublk.md)); the `userfaultfd` pager is built and off ([node/memory/README.md](../node/memory/README.md)) |
+| Baseline | A restore maps the base file and local layers, or a ublk memory device for remote parts ([decisions/ublk.md](ublk.md)); the `userfaultfd` pager is off by default, and where it is on it serves only a host that has no device ([node/memory/layers.md](../node/memory/layers.md#when-a-pager-serves)) |
 | Alternatives | A pager (private anonymous pages share no cache; every VMM holds a `userfaultfd`; Cloud Hypervisor has none); an eager or copied restore |
 | Cost | A device restore is slower than a restore over filled local parts (M-31) |
 | Failure | A device read error fails that access with `EIO`; a failed queue ends its members |

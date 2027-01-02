@@ -90,7 +90,7 @@ pub const OTHER_BACKEND: &str = "another backend only: ";
 
 /// The prefix of the answer of a scenario that needs a node built with its kill points' symbols
 /// (a debug or symbol-carrying build): a stripped node has no function to break at.
-pub const NEEDS_KILL_POINTS: &str = "a node built with its kill points' symbols only: ";
+pub const NEEDS_KILL_POINTS: &str = "a node whose symbols are kept only: ";
 
 /// The backend a run's nodes run over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -663,6 +663,20 @@ pub fn remove_network_names(node: &str) {
     }
 }
 
+/// The unit that runs the remote process.
+const REMOTE_UNIT: &str = include_str!("../../../../../deploy/systemd/agentrund-remote.service");
+
+/// The bounding set that `unit` leaves its process, as `setpriv` takes it.
+fn bounding_set(unit: &str) -> String {
+    let named = unit
+        .lines()
+        .filter_map(|line| line.strip_prefix("CapabilityBoundingSet="));
+    let rights = named
+        .flat_map(str::split_whitespace)
+        .map(|right| format!(",+{}", right.trim_start_matches("CAP_").to_lowercase()));
+    format!("-all{}", rights.collect::<String>())
+}
+
 /// How a node's process is started.
 #[derive(Clone, Copy, Debug)]
 enum Launch<'a> {
@@ -671,6 +685,9 @@ enum Launch<'a> {
     Root(Option<&'a Path>),
     /// As root, stopped before its `exec` until a debugger continues it.
     Stopped,
+    /// As root with the rights of the remote process's unit, in a mount namespace whose
+    /// `/dev/ublk-control` takes no command.
+    NoDevices,
     /// As the network account of this UID.
     Net(u32),
 }
@@ -701,6 +718,13 @@ impl Proc {
     /// process before the daemon runs, and continues it.
     pub fn spawn_stopped(args: &[&str], log: &Path, notify: Option<&Path>) -> Result<Proc, String> {
         Proc::spawn_as(args, log, notify, Launch::Stopped)
+    }
+
+    /// Starts the remote process with `args` as its unit does on a host without the driver of devices
+    /// in user space: in a mount namespace of its own, where the driver's control file is one that
+    /// takes no command.
+    pub fn spawn_without_devices(args: &[&str], log: &Path) -> Result<Proc, String> {
+        Proc::spawn_as(args, log, None, Launch::NoDevices)
     }
 
     /// The network process, run as its unit runs it: the network account, with
@@ -752,6 +776,19 @@ impl Proc {
             Launch::Stopped => {
                 let mut command = Command::new("bash");
                 command.args(["-c", r#"kill -STOP "$$"; exec "$@""#, "_"]);
+                command.arg(&kit.agentrund);
+                command
+            }
+            Launch::NoDevices => {
+                let mut command = Command::new("unshare");
+                command.args(["--mount", "--propagation", "private", "bash", "-c"]);
+                // A host without the driver has no such file to lay another over.
+                command.arg(
+                    r#"f=/dev/ublk-control; [ ! -e $f ] || mount --bind /dev/zero $f || exit; exec "$@""#,
+                );
+                // With no right that its unit does not leave it.
+                command.args(["_", "setpriv", "--no-new-privs", "--bounding-set"]);
+                command.arg(bounding_set(REMOTE_UNIT)).arg("--");
                 command.arg(&kit.agentrund);
                 command
             }
@@ -924,9 +961,54 @@ pub fn reached_at_start(name: &str) -> bool {
     name == "AD1"
 }
 
-/// Why no kill point can be armed in the run's nodes, probed once: a node binary stripped of
-/// its symbols has no kill point function to break at. None where the binary carries them, and
-/// on the simulated backend.
+fn readelf(what: &str, file: &Path) -> Result<String, String> {
+    let output = Command::new("readelf")
+        .args([what, "-W"])
+        .arg(file)
+        .output()
+        .map_err(|e| format!("readelf {}: {e}", file.display()))?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// The ID that the linker gave the build of `file`, which both parts of a split program have.
+fn build_id(file: &Path) -> Result<String, String> {
+    readelf("-n", file)?
+        .lines()
+        .find_map(|line| line.split_once("Build ID:"))
+        .map(|(_, id)| id.trim().to_owned())
+        .ok_or_else(|| format!("{} has no build ID", file.display()))
+}
+
+/// The file that names the functions of `binary`: itself, or `<binary>.debug` beside it, which
+/// holds the symbols that were taken off a release program. A debugger takes them from there too.
+pub(crate) fn symbols_of(binary: &Path) -> Result<PathBuf, String> {
+    if readelf("-S", binary)?.contains(" .symtab ") {
+        return Ok(binary.to_path_buf());
+    }
+    let mut kept = binary.as_os_str().to_owned();
+    kept.push(".debug");
+    let kept = PathBuf::from(kept);
+    if !kept.is_file() {
+        return Err(format!(
+            "{} was stripped of its symbols, and no {} holds them (scripts/keep-symbols.sh)",
+            binary.display(),
+            kept.display()
+        ));
+    }
+    let (of_binary, of_kept) = (build_id(binary)?, build_id(&kept)?);
+    if of_binary != of_kept {
+        return Err(format!(
+            "{} holds the symbols of another build than {}",
+            kept.display(),
+            binary.display()
+        ));
+    }
+    Ok(kept)
+}
+
+/// Why no kill point can be armed in the run's nodes, probed once: a debugger finds the function
+/// of one by its symbol, which the node's binary carries or the file beside it. None where one of
+/// them does, and on the simulated backend.
 pub fn kill_points_unarmable() -> Option<String> {
     static PROBED: OnceLock<Option<String>> = OnceLock::new();
     PROBED
@@ -940,15 +1022,19 @@ pub fn kill_points_unarmable() -> Option<String> {
             };
             // The mangled path of the kill points' module.
             const MARK: &[u8] = b"13agentrun_node2kp";
-            match std::fs::read(&binary) {
+            let symbols = match symbols_of(&binary) {
+                Ok(symbols) => symbols,
+                Err(why) => return Some(format!("{NEEDS_KILL_POINTS}{why}")),
+            };
+            match std::fs::read(&symbols) {
                 Ok(bytes) if bytes.windows(MARK.len()).any(|w| w == MARK) => None,
                 Ok(_) => Some(format!(
-                    "{NEEDS_KILL_POINTS}{} carries no kill point symbol (a stripped release build)",
-                    binary.display()
+                    "{NEEDS_KILL_POINTS}{} names no kill point",
+                    symbols.display()
                 )),
                 Err(error) => Some(format!(
                     "{NEEDS_KILL_POINTS}{} is not readable: {error}",
-                    binary.display()
+                    symbols.display()
                 )),
             }
         })
@@ -972,6 +1058,10 @@ struct Debugger {
     /// The process debugged and the breakpoint's address there.
     target: Mutex<Option<(u32, Arc<HeldSignal>)>>,
 }
+
+/// How long a debugger may take to set its breakpoint: a scenario that arms two still has the time
+/// to say which did not.
+const ARMED_WITHIN: Duration = Duration::from_secs(60);
 
 /// A kill point's held state and the condition its waiters sleep on.
 type HeldSignal = (Mutex<Held>, Condvar);
@@ -1010,6 +1100,25 @@ impl Drop for Debugger {
             eprintln!("a kill point's debugger left its process unclean: {error}");
         }
     }
+}
+
+/// The threads of process `pid` by their state and, where one sleeps in the kernel, by where: a
+/// debugger waits for a thread in state `D` before it says anything.
+fn threads_of(pid: u32) -> String {
+    let mut counted = std::collections::BTreeMap::<String, usize>::new();
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let read = |name: &str| std::fs::read_to_string(task.path().join(name)).unwrap_or_default();
+        let status = read("status");
+        let state = status.lines().find_map(|line| line.strip_prefix("State:"));
+        let at = format!("{} at {}", state.unwrap_or("gone").trim(), read("wchan"));
+        *counted.entry(at).or_default() += 1;
+    }
+    let said = counted.iter().map(|(at, n)| format!("{n} {at}"));
+    said.collect::<Vec<_>>().join(", ")
 }
 
 /// Whether process `pid`, where it still runs, is traced by no one and holds no trap (`int3`)
@@ -1056,8 +1165,19 @@ pub struct KillPoint {
     name: &'static str,
     /// The function the breakpoint is set on.
     symbol: String,
+    /// What the debugger does once a thread reaches it.
+    there: There,
     state: Arc<HeldSignal>,
     gdb: Arc<Debugger>,
+}
+
+/// What a debugger does to the process whose thread reached its breakpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum There {
+    /// It kills it.
+    Kill,
+    /// It stops it, as a `SIGSTOP` does, and lets go of it.
+    Hold,
 }
 
 impl KillPoint {
@@ -1066,6 +1186,7 @@ impl KillPoint {
         KillPoint {
             name,
             symbol: kill_point_symbol(name),
+            there: There::Kill,
             state: Arc::default(),
             gdb: Arc::default(),
         }
@@ -1121,17 +1242,22 @@ impl KillPoint {
                 .args(["-ex", "handle SIGSTOP nostop noprint nopass"])
                 .args(["-ex", "set breakpoint pending on"]);
         }
+        command.args(["-ex", &format!("break {symbol}")]).args([
+            "-ex",
+            if stopped {
+                "signal SIGCONT"
+            } else {
+                "continue"
+            },
+        ]);
+        match self.there {
+            There::Kill => command.args(["-ex", "kill"]),
+            // The signal waits for the debugger, and stops the process once it is let go.
+            There::Hold => command
+                .args(["-ex", &format!("shell kill -STOP {pid}")])
+                .args(["-ex", "detach"]),
+        };
         let mut child = command
-            .args(["-ex", &format!("break {symbol}")])
-            .args([
-                "-ex",
-                if stopped {
-                    "signal SIGCONT"
-                } else {
-                    "continue"
-                },
-            ])
-            .args(["-ex", "kill"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1195,7 +1321,7 @@ impl KillPoint {
         *self.gdb.target.lock() = Some((pid, Arc::clone(&self.state)));
         let armed = {
             let (held, changed) = &*self.state;
-            let deadline = Instant::now() + Duration::from_secs(120);
+            let deadline = Instant::now() + ARMED_WITHIN;
             let mut guard = held.lock();
             while !guard.armed && !guard.ended {
                 if changed.wait_until(&mut guard, deadline).timed_out() {
@@ -1210,7 +1336,8 @@ impl KillPoint {
             Ok(())
         } else {
             Err(format!(
-                "the debugger did not arm {name} ({symbol}) in process {pid}"
+                "the debugger did not arm {name} ({symbol}) in process {pid}, whose threads are {}",
+                threads_of(pid)
             ))
         }
     }
@@ -1237,6 +1364,58 @@ impl KillPoint {
     /// The kill point's name.
     pub fn name(&self) -> &'static str {
         self.name
+    }
+}
+
+/// A process held at a function (`SIGSTOP`), so that others go on while it stands there. It goes on
+/// once this is released or dropped.
+#[derive(Debug)]
+pub struct Hold {
+    point: KillPoint,
+    pid: u32,
+}
+
+impl Hold {
+    /// Arms the hold of running process `pid` at its function `symbol`.
+    pub fn arm(pid: u32, name: &'static str, symbol: &str, log: &Path) -> Result<Hold, String> {
+        if let Some(why) = kill_points_unarmable() {
+            return Err(why);
+        }
+        let mut point = KillPoint::new(name);
+        point.symbol = symbol.to_owned();
+        point.there = There::Hold;
+        point.attach(pid, log, false)?;
+        Ok(Hold { point, pid })
+    }
+
+    /// Waits until a thread reached the function, and the process stands still.
+    pub fn wait_held(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        if !self.point.wait_held(timeout) {
+            return false;
+        }
+        let status = format!("/proc/{}/status", self.pid);
+        loop {
+            let stopped = std::fs::read_to_string(&status)
+                .is_ok_and(|text| text.contains("\nState:\tT (stopped)"));
+            if stopped || Instant::now() > deadline {
+                return stopped;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Lets the process go on.
+    pub fn release(&self) {
+        if let Some(pid) = rustix::process::Pid::from_raw(self.pid.cast_signed()) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::CONT);
+        }
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 

@@ -190,6 +190,11 @@ pub trait VmmHost: Send + Sync + fmt::Debug {
     /// Marks the end of hot work begun with [`VmmHost::begin_hot_work`].
     fn end_hot_work(&self) {}
 
+    /// How deep the stock is; none where the host keeps none.
+    fn stock_depth(&self) -> Option<agentrun_vmm_driver::StockDepth> {
+        None
+    }
+
     /// Ends the stock and stops its refill, at the node's stop.
     fn end_stock(&self) {}
 

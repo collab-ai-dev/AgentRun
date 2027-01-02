@@ -10,7 +10,10 @@
 # The binding and flat-derivation cases need a real read-only block device; the drill makes one on
 # its scratch (64 KiB of 0x5a, attached read-only) and detaches it before the unmount, failing the
 # run if the detach fails. The tests name their namespaces and cgroup tree by their own process,
-# so drills in other lanes share nothing with them.
+# so drills in other lanes share nothing with them. After the suites come the loads of guests on
+# the VMM's vsock device, which need no node either. A guest on a TAP, adopted by a driver that
+# replaces the one that started it and restored on a TAP of another namespace, needs a whole node:
+# the acceptance scenario `further.32-guest-network-over-restarts` has it, on either VMM.
 #
 # Every step is a PASS or FAIL line of <report>/summary.txt and the last line is its RESULT.
 set -uo pipefail
@@ -144,5 +147,11 @@ run_suite() {
 run_suite integration --test spawn --test binary --test resize_proof
 run_suite lib --lib
 
-acc_unported "a real VMM on a TAP of the test's own namespace, adopted by a driver that replaces the one that started it, and restored into a second namespace" \
-  "the driver crate tests adoption and TAP attachment against a fake Cloud Hypervisor API alone (tests/driver.rs)"
+# The loads on the VMM's vsock device; the guest's program is linked statically.
+guest_target="$(uname -m)-unknown-linux-musl"
+built="$(realpath -m "${CARGO_TARGET_DIR:-${PWD}/target}")"
+{ cargo build --locked -p agentrun-bench --bin agentrun-bench-vsock-device \
+  && cargo build --locked --release -p agentrun-bench-guest --target "${guest_target}"; } \
+  > "${report_dir}/vsock-device-build.log" 2>&1
+acc_vsock_device cloud-hypervisor "${cloud_hv}" "${kernel}" "${built}/debug/agentrun-bench-vsock-device" \
+  "${built}/${guest_target}/release/agentrun-bench-guest"

@@ -8,6 +8,17 @@ use agentrun_ublk_sys::abi::{
 };
 
 use crate::error::{Result, UnsupportedSnafu};
+use crate::request::errno;
+
+/// Whether `errno`, of the control file's open or of the first command on it, says that the host
+/// has no ublk driver. Another one is a failure of the process, and says nothing of the devices
+/// that an earlier process may have left to this one.
+pub fn says_no_driver(errno: i32) -> bool {
+    matches!(
+        errno,
+        errno::ENOENT | errno::ENXIO | errno::ENODEV | errno::EOPNOTSUPP
+    )
+}
 
 /// What the process uses of the driver: the host's decisions over the driver's feature word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

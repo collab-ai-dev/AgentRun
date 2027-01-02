@@ -5,6 +5,7 @@
 
 mod support;
 
+use agentrun_agent_core::AnswerData;
 use agentrun_agent_state::AgentBounds;
 use agentrun_guest_wire::AgentErrorCode;
 use agentrun_guest_wire::operations::{
@@ -647,4 +648,41 @@ async fn a_client_gives_its_transfers_up() {
     let again = opened(&client.answer(id).await);
     assert_eq!(again.offset, 0);
     assert_ne!(again.transfer_id, up);
+}
+
+#[tokio::test]
+async fn bytes_before_an_answer_come_in_their_order_and_end_with_it() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    for (id, whole) in [("w1", true), ("breaks-off", false)] {
+        let request = client
+            .request(id, "diff_workspace", Some(json!({"workspace_id": id})))
+            .await;
+        let mut frames = Vec::new();
+        let outcome = client.outcome(request, &mut frames).await;
+        let mut read = Vec::new();
+        for frame in frames {
+            let Event::ResponseData { id, offset, data } = frame else {
+                panic!("another frame: {frame:?}");
+            };
+            assert_eq!((id, offset), (request, read.len() as u64));
+            assert!(data.len() <= AnswerData::CHUNK);
+            read.extend_from_slice(&data);
+        }
+        assert_eq!(read.len(), AnswerData::CHUNK + 4);
+        assert!(read.ends_with(b"aend"));
+        match outcome {
+            Ok(answer) => {
+                assert!(whole);
+                assert_eq!(answer.operation, "workspace_diff");
+                let bytes = answer.payload.unwrap()["bytes"].as_u64();
+                assert_eq!(bytes, Some(read.len() as u64));
+            }
+            Err(error) => {
+                assert!(!whole);
+                assert_eq!(error.code, AgentErrorCode::Internal);
+            }
+        }
+    }
 }

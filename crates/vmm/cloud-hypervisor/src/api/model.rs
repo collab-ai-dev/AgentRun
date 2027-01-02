@@ -342,6 +342,14 @@ pub struct SnapshotBody {
     pub memory_skip_zero: bool,
 }
 
+/// `vm.pause-settled`'s body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct PauseSettled {
+    /// How long the requests of the VM's drives have to end, with the vCPUs running, before the
+    /// VMM refuses the pause.
+    pub settle_ms: u64,
+}
+
 /// `vm.local-cow-update`'s body: exactly one verb.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LocalCowUpdate {

@@ -311,17 +311,15 @@ fn a_device_s_shape_is_one_the_driver_takes() {
 }
 
 #[test]
-fn a_boot_over_a_served_disk_is_refused_while_it_is_not_built() {
-    for (text, key) in [
-        ("serve_held_images = true", "serve_held_images"),
-        (
-            "serve_overlay_startup_builds = true",
-            "serve_overlay_startup_builds",
-        ),
-    ] {
-        let block: RemoteBlockSettings = toml::from_str(text).unwrap();
-        assert_eq!(keys(|c| block.check(c)), [format!("remote_block.{key}")]);
-    }
+fn a_startup_build_over_a_served_disk_is_refused_while_it_is_not_built() {
+    let block = |text| toml::from_str::<RemoteBlockSettings>(text).unwrap();
+    let builds = block("serve_overlay_startup_builds = true");
+    assert_eq!(
+        keys(|c| builds.check(c)),
+        ["remote_block.serve_overlay_startup_builds"]
+    );
+    let boots = block("serve_held_images = true");
+    assert!(boots.serve_held_images && keys(|c| boots.check(c)).is_empty());
 }
 
 #[test]

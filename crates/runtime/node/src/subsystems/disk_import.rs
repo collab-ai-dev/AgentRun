@@ -16,11 +16,10 @@ use agentrun_cow::engine::{CowEngine, EngineOptions};
 use agentrun_error::BoxError;
 use agentrun_layer_codec::{ByteSource, ChainReader, PassBlocks, ReadScratch, SECTOR};
 use agentrun_publication::store::FileSource;
+use parking_lot::Mutex;
 
 use crate::error::EngineError;
-
-/// The bytes read and written at once.
-const CHUNK: u64 = 1 << 20;
+use crate::subsystems::shared_work::{CHUNK, Stretch, THREADS, batches, share_out};
 
 /// What a file is made from.
 #[derive(Clone, Copy, Debug)]
@@ -47,14 +46,14 @@ pub enum DiskContent<'a> {
 /// Asks for room for the bytes a file is about to have, before one of them is written.
 pub type AskRoom<'a> = dyn FnMut(u64) -> Result<(), BoxError> + 'a;
 
-fn failed(what: &'static str) -> impl FnOnce(BoxError) -> BoxError {
-    move |error| {
-        BoxError::new(EngineError::Subsystem {
-            subsystem: "disk import",
-            what,
-            error,
-            location: snafu::location!(),
-        })
+fn failed<E: agentrun_error::ErrorExt + Send + Sync + 'static>(
+    what: &'static str,
+) -> impl FnOnce(E) -> EngineError {
+    move |error| EngineError::Subsystem {
+        subsystem: "disk import",
+        what,
+        error: BoxError::new(error),
+        location: snafu::location!(),
     }
 }
 
@@ -75,39 +74,55 @@ fn io_failed<'a>(
 fn of<E: agentrun_error::ErrorExt + Send + Sync + 'static>(
     what: &'static str,
 ) -> impl FnOnce(E) -> BoxError {
-    move |error| failed(what)(BoxError::new(error))
+    move |error| BoxError::new(failed(what)(error))
+}
+
+/// Writes `stretches` of a disk, those marked as zeroed as owned zeros and the others as what `read`
+/// reads there, to the file that `engine` writes: by several threads where there is work for them
+/// and the node has places, each with an engine of its own over the file.
+fn copy_stretches(
+    stretches: impl Iterator<Item = Stretch<bool>>,
+    engine: &mut CowEngine,
+    read: impl Fn(u64, &mut [u8], &mut ReadScratch) -> Result<(), EngineError> + Sync,
+) -> Result<(), BoxError> {
+    let first = Mutex::new(engine);
+    let copied = share_out(&batches(stretches), |own| {
+        let attached = first.lock().attach();
+        let mut engine = attached.map_err(failed("open its file once more"))?;
+        let mut scratch = ReadScratch::new();
+        let mut buffer = vec![0u8; usize::try_from(CHUNK).unwrap_or(1 << 20)];
+        for (piece, zeroed) in own.flatten() {
+            let length = piece.end - piece.start;
+            if *zeroed {
+                (engine.discard(piece.start, length)).map_err(failed("zero a run"))?;
+                continue;
+            }
+            let bytes = buffer
+                .get_mut(..usize::try_from(length).unwrap_or(0))
+                .unwrap_or_default();
+            read(piece.start, bytes, &mut scratch)?;
+            (engine.write(piece.start, bytes)).map_err(failed("write a run"))?;
+        }
+        Ok(())
+    });
+    copied.map_err(BoxError::new)
 }
 
 /// Writes what `reader` maps of a disk of `size` bytes to `engine`: a data run as data and a
 /// zeroed run as an owned zero. A run past the disk's end is no byte of it.
-pub(crate) fn copy_layers<S: ByteSource>(
+pub(crate) fn copy_layers<S: ByteSource + Sync>(
     reader: &ChainReader<S>,
     engine: &mut CowEngine,
     size: u64,
 ) -> Result<(), BoxError> {
-    let mut scratch = ReadScratch::new();
-    let mut buffer = vec![0u8; usize::try_from(CHUNK).unwrap_or(1 << 20)];
-    for mapping in reader.view() {
-        let start = mapping.offset().saturating_mul(SECTOR);
+    let mapped = (reader.view().iter()).map(|mapping| {
         let end = mapping.end().saturating_mul(SECTOR).min(size);
-        let mut at = start;
-        while at < end {
-            let step = (end - at).min(CHUNK);
-            if mapping.zeroed() {
-                engine.discard(at, step).map_err(of("zero a run"))?;
-            } else {
-                let piece = buffer
-                    .get_mut(..usize::try_from(step).unwrap_or(0))
-                    .unwrap_or_default();
-                reader
-                    .read(at, piece, &mut scratch)
-                    .map_err(of("read a layer"))?;
-                engine.write(at, piece).map_err(of("write a run"))?;
-            }
-            at += step;
-        }
-    }
-    Ok(())
+        let run = mapping.offset().saturating_mul(SECTOR)..end;
+        (run, mapping.zeroed())
+    });
+    copy_stretches(mapped, engine, |at, bytes, scratch| {
+        (reader.read(at, bytes, scratch)).map_err(failed("read a layer"))
+    })
 }
 
 /// The bytes of data that `reader` maps of a disk of `size` bytes.
@@ -127,21 +142,10 @@ fn copy_chain(
     runs: &[Range<u64>],
     engine: &mut CowEngine,
 ) -> Result<(), BoxError> {
-    let mut buffer = vec![0u8; usize::try_from(CHUNK).unwrap_or(1 << 20)];
-    for run in runs {
-        let mut at = run.start * BLOCK;
-        let end = run.end * BLOCK;
-        while at < end {
-            let step = (end - at).min(CHUNK);
-            let piece = buffer
-                .get_mut(..usize::try_from(step).unwrap_or(0))
-                .unwrap_or_default();
-            content.read(at, piece).map_err(of("read a chain"))?;
-            engine.write(at, piece).map_err(of("write a run"))?;
-            at += step;
-        }
-    }
-    Ok(())
+    let held = (runs.iter()).map(|run| (run.start * BLOCK..run.end * BLOCK, false));
+    copy_stretches(held, engine, |at, bytes, _| {
+        (content.read(at, bytes)).map_err(failed("read a chain"))
+    })
 }
 
 /// Writes `content` as the sealed file `name` in the directory `dir`, over the image of holes
@@ -170,8 +174,9 @@ pub(crate) fn write_disk(
                 .map(|path| FileSource::open(path))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(of("open a layer"))?;
-            let reader = ChainReader::open_kept(document, sources, PassBlocks::for_a_pass())
-                .map_err(of("open a chain"))?;
+            let reader =
+                ChainReader::open_kept(document, sources, PassBlocks::for_a_pass_of(THREADS))
+                    .map_err(of("open a chain"))?;
             let size = document.virtual_size;
             room(mapped_bytes(&reader, size))?;
             let mut engine = begin(size)?;

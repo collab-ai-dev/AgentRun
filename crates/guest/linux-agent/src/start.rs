@@ -154,12 +154,15 @@ mod linux {
         let oom = Arc::new(kernel_log.map_or_else(OomRecord::default, OomRecord::reading));
         let guard_shared = Arc::new(GuardShared::default());
         let births = Births::start().map_err(system("start the birth threads"))?;
+        let workspaces = (boot.sentry.is_none()).then(crate::workspaces::Workspaces::of_guest);
         let launcher = Launcher {
             users: Arc::new(crate::users::UserFiles::of_guest()),
             privileged: rustix::process::geteuid().is_root(),
             oom: Arc::clone(&oom),
             trees: pid1
                 .then(|| crate::run_tree::RunTrees::under(std::path::Path::new(cgroup::WORKLOAD))),
+            bubblewrap: crate::bubble::DRIVE_BUBBLEWRAP.into(),
+            workspaces: workspaces.clone(),
         };
         // In a sentry guest, the agent's own sentry: every execution and session runs in it.
         let sentry_binary = boot.sentry.as_ref().map(|_| {
@@ -228,6 +231,7 @@ mod linux {
             ready_uptime_us: AtomicU64::new(0),
             births: births.clone(),
             launcher,
+            workspaces,
             environment,
             storage: crate::storage::Storage::new(
                 places.clone(),

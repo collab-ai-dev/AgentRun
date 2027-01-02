@@ -4,14 +4,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use agentrun_artifact_format::DiskChainDocument;
 use agentrun_node_store::{BodyCodec, WriterUse};
 use agentrun_vmm_ir::HostPath;
 
+use crate::SnapshotRequest;
 use crate::entry::image_uses;
 use crate::flat::DiskGuardReport;
 use crate::subsystems::StartAssembly as _;
+use crate::subsystems::{LocalAssembly, ServedClosure, chain_documents};
 use crate::testing::{FakeNode, TEMPLATE, mutation, sandbox};
-use crate::{SnapshotRequest, subsystems::LocalAssembly};
 
 /// The bytes that an image here takes on disk, as long as it may be.
 const DATA: u64 = 8_192;
@@ -161,6 +163,41 @@ fn what_a_start_looked_up_lately_stays_with_its_images() {
     long_after(&node);
     assert_eq!(guard(&node, 9).images_evicted, 2);
     assert!(!holds(&node, "a") && !a.exists() && !found.exists());
+}
+
+#[test]
+fn the_held_image_under_a_served_disk_is_named_by_the_disk_s_chain() {
+    let template = crate::testing::image_chain(b"template");
+    let mut document = DiskChainDocument::decode(template.as_bytes())
+        .unwrap()
+        .into_parts()
+        .0;
+    let image = chain_documents::decoded_name(document.assembly_digest().as_bytes());
+    let mut written = document.lowers[0].clone();
+    written.name = agentrun_artifact_format::ObjectName::Content(
+        agentrun_identity::ObjectDigest::of_bytes(b"run"),
+    );
+    document.lowers.push(written);
+    let whole = chain_documents::decoded_name(document.assembly_digest().as_bytes());
+    let frozen = document.freeze().unwrap();
+    let mut named = super::Named::default();
+    named.closure(&ServedClosure {
+        source: "sha256:00".to_owned(),
+        artifact: None,
+        grants: Vec::new(),
+        memory: None,
+        disks: vec![crate::subsystems::ServedDisk {
+            drive: 1,
+            chain: crate::subsystems::ServedChain {
+                document: agentrun_identity::ObjectDigest::of_bytes(frozen.bytes()),
+                manifest: String::from_utf8(frozen.bytes().to_vec()).unwrap(),
+            },
+        }],
+        images: Vec::new(),
+        image_reads: None,
+    });
+    let expected = [image, whole].map(std::ffi::OsString::from);
+    assert_eq!(named.images, expected.into_iter().collect());
 }
 
 #[test]

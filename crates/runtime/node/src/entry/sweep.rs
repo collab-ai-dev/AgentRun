@@ -169,6 +169,7 @@ impl<D: Driver + 'static> Engine<D> {
         report.kept_copies_removed = self.remove_kept_copies();
         self.run_stopped_guests();
         self.sweep_disk_versions();
+        self.sweep_publications();
         core.sweep_imports();
         if core.store.degraded().is_none() {
             report.ends_settled = self.report_ends();

@@ -66,6 +66,13 @@ def expect(pattern):
         buf += data
 
 
+def skip(pattern):
+    """Waits for the pattern and drops the text through it."""
+    global buf
+    end = expect(pattern).end()
+    buf = buf[end:]
+
+
 def typed(line):
     os.write(fd, line.encode() + b"\r")
 
@@ -78,7 +85,7 @@ def ask(label, cmd):
     asked += 1
     n = asked
     typed(f"echo B$(({n}))B; {cmd}; echo E$(({n}))E")
-    buf = buf[expect(rf"B{n}B\r?\n").end():]
+    skip(rf"B{n}B\r?\n")
     m = expect(rf"E{n}E")
     text = buf[:m.start()].decode("utf-8", "replace").replace("\r", "").strip()
     buf = buf[m.end():]
@@ -86,7 +93,7 @@ def ask(label, cmd):
 
 
 typed("stty -echo; set +o history; bind 'set enable-bracketed-paste off' 2>/dev/null; echo READY$((1))")
-buf = buf[expect("READY1").end():]
+skip("READY1")
 
 ask("the shell's input", "tty > /dev/null && echo a-tty")
 ask("the terminal's foreground group",
@@ -98,7 +105,7 @@ ask("kill %1", "kill %1; wait %1; echo status $?")
 typed("sleep 60")
 time.sleep(0.5)
 os.write(fd, b"\x1a")
-buf = buf[expect("Stopped").end():]
+skip("Stopped")
 typed("st=$?")
 ask("the status of a job that ^Z stopped", "echo $st")
 ask("jobs after ^Z", "jobs | tr -s ' '")

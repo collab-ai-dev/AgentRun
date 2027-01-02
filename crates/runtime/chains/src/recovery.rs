@@ -62,17 +62,23 @@ fn remove_any(path: &Path) -> Result<()> {
 /// import that was staged there as a directory never reached its place.
 pub fn sweep_merging(root: &DeltaRoot) -> Result<Vec<String>> {
     let mut failed = Vec::new();
-    let removed = sweep_dir(&root.merging(), remove_any, &mut failed);
+    let removed = sweep_dir(&root.merging(), |_| false, remove_any, &mut failed);
     match failed.pop() {
         None => Ok(removed),
         Some(reason) => crate::error::SweepSnafu { reason }.fail(),
     }
 }
 
-/// Removes each name of `dir` with `remove` and goes on past one that fails, which `failed`
-/// then names: one name that does not go must not keep the rest.
+/// Whether the directory that `.owner` of the hold or pin `dir` names exists.
+fn is_owned(dir: &Path) -> bool {
+    fs::metadata(dir.join(OWNER)).is_ok()
+}
+
+/// Removes each name of `dir` that `stays` does not keep with `remove` and goes on past one that
+/// fails, which `failed` then names: one name that does not go must not keep the rest.
 fn sweep_dir(
     dir: &Path,
+    stays: impl Fn(&Path) -> bool,
     remove: impl Fn(&Path) -> Result<()>,
     failed: &mut Vec<String>,
 ) -> Vec<String> {
@@ -85,7 +91,11 @@ fn sweep_dir(
     };
     let mut removed = Vec::new();
     for name in listed {
-        match remove(&dir.join(&name)) {
+        let path = dir.join(&name);
+        if stays(&path) {
+            continue;
+        }
+        match remove(&path) {
             Ok(()) => removed.push(name),
             Err(error) => failed.push(error.to_string()),
         }
@@ -104,7 +114,7 @@ pub fn sweep_orphan_holds(
     let mut removed = Vec::new();
     for name in names(&holds)? {
         let dir = holds.join(&name);
-        if fs::metadata(dir.join(OWNER)).is_ok() {
+        if is_owned(&dir) {
             continue;
         }
         let modified = fs::symlink_metadata(&dir)
@@ -134,17 +144,17 @@ pub fn sweep_temporaries(dir: &Path) -> Result<Vec<String>> {
     Ok(removed)
 }
 
-/// The sweep of the driver's start: everything in `merging/`, every pin (no publication reads
-/// one then) with the base it retains, each hold whose owner
-/// is gone (with no age guard: nothing captures before the driver starts), the directory of each
+/// The sweep of the driver's start: everything in `merging/`, each pin with the base it retains
+/// and each hold whose owner is gone (with no age guard: nothing captures before the driver
+/// starts; the pin of a publication that goes on after a restart stays), the directory of each
 /// VM for which `has_run_directory` answers no, and the temporary names of the VM directories and
 /// holds that stay. It goes on past what it cannot remove or list and names it in the report:
 /// one name that does not go must not keep every later start from the rest.
 pub fn sweep_at_start(root: &DeltaRoot, has_run_directory: impl Fn(&str) -> bool) -> SweepReport {
     let mut failed = Vec::new();
     let mut report = SweepReport {
-        partial_folds: sweep_dir(&root.merging(), remove_any, &mut failed),
-        pins: sweep_dir(&root.pins(), remove_pin, &mut failed),
+        partial_folds: sweep_dir(&root.merging(), |_| false, remove_any, &mut failed),
+        pins: sweep_dir(&root.pins(), is_owned, remove_pin, &mut failed),
         ..SweepReport::default()
     };
     match sweep_orphan_holds(root, Duration::ZERO, SystemTime::now()) {

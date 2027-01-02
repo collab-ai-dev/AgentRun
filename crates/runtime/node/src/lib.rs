@@ -136,6 +136,7 @@ pub use recovery::{InventoryReport, SettleReport};
 pub use settings::{
     DiagnosticsSettings, EngineSettings, LaneBounds, MemoryPressureSettings, SizeBounds,
 };
+pub use subsystems::shared_work::image_helpers;
 pub use wakes::{WAKES_FOR_A_PLACE, answer_wakes};
 
 #[cfg(test)]

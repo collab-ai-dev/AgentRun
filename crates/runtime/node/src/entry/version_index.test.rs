@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::entry::disk_versions::AmendVersion;
-use crate::entry::disk_versions::tests::{guest_writes, take, versioned};
+use crate::entry::disk_versions::tests::{guest_writes, take, versioned, wait_for_compactions};
 use crate::testing::{FakeNode, live_mounts, mounted, mutation, sandbox};
 use crate::versions::testing::{ListRow, ListsCell};
 
@@ -123,6 +123,7 @@ fn every_call_that_changes_the_list_is_told_and_a_restart_tells_nothing_again() 
 
     // The end of the sandbox is told, whoever finds that its store is gone.
     bed.engine().kill(bed.id, mutation()).unwrap();
+    wait_for_compactions(&bed.node);
     bed.engine().sweep_disk_versions();
     assert!(!bed.told().open);
     bed.restart();

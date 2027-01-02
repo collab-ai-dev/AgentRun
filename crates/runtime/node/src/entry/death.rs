@@ -4,8 +4,9 @@
 //!
 //! It is a death only where the handle is filed and no operation holds it: a `running`,
 //! `snapshotting` or `forking` row (or idle stock) that names the VMM ends its run, with
-//! `oom_killed` where the VMM's cgroup leaf counts an OOM kill and `vmm_exited` otherwise. A row
-//! that names another VMM, or that an operation moved on, is left as it is.
+//! `oom_killed` where the VMM's cgroup leaf counts an OOM kill, `backing_lost` where a backing its
+//! guest read through had ended, and `vmm_exited` otherwise. A row that names another VMM, or that
+//! an operation moved on, is left as it is.
 //!
 //! A death that the store does not take is kept with its reason and asked of it again each second:
 //! the VMM's handle is gone by then, so nothing else would end the run. Behind it, the sweep ends a
@@ -113,11 +114,17 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Handles one exit: releases the VMM's launch, and leaves the judgment of a death to the
     /// threads that wait for a sandbox. It waits for none itself.
-    pub fn handle_exit(&self, exit: Exit) {
+    pub fn handle_exit(&self, mut exit: Exit) {
         let core = &self.core;
         if core.check_alive().is_err() {
             return;
         }
+        let is_filed =
+            || (core.live.filed(&exit.sandbox)).is_some_and(|(filed, _)| filed == exit.backend_id);
+        // A VMM whose guest reads through an ended backing may exit before a keeper hears of the
+        // end. Asked before the release, with which the backing's records go.
+        let backing_ended =
+            is_filed() && (core.assembly).backing_ended(exit.sandbox, exit.generation);
         core.release_exit(&exit);
         core.release_outlived(&exit.backend_id);
         // Told whatever the row: the run may have ended and its row gone already.
@@ -126,7 +133,8 @@ impl<D: Driver + 'static> Engine<D> {
         // An operation that holds the handle ends the VM itself, or files the handle again and
         // asks then. A move's rounds do so at once.
         core.haste.exited(&exit.sandbox, exit.backend_id);
-        if (core.live.filed(&exit.sandbox)).is_some_and(|(filed, _)| filed == exit.backend_id) {
+        if is_filed() {
+            exit.backing_ended = backing_ended;
             core.deaths.push(exit);
         }
     }
@@ -153,6 +161,8 @@ impl<D: Driver + 'static> Engine<D> {
             > 0;
         let reason = if oom {
             DeathReason::OomKilled
+        } else if exit.backing_ended {
+            DeathReason::BackingLost
         } else {
             DeathReason::VmmExited
         };

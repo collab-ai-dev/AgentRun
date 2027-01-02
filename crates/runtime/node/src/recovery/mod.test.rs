@@ -85,7 +85,7 @@ fn a_restart_sweeps_the_deltas_no_run_and_no_process_owns_and_keeps_every_live_r
     let gone_run = format!("{}.g1", crate::testing::sandbox());
     root.vm(&gone_run).unwrap();
     root.vm("not-a-run").unwrap();
-    agentrun_chains::Pin::create(&root, "publish-left").unwrap();
+    agentrun_chains::Pin::create(&root, "publish-left", std::path::Path::new("/gone")).unwrap();
     std::fs::write(root.merging().join(".x.fold.1.2.tmp"), b"partial").unwrap();
 
     // A witness in each live directory: a sweep that took one is not hidden by a later layout.

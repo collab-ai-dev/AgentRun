@@ -44,6 +44,7 @@ fn fixture() -> Fixture {
             after_restore: true,
             agent_wire: 1,
             network_adapter_profile_version: 1,
+            chains: None,
         })
         .unwrap();
     Fixture { dir, assembly }
@@ -344,6 +345,7 @@ fn a_restore_over_a_flat_memory_image_links_it_by_its_id_and_maps_it() {
             crate::flat::PlannedMemory {
                 image: Some(&mapped),
                 part: None,
+                paged: None,
             },
         )
         .unwrap();
@@ -2552,6 +2554,7 @@ fn sharded() -> (Fixture, std::sync::Arc<crate::testing::FakeDisk>) {
                 after_restore: true,
                 agent_wire: 1,
                 network_adapter_profile_version: 1,
+                chains: None,
             })
             .unwrap();
     }
@@ -3234,4 +3237,40 @@ fn seals_of_one_moment_seek_a_base_once() {
     });
     let sought = cache.sought.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(sought, 1);
+}
+
+/// A guest whose memory a pager serves: nothing below its layer can be read here, so the seal
+/// copies no page; but what the guest gave back is the layer's as zero, or the next restore would
+/// find what the chain holds.
+#[test]
+fn a_seal_over_a_paged_chain_marks_what_was_given_back_and_reads_nothing_below() {
+    const PAGES: u64 = 64;
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let vm = root_writer(&spec).parent().unwrap().to_path_buf();
+    let dir = agentrun_chains::VmDir::at(&vm);
+    agentrun_chains::bind_paged_memory(&dir, super::MEMORY_BASE, PAGES * 4096, [9; 32]).unwrap();
+    agentrun_chains::Writer::create(
+        &vm,
+        super::MEMORY_WRITER,
+        agentrun_cow::delta::ParentKind::DeviceDescriptor,
+        super::MEMORY_BASE,
+        PAGES * 4096,
+        agentrun_chains::WriterOptions::default(),
+    )
+    .unwrap();
+    let writer = vm.join(super::MEMORY_WRITER);
+    write_memory_page(&writer, 40, 3);
+    let data = fixture.assembly.memory_base_data(&vm, &writer).unwrap();
+    let given = [20..22, 30..31];
+    let plan = fixture.assembly.plan_memory(&vm, &writer, &data, 0, &given);
+    assert!(plan.unwrap().is_none());
+    agentrun_chains::writer::seal(&writer).unwrap();
+    let bytes = fs::read(&writer).unwrap();
+    let sealed = agentrun_cow::SealedDelta::decode(&bytes).unwrap();
+    let owned: Vec<_> = sealed.map().owned().collect();
+    let zero = agentrun_cow::Ownership::Zero;
+    let data = (40, agentrun_cow::Ownership::Data);
+    assert_eq!(owned, [(20, zero), (21, zero), (30, zero), data]);
 }

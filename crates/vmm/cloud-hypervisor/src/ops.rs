@@ -473,7 +473,7 @@ impl Inner {
             MemorySource::Pager { .. } => {
                 return Err(DriverError::unsupported(
                     "restore",
-                    "no plan takes the pager",
+                    "Cloud Hypervisor takes no memory from a pager",
                 ));
             }
         };

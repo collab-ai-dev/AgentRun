@@ -1134,6 +1134,18 @@ impl Driver for FakeDriver {
         ) {
             self.call("restore over a memory device");
         }
+        if let agentrun_vmm_driver::MemorySource::Pager { pager, .. } = &request.memory {
+            self.call("restore over a pager");
+            let refused = |error: BoxError| DriverError::unsupported("restore", error.to_string());
+            let vmm = agentrun_vmm_driver::PagedVmm {
+                pid: 4_321,
+                start_ticks: 99,
+                uid: 0,
+            };
+            let socket = (pager.arrive(vmm, request.start.deadline)).map_err(refused)?;
+            assert!(socket.exists());
+            (pager.armed(request.start.deadline)).map_err(refused)?;
+        }
         let Some(saved) = FakeDriver::read_checkpoint(request.checkpoint) else {
             return Err(DriverError::unsupported("restore", "no checkpoint"));
         };
@@ -4125,6 +4137,7 @@ impl StartAssembly for FakeAssembly {
         &self,
         template: &ResolvedTemplate,
         disk_base: Option<&Path>,
+        _chains: Option<crate::subsystems::TemplateHead>,
     ) -> Result<(), BoxError> {
         self.pulled
             .lock()
@@ -4281,6 +4294,31 @@ impl crate::subsystems::BackingHold for FakeHold {
     }
 }
 
+/// A backing that a pager serves: its socket is there once it is told of its VMM, which it is
+/// armed for then.
+#[derive(Debug)]
+struct FakePager {
+    socket: PathBuf,
+    vmm: Mutex<Option<i32>>,
+    ended: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::subsystems::BackingHold for FakePager {
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
+    fn expect_vmm(&self, vmm: crate::subsystems::ExpectedVmm) -> Result<(), BoxError> {
+        assert!(self.vmm.lock().replace(vmm.pid).is_none(), "told once");
+        fs::write(&self.socket, b"").unwrap();
+        Ok(())
+    }
+
+    fn armed_for(&self) -> Result<Option<i32>, BoxError> {
+        Ok(*self.vmm.lock())
+    }
+}
+
 /// The fake remote process's backings: each device a file under a directory, every call
 /// recorded.
 #[derive(Debug, Default)]
@@ -4320,6 +4358,12 @@ pub struct FakeBackings {
     pub events: Mutex<Vec<&'static str>>,
     /// The next root opens are refused, the memory opens not.
     pub refuse_roots: std::sync::atomic::AtomicBool,
+    /// It pages guests' memory where an open asks for no device.
+    pub pages: std::sync::atomic::AtomicBool,
+    /// It presents no device.
+    pub no_devices: std::sync::atomic::AtomicBool,
+    /// The pages that each paged guest gave back.
+    pub given_back: Mutex<Vec<u64>>,
 }
 
 /// A memory open the fake was sent, answered at the wait.
@@ -4356,6 +4400,25 @@ impl FakeBackings {
 }
 
 impl crate::subsystems::ServedBackings for FakeBackings {
+    fn serves(&self) -> bool {
+        !self.no_devices.load(Ordering::SeqCst)
+    }
+
+    fn pages(&self) -> bool {
+        self.pages.load(Ordering::SeqCst)
+    }
+
+    fn given_back(
+        &self,
+        _sandbox: SandboxId,
+        _execution: u64,
+        pages: u64,
+    ) -> Result<agentrun_artifact_format::GenerationBitmap, BoxError> {
+        let mut given = agentrun_artifact_format::GenerationBitmap::new(pages);
+        (self.given_back.lock().iter()).for_each(|page| given.set(*page));
+        Ok(given)
+    }
+
     fn withdrawn(&self) -> Option<String> {
         self.withdrawn.lock().clone()
     }
@@ -4415,6 +4478,22 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         spec: agentrun_node_channel::records::backing::MemoryBackingSpec,
     ) -> Result<crate::subsystems::ServedMemory, BoxError> {
         let (backing, node) = self.device()?;
+        if spec.device.is_none() {
+            fs::remove_file(&node).unwrap();
+            self.memory.lock().push(spec);
+            return Ok(crate::subsystems::ServedMemory {
+                backing,
+                node: node.clone(),
+                paged: true,
+                descriptor: None,
+                base: None,
+                hold: Box::new(FakePager {
+                    socket: node,
+                    vmm: Mutex::new(None),
+                    ended: Arc::clone(&self.ended),
+                }),
+            });
+        }
         let device = spec.device.clone();
         let part = device.as_ref().and_then(|device| device.part.clone());
         let mut descriptor = None;
@@ -4431,6 +4510,7 @@ impl crate::subsystems::ServedBackings for FakeBackings {
         Ok(crate::subsystems::ServedMemory {
             backing,
             node,
+            paged: false,
             descriptor,
             base,
             hold: Box::new(FakeHold(Arc::clone(&self.ended))),
@@ -4449,6 +4529,15 @@ impl crate::subsystems::ServedBackings for FakeBackings {
             return Err(BoxError::new(crate::EngineError::invalid("refused")));
         }
         Ok(())
+    }
+
+    fn has_ended(
+        &self,
+        _kind: crate::subsystems::BackingKind,
+        _sandbox: SandboxId,
+        _execution: u64,
+    ) -> bool {
+        self.ended.load(Ordering::SeqCst)
     }
 
     fn disk_reads(
@@ -5714,6 +5803,7 @@ impl FakeNode {
                 MEMORY_FILE,
             );
             local_settings.layered_memory = layered;
+            local_settings.served_memory.pager = true;
             local_settings.data_dirs = settings.data_dirs.clone();
             let assembly = crate::subsystems::LocalAssembly::open(local_settings).unwrap();
             assembly
@@ -5729,6 +5819,7 @@ impl FakeNode {
                     after_restore: hooks.after_restore,
                     agent_wire: 1,
                     network_adapter_profile_version: 1,
+                    chains: None,
                 })
                 .unwrap();
             let assembly = if served {
@@ -6160,6 +6251,7 @@ impl FakeNode {
     ) -> crate::TemplatePull {
         crate::TemplatePull {
             origin: origin.to_owned(),
+            source: "sha256:manifest".to_owned(),
             template: ResolvedTemplate {
                 reference: reference.to_owned(),
                 identity: Some(serde_json::json!({ "root": reference })),

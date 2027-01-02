@@ -24,6 +24,7 @@
 
 pub(crate) mod parse;
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use agentrun_sdk::{Client, SandboxId};
@@ -322,7 +323,7 @@ fn burst(
 ) -> (Value, Vec<String>) {
     let mut faults = reset_remote_peaks(cell);
     let before = scrapes(cell);
-    let (restores, wall, connected) = cell.block_on(async {
+    let (restores, wall, connected, hung) = cell.block_on(async {
         // A connection for each restore stands before the clock starts.
         let connected = crate::steps::open_connections(client, width).await;
         let start = Instant::now();
@@ -336,19 +337,24 @@ fn burst(
             ));
         }
         let mut restores = Vec::with_capacity(width);
-        let bound = tokio::time::timeout(BURST_BOUND, async {
+        let ended = std::cell::RefCell::new(BTreeSet::new());
+        let all = async {
             while let Some(done) = sent.join_next().await {
                 if let Ok(done) = done {
+                    (ended.borrow_mut()).extend(done.id.as_ref().map(ToString::to_string));
                     restores.push(done);
                 }
             }
-        })
-        .await;
-        if bound.is_err() {
-            sent.abort_all();
-        }
-        (restores, start.elapsed(), connected)
+        };
+        let look = || crate::hung::look(&cell.nodes, &ended.borrow());
+        let (_, hung) = crate::hung::watched(BURST_BOUND / 2, BURST_BOUND, all, look).await;
+        // Those that did not end are given up with their set.
+        drop(sent);
+        (restores, start.elapsed(), connected, hung)
     });
+    for what in &hung {
+        println!("burst {turn}: {what}");
+    }
     if connected < width {
         faults.push(format!(
             "burst {turn}: only {connected} of {width} connections opened before the burst"

@@ -67,7 +67,8 @@ Run the gates below on this tree.
 
 - [x] Unit tests: the write and sendmsg scenarios and their controls.
 - [ ] gVisor's TCP cases where a reset arrives during a write pass.
-- [ ] Census `net-probe` (restored) and `sockwrite-probe` pass against native.
+- [x] Census `net-probe` (restored) and `sockwrite-probe` pass against native. (2027-01-02, a guest of the switcher
+  kernel on nested KVM.)
 - [ ] `unix_latency` at or below 1.01 against the reference (the look sits on the wait path).
 
 ## References

@@ -2249,6 +2249,23 @@ async fn directories_that_swap_their_names_keep_their_modes() {
     }
 }
 
+/// The properties below start one for each case.
+#[test]
+fn a_fake_store_ends_with_its_last_user() {
+    let store = FakeS3::start("bucket", "AKENDS");
+    let again = store.clone();
+    let reached = || std::net::TcpStream::connect(("127.0.0.1", again.port)).is_ok();
+    drop(store);
+    assert!(reached());
+    let port = again.port;
+    drop(again);
+    let waits = (0..500).any(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        std::net::TcpStream::connect(("127.0.0.1", port)).is_err()
+    });
+    assert!(waits, "the store still accepts after its last user is gone");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
 

@@ -240,6 +240,10 @@ pub struct NodeSetup {
     pub extra: String,
     /// The CA that its control process trusts for what it fetches, instead of the host's.
     pub trusts: Option<PathBuf>,
+    /// Whether it is given a durable origin.
+    pub origin: bool,
+    /// Its remote process finds no device driver on the host.
+    pub no_devices: bool,
 }
 
 /// What a managed node holds of its cell.
@@ -270,6 +274,18 @@ impl NodeSetup {
             cell: None,
             extra: String::new(),
             trusts: None,
+            origin: true,
+            no_devices: false,
+        }
+    }
+
+    /// A standalone node without a durable origin whose boots stand on the devices that serve the
+    /// chain of a template it holds: with an origin they never do.
+    pub fn serving_held(name: &str) -> NodeSetup {
+        NodeSetup {
+            extra: "\n[remote_block]\nserve_held_images = true\n".to_owned(),
+            origin: false,
+            ..NodeSetup::standalone(name)
         }
     }
 }
@@ -547,6 +563,13 @@ fn node_file(
         || format!("{}/origin", root.display()),
         |managed| managed.origin.display().to_string(),
     );
+    let origin = if setup.origin {
+        format!(
+            "[artifact_storage.origin]\nkind = \"filesystem\"\nid = \"origin-a\"\nroot = \"{origin}\"\n"
+        )
+    } else {
+        String::new()
+    };
     // The default port is one that the shell drills on this host give a node of theirs.
     let network_metrics = free_port()?;
     let root_path = root;
@@ -620,11 +643,7 @@ metrics_listen = "127.0.0.1:{network_metrics}"
 listen = "127.0.0.1:{data}"
 forwarded_metadata_key_file = "{root}/{OWN_FILES}/forwarding.key"
 
-[artifact_storage.origin]
-kind = "filesystem"
-id = "origin-a"
-root = "{origin}"
-"#,
+{origin}"#,
         name = setup.name,
     ))
     .and_then(|base| {
@@ -793,6 +812,7 @@ pub fn template_record(dir: &Path, reference: &str) -> Result<TemplateRecord, St
         after_restore: true,
         agent_wire: 1,
         network_adapter_profile_version: 1,
+        chains: None,
     })
 }
 
@@ -977,12 +997,13 @@ impl Node {
     pub fn start_remote(&mut self) -> Outcome {
         let socket = self.configuration.node.run_dir.join("remote.sock");
         if crate::real::is_real() {
-            let mut process = Proc::spawn(
-                &["remote", "--config", &self.node_file()],
-                &log_path(&self.root, "remote"),
-                None,
-                None,
-            )?;
+            let arguments = &["remote", "--config", &self.node_file()];
+            let log = log_path(&self.root, "remote");
+            let mut process = if self.setup.no_devices {
+                Proc::spawn_without_devices(arguments, &log)?
+            } else {
+                Proc::spawn(arguments, &log, None, None)?
+            };
             let waited = until(
                 "the remote process listens",
                 Duration::from_secs(60),
@@ -1128,6 +1149,14 @@ impl Node {
     pub fn stop_net(&mut self) {
         if let Some(side) = self.net.take() {
             side.stop();
+        }
+    }
+
+    /// The network process, where it is a process of its own.
+    pub fn net_process(&self) -> Result<&Proc, String> {
+        match &self.net {
+            Some(Side::Real(process)) => Ok(process),
+            _ => Err("the network process is none of its own, or does not run".to_owned()),
         }
     }
 
@@ -1298,7 +1327,7 @@ impl Node {
     }
 
     /// Stops the control process, leaving the network and remote processes up.
-    fn stop_control(&mut self) {
+    pub fn stop_control(&mut self) {
         match self.control.take() {
             Some(Control::Sim(control)) => control.stop(),
             Some(Control::Real(process)) => process.stop(Duration::from_secs(15)),

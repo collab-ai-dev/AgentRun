@@ -784,6 +784,7 @@ impl<D: Driver + 'static> Engine<D> {
         });
         Ok(TemplatePull {
             origin: template.origin.clone(),
+            source: template.manifest.to_string(),
             template: ResolvedTemplate {
                 reference: template.artifact.clone(),
                 identity: Some(identity),

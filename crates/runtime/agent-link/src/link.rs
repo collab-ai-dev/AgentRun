@@ -7,7 +7,8 @@
 //! attempt, at the time of that attempt. The gap between attempts is one eighth of the time
 //! already waited, between 1 ms and the link's longest. A refusal the guest itself marks
 //! retryable is no answer yet, and neither is one connection that breaks the wire: two in a row
-//! are.
+//! are. A wait tells why its last connection failed, and a dial that its end cut short tells
+//! nothing: then the one before it speaks.
 
 use std::borrow::Cow;
 use std::time::Duration;
@@ -211,9 +212,11 @@ impl AgentLink {
         let mut attempts = 0;
         let mut accepted = 0;
         let mut broken = false;
+        let mut before = None;
         loop {
             attempts += 1;
-            let hello = told_after(hello, start.elapsed());
+            let begun = Instant::now();
+            let hello = told_after(hello, begun - start);
             let last = match self.connect(&hello, deadline).await {
                 Ok(mut connected) => {
                     connected.attempts = attempts;
@@ -231,6 +234,7 @@ impl AgentLink {
                 return BrokenWireSnafu { last: said(&last) }.fail();
             }
             let now = Instant::now();
+            let last = telling(last, before, deadline.saturating_duration_since(begun));
             if now >= deadline {
                 return InconclusiveSnafu {
                     waited: now - start,
@@ -241,6 +245,7 @@ impl AgentLink {
                 }
                 .fail();
             }
+            before = Some(last);
             tokio::time::sleep_until((now + self.gap(now - start)).min(deadline)).await;
         }
     }
@@ -308,6 +313,18 @@ fn said(error: &Error) -> String {
         source = cause.source();
     }
     said
+}
+
+/// The time below which a dial that ran out of it tells nothing of the guest.
+const TELLING_DIAL: Duration = Duration::from_millis(20);
+
+/// Which failure tells why the guest is not ready: `last`, unless it is a dial that ran out of
+/// the `left` time of the wait and had next to none, and one was made before it.
+fn telling(last: Error, before: Option<Error>, left: Duration) -> Error {
+    match before {
+        Some(before) if left < TELLING_DIAL && matches!(last, Error::TimedOut { .. }) => before,
+        _ => last,
+    }
 }
 
 #[cfg(test)]

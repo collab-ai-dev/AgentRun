@@ -199,6 +199,13 @@ fn check_published(request: &OperationCreateRequest, plan: &TemplatePublishPlan)
     if asked.is_some_and(|s| s.start != plan.start) {
         return malformed("the publication's node is told another start than is registered");
     }
+    let booted = asked.and_then(|s| s.network.as_ref());
+    let booted = booted.map(|n| (n.egress_mode, n.adapter_profile_version));
+    let kept = plan.startup.as_ref().map(|s| &s.network);
+    let kept = kept.map(|n| (n.egress_mode, n.adapter_profile_version));
+    if booted.is_some() && booted != kept {
+        return malformed("the publication's guest boots with another network than is recorded");
+    }
     Ok(())
 }
 

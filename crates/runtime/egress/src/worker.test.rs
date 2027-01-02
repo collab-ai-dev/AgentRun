@@ -6,6 +6,7 @@ use futures_util::FutureExt;
 use super::*;
 use crate::admission::tests::admit;
 use crate::live::{LiveFlowGuard, Marked, Proof};
+use crate::roster::RosterEntry;
 
 #[derive(Default)]
 struct FakeBinder {
@@ -1176,6 +1177,34 @@ async fn an_admission_is_gone_once_what_ran_for_it_ended() {
     );
     let now = said(&mut worker, state(vec![key(7)], vec![key(6)]));
     assert!(matches!(&now[..], [wire::from_net::Message::Retired(_)]));
+}
+
+#[test]
+fn a_roster_tells_what_is_served_as_it_changes() {
+    let mut worker = worker(4);
+    let roster = worker.roster();
+    let told = |generation| RosterEntry {
+        sandbox: "sbx".into(),
+        epoch: "e1".into(),
+        generation,
+    };
+    let serving = roster.serving();
+    assert_eq!(serving.worker.id, "01".repeat(16));
+    assert_eq!(
+        (
+            serving.worker.max_executions,
+            serving.pid,
+            serving.admissions.len()
+        ),
+        (4, 42, 0)
+    );
+    said(&mut worker, wire::to_net::Message::Admit(admit(5)));
+    assert_eq!(roster.serving().admissions, [told(3)]);
+    // A live update is the same execution under another mark.
+    replaced(&mut worker);
+    assert_eq!(roster.serving().admissions, [told(3)]);
+    worker.retire(&AdmissionKey::of(&key(6)));
+    assert_eq!(roster.serving().admissions, []);
 }
 
 /// Replaces the admission 5 of `worker` by 6.

@@ -1210,7 +1210,7 @@ async fn a_boot_of_a_held_template_starts_only_over_the_tools_file_it_pins() {
     let artifact = agentrun_identity::ArtifactId::new_v7(false, tenant()).to_string();
     let mut template = node.assembly.resolve_template(TEMPLATE).unwrap();
     template.reference = artifact.clone();
-    node.assembly.install_pulled(&template, None).unwrap();
+    node.assembly.install_pulled(&template, None, None).unwrap();
     let tools = b"a retired release's tools image";
     let digest = agentrun_identity::ObjectDigest::of_bytes(tools).to_string();
     let start = |warm: Option<Value>| {

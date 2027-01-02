@@ -951,7 +951,8 @@ write_node_file() {
 name = "accept01"
 token_file = "${secrets}/tenant-token"
 EOF
-  acc_overlay_template "${f}" acceptance "${mount_dir}/rootfs.ext4" "${mount_dir}" "${bin}"
+  acc_overlay_template "${f}" acceptance "${mount_dir}/rootfs.ext4" "${mount_dir}" "${bin}" \
+    || acc_die "cannot make the acceptance overlay template"
 }
 
 # ---------------------------------------------------------------------------------------------

@@ -19,14 +19,15 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use agentrun_artifact_format::GenerationBitmap;
 use agentrun_error::BoxError;
 use agentrun_identity::SandboxId;
 use agentrun_net::NetError;
 use agentrun_net::channel::frames::{FrameReader, send_frame};
 use agentrun_node_channel::records::backing::{
-    DiskReadRecord, MEMORY_DEVICE, MEMORY_READS, MemoryBackingOwner, MemoryBackingSpec,
-    MemoryReadRecord, PART_DESCRIPTOR, PresentedMemoryDevice, ROOT_OWNER, ROOT_READS,
-    RootfsBackingOwner, RootfsBackingSpec,
+    ArmedPagerReceipt, DiskReadRecord, MEMORY_ARMED, MEMORY_DEVICE, MEMORY_OWNER, MEMORY_READS,
+    MemoryBackingOwner, MemoryBackingSpec, MemoryReadRecord, PART_DESCRIPTOR,
+    PresentedMemoryDevice, ROOT_OWNER, ROOT_READS, RootfsBackingOwner, RootfsBackingSpec,
 };
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, encode_frame};
@@ -412,6 +413,11 @@ pub trait BackingHold: Send + Sync + std::fmt::Debug {
 
     /// Tells the backing the VMM its guest runs in.
     fn expect_vmm(&self, vmm: ExpectedVmm) -> Result<(), BoxError>;
+
+    /// The VMM that the backing's pager is armed for; none until it is, or where it has no pager.
+    fn armed_for(&self) -> Result<Option<i32>, BoxError> {
+        Ok(None)
+    }
 }
 
 /// A root's disk a backing serves.
@@ -434,8 +440,10 @@ pub struct ServedRoot {
 pub struct ServedMemory {
     /// The backing's number.
     pub backing: u64,
-    /// The memory device's node.
+    /// The memory device's node; where a pager serves the memory, the socket it takes its VMM at.
     pub node: PathBuf,
+    /// Whether a pager serves the memory, and no device.
+    pub paged: bool,
     /// A part device's descriptor, as the remote process wrote it: the part's map.
     pub descriptor: Option<PathBuf>,
     /// The node of the device of the generations below a part, where the part's device
@@ -472,6 +480,12 @@ pub trait ServedBackings: Send + Sync + std::fmt::Debug {
         true
     }
 
+    /// Whether the remote process serves now and a pager of its may serve a run's memory in place
+    /// of a device.
+    fn pages(&self) -> bool {
+        false
+    }
+
     /// Why no further backing is opened now: the remote process is hung or down, or the host has
     /// next to no room for its devices. None while one may be opened.
     fn withdrawn(&self) -> Option<String> {
@@ -493,6 +507,18 @@ pub trait ServedBackings: Send + Sync + std::fmt::Debug {
         Ok(Box::new(Answered(self.open_memory(spec))))
     }
 
+    /// The pages of its image of `pages` pages that the paged guest of one execution gave back, as
+    /// its pager recorded them. Asked while the guest is stopped.
+    fn given_back(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+        pages: u64,
+    ) -> Result<GenerationBitmap, BoxError> {
+        let _ = (sandbox, execution);
+        Ok(GenerationBitmap::new(pages))
+    }
+
     /// Closes one execution's backing of `kind`; `backing` names the one the caller means.
     fn close(
         &self,
@@ -501,6 +527,13 @@ pub trait ServedBackings: Send + Sync + std::fmt::Debug {
         execution: u64,
         backing: Option<u64>,
     ) -> Result<(), BoxError>;
+
+    /// Whether the records of one execution's backing of `kind` say that it ended for another
+    /// reason than its close. False where it has none, or none that can be read.
+    fn has_ended(&self, kind: BackingKind, sandbox: SandboxId, execution: u64) -> bool {
+        let _ = (kind, sandbox, execution);
+        false
+    }
 
     /// Has one execution's memory backing publish its read record now, and reads it; none where
     /// its device keeps none.
@@ -547,7 +580,14 @@ pub struct RemoteBackings {
     channel: RemoteChannel,
     system_dir: PathBuf,
     incarnation: String,
-    serves: Mutex<Option<(std::time::Instant, bool)>>,
+    serves: Mutex<Option<(std::time::Instant, Offer)>>,
+}
+
+/// What a remote process that is not judged by its beats yet said of itself.
+#[derive(Clone, Copy, Debug, Default)]
+struct Offer {
+    devices: bool,
+    pages: bool,
 }
 
 #[derive(Debug)]
@@ -555,6 +595,8 @@ struct RemoteHold {
     connection: BackingConnection,
     // The device stays open while the run holds it: its descriptor is the node's own lease.
     _device: Option<OwnedFd>,
+    /// Where its pager publishes that it is armed.
+    armed: Option<PathBuf>,
 }
 
 impl BackingHold for RemoteHold {
@@ -564,6 +606,19 @@ impl BackingHold for RemoteHold {
 
     fn expect_vmm(&self, vmm: ExpectedVmm) -> Result<(), BoxError> {
         self.connection.expect_vmm(vmm).map_err(BoxError::new)
+    }
+
+    fn armed_for(&self) -> Result<Option<i32>, BoxError> {
+        let Some(path) = &self.armed else {
+            return Ok(None);
+        };
+        // Renamed into its place: one that is there is whole.
+        if std::fs::symlink_metadata(path).is_err() {
+            return Ok(None);
+        }
+        let receipt: ArmedPagerReceipt =
+            read_record(path, "a pager's receipt").map_err(BoxError::new)?;
+        Ok(Some(receipt.vmm))
     }
 }
 
@@ -577,6 +632,25 @@ impl RemoteBackings {
             incarnation: incarnation.into(),
             serves: Mutex::new(None),
         }
+    }
+
+    /// What the remote process says of itself, asked at most once in a while: a process that does
+    /// not answer, or recovers, offers nothing now.
+    fn offer(&self) -> Offer {
+        if let Some((at, offer)) = *self.serves.lock()
+            && at.elapsed() < SERVES_KEPT
+        {
+            return offer;
+        }
+        let offer = match self.channel.hello() {
+            Ok(status) if status.phase == wire::Phase::Serving as i32 => Offer {
+                devices: status.devices.is_some(),
+                pages: status.pages_memory,
+            },
+            _ => Offer::default(),
+        };
+        *self.serves.lock() = Some((std::time::Instant::now(), offer));
+        offer
     }
 
     /// The channel.
@@ -654,6 +728,20 @@ impl RemoteBackings {
         spec: &MemoryBackingSpec,
         opened: OpenedMemory,
     ) -> Result<ServedMemory, BoxError> {
+        if spec.device.is_none() {
+            return Ok(ServedMemory {
+                backing: opened.owner.backing,
+                node: spec.listener_path.clone(),
+                paged: true,
+                descriptor: None,
+                base: None,
+                hold: Box::new(RemoteHold {
+                    connection: opened.connection,
+                    _device: None,
+                    armed: Some(spec.state_dir.join(MEMORY_ARMED)),
+                }),
+            });
+        }
         let Some(device) = opened.device else {
             let _ = self.close(
                 BackingKind::Memory,
@@ -699,11 +787,13 @@ impl RemoteBackings {
         Ok(ServedMemory {
             backing: opened.owner.backing,
             node: device.block_device,
+            paged: false,
             descriptor,
             base,
             hold: Box::new(RemoteHold {
                 connection: opened.connection,
                 _device: None,
+                armed: None,
             }),
         })
     }
@@ -729,17 +819,16 @@ impl ServedBackings for RemoteBackings {
                 return judged.serves();
             }
         }
-        if let Some((at, serves)) = *self.serves.lock()
-            && at.elapsed() < SERVES_KEPT
+        self.offer().devices
+    }
+
+    fn pages(&self) -> bool {
+        if let Some(health) = self.channel.health()
+            && health.judged().0 != crate::subsystems::Health::Unknown
         {
-            return serves;
+            return health.pages();
         }
-        // A process that does not answer, recovers or presents no device serves nothing now.
-        let serves = self.channel.hello().is_ok_and(|status| {
-            status.phase == wire::Phase::Serving as i32 && status.devices.is_some()
-        });
-        *self.serves.lock() = Some((std::time::Instant::now(), serves));
-        serves
+        self.offer().pages
     }
 
     fn open_root(&self, mut spec: RootfsBackingSpec) -> Result<ServedRoot, BoxError> {
@@ -776,12 +865,24 @@ impl ServedBackings for RemoteBackings {
             hold: Box::new(RemoteHold {
                 connection: opened.connection,
                 _device: Some(opened.device),
+                armed: None,
             }),
         })
     }
 
     fn open_memory(&self, spec: MemoryBackingSpec) -> Result<ServedMemory, BoxError> {
         self.send_memory(spec)?.wait()
+    }
+
+    fn given_back(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+        pages: u64,
+    ) -> Result<GenerationBitmap, BoxError> {
+        let dir = records_dir(&self.system_dir, BackingKind::Memory, sandbox, execution);
+        let records = agentrun_pager::Records::in_dir(&dir);
+        records.captured(pages).map_err(BoxError::new)
     }
 
     fn send_memory<'a>(
@@ -815,6 +916,19 @@ impl ServedBackings for RemoteBackings {
         self.channel
             .close(kind.wire(), sandbox, execution, backing)
             .map_err(BoxError::new)
+    }
+
+    fn has_ended(&self, kind: BackingKind, sandbox: SandboxId, execution: u64) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Owner {
+            ended: bool,
+        }
+        let name = match kind {
+            BackingKind::Memory => MEMORY_OWNER,
+            BackingKind::Rootfs => ROOT_OWNER,
+        };
+        let path = records_dir(&self.system_dir, kind, sandbox, execution).join(name);
+        read_record::<Owner>(&path, "a backing's owner").is_ok_and(|owner| owner.ended)
     }
 
     fn memory_reads(

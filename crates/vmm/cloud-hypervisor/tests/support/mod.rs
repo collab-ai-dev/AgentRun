@@ -332,7 +332,7 @@ fn answer(endpoint: &str, body: &Value, fds: &[OwnedFd], shared: &Shared) -> (u1
             state.state = "Running".to_string();
             ok()
         }
-        "vm.pause" => {
+        "vm.pause" | "vm.pause-settled" => {
             state.state = "Paused".to_string();
             ok()
         }

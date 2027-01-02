@@ -20,7 +20,7 @@ use crate::steps::{Ctx, id_of, model, state};
 const STEP: Duration = Duration::from_secs(120);
 
 /// 64 MiB of random bytes in a tmpfs, 32 MiB written with direct I/O to the disk.
-const WRITE_PATTERNS: &str = "mkdir -p /mnt/mem && (mountpoint -q /mnt/mem || mount -t tmpfs -o size=96m tmpfs /mnt/mem) \
+pub(crate) const WRITE_PATTERNS: &str = "mkdir -p /mnt/mem && (mountpoint -q /mnt/mem || mount -t tmpfs -o size=96m tmpfs /mnt/mem) \
      && dd if=/dev/urandom of=/mnt/mem/pattern bs=1M count=64 2>/dev/null \
      && dd if=/dev/urandom of=/var/tmp/pattern bs=1M count=32 oflag=direct 2>/dev/null && sync";
 
@@ -29,7 +29,7 @@ const SUMS: &str = "echo $(md5sum /mnt/mem/pattern | cut -d' ' -f1) \
      $(dd if=/var/tmp/pattern bs=1M iflag=direct 2>/dev/null | md5sum | cut -d' ' -f1)";
 
 /// Rewrites 1 MiB of each pattern at an offset of `step`.
-fn rewrite(step: u64) -> String {
+pub(crate) fn rewrite(step: u64) -> String {
     format!(
         "dd if=/dev/urandom of=/mnt/mem/pattern bs=1M count=1 seek={} conv=notrunc 2>/dev/null \
          && dd if=/dev/urandom of=/var/tmp/pattern bs=1M count=1 seek={} conv=notrunc oflag=direct 2>/dev/null && sync",
@@ -38,7 +38,7 @@ fn rewrite(step: u64) -> String {
     )
 }
 
-async fn sums(client: &Client, id: &SandboxId) -> Result<String, String> {
+pub(crate) async fn sums(client: &Client, id: &SandboxId) -> Result<String, String> {
     let (code, out) = sh(client, id, SUMS).await?;
     ensure!(
         code == 0 && out.split_whitespace().count() == 2,
@@ -47,7 +47,7 @@ async fn sums(client: &Client, id: &SandboxId) -> Result<String, String> {
     Ok(out.trim().to_owned())
 }
 
-async fn run(client: &Client, id: &SandboxId, script: &str) -> Outcome {
+pub(crate) async fn run(client: &Client, id: &SandboxId, script: &str) -> Outcome {
     let (code, out) = sh(client, id, script).await?;
     ensure!(code == 0, "`{script}` answered {code}: {out}");
     Ok(())
@@ -106,7 +106,7 @@ pub(crate) fn drain(node: &Node, method: &str) -> Outcome {
 }
 
 /// A restore of `artifact` while the node `closed` is drained: it must land on the other node.
-async fn restore_on_other(
+pub(crate) async fn restore_on_other(
     cell: &Cell,
     client: &Client,
     artifact: &str,
@@ -206,6 +206,7 @@ pub fn paged_checkpoints() -> Outcome {
     let cell = Cell::new(&CellSetup {
         nodes: 2,
         replicas: 1,
+        node: crate::node::disk_room(),
         ..CellSetup::default()
     })?;
     let client = cell.client(0)?;

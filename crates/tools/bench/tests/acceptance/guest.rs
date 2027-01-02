@@ -42,15 +42,41 @@ use agentrun_guest_wire::operations::{
     RootfsState, RootfsTransport, SetHooksRequest, SetOnlineMemoryResponse, SetOnlineVcpusResponse,
     StartApplicationRequest,
 };
-use agentrun_guest_wire::{AgentError, AgentErrorCode, ForwardRefusal, ForwardReply};
+use agentrun_guest_wire::{
+    AgentError, AgentErrorCode, ErrorFrame, FRAME_HEADER_BYTES, ForwardRefusal, ForwardReply,
+    GuestFrame, GuestWireVersion, HelloAck, encode_control, frame_header, payload_length,
+};
 use agentrun_identity::BackendId;
 use agentrun_vmm_simulated::GuestWorkload;
 use parking_lot::{Condvar, Mutex};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
+/// How the guests' agents greet the node, where a scenario has them greet it otherwise than they
+/// should.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Greeting {
+    /// As they should, once the guest has run this long: until then a connection is taken and
+    /// not answered.
+    Late(Duration),
+    /// As they should, each write broken into pieces of a few bytes, on this connection's whole life.
+    InPieces,
+    /// With another major of the wire.
+    AnotherMajor,
+    /// With a refusal that is final.
+    Refusal,
+    /// With a whole frame that is none of the wire's.
+    Noise,
+    /// Not at all: a connection is taken and not answered.
+    Silence,
+    /// With the first half of the answer, and never with `Ready`.
+    Half,
+}
+
 /// The test double's knobs, shared by every guest of a workload.
 #[derive(Debug, Default)]
 pub struct Controls {
+    /// How the agents greet the node; as they should where none is set.
+    pub greeting: Mutex<Option<Greeting>>,
     /// Hook points whose hook exits non-zero.
     pub failing_hooks: Mutex<Vec<HookPoint>>,
     /// A hook point whose hook does not answer until released.
@@ -202,6 +228,81 @@ impl HostWorkload {
     }
 }
 
+/// Copies between an agent and the node until either ends: what the agent writes goes out a few
+/// bytes at a time.
+async fn in_pieces(agent: tokio::io::DuplexStream, node: tokio::net::UnixStream) {
+    let (mut from_node, mut to_node) = node.into_split();
+    let (mut from_agent, mut to_agent) = tokio::io::split(agent);
+    let outbound = async {
+        let mut piece = [0_u8; 7];
+        loop {
+            match from_agent.read(&mut piece).await {
+                Ok(read) if read > 0 => to_node.write_all(&piece[..read]).await?,
+                ended => return ended.map(|_| ()),
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        _ = tokio::io::copy(&mut from_node, &mut to_agent) => {}
+        _ = outbound => {}
+    }
+}
+
+/// Answers the node's hello as `greeting` says, and holds the connection until the node ends it.
+async fn greet_wrongly(mut stream: tokio::net::UnixStream, greeting: Greeting) {
+    let mut header = [0_u8; FRAME_HEADER_BYTES];
+    if stream.read_exact(&mut header).await.is_err() {
+        return;
+    }
+    let Ok(length) = payload_length(header) else {
+        return;
+    };
+    if stream.read_exact(&mut vec![0_u8; length]).await.is_err() {
+        return;
+    }
+    let ours = GuestWireVersion::CURRENT;
+    let ack = |wire| {
+        encode_control(&GuestFrame::HelloAck(HelloAck {
+            wire,
+            agent: "agentrun-acceptance/greeting".to_owned(),
+        }))
+    };
+    let refusal = |code, message: &str| {
+        encode_control(&GuestFrame::Error(ErrorFrame {
+            request_id: None,
+            error: AgentError {
+                code,
+                message: message.to_owned(),
+                retryable: false,
+            },
+        }))
+    };
+    let another = GuestWireVersion {
+        major: ours.major + 1,
+        minor: 0,
+    };
+    let frames = match greeting {
+        Greeting::AnotherMajor => vec![
+            ack(another),
+            refusal(AgentErrorCode::Unsupported, "another wire major"),
+        ],
+        Greeting::Refusal => vec![refusal(
+            AgentErrorCode::Internal,
+            "the guest cannot be set up",
+        )],
+        Greeting::Noise => vec![frame_header(5).map(|header| [&header[..], b"noise"].concat())],
+        Greeting::Half => vec![ack(ours)],
+        Greeting::Silence | Greeting::Late(_) | Greeting::InPieces => Vec::new(),
+    };
+    for frame in frames.into_iter().flatten() {
+        if stream.write_all(&frame).await.is_err() {
+            return;
+        }
+    }
+    let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+}
+
 impl GuestWorkload for HostWorkload {
     fn serve_agent(&self, vm: BackendId, stream: UnixStream) {
         let Ok(agent) = self.agent(vm) else {
@@ -214,12 +315,24 @@ impl GuestWorkload for HostWorkload {
             return;
         }
         let guest = agent.platform().booted;
+        let greeting = *self.controls.greeting.lock();
         self.runtime.spawn(async move {
             let Ok(stream) = tokio::net::UnixStream::from_std(stream) else {
                 return;
             };
             let uptime = u64::try_from(guest.elapsed().as_micros()).unwrap_or(u64::MAX);
-            agent.serve(stream, slot, uptime).await;
+            match greeting {
+                None => agent.serve(stream, slot, uptime).await,
+                Some(Greeting::Late(wait)) => {
+                    tokio::time::sleep_until((guest + wait).into()).await;
+                    agent.serve(stream, slot, uptime).await;
+                }
+                Some(Greeting::InPieces) => {
+                    let (agents, near) = tokio::io::duplex(64 * 1024);
+                    tokio::join!(agent.serve(agents, slot, uptime), in_pieces(near, stream));
+                }
+                Some(greeting) => greet_wrongly(stream, greeting).await,
+            }
         });
     }
 

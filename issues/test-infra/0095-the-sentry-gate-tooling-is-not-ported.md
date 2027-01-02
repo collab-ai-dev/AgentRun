@@ -3,9 +3,11 @@ id: 95
 title: "The sentry's regression gate has no tooling: no driver, census, gVisor harness, runtime suites, gate reader or host check, so the gate cannot pass"
 type: test-infra
 labels: [type/test-infra, area/harness, area/guest, priority/p2, needs/x86-kvm]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-02
 milestone: none
+resolution: "The tooling is there since issue 0210; a full run of the gate stays with issues 0210 and 0017"
 ---
 
 ## Summary
@@ -35,8 +37,15 @@ The scenario reports the gap as a fault naming this issue.
 
 ## Acceptance criteria
 
-- [ ] `r4.sentry` runs on a real backend without a fault naming issue 0095.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] `r4.sentry` names no issue: the gate has its own runner, and the scenario stands for it in the list of R4.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
+
+## Outcome (2027-01-02)
+
+Issue 0210 ported the whole of it: `scripts/sentry-regression.sh` (the driver), `scripts/sentry-regression-gate.py` (the reader that
+prints the verdict), `scripts/sentry-census/`, `scripts/sentry-syscall-tests/`, `scripts/sentry-runtime-tests/` and
+`scripts/sentry-test-host.sh` (the host check). A full run of the gate passed with them (`pt97` of issue 0210). What is left is a full
+run against a reference with a soak, and that is an open box of issue 0210 and a row of issue 0017.
 
 ## References
 

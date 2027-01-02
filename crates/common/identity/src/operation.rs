@@ -202,9 +202,19 @@ impl OperationId {
 
     /// The idempotency key of the migration an evacuation starts:
     /// `evac-{instance}-{sandbox}-{window}`, `window` the admin worker's Unix time in seconds
-    /// divided by 60.
-    pub fn evacuation_key(instance: InstanceId, sandbox: SandboxId, unix_secs: u64) -> String {
-        format!("evac-{instance}-{sandbox}-{}", unix_secs / 60)
+    /// divided by 60. Another try after one that failed has `-{failed_at}` behind it, the time in
+    /// Unix milliseconds that the evacuation's row gives that failure.
+    pub fn evacuation_key(
+        instance: InstanceId,
+        sandbox: SandboxId,
+        unix_secs: u64,
+        failed_at: Option<i64>,
+    ) -> String {
+        let window = unix_secs / 60;
+        match failed_at {
+            None => format!("evac-{instance}-{sandbox}-{window}"),
+            Some(at) => format!("evac-{instance}-{sandbox}-{window}-{at}"),
+        }
     }
 }
 

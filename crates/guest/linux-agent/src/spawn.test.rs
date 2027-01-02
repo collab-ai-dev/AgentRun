@@ -20,6 +20,8 @@ fn launcher(dir: &std::path::Path) -> Launcher {
         privileged: false,
         oom: Arc::default(),
         trees: None,
+        bubblewrap: dir.join("bwrap"),
+        workspaces: None,
     }
 }
 
@@ -159,11 +161,18 @@ async fn confinement_and_a_user_the_agent_cannot_become_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let launcher = launcher(dir.path());
     let mut confined = spec(&["/bin/true"], LaunchKind::Pipes);
-    confined.confinement = Some(agentrun_guest_wire::operations::Confinement::Hardened(
-        Default::default(),
-    ));
+    confined.confinement = Some(Confinement::Kernel(Default::default()));
     let error = start(&launcher, confined).await.unwrap_err();
     assert_eq!(error.error.code, AgentErrorCode::Unsupported);
+    // A sandbox of root's would hold the guest's root.
+    let error = start(&launcher, in_sandbox(&["/bin/true"], None, 1_000))
+        .await
+        .unwrap_err();
+    let expected = match cfg!(target_os = "linux") {
+        true => AgentErrorCode::InvalidRequest,
+        false => AgentErrorCode::Unsupported,
+    };
+    assert_eq!(error.error.code, expected);
     let mut user = spec(&["/bin/true"], LaunchKind::Pipes);
     user.run_as = Some(RunAs::User(RunAsUser {
         name: "user".to_string(),
@@ -176,6 +185,129 @@ async fn confinement_and_a_user_the_agent_cannot_become_are_refused() {
     }));
     let error = start(&launcher, unknown).await.unwrap_err();
     assert_eq!(error.error.code, AgentErrorCode::InvalidRequest);
+}
+
+/// A sandbox of `user` with a network of its own.
+fn in_sandbox(argv: &[&str], user: Option<&str>, timeout_ms: u32) -> LaunchSpec {
+    let mut spec = spec(argv, LaunchKind::Pipes);
+    spec.run_as = user.map(|name| {
+        RunAs::User(RunAsUser {
+            name: name.to_string(),
+        })
+    });
+    spec.confinement = Some(Confinement::Sandbox(SandboxConfinement {
+        network: agentrun_guest_wire::operations::SandboxNetwork::Private,
+        timeout_ms,
+        workspace_id: None,
+    }));
+    spec
+}
+
+/// Linux: only its kernel confines a process.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_hardened_command_runs_and_ends_as_any_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut launcher = launcher(dir.path());
+    launcher.privileged = rustix::process::geteuid().is_root();
+    let mut hardened = spec(
+        &["/bin/sh", "-c", "grep Seccomp: /proc/self/status; exit 4"],
+        LaunchKind::Pipes,
+    );
+    hardened.confinement = Some(Confinement::Hardened(Default::default()));
+    let mut process = start(&launcher, hardened).await.unwrap();
+    assert_eq!(read_all(&mut process.outputs[0].1).await, b"Seccomp:\t2\n");
+    assert_eq!(process.control.exited().await, ExitInfo::ended(4));
+}
+
+/// A stand-in for bubblewrap that runs the command as it is, and says how it ended where `says` is
+/// true. A root's test alone starts a process of another user.
+#[cfg(target_os = "linux")]
+fn with_stand_in(dir: &std::path::Path, says: bool) -> Option<Launcher> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: a sandbox of another user needs root");
+        return None;
+    }
+    let script = format!(
+        "#!/bin/bash\nmapfile -d '' -u \"$2\" options\nshift 3\n\
+         for at in \"${{!options[@]}}\"; do\n\
+         case \"${{options[$at]}}\" in --json-status-fd) status=${{options[$((at + 1))]}} ;; esac\n\
+         done\nif ! {says}; then echo cannot make it >&2; exit 1; fi\n\
+         \"$@\"\ncode=$?\necho \"{{ \\\"exit-code\\\": $code }}\" >&\"$status\"\nexit \"$code\"\n"
+    );
+    let all = std::fs::Permissions::from_mode(0o755);
+    std::fs::set_permissions(dir, all.clone()).unwrap();
+    std::fs::write(dir.join("bwrap"), script).unwrap();
+    std::fs::set_permissions(dir.join("bwrap"), all).unwrap();
+    Some(Launcher {
+        privileged: true,
+        ..launcher(dir)
+    })
+}
+
+/// Linux: the end of a sandbox's leader is not the command's where the command never ran.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sandbox_ends_as_its_command_and_says_where_that_never_ran() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(launcher) = with_stand_in(dir.path(), true) else {
+        return;
+    };
+    let command = ["/bin/sh", "-c", "id -u; echo \"$GREETING\"; exit 7"];
+    let mut process = start(&launcher, in_sandbox(&command, Some("user"), 10_000))
+        .await
+        .unwrap();
+    assert_eq!(read_all(&mut process.outputs[0].1).await, b"1000\nhi\n");
+    assert_eq!(process.control.exited().await, ExitInfo::ended(7));
+
+    let launcher = with_stand_in(dir.path(), false).unwrap();
+    let mut process = start(&launcher, in_sandbox(&command, Some("user"), 10_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_all(&mut process.outputs[1].1).await,
+        b"cannot make it\n"
+    );
+    let ended = process.control.exited().await;
+    assert_eq!(ended.code, -1);
+    assert!(
+        ended
+            .setup_error
+            .unwrap()
+            .contains("bubblewrap ended with 1")
+    );
+
+    // Tools without it refuse the start, before a child exists.
+    std::fs::remove_file(dir.path().join("bwrap")).unwrap();
+    let error = start(&launcher, in_sandbox(&command, Some("user"), 10_000))
+        .await
+        .unwrap_err();
+    assert_eq!(error.error.code, AgentErrorCode::Unsupported);
+    assert!(!error.indeterminate);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sandbox_is_killed_at_its_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(launcher) = with_stand_in(dir.path(), true) else {
+        return;
+    };
+    let begun = Instant::now();
+    let process = start(
+        &launcher,
+        in_sandbox(&["/bin/sleep", "60"], Some("user"), 300),
+    )
+    .await
+    .unwrap();
+    assert_eq!(process.control.exited().await, ExitInfo::ended(137));
+    let took = begun.elapsed();
+    assert!(took >= Duration::from_millis(300), "{took:?}");
+    assert!(took < Duration::from_secs(30), "{took:?}");
+    // The stand-in leaves its command, which a real one takes with it.
+    process.control.reap();
+    assert!(process.control.end_left());
 }
 
 #[tokio::test]
@@ -266,30 +398,6 @@ async fn a_birth_that_panics_leaves_every_thread() {
         let met = tokio::time::timeout(Duration::from_secs(10), meet).await;
         assert_eq!(met.unwrap(), Ok(()));
     }
-}
-
-#[test]
-fn a_program_is_found_where_the_child_would_find_it() {
-    use std::os::unix::fs::PermissionsExt as _;
-    let dir = tempfile::tempdir().unwrap();
-    let place = |name: &str, mode: u32| {
-        let at = dir.path().join(name);
-        std::fs::create_dir(&at).unwrap();
-        let file = at.join("tool");
-        std::fs::write(&file, "").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
-        (at.to_str().unwrap().to_owned(), file)
-    };
-    let (plain, _) = place("plain", 0o644);
-    let (first, tool) = place("first", 0o755);
-    let (second, _) = place("second", 0o755);
-    let path = format!("/no/such/place:{plain}:{first}:{second}");
-    assert_eq!(on_path("tool", &path), Some(tool));
-    assert_eq!(on_path("other", &path), None);
-    assert_eq!(on_path("./tool", &path), None, "a path is no name");
-    // What stands before it may hold another one, in the child's directory.
-    assert_eq!(on_path("tool", &format!(".:{first}")), None);
-    assert_eq!(on_path("tool", &format!(":{first}")), None);
 }
 
 #[tokio::test]

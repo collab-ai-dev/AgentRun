@@ -60,7 +60,7 @@ Run the gates below on this tree.
 
 - [x] Unit tests: the fault matrix and the valid-buffer control.
 - [ ] gVisor's accept cases with a bad address pass.
-- [ ] Census `net-args-probe` passes against native.
+- [x] Census `net-args-probe` passes against native. (2027-01-02, a guest of the switcher kernel on nested KVM.)
 
 ## References
 

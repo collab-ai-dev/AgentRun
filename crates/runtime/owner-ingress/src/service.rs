@@ -625,7 +625,7 @@ fn admit_state(route: &Route, target: &Target) -> Result<Option<agentrun_identit
             RefusalReason::Held,
             "the control process holds the guest's data plane",
         )),
-        Meets::OnItsWay | Meets::State => Err(Refusal::unavailable(
+        Meets::OnItsWay | Meets::Pausing | Meets::State => Err(Refusal::unavailable(
             RefusalReason::State,
             "the sandbox's state takes no session now",
         )),

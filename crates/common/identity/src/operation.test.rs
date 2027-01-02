@@ -72,19 +72,28 @@ fn an_internal_kill_names_what_it_does() {
 fn an_evacuation_key_names_its_window() {
     let instance = InstanceId::parse("0190f000aaaa7bbb8ccc0dddeeeefff0").unwrap();
     assert_eq!(
-        OperationId::evacuation_key(instance, sandbox(), 1_800_000_119),
+        OperationId::evacuation_key(instance, sandbox(), 1_800_000_119, None),
         format!(
             "evac-0190f000aaaa7bbb8ccc0dddeeeefff0-{}-30000001",
             sandbox()
         )
     );
-    let key = |instance, secs| OperationId::evacuation_key(instance, sandbox(), secs);
+    let key = |instance, secs| OperationId::evacuation_key(instance, sandbox(), secs, None);
     assert_eq!(key(instance, 60), key(instance, 119));
     assert_ne!(key(instance, 119), key(instance, 120));
     let next = InstanceId::parse("0190f000aaaa7bbb8ccc0dddeeeefff1").unwrap();
     for secs in [60, 120] {
         assert_ne!(key(instance, secs), key(next, secs));
     }
+}
+
+#[test]
+fn an_evacuation_key_names_the_failure_that_it_follows() {
+    let instance = InstanceId::parse("0190f000aaaa7bbb8ccc0dddeeeefff0").unwrap();
+    let after = |failed_at| OperationId::evacuation_key(instance, sandbox(), 119, failed_at);
+    assert_eq!(after(Some(61_500)), format!("{}-61500", after(None)));
+    assert_eq!(after(Some(61_500)), after(Some(61_500)));
+    assert_ne!(after(Some(61_500)), after(Some(75_000)));
 }
 
 #[test]

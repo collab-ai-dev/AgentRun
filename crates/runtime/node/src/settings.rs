@@ -371,6 +371,12 @@ pub struct EngineSettings {
     /// device of it, and a start over a template the node does not hold need not wait for its
     /// pull.
     pub served_pmem_images: bool,
+    /// Whether a boot of a template that the node holds whole stands on the device that serves its
+    /// disk's chain all the same (`remote_block.serve_held_images`).
+    pub serve_held_images: bool,
+    /// The directories that hold the objects of the templates that the node file declares, which
+    /// the remote process reads too.
+    pub template_dirs: Vec<PathBuf>,
     /// `[classes]`: each class's reclaim age, which a cold boot's line carries and a restored
     /// best-effort guest's hello.
     pub classes: agentrun_node_config::ClassesSettings,
@@ -538,6 +544,8 @@ impl EngineSettings {
             guest_base: None,
             lower_dax: false,
             served_pmem_images: false,
+            serve_held_images: false,
+            template_dirs: Vec::new(),
             classes: agentrun_node_config::ClassesSettings::default(),
             open_flows_max: agentrun_domain::OPEN_FLOWS_CEILING,
             artifact_root: None,

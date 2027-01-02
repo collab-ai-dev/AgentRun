@@ -52,6 +52,7 @@ pub(crate) mod network_mend;
 pub(crate) mod owed_encodes;
 pub(crate) mod own_pauses;
 pub(crate) mod owners;
+pub(crate) mod paged;
 mod patch;
 pub(crate) mod pause;
 pub(crate) mod policy_update;
@@ -62,6 +63,7 @@ pub(crate) mod probe;
 pub(crate) mod publish;
 pub(crate) mod publish_memory;
 pub(crate) mod publish_template;
+pub(crate) mod publish_work;
 pub(crate) mod pull;
 pub mod pushed_tools;
 mod reads;
@@ -508,6 +510,15 @@ pub struct ArchivedLease {
 }
 
 impl StartOptions {
+    /// Whether a boot may stand on the devices that serve its template. A disk that keeps versions
+    /// stands on files: its versions are laid out under other sandboxes.
+    pub fn stands_on_devices(&self) -> bool {
+        let versioned = (self.mounts.mounts.iter())
+            .filter_map(|mount| mount.scratch())
+            .any(|disk| disk.versioned());
+        self.roots.served && self.disk_versions.is_none() && !versioned
+    }
+
     /// What the start brought along of `version`, where the origin has it.
     pub(crate) fn durable_of(
         &self,

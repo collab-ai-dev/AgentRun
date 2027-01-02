@@ -25,6 +25,10 @@ const SLOT: usize = 64 << 10;
 const ROUND_PAUSE: Duration = Duration::from_millis(100);
 /// The pause between two reads of the image: a pass lasts longer than an outage.
 const READ_PAUSE: Duration = Duration::from_millis(5);
+/// The reads of one pass through the disk, from its start, where an image has its data: what lies
+/// behind was never written and is asked of nobody. A pass ends within a few seconds, so that each
+/// outage finds the disk read again.
+const DISK_PIECES: usize = 1_000;
 /// A request that took longer than this waited.
 const WAITED: Duration = Duration::from_secs(1);
 
@@ -226,7 +230,7 @@ fn pieces(image: &Path) -> Result<Vec<Piece>> {
     Ok(pieces)
 }
 
-/// The pieces of the block device, or the file, `disk`.
+/// The first pieces of the block device, or the file, `disk`.
 fn disk_pieces(disk: &Path) -> Result<Vec<Piece>> {
     use std::io::Seek as _;
     // A block device tells no length in its metadata.
@@ -244,6 +248,7 @@ fn disk_pieces(disk: &Path) -> Result<Vec<Piece>> {
     }
     Ok((0..whole)
         .step_by(SLOT)
+        .take(DISK_PIECES)
         .map(|at| Piece {
             path: disk.to_path_buf(),
             at,

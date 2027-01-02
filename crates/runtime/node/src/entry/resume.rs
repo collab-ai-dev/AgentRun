@@ -653,6 +653,7 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         class: row.record.class,
         limits: row.record.class.map(|_| row.record.limits()),
         part: None,
+        artifact: (row.record.snapshot.as_ref()).map(|snapshot| snapshot.artifact_id),
         idle_reclaim: row.record.idle_reclaim,
         admit: &|| connect().map(|given| drop(connected.set(given))),
     };

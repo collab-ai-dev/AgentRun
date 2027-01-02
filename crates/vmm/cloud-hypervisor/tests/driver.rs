@@ -952,12 +952,13 @@ fn a_list_of_disks_is_cut_under_the_names_given_while_the_guest_runs() {
     assert_eq!(
         api.endpoints()[before..],
         [
-            "vm.pause",
+            "vm.pause-settled",
             "vm.local-cow-update",
             "vm.local-cow-update",
             "vm.resume"
         ]
     );
+    assert_eq!(body(&api, "vm.pause-settled")["settle_ms"], 150);
     assert_eq!(
         both.iter().map(|cut| cut.drive).collect::<Vec<_>>(),
         [1, data]
@@ -1010,6 +1011,39 @@ fn a_disk_whose_request_hangs_keeps_its_writer_and_the_guest_runs() {
     // serves: the old writer is not sealed, and every file of the move is kept.
     assert!(!is_sealed(&writer).unwrap());
     assert!(node.path("chain").join("w1.data.cow").exists());
+}
+
+#[test]
+fn a_guest_does_not_stand_still_for_two_disks_where_a_request_of_one_hangs() {
+    let node = node();
+    let (description, data) = with_versioned_disk(&node);
+    let vm = node.create(&description).unwrap();
+    let api = api(&node, &vm);
+    let both = [disk_cut(1, "w1.root.cow"), disk_cut(data, "w1.data.cow")];
+    let hangs = "the drive still has requests after 150ms";
+    api.script("vm.pause-settled", Reply::Status(500, hangs.into()));
+    let before = api.endpoints().len();
+    let error = node.driver.cut_disks(op(), &vm, &both).unwrap_err();
+    // The VMM says that the guest runs: no disk was cut, and nothing has to be run again.
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    assert!(format!("{error:?}").contains(hangs), "{error:?}");
+    assert_eq!(api.endpoints()[before..], ["vm.pause-settled", "vm.info"]);
+    assert_eq!(vm.phase(), VmPhase::Running);
+
+    // Where the VMM does not say how the guest is, it is told to run.
+    api.script("vm.pause-settled", Reply::Status(500, hangs.into()));
+    api.script("vm.info", Reply::Close);
+    let before = api.endpoints().len();
+    let error = node.driver.cut_disks(op(), &vm, &both).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate, "{error:?}");
+    assert_eq!(
+        api.endpoints()[before..],
+        ["vm.pause-settled", "vm.info", "vm.resume"]
+    );
+
+    // The names are as good as new.
+    let cuts = node.driver.cut_disks(op(), &vm, &both).unwrap();
+    assert_eq!(cuts.len(), 2);
 }
 
 #[test]
@@ -1152,6 +1186,7 @@ fn a_snapshot_pauses_captures_cuts_and_resumes() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1252,6 +1287,7 @@ fn a_capture_that_fails_after_the_pause_resumes_the_guest() {
     let request = CaptureRequest {
         dir: &dir,
         memory: MemoryForm::Image,
+        discards: None,
         deadline: Instant::now() + Duration::from_secs(10),
     };
     let error = node.driver.snapshot(op(), &vm, request).unwrap_err();
@@ -1274,6 +1310,7 @@ fn a_capture_that_fails_after_the_pause_resumes_the_guest() {
             &vm,
             CaptureRequest {
                 memory: MemoryForm::Diff,
+                discards: None,
                 ..request
             },
         )
@@ -1302,6 +1339,7 @@ fn a_capture_refuses_what_its_vmm_left_in_the_staging_directory() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1337,6 +1375,7 @@ fn a_capture_into_a_staging_directory_seals_under_its_checkpoint_s_name() {
             CaptureRequest {
                 dir: &odd,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1387,6 +1426,7 @@ fn snapshot_of(
             CaptureRequest {
                 dir: &dir,
                 memory,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1472,6 +1512,7 @@ fn a_capture_with_no_writer_or_a_sealed_one_is_refused_before_the_pause() {
     let request = CaptureRequest {
         dir: &dir,
         memory: MemoryForm::Layered,
+        discards: None,
         deadline: Instant::now() + Duration::from_secs(10),
     };
     let error = node.driver.snapshot(op(), &vm, request).unwrap_err();
@@ -1499,6 +1540,7 @@ fn a_failed_image_capture_leaves_no_image() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1522,6 +1564,7 @@ fn a_held_capture_seals_in_place_and_resume_held_runs_it_on_a_child() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1578,6 +1621,7 @@ fn a_checkpoint_whose_vmm_dies_in_its_seal_is_sealed_by_the_node_and_stands() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1613,6 +1657,7 @@ fn a_checkpoint_stops_its_vm_and_its_caller_ends_it() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1638,6 +1683,7 @@ fn checkpoint_into(
     let request = CaptureRequest {
         dir,
         memory: MemoryForm::Image,
+        discards: None,
         deadline: Instant::now() + Duration::from_secs(10),
     };
     node.driver.checkpoint(op(), vm, request)
@@ -1806,6 +1852,7 @@ fn checkpoint_of_guest(node: &Node, description: &VmDescription) -> PathBuf {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -2344,6 +2391,7 @@ fn a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after() 
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -2614,6 +2662,7 @@ fn held_capture(node: &Node, vm: &ChVm, dir: &Path) -> agentrun_vmm_driver::Capt
             CaptureRequest {
                 dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -2780,6 +2829,7 @@ fn a_failed_capture_after_rounds_gives_them_back_and_leaves_no_diff() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -2808,6 +2858,7 @@ fn a_failed_capture_after_rounds_gives_them_back_and_leaves_no_diff() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )

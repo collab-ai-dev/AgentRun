@@ -1176,12 +1176,18 @@ fn a_node_that_serves_no_memory_refuses_a_chain_that_does_not_decode_before_any_
 /// A memory chain of `pages` zero pages encoded into the node's publication store, as a peer
 /// import installs one: its manifest text.
 fn stored_memory_chain(node: &FakeNode, artifact: ArtifactId, pages: u64) -> String {
+    stored_chain_of(
+        node,
+        artifact,
+        &vec![0; usize::try_from(pages).unwrap() * 4096],
+    )
+}
+
+/// The chain of one generation of `memory`, whose objects the node holds.
+fn stored_chain_of(node: &FakeNode, artifact: ArtifactId, memory: &[u8]) -> String {
     let work = tempfile::tempdir().unwrap();
     let image = work.path().join("memory");
-    std::fs::File::create(&image)
-        .unwrap()
-        .set_len(pages * 4096)
-        .unwrap();
+    std::fs::write(&image, memory).unwrap();
     let state = work.path().join("state");
     std::fs::write(&state, b"vm state").unwrap();
     let store = agentrun_publication::store::PublicationStore::open(
@@ -1195,7 +1201,7 @@ fn stored_memory_chain(node: &FakeNode, artifact: ArtifactId, pages: u64) -> Str
             state: &state,
             regions: &[agentrun_artifact_format::Region {
                 guest_base: 0,
-                len: pages * 4096,
+                len: memory.len() as u64,
             }],
             vmm: agentrun_artifact_format::VmmIdentity {
                 backend: "simulated".to_owned(),
@@ -1439,6 +1445,31 @@ fn a_lost_backing_ends_its_run_and_only_its_run() {
     assert!(!node.backings.closed.lock().is_empty());
     // A second verdict finds the run ended.
     assert!(!node.engine().end_lost_backing(id, generation).unwrap());
+}
+
+/// A VMM may exit for its backing's end before a keeper hears of that end.
+#[test]
+fn a_vmm_that_exits_once_its_backing_ended_ends_its_run_for_the_backing() {
+    let node = FakeNode::served();
+    let engine = node.engine();
+    let (remote, disk, _) = published_served(&node);
+    for (ended, reason) in [(false, "vmm_exited"), (true, "backing_lost")] {
+        let id = sandbox();
+        engine
+            .create_from_published(
+                remote_request(&node, id, &remote),
+                remote.clone(),
+                vec![disk.clone()],
+            )
+            .unwrap();
+        node.backings.ended.store(ended, Ordering::SeqCst);
+        let vmm = engine.get(id).unwrap().backend_id().unwrap();
+        node.host.crash(vmm, false);
+        assert_eq!(engine.run_chores(), 1);
+        let view = engine.get(id).unwrap();
+        assert_eq!(view.state(), NodeState::Ended);
+        assert_eq!(view.end_reason(), Some(reason));
+    }
 }
 
 /// A verdict on a run whose row does not run waits on no lock: a start or a restore holds its
@@ -1900,13 +1931,9 @@ fn a_capture_over_a_memory_device_keeps_its_read_record_and_a_failed_flush_costs
     let record: agentrun_node_channel::records::backing::MemoryReadRecord =
         serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
     assert_eq!(record.runs, vec![[40, 3], [2, 2]]);
-    let prefetch = crate::entry::publish::kept_memory_reads(&kept).unwrap();
     assert_eq!(
-        prefetch
-            .iter()
-            .map(|run| (run.first_page, run.pages))
-            .collect::<Vec<_>>(),
-        vec![(40, 3), (2, 2)]
+        crate::subsystems::kept_memory_reads(&kept),
+        vec![[40, 3], [2, 2]]
     );
 
     // A flush that fails costs the hint only: the capture seals without it.
@@ -1922,6 +1949,59 @@ fn a_capture_over_a_memory_device_keeps_its_read_record_and_a_failed_flush_costs
             .exists()
     );
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+}
+
+/// The chain under the resumed run is the one its first run stood on, with an order that another
+/// guest recorded; what this guest read first is in its checkpoint's hold.
+#[test]
+fn a_local_resume_over_a_memory_device_plays_back_what_its_own_run_read_first() {
+    let node = FakeNode::served();
+    let (remote, disk, _) = published_served(&node);
+    let (engine, id) = (node.engine(), sandbox());
+    engine
+        .create_from_published(remote_request(&node, id, &remote), remote, vec![disk])
+        .unwrap();
+    let read = vec![[40, 3], [2, 2]];
+    *node.backings.memory_record.lock() =
+        Some(agentrun_node_channel::records::backing::MemoryReadRecord {
+            version: agentrun_node_channel::records::RecordVersion::CURRENT,
+            reads: 5,
+            full: false,
+            runs: read.clone(),
+        });
+    let pause = || {
+        engine
+            .pause(
+                id,
+                crate::PauseRequest {
+                    mutation: crate::testing::mutation(),
+                    filesystem_only: false,
+                    drop_page_cache: false,
+                    hook_timeout_ms: None,
+                    archived: false,
+                },
+            )
+            .unwrap()
+            .checkpoint()
+            .unwrap()
+    };
+    let first = pause();
+    engine.resume(id, crate::testing::mutation()).unwrap();
+    // A record that does not read costs the order, not the resume.
+    let second = pause();
+    assert_ne!(first, second);
+    let kept = hold_of_checkpoint(&node, second).dir().to_path_buf();
+    std::fs::write(kept.join(crate::subsystems::MEMORY_READS), b"{").unwrap();
+    engine.resume(id, crate::testing::mutation()).unwrap();
+
+    let opened = node.backings.memory.lock();
+    let first_reads: Vec<_> = opened.iter().map(|spec| spec.first_reads.clone()).collect();
+    assert_eq!(first_reads, [Vec::new(), read, Vec::new()]);
+    assert!(
+        opened
+            .iter()
+            .all(|spec| spec.manifest == opened[0].manifest)
+    );
 }
 
 #[test]
@@ -2234,4 +2314,46 @@ fn a_fetched_closure_comes_to_the_home_of_its_template() {
     let id = start(&other, &disk);
     assert_eq!(placed(&node, &other, id), second);
     assert!(decoded_images(&node).is_empty());
+}
+
+/// A node whose remote process presents no device and pages guests' memory: the chain is served all
+/// the same, the disk is laid out, and the VMM is given the pager.
+#[test]
+fn a_node_without_devices_pages_the_memory_and_lays_the_disk_out() {
+    let node = FakeNode::served_layered();
+    node.backings.pages.store(true, Ordering::SeqCst);
+    node.backings.no_devices.store(true, Ordering::SeqCst);
+    let (mut remote, disk, drive) = published_served(&node);
+    // Memory of zeros alone would be an empty image here, and no page of it asked for.
+    let mut memory = vec![0; 256 * 4096];
+    memory[3 * 4096..][..4096].fill(7);
+    let chain = stored_chain_of(&node, remote.artifact_id, &memory);
+    if let Some(served) = remote.served.as_mut() {
+        served.memory = Some(ServedChain {
+            document: agentrun_identity::ObjectDigest::of_bytes(chain.as_bytes()),
+            manifest: chain,
+        });
+    }
+    let id = sandbox();
+    let created = (node.engine())
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+        )
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    assert!(node.backings.roots.lock().is_empty());
+    let calls = node.host.calls();
+    let record = crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id);
+    let closure = PathBuf::from(&record.unwrap().directory);
+    let served = crate::subsystems::ServedClosure::read(&closure).unwrap();
+    let opened = node.backings.memory.lock();
+    assert_eq!(opened.len(), 1, "{calls:?}");
+    assert!(opened[0].device.is_none());
+    assert!(calls.contains(&"restore over a pager"), "{calls:?}");
+    let served = served.unwrap();
+    assert!(served.disks.is_empty() && served.images.is_empty());
+    assert!(served.memory.is_some());
+    assert!(closure.join(image_name(drive)).is_file());
 }

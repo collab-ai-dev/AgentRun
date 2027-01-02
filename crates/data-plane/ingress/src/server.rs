@@ -147,8 +147,12 @@ async fn connection<C: ControlPlane>(
         let (ingress, client, unread) = (Arc::clone(&ingress), Arc::clone(&client), unread.clone());
         move |request| {
             let (ingress, client) = (Arc::clone(&ingress), Arc::clone(&client));
+            let unread = unread.clone();
             let request = unread.watch(request);
-            async move { Ok::<_, Infallible>(ingress.handle(request, &client).await) }
+            async move {
+                let response = ingress.handle(request, &client).await;
+                Ok::<_, Infallible>(unread.answer(response))
+            }
         }
     });
     let mut builder = hyper::server::conn::http1::Builder::new();

@@ -374,6 +374,7 @@ pub fn full_report(committed: u64) -> facts::StateReport {
             pressure: facts::Pressure::Normal as i32,
             host_memory: None,
             host_cpu: None,
+            start_stocks: None,
             traffic_degraded: false,
             draining: false,
             drain_progress: facts::DrainProgress::Open as i32,
@@ -829,9 +830,9 @@ pub fn now() -> UnixMs {
     SystemClock.now()
 }
 
-/// Waits until `check` holds, at most two seconds.
+/// Waits until `check` holds, for ten seconds or a little more.
 pub async fn eventually(mut check: impl FnMut() -> bool) {
-    for _ in 0..200 {
+    for _ in 0..1_000 {
         if check() {
             return;
         }

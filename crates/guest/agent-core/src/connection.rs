@@ -58,7 +58,7 @@ use crate::transfer::{
     write_job,
 };
 use crate::watch::OpenWatch;
-use crate::writer::{self, ControlLane, Credit, Ending, LaneSizes, Outbox};
+use crate::writer::{self, AnswerData, ControlLane, Credit, Ending, LaneSizes, Outbox};
 
 /// A PTY's size when the request names none.
 const DEFAULT_ROWS: u16 = 24;
@@ -1279,7 +1279,13 @@ async fn handle<P: GuestPlatform>(job: &Job<P>) -> Result<Handled, Failure> {
                 request: request.clone(),
                 idempotency_key: job.key.clone(),
             };
-            let mut answer = shared.platform.operate(operation).await?;
+            let mut answer = match &operation.request {
+                AgentRequest::DiffWorkspace(_) => {
+                    let data = AnswerData::new(job.context.outbox.clone(), job.request_id);
+                    shared.platform.operate_streaming(operation, data).await?
+                }
+                _ => shared.platform.operate(operation).await?,
+            };
             if let AgentResponse::Metrics(metrics) = &mut answer {
                 if metrics.hooks.is_none() {
                     metrics.hooks = shared.hooks.latest();

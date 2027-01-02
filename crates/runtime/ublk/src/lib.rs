@@ -51,7 +51,7 @@ mod worker;
 
 pub use control::{ControlCall, ControlClient, ControlRingOps, ControlThread, Reply, ThreadCall};
 pub use error::{Result, UblkError};
-pub use features::DeviceCapabilities;
+pub use features::{DeviceCapabilities, says_no_driver};
 pub use identity::{
     DiskIdentity, RECOVERY_QUIESCE_MARGIN, REQUEST_TIMEOUT, disk_identity, in_flight,
     opened_sequence, quiesce_wait,

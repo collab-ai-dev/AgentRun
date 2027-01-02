@@ -40,10 +40,12 @@ usage: scripts/sentry-census/run.sh --image CENSUS_EXT4 --kernel BZIMAGE --sentr
   --fuzz-seconds N        120: the fuzz's own time, within --workload-seconds
   --fuzz-seed N           the fuzz's seed (default: the guest's clock)
   --oci FILE              the OCI runtime, at /sentry/agentrun-sentry-oci
+  --oci-assets FILE       what the drill of a CRI pod reads (scripts/guest/build-oci-drill-assets.sh)
   --workload-seconds N    900: one run's time limit, the fuzz's too
   --proxy URL             http_proxy and https_proxy of the guest
   --no-proxy HOSTS        more hosts of no_proxy, comma separated
-  --extra DIR             DIR/*.sh: added workloads, each replacing one of the same name
+  --extra DIR             DIR/*.sh: added workloads, each replacing one of the same name; what they read is
+                          DIR/files, at /sentry/files. The OCI runtime's drills: scripts/sentry-census/oci
   --cpus N                4 vCPUs
   --memory-mib N          8192 (also --memory N)
   --one-user              the census of a tenant with no root (--tenant-user 1000:1000)
@@ -54,7 +56,7 @@ EOF
 fail() { echo "run.sh: $*" >&2; exit 2; }
 
 IMAGE="" KERNEL="" SENTRY="" BUSYBOX="" REPORT="" WORKLOADS="" MODES=native,sentry ROUNDS=1 FUZZER=""
-FUZZ_SECONDS=120 FUZZ_SEED="" OCI="" WORKLOAD_SECONDS=900 PROXY="" NO_PROXY_HOSTS="" EXTRA="" CPUS=4
+FUZZ_SECONDS=120 FUZZ_SEED="" OCI="" OCI_ASSETS="" WORKLOAD_SECONDS=900 PROXY="" NO_PROXY_HOSTS="" EXTRA="" CPUS=4
 MEMORY_MIB=8192 ONE_USER=no NAS_DIR="" LOCK_ORDER=no
 while (($#)); do
   case $1 in
@@ -70,6 +72,7 @@ while (($#)); do
     --fuzz-seconds) FUZZ_SECONDS=${2:-}; shift 2 || usage ;;
     --fuzz-seed) FUZZ_SEED=${2:-}; shift 2 || usage ;;
     --oci) OCI=${2:-}; shift 2 || usage ;;
+    --oci-assets) OCI_ASSETS=${2:-}; shift 2 || usage ;;
     --workload-seconds) WORKLOAD_SECONDS=${2:-}; shift 2 || usage ;;
     --proxy) PROXY=${2:-}; shift 2 || usage ;;
     --no-proxy) NO_PROXY_HOSTS=${2:-}; shift 2 || usage ;;
@@ -93,7 +96,7 @@ for n in "$ROUNDS" "$FUZZ_SECONDS" "$WORKLOAD_SECONDS" "$CPUS" "$MEMORY_MIB"; do
   [[ $n =~ ^[1-9][0-9]*$ ]] || { echo "run.sh: $n is not a positive integer" >&2; usage; }
 done
 [[ -z $FUZZ_SEED || $FUZZ_SEED =~ ^[0-9]+$ ]] || { echo "run.sh: --fuzz-seed is a number" >&2; usage; }
-for f in "$IMAGE" "$KERNEL" "$SENTRY" "$BUSYBOX" ${FUZZER:+"$FUZZER"} ${OCI:+"$OCI"}; do
+for f in "$IMAGE" "$KERNEL" "$SENTRY" "$BUSYBOX" ${FUZZER:+"$FUZZER"} ${OCI:+"$OCI"} ${OCI_ASSETS:+"$OCI_ASSETS"}; do
   [[ -f $f ]] || fail "no file $f"
 done
 [[ -z $EXTRA || -d $EXTRA ]] || fail "no directory $EXTRA"
@@ -135,6 +138,7 @@ cp "$HERE"/w/*.c "$S/w/"
 if [[ -n $EXTRA ]]; then
   compgen -G "$EXTRA/*.sh" > /dev/null || fail "$EXTRA holds no *.sh"
   cp "$EXTRA"/*.sh "$S/w/"
+  [[ ! -d $EXTRA/files ]] || cp -R "$EXTRA/files" "$S/files"
 fi
 if [[ -z $WORKLOADS ]]; then
   # Every workload in the order of `ls` over the script names, the fuzz last.
@@ -152,6 +156,10 @@ done
 cp "$SENTRY" "$S/agentrun-sentry"
 [[ -z $FUZZER ]] || cp "$FUZZER" "$S/agentrun-sentry-fuzz"
 [[ -z $OCI ]] || cp "$OCI" "$S/agentrun-sentry-oci"
+if [[ -n $OCI_ASSETS ]]; then
+  mkdir -p "$S/files"
+  cp "$OCI_ASSETS" "$S/files/oci-assets.tar"
+fi
 chmod 755 "$S"/agentrun-sentry*
 NAS_TOOLS=""
 if [[ -n $NAS_DIR ]]; then

@@ -228,6 +228,7 @@ message HostState {
   bool draining = 4;
   DrainProgress drain_progress = 5;
   optional HostCpu host_cpu = 6;
+  optional StartStocks start_stocks = 7;
 }
 
 enum Pressure {
@@ -254,6 +255,13 @@ message HostCpu {
   uint32 cpus = 1;             // the logical CPUs that are on
   uint32 busy_64ths = 2;       // the share of them that ran something, over the last 10 s, rounded down
   uint32 threads_per_core = 3;
+}
+
+// How much of what the node keeps ready for its next starts stands ready, in quarters, rounded up: 4 is nearly all of
+// it, 0 none. A stock that the node does not keep is absent.
+message StartStocks {
+  optional uint32 processes_4ths = 1; // VMM processes
+  optional uint32 slots_4ths = 2;     // network slots
 }
 
 message SandboxCounts {

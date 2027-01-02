@@ -133,13 +133,13 @@ async fn connection<S, A, M>(
             let open = activity.open();
             let mut request = unread.watch(request).map(Body::new);
             mark(&address, request.extensions_mut());
-            let router = router.clone();
+            let (router, unread) = (router.clone(), unread.clone());
             async move {
                 let response = match router.oneshot(request).await {
                     Ok(response) => response,
                     Err(never) => match never {},
                 };
-                Ok::<_, Infallible>(response.map(|body| open.hold(body)))
+                Ok::<_, Infallible>(unread.answer(response).map(|body| open.hold(body)))
             }
         }
     });

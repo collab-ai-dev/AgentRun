@@ -121,6 +121,8 @@ pub(crate) mod written_pages;
 #[cfg(feature = "local-cow")]
 pub(crate) mod local_cow;
 mod run_again;
+#[cfg(feature = "local-cow")]
+pub(crate) mod settled_pause;
 
 /// Errors associated with VM management
 #[derive(Debug, Error)]

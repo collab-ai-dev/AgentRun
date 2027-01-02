@@ -140,7 +140,7 @@ fn missing_source<D: Driver + 'static>(
 ) -> Option<Missing> {
     match (&start.registered, &start.create.source) {
         (Some(Registered::Template(_)), StartSource::Template { reference })
-            if start.options.roots.served && !engine.holds_template(reference) =>
+            if start.options.roots.served && !engine.boots_template(reference, &start.options) =>
         {
             Some(Missing::Template)
         }
@@ -300,18 +300,27 @@ async fn boot<D: Driver + 'static>(shared: &Arc<Shared<D>>, start: &WorkloadStar
     let template = template.clone();
     let (reference, origin) = (template.artifact_id.clone(), template.origin.clone());
     shared.engine.check_origin(&origin).map_err(engine_error)?;
+    let options = start.options.clone();
     let task = Arc::clone(shared);
     let pull = move || {
         let resolver = task.settings.resolver.as_deref();
         let (engine, reference) = (&task.engine, &template.artifact_id);
         match registered_pull(engine, resolver, &template, reference, PULL_BUDGET)? {
+            // Over the devices that serve the template where that can be, and else once it is
+            // pulled whole.
+            Some(pull) if engine.hold_for_boot(&pull, &options, PULL_BUDGET)? => Ok(()),
             Some(pull) => Ok(engine.pull_for_restore(&pull, PULL_BUDGET)?),
             None => Ok(()),
         }
     };
     let places = shared.engine.settings().template_pulls;
     let fetches = &shared.placement.fetches;
-    fetches.join(&reference, Some(&origin), places, pull).await
+    // A start that needs the files joins no flight that ends with the template's head.
+    let flight = match start.options.stands_on_devices() {
+        true => reference,
+        false => format!("{reference} whole"),
+    };
+    fetches.join(&flight, Some(&origin), places, pull).await
 }
 
 /// Waits for the import of a disk version, which is the node's and not the start's: the starts

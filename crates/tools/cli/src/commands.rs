@@ -25,7 +25,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::cli::{
     Cli, Command, DiskVersionCommand, DiskVersionStateArg, FilesCommand, Global, MetricsArgs,
     OperationCommand, PolicyCommand, SandboxCommand, SnapshotCommand, TemplateCommand,
-    ToolkitCommand, resume_request,
+    ToolkitCommand, WorkspaceCommand, resume_request,
 };
 use crate::error::{
     CliError, PolicySnafu, ReadFileSnafu, TerminalSnafu, UsageSnafu, WriteFileSnafu,
@@ -141,6 +141,7 @@ pub async fn run(cli: &Cli) -> Result<Outcome, CliError> {
         Command::Template(command) => template(&client(global)?, command).await,
         Command::Sandbox(command) => sandbox(&client(global)?, global, command).await,
         Command::Files(command) => files(&client(global)?, command).await,
+        Command::Workspace(command) => workspace(&client(global)?, command).await,
         Command::Policy(command) => policy(&client(global)?, command).await,
         Command::Desktop(command) => crate::desktop::run(&client(global)?, command).await,
         Command::Snapshot(command) => snapshot(&client(global)?, command).await,
@@ -467,6 +468,7 @@ async fn pty(client: &Client, args: &crate::cli::PtyArgs) -> Result<Outcome, Cli
         .user
         .clone()
         .map(|name| agentrun_sdk::data_plane::RunAs::User { name });
+    request.confinement = args.confine.confinement();
     let agent = client.agent(&args.id).await?;
     let session = agent.open_session(&request).await?;
     let (mut input, mut events) = session.into_parts();
@@ -607,6 +609,54 @@ async fn files(client: &Client, command: &FilesCommand) -> Result<Outcome, CliEr
         } => {
             let agent = client.agent(id).await?;
             print(Output::Stat(agent.stat(path, !no_follow).await?))
+        }
+    }
+}
+
+async fn workspace(client: &Client, command: &WorkspaceCommand) -> Result<Outcome, CliError> {
+    match command {
+        WorkspaceCommand::Create { id, base, name } => {
+            let agent = client.agent(id).await?;
+            let made = agent.create_workspace(base, name.as_deref()).await?;
+            print(Output::Workspace(made))
+        }
+        WorkspaceCommand::Diff {
+            id,
+            workspace,
+            local,
+        } => {
+            let layer = client.agent(id).await?.diff_workspace(workspace).await?;
+            if local.as_os_str() == "-" {
+                let mut out = tokio::io::stdout();
+                let written = async {
+                    out.write_all(&layer).await?;
+                    out.flush().await
+                };
+                written.await.context(WriteFileSnafu {
+                    path: "standard output",
+                })?;
+                return Ok(Outcome::Exit(0));
+            }
+            let file = local.display().to_string();
+            tokio::fs::write(local, &layer)
+                .await
+                .context(WriteFileSnafu { path: file.clone() })?;
+            print(Output::File {
+                file,
+                bytes: layer.len(),
+            })
+        }
+        WorkspaceCommand::Commit { id, workspace } => {
+            let agent = client.agent(id).await?;
+            let done = agent.commit_workspace(workspace).await?;
+            print(Output::WorkspaceCommit(done))
+        }
+        WorkspaceCommand::Delete { id, workspace } => {
+            let deleted = client.agent(id).await?.delete_workspace(workspace).await?;
+            print(Output::WorkspaceDeleted {
+                workspace: workspace.clone(),
+                deleted,
+            })
         }
     }
 }

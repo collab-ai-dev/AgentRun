@@ -21,6 +21,8 @@ pub struct Exit {
     pub generation: ExecutionGeneration,
     /// How it ended.
     pub status: ExitStatus,
+    /// Whether a backing that its guest read through had ended by then.
+    pub backing_ended: bool,
 }
 
 #[derive(Debug, Default)]

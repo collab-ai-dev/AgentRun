@@ -143,6 +143,8 @@ them for 75 s.
 **A refusal reaches a client that is still sending.** Most refusals come before the request's body was read. A socket that is closed with bytes
 unread resets the connection, and the client may lose the answer that was on its way. So an HTTP/1.1 connection whose last request has a body that
 did not end closes its own side first, then takes and drops what still comes until the client closes: at most 10 s, and 2 s without a byte. The
+answer says `connection: close`, unless the body has at most 4 KiB: the rest of a longer one may lie in the sockets between, where the sender takes
+it for read and the connection for idle, and its next request would be lost on it. The
 owner's listener does the same, or a `not_here` on a cleartext hop would read as an owner that did not answer (`504 outcome_unknown`), and so do the
 listeners of the API server, the control store and the desktop gateway. A stream of HTTP/2 ends without its connection and needs none of it.
 

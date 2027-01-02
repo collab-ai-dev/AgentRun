@@ -259,6 +259,7 @@ source's runs, and AgentRun's own where a row names its commit.
 | Placed burst | Creates sent as a scheduler replica sends them, over one placement channel, timed to their settle frames; the consumer holds the checkpoint at `head`, `hot`, `full` or as settled forms | Two nodes | Placement workers by CPU count, one start bound, the ends' own channel, devices started ahead (M-287, M-290, M-301) |
 | Cross-node application populations | A producer builds each template's startup checkpoint from its registration and publishes it; a consumer that never held it is pushed it at a level; origin 1 ms and 30 ms away; five placed bursts of 1,000 to usable | Two nodes, an object store, a delay emulator sized to its delay | The build over served devices that may fill nothing, `nopvspin`, the application settle (M-292, M-293, M-295, M-319) |
 | Host probes | Kernel lock waits by class and process; KVM VM creates and their parts; `epoll_ctl` of the VMMs; VMM exit times; a histogram delta between two scrapes; a page-cache warmer | root, bpftrace | Diagnostic only: no latency of a traced cell is quoted |
+| Parts of a start (`agentrun-bench-start-parts`) | Each part by itself, with no guest. `slots`: a network slot built, taken, recycled and swept in a namespace of its own, with or without others that change links; `processes`: a leaf made, a VMM process built for the stock, taken, spawned without stock and ended; `reads`: the read engine over an origin that answers late, for distant, adjacent, shared and held bytes, for fills, and for guests beside fills; `memory`: threads that touch a paged chain; `disks`: a VM's disk laid out and opened by depth, a delta encoded, an image decoded, a served disk read through the decoded cache; `devices`: `ublk` devices started, read, touched as mapped memory and stopped. All but `slots` and `processes` compare what they read with what was written | Linux and root for `slots`, `processes` and `devices`, a Firecracker for `processes`, userfaultfd for `memory`, the ublk driver for `devices`; else a temporary directory | Nothing yet: with its defaults a part is a check of some seconds. [Which command decides which default](#defaults-of-the-remote-process) |
 
 ### Control plane
 
@@ -273,7 +274,7 @@ source's runs, and AgentRun's own where a row names its commit.
 | Node store, node store burst | A commit beside readers; writer holds and waits | A shard a boot (M-42), the store build and background steps (M-52) |
 | Owner lookup (`agentrun-bench-owner-lookup`) | The proxy's caches: a cell where no sandbox moved, those that stayed, and the mix; 1 to 64 threads | Padded shards (M-17), no lock on an empty shard |
 | Ticket verify (`agentrun-bench-ticket-verify`) | The full check, a remembered ticket, one ticket on every thread, and more tickets than the table has places; 1 to 64 threads | The table (M-23, M-101); a shared lock and a use mark for each bucket. CI runs it with 1 and 64 threads: a remembered check may take at most 2.5 times longer beside the others than alone, once the processors are shared out |
-| Public path (`agentrun-bench-hop`) | The public ingress and owner ingress over loopback, each on a runtime of its own whose processor time is counted: requests, the same to the SDK daemon's route, bulk data through 1 and 64 tunnels, and a dial in clear, resumed and with a full handshake | Kept mutual-TLS connections (M-69), the tunnels' copy; the SDK's route costs no more than another port (M-379) |
+| Public path (`agentrun-bench-hop`) | The public ingress and owner ingress over loopback, each on a runtime of its own whose processor time is counted: requests, the same to the SDK daemon's route, bulk data through 1 and 64 tunnels, a dial in clear, resumed and with a full handshake, and sessions that stand open and say nothing (`--cases held --sessions N --opening K`): opened in a second, the time of each, the processor time while they stand, and the memory of one, both hops, its client and its guest together. For the memory a run names one hop (`--hops tls`) | Kept mutual-TLS connections (M-69), the tunnels' copy; the SDK's route costs no more than another port (M-379) |
 | Desktop (`agentrun-bench-desktop`) | The desktop gateway between a fake browser and a fake guest over loopback, on a runtime of its own whose processor time is counted: screen data of 1 and 16 sessions, input events alone and beside screen data at full speed, and the memory of 128 sessions | The buffers of the relay |
 | Admission (`agentrun-bench-admission`) | A relay's place in a replica, taken and given back: the replica's bound alone, many tenants, one tenant, one sandbox; 1 to 64 threads | A count for each tenant and sandbox in padded shards: 0.15 µs a request |
 | Head limit (`agentrun-bench-head-limit`) | The HTTP/1.1 server alone, without a socket: the library's own bound of headers and bounds of 128 to 512 | The bound of 256 headers on every hop: 0.2 µs a request, whatever the bound |
@@ -316,13 +317,42 @@ source's runs, and AgentRun's own where a row names its commit.
 | Capture writes, written pages | Direct against buffered capture; dirty log against pagemap | KVM | M-56, M-57, M-98, holes (M-58) |
 | Guest reclaim | Re-reads after an idle; paced against always-on reclaim | KVM | The reclaim ages (M-49), the pacer (M-55) |
 
+### Defaults of the remote process
+
+Each default of the remote process that a measurement can decide, and the command that prints the figure behind it. Every option named is the
+setting itself, so two runs that differ in it alone compare two values; `B` stands for `agentrun-bench-start-parts`. The figures count only under
+the rules of [Authority](#authority), and a choice that a whole population must confirm says so.
+
+| Setting | Command | Figure |
+|---|---|---|
+| The miss window | `B reads --steps far,row --delay-ms 10 --first-window-kib N` | `row` p50 and its requests, against what `far` takes longer |
+| `remote_read.stream.max_window_bytes` | `B reads --steps row --delay-ms 30 --line-mib 500 --window-kib N` | `row` rate |
+| `remote_read.stream.readahead_percent` | `B reads --steps row --delay-ms 30 --line-mib 500 --readahead-percent N` | `row` rate |
+| `remote_read.hedge.quantile` | `B reads --steps far --reads 2048 --late-one-in 64 --late-ms 200 --hedge-quantile Q`, and with `--no-hedge` | `far` p99 and its requests. Fewer answers than `1 − Q` must be late, or a late one is what the quantile expects |
+| `remote_read.body_stall_percent` | `B reads --steps far --reads 512 --stop-one-in 50 --no-hedge --body-stall-percent N`, and without `--no-hedge` | `far` p99 and its requests. The hedge meets most answers that stop before this bound does |
+| `remote.demand_ceiling` | `B reads --steps far --threads 512 --line-mib 500 --demand-ceiling N` | `far` p50 and rate |
+| `remote.background_budget`, the class floors | `B reads --steps fill,beside --fills 256 --line-mib 500 --background-budget N` | `fill` rate, against `beside` p90 |
+| `remote.window_budget_mib` | `B reads --steps row --threads 64 --line-mib 500 --window-budget-mib N` | `row` rate |
+| The hydration streams | `B reads --steps fill --fills N --fill-kib 4096 --line-mib 500` | `fill` rate |
+| `remote.decoded_cache_mib` | `B disks --disk-mib 768 --decoded-cache-mib N` | `served-again` p50, and the blocks that came from the cache |
+| `remote_memory.device_queues`, `remote_block.device.queues` | `B devices --queues N` | `random` and `touch` rate by threads, against `start` p50 |
+| `remote_block.device.queue_depth`, `.max_io_bytes` | `B devices --queue-depth N --max-io-kib N` | `random` and `row` rate |
+| `remote.device_ring_threads`, `remote.device_io_threads` | `B devices --devices 64 --ring-threads N --io-threads N --delay-us 500` | `random` rate by threads |
+| `remote.memory_read_ahead_kib`, `remote.image_read_ahead_kib` | `B devices --read-ahead-kib N --delay-us 500` | `touch` p50 and rate |
+| `pool.ublk` counts and marks | `B devices --at-once N` | `start` and `stop` p50: what a device that no stock has costs a start. How many are wanted at once only a burst tells |
+
+No command decides the others. `remote_memory.playback_budget_mib` is decided by a restore of a guest larger than the budget. The deadlines
+(`remote_read.guest_read_deadline_secs`, `remote_block.device.worker_stall_secs`) and bounds (`remote.chain_index_mib`,
+`remote_block.lower_device.max_devices`) are limits that a sound host never meets: no speed follows from them.
+
 ### Guest and VMM
 
 | Bench | Measures | Host | Decided |
 |---|---|---|---|
 | Tools boot | Tools drive formats and transports, rotated | KVM, warm cache | No default changed |
 | KVM guest (`agentrun-bench-kvm-guest`) | One guest without a node: workloads, secondary page tables, the end of its VMM, restores whole and over a layer in 1 to 4,096 runs, one start's optimization left out at a time (`--without`), and many restores at once (`--together`); PVM against hardware KVM; extra boot arguments. The report names the KVM module | KVM, no other guest | `i8042.dumbkbd` and the agent's accept (M-96), mitigations |
-| Guest transfer | File, port, NIC and vsock paths; CPU a GiB | root on the node | M-11 |
+| Paths into a guest (`agentrun-bench-guest-paths`) | `commands`: one short command over a connection that is kept and over a new one, the latter split into ticket, connection and command; what a user, a terminal and a hold on all that it starts add. `transfer`: MiB/s each way through the agent's files, a port stream and, where the host gives the guest an address to dial (`--nic-listen`), its network card; the processor time of the node and of the VMM for each GiB | On the node; `agentrun-bench-guest` linked statically | M-11 |
+| Vsock device (`agentrun-bench-vsock-device`) | The loads that guests put on a VMM's vsock device, one after the other on a guest of one program that the bench boots itself: a message on one stream and on many, messages that all reach the device at once, as many streams as the device takes and one more, bytes each way over one stream and four, messages beside streams that move bytes or whose guest does not read, and a stream ended in every order. Each tells its bytes, its time, the guest's interrupts and the VMM's descriptors, and fails where a byte is missing, a message waits too long, or a stream or a descriptor is left. For each VMM after a change of its vsock device or of the guest's kernel | KVM; `agentrun-bench-guest` linked statically; no node | No default: it guards the device |
 | Class isolation | A probe's latency beside neighbours by class | root, quiet | `cpu.idle` for best effort |
 | Startup settle, overlay, freeze | A restored guest's first command and agent wait; overlay sync costs | Node | M-60, M-95 |
 | Agent guard | An idle agent's footprint; a guest at its memory limit | KVM | M-103 |
@@ -386,7 +416,7 @@ The bounds are design goals, set well above those readings so that a miss is a c
 
 Beside them, for each system: the first command after a create and after a resume; the private memory of ten guests of one checkpoint
 after 1, 10 and 60 minutes; the CPU of an idle guest, with and without a desktop connection; and the streams of the agent against the Linux
-agent's. A report gives each step apart and no total. A build with symbols, which the kill-point tests need, is never compared with a release build.
+agent's. A report gives each step apart and no total. A build of another profile, which kill-point tests may use, is never compared with a release build.
 
 ## Owed runs
 

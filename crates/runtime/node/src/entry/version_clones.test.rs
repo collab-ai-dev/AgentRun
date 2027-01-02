@@ -4,7 +4,7 @@ use agentrun_identity::DiskVersionId;
 
 use super::*;
 use crate::entry::disk_versions::VersionView;
-use crate::entry::disk_versions::tests::{guest_writes, take, version_reads};
+use crate::entry::disk_versions::tests::{guest_writes, take, version_reads, wait_for_compactions};
 use crate::entry::version_imports::tests::{Bed, make_durable, start};
 use crate::testing::{FakeNode, mutation};
 use crate::versions::SendRefused;
@@ -85,6 +85,7 @@ fn the_source_may_go_once_the_clone_s_store_names_the_chain() {
     let own = bed.source.engine().take_disk_version(clone, asked).unwrap();
     bed.source.engine().upload_due();
     bed.source.engine().kill(bed.id, mutation()).unwrap();
+    wait_for_compactions(&bed.source);
     bed.source.engine().end_store(bed.id);
     // The node needs the layers for the clone alone now.
     let needs = bed.source.engine().core.version_paths().unwrap();
@@ -108,6 +109,7 @@ fn the_source_may_go_once_the_clone_s_store_names_the_chain() {
 fn a_source_that_went_before_costs_a_whole_disk_and_nothing_else() {
     let (bed, durable, clone) = cloned();
     bed.source.engine().kill(bed.id, mutation()).unwrap();
+    wait_for_compactions(&bed.source);
     bed.source.engine().end_store(bed.id);
     let own = make_durable(&bed.source, clone);
     let alone = layers(&bed.far, own.id);

@@ -1,7 +1,9 @@
 //! A cut of a running VM's disks: each writer sealed under its name, the drive on a new writer.
 //!
 //! The VMM pauses one drive alone for its switch, so one disk needs no stop of the guest. Two
-//! disks are cut under one stop of the vCPUs, so that both are as they were at one instant.
+//! disks are cut under one stop of the vCPUs, so that both are as they were at one instant. The
+//! drives end their requests before that stop: one that hangs in the host's disk refuses the cut,
+//! and the guest never stands still for it.
 
 use std::fs;
 use std::time::Instant;
@@ -74,9 +76,13 @@ impl Inner {
             return self.cut_chosen(vm, &chosen, cuts);
         }
         let stopped_at = Instant::now();
-        let stopped = self.pause(vm, OPERATION);
+        let stopped = self.pause_settled(vm, OPERATION, self.config.settle_wait);
         let done = match &stopped {
             Ok(()) => self.cut_chosen(vm, &chosen, cuts),
+            // The guest runs and no disk was cut: there is nothing to take back.
+            Err(error) if error.disposition() == Disposition::NotApplied => {
+                return stopped.map(|()| Vec::new());
+            }
             Err(_) => Ok(Vec::new()),
         };
         let resumed = resume_after_stop(|| self.resume(vm, OPERATION));

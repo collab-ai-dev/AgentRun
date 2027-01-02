@@ -74,13 +74,13 @@ pub fn partial_writes() -> Outcome {
     });
     // (d) The VMM dies in its seal at a pause.
     let kit = crate::real::kit()?;
-    let symbols = crate::readrecord::linkage_names(&kit.vmm, &[SEAL])?;
-    match symbols.first() {
-        None => faults.push(format!(
-            "(d) is not run: {} names no {SEAL}, a stripped build (issue 0150)",
-            kit.vmm.display()
-        )),
-        Some(symbol) => {
+    let symbol = crate::readrecord::linkage_names(&kit.vmm, &[SEAL]).and_then(|symbols| {
+        let named = symbols.into_iter().next();
+        named.ok_or_else(|| format!("{} names no {SEAL}", kit.vmm.display()))
+    });
+    match symbol {
+        Err(why) => faults.push(format!("(d) is not run: {why}")),
+        Ok(symbol) => {
             let (id, sum) = node.block_on(async {
                 let id = id_of(&crate::steps::create_running(&client).await?)?;
                 let (code, sum) = sh(&client, &id, KEPT).await?;
@@ -91,7 +91,7 @@ pub fn partial_writes() -> Outcome {
             let point = KillPoint::arm_at(
                 vmm.pid,
                 "L1",
-                symbol,
+                &symbol,
                 &crate::node::log_path(&node.root, "gdb-l1"),
             )?;
             let pausing = {

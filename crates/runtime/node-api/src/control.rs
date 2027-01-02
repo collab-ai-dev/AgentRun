@@ -926,13 +926,13 @@ async fn action_inner<D: Driver + 'static>(
         "restore-status" => restore_status(shared, sandbox, body).await,
         "fence-restore" => fence_restore(shared, sandbox, body).await,
         "discard-superseded-run" => discard_superseded_run(shared, sandbox, body).await,
-        _ => publish_template(shared, sandbox, body),
+        _ => publish_template(shared, sandbox, body).await,
     }
 }
 
 /// A publication of the running sandbox as a template version: started on a thread of its
 /// own and answered `202`; the cell reads its outcome from the operation's disposition.
-fn publish_template<D: Driver + 'static>(
+async fn publish_template<D: Driver + 'static>(
     shared: &Shared<D>,
     sandbox: SandboxId,
     body: &[u8],
@@ -948,6 +948,7 @@ fn publish_template<D: Driver + 'static>(
         ));
     }
     let mutation = mutation_of(&request.mutation, &sandbox, None)?;
+    let network = published_network(shared, &sandbox.tenant(), request.startup.as_ref()).await?;
     publications.start(
         shared.engine.clone(),
         shared.settings.resolver.clone(),
@@ -955,6 +956,7 @@ fn publish_template<D: Driver + 'static>(
         sandbox,
         mutation,
         request,
+        network,
     )?;
     let operation = mutation.operation_id.uuid();
     Ok(json(
@@ -968,6 +970,33 @@ fn publish_template<D: Driver + 'static>(
             current_phase: internal::NodeOperationPhase::Checkpointing,
         },
     ))
+}
+
+/// What the guest that a publication boots for `startup` is bound to, its policies read first;
+/// none where none boots, or where this node runs no native network.
+async fn published_network<D: Driver + 'static>(
+    shared: &Shared<D>,
+    tenant: &TenantId,
+    startup: Option<&internal::NodePublishStartup>,
+) -> Result<Option<agentrun_node::NetworkBinding>> {
+    let boots =
+        |s: &&internal::NodePublishStartup| s.snapshot_of != internal::StartupSnapshotOf::Source;
+    let Some(startup) = startup.filter(boots) else {
+        return Ok(None);
+    };
+    let native = shared.settings.native();
+    let Some(network) = &startup.network else {
+        if native.enabled {
+            return Err(NodeApiError::invalid(
+                "a publication that boots its version names the guest's network",
+            ));
+        }
+        return Ok(None);
+    };
+    let sync = shared.settings.policy_sync.as_ref();
+    let budget = shared.engine.settings().max_create_budget;
+    crate::start::ensure_policies(&native, sync, tenant, network, budget).await?;
+    crate::start::network_binding(network, tenant, &native)
 }
 
 /// A persistent root-disk checkpoint: the frozen cut and its hold, answered `202` once the

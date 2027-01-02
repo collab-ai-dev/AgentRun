@@ -176,12 +176,13 @@ fn named() -> Vec<Scenario> {
             "Every route of the node's public API answers what its description says",
             crate::r1::contract_public_routes,
         ),
-        Scenario::linux(
+        Scenario::run(
             "named.shared-device-failure",
             "R2",
             "A memory device failing under its members ends them; a new restore starts another device (V20)",
-            "memory devices are ublk devices of the remote process, Linux only",
-        ),
+            crate::devicelost::shared_device_failure,
+        )
+        .within(Duration::from_secs(600)),
         Scenario::run(
             "named.delayed-collector-delete",
             "R2",
@@ -288,12 +289,13 @@ fn vectors() -> Vec<Scenario> {
             "Planned versus captured metadata mismatch refuses the encode",
             v12,
         ),
-        Scenario::linux(
+        Scenario::run(
             "v13.recorder-network",
             "R2",
-            "Recorder network effects and failed cleanup",
-            "the recorder's connections go through the egress workers and nf_tables of a native network",
-        ),
+            "A startup build's recorder speaks through the build's network, and a killed node keeps no guest of the build",
+            crate::recorded::recorder_network,
+        )
+        .within(Duration::from_secs(600)),
         Scenario::run(
             "v14.offer-cleanup",
             "R2",
@@ -378,6 +380,13 @@ fn further() -> Vec<Scenario> {
             crate::trims::capture_trims,
         )
         .within(Duration::from_secs(1200)),
+        Scenario::run(
+            "further.33-served-disk-growth",
+            "R2",
+            "What a guest on a served disk writes and deletes between two captures is in neither",
+            crate::trims::served_disk_growth,
+        )
+        .within(Duration::from_secs(600)),
         Scenario::run(
             "further.05-hydration",
             "R2",
@@ -512,6 +521,100 @@ fn further() -> Vec<Scenario> {
             "Open port and command streams live through two snapshots and a fork, and the child takes new ones",
             crate::ports::open_streams_live_through_checkpoints,
         ),
+        Scenario::run(
+            "further.26-hooks-over-http",
+            "R1",
+            "A hook that is a request to the guest's own service stops a pause while nothing hears it, and a resume does not wait for an asynchronous hook",
+            crate::hooks::hooks_over_http,
+        ),
+        Scenario::run(
+            "further.27-starts-that-fail",
+            "R1",
+            "A create answers what its application or its guest failed with: an application that ends or is never ready, a VMM that dies, a guest that stands still",
+            crate::starts::starts_that_fail,
+        ),
+        Scenario::run(
+            "further.28-held-stream-and-idle-time",
+            "R1",
+            "A silent stream keeps its sandbox running past the sandbox's idle time, and the pause follows its close",
+            crate::ports::a_held_stream_holds_the_idle_time,
+        ),
+        Scenario::run(
+            "further.29-network-process-in-trouble",
+            "R1",
+            "What clients see while the network process stands still, while one of them reads nothing, while it has no descriptor left, and while it hands over to a successor",
+            crate::netstates::network_process_in_trouble,
+        ),
+        Scenario::run(
+            "further.30-origin-in-trouble",
+            "R2",
+            "Guests read on while the object store is slow, refuses, says nothing, cuts its answers short or sends other bytes",
+            crate::origintrouble::an_origin_in_trouble,
+        )
+        .within(Duration::from_secs(600)),
+        Scenario::run(
+            "further.31-peer-in-trouble",
+            "R2",
+            "Guests read on while the node that sends them their bytes stands still, dies or starts again",
+            crate::origintrouble::a_peer_in_trouble,
+        )
+        .within(Duration::from_secs(600)),
+        Scenario::run(
+            "further.25-greetings",
+            "R1",
+            "An agent that greets the node late or in pieces starts, one that answers wrongly ends its start at once, and one that does not answer ends it at the node's bound",
+            crate::greetings::greetings,
+        ),
+        Scenario::run(
+            "further.34-guest-that-hangs",
+            "R1",
+            "A burst describes the VMM of a guest that does not answer while it hangs: its threads, its log and what is open for it",
+            crate::hung::a_guest_that_hangs,
+        ),
+        Scenario::run(
+            "further.35-held-at-a-device-start",
+            "R1",
+            "The remote process stands between the start of a device and its record while the control process restarts: the next boot runs on a device and the lost one leaves nothing",
+            crate::devicestart::held_at_a_device_start,
+        ),
+        Scenario::run(
+            "further.36-version-with-its-memory",
+            "R2",
+            "A version published with its source's memory: its process finds on the disk what it remembers, in the source and in a guest started from the version",
+            crate::published::published_with_memory,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
+            "further.37-node-retired-for-good",
+            "R1",
+            "A node goes with its directory while a device serves its guest: the next node that starts on the host deletes the device, and its own guest runs on one",
+            crate::retired::retired_for_good,
+        ),
+        Scenario::run(
+            "further.38-paged-without-devices",
+            "R2",
+            "On hosts without a device driver a pager serves a restored guest's memory, goes on when its process is replaced, and the guest's own checkpoints hold what it wrote",
+            crate::nodevices::paged_without_devices,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
+            "further.39-confined-commands",
+            "R1",
+            "Commands at each confinement in a real guest: what a hardened and a sandboxed one may do, and a workspace that is read, held, resumed, committed and dropped",
+            crate::confined::confined_commands,
+        ),
+        Scenario::run(
+            "further.40-what-a-restore-asks",
+            "R2",
+            "What a restore asks the object store for on a node that was given the template at its head, hot and whole: nothing twice, and nothing at all where the node has it whole",
+            crate::restorereads::what_a_restore_asks,
+        ),
+        Scenario::run(
+            "further.41-primed-template",
+            "R2",
+            "The commands of a startup build: once the application is ready, as it runs, their work in each restore and in no boot; one that fails or runs too long leaves no checkpoint",
+            crate::primed::primed_template,
+        ),
     ]
 }
 
@@ -580,35 +683,62 @@ pub(crate) fn busy_node(cell: &Cell) -> Option<usize> {
     cell.nodes.iter().position(|node| node.live_vmms() > 0)
 }
 
-/// The node of the cell whose engine holds `id`'s row and has not ended it, by index. Over a
-/// real backend, whose engines run in the nodes' own processes, the node whose control API
-/// answers the sandbox's record in a state other than `ended`.
+/// The node of the cell that holds `id`'s row and has not ended it, by index.
 pub(crate) fn owner_node(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<usize> {
-    if crate::real::is_real() {
-        let text = id.to_string();
-        let path = format!(
-            "/internal/v1/sandboxes/{text}?tenant_id={}",
-            text.split('-').nth(1).unwrap_or_default()
-        );
-        return cell.nodes.iter().position(|node| {
-            let token = format!("{}-control-token-0123456789", node.setup.name);
-            crate::raw::call(node.api, "GET", &path, &token, &[], None).is_ok_and(|answer| {
-                // The node's record names an ended row `terminal_local`.
-                answer.status == 200
-                    && answer.body["state"]
-                        .as_str()
-                        .is_some_and(|state| state != "terminal_local")
-            })
-        });
+    // The node's record names an ended row `terminal_local`.
+    cell.nodes
+        .iter()
+        .position(|node| recorded_state(node, id).is_some_and(|state| state != "terminal_local"))
+}
+
+/// The state of `id`'s row on `node`, as the node's record names it: of its engine, or over a real
+/// backend, whose engine runs in the node's own process, of its control API.
+fn recorded_state(node: &crate::node::Node, id: &agentrun_sdk::SandboxId) -> Option<String> {
+    if !crate::real::is_real() {
+        let view = node.control().ok()?.engine().get(*id).ok()?;
+        return Some(view.state().as_str().to_owned());
     }
-    cell.nodes.iter().position(|node| {
-        node.control().is_ok_and(|control| {
-            control
-                .engine()
-                .get(*id)
-                .is_ok_and(|view| view.state().short_name() != "ended")
-        })
-    })
+    let text = id.to_string();
+    let path = format!(
+        "/internal/v1/sandboxes/{text}?tenant_id={}",
+        text.split('-').nth(1).unwrap_or_default()
+    );
+    let token = format!("{}-control-token-0123456789", node.setup.name);
+    let answer = crate::raw::call(node.api, "GET", &path, &token, &[], None).ok()?;
+    let state = answer.body["state"].as_str()?;
+    (answer.status == 200).then(|| state.to_owned())
+}
+
+/// The states of a row whose guest runs no more: its checkpoint is sealed, its commit may have been
+/// sent, or its run ended.
+const STOPPED_ROWS: [&str; 3] = ["paused_local_ready", "archiving", "terminal_local"];
+
+/// Waits until the sandbox `id` left the node `source`: no VMM is there and one is elsewhere. It
+/// never runs twice: the source keeps its stopped VM until it hears that its commit was decided, so
+/// a VMM elsewhere may stand beside it, and finds the source's row paused by then.
+fn until_moved(
+    cell: &Cell,
+    id: &agentrun_sdk::SandboxId,
+    source: usize,
+    bound: Duration,
+) -> Outcome {
+    let (mut most, mut beside) = (0, None);
+    crate::node::until("the source empties and the target runs", bound, || {
+        let left = cell.nodes[source].live_vmms();
+        let elsewhere = cell.live_vmms().saturating_sub(left);
+        most = most.max(elsewhere);
+        if left > 0 && elsewhere > 0 && beside.is_none() {
+            beside = recorded_state(&cell.nodes[source], id)
+                .filter(|state| !STOPPED_ROWS.contains(&state.as_str()));
+        }
+        left == 0 && elsewhere == 1
+    })?;
+    ensure!(most <= 1, "{most} VMMs took the sandbox over at once");
+    ensure!(
+        beside.is_none(),
+        "a VMM ran the sandbox elsewhere while its row on the source was {beside:?}"
+    );
+    Ok(())
 }
 
 fn migration_running() -> Outcome {
@@ -623,13 +753,7 @@ fn migration_running() -> Outcome {
         answer.status,
         answer.body
     );
-    // Never two runs: the source's held VM ends only once the commit is decided.
-    let mut most = 0;
-    crate::node::until("the source empties and the target runs", SETTLE, || {
-        most = most.max(cell.live_vmms());
-        cell.nodes[source].live_vmms() == 0 && cell.live_vmms() == 1
-    })?;
-    ensure!(most <= 1, "{most} VMMs ran the sandbox at once");
+    until_moved(&cell, &id, source, SETTLE)?;
     cell.block_on(async {
         until_state(&client, &id, &["running"], SETTLE).await?;
         let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
@@ -994,16 +1118,7 @@ pub(crate) fn differential_moved(
         answer.status,
         answer.body
     );
-    let mut most = 0;
-    crate::node::until(
-        "the source empties and the target runs",
-        Duration::from_secs(180),
-        || {
-            most = most.max(cell.live_vmms());
-            cell.nodes[source].live_vmms() == 0 && cell.live_vmms() == 1
-        },
-    )?;
-    ensure!(most <= 1, "{most} VMMs ran the sandbox at once");
+    until_moved(cell, id, source, Duration::from_secs(180))?;
     let rounds = rounds_logged(&cell.nodes[source].control_log(), from, id);
     cell.block_on(async {
         until_state(client, id, &["running"], SETTLE).await?;
@@ -1134,7 +1249,12 @@ fn migration_interrupted() -> Outcome {
 }
 
 fn evacuation() -> Outcome {
-    let cell = cell(2, 1)?;
+    // The node that is left holds both sandboxes, and its volume may be small.
+    let cell = Cell::new(&CellSetup {
+        nodes: 2,
+        node: crate::node::disk_room(),
+        ..CellSetup::default()
+    })?;
     let client = cell.client(0)?;
     cell.block_on(async {
         for _ in 0..2 {

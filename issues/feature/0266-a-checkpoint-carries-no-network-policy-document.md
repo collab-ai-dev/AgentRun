@@ -3,9 +3,11 @@ id: 266
 title: "A checkpoint's closure carries no network policy document, so a restore reads an inline policy from the control plane"
 type: feature
 labels: [type/feature, area/node, area/control-plane, priority/p2]
-status: open
+status: closed
 opened: 2026-12-24
+closed: 2027-01-02
 milestone: none
+resolution: "the document travels in the checkpoint's closure; both steps of the cell drill pass on a host"
 ---
 
 ## Summary
@@ -20,7 +22,7 @@ Done: every capture of a run under an inline policy writes the document's canoni
 
 ## Acceptance criteria
 
-- [ ] The steps "its new node read the policy from the checkpoint's closure" and "read no inline policy from the control plane" pass on a host: both are written in `scripts/managed-cell-acceptance.sh` and have not run.
+- [x] The steps "its new node read the policy from the checkpoint's closure" and "read no inline policy from the control plane" pass on a host: 2027-01-02 in `scripts/managed-cell-acceptance.sh --nodes 3 --migration`, after a move and again after an archive and a resume, on all three nodes.
 - [x] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
 
 ## References

@@ -84,9 +84,18 @@ impl Named {
         }
     }
 
-    /// The images `closure` is served from, by the names their decodes have. One whose chain
-    /// does not decode is served by nobody.
+    /// The images `closure` is served from, and those of the lowest layers of its disks, which a
+    /// device may read in place of them, by the names their decodes have. One whose chain does not
+    /// decode is served by nobody.
     fn closure(&mut self, closure: &ServedClosure) {
+        for disk in &closure.disks {
+            if let Ok(document) = DiskChainDocument::decode(disk.chain.manifest.as_bytes()) {
+                let assemblies = document.lowest_assemblies();
+                let names = (assemblies.iter())
+                    .map(|assembly| chain_documents::decoded_name(assembly.as_bytes()).into());
+                self.images.extend(names);
+            }
+        }
         for image in &closure.images {
             if let Ok(document) = DiskChainDocument::decode(image.manifest.as_bytes()) {
                 let assembly = document.assembly_digest();

@@ -5,7 +5,7 @@
 //! allocation and no lock, for a signal handler.
 
 use crate::elf::Image;
-use crate::unwind::{Regs, Stack, StackView, Tables};
+use crate::unwind::{Memory as _, Regs, Stack, StackView, Tables};
 
 /// The longest `call` form with its prefixes: a notrack prefix, a REX prefix, `ff`, a ModRM, a
 /// SIB and a 4-byte displacement.
@@ -149,6 +149,25 @@ impl Chain {
     }
 }
 
+/// The registers of the caller that the first scanned word of `stack` returns to. No table says
+/// what the function below did with its caller's `rbp`: one that has a use for the register pushes
+/// it first, right below the return address. The word there is taken where it names a frame of this
+/// stack above the caller's `rsp` whose return address follows a `call`.
+fn first_caller(stack: StackView<'_>, code: &Code<'_>) -> Option<Regs> {
+    let (at, pc) = return_words(stack, code).next()?;
+    let sp = at + 8;
+    let is_frame = |bp: &u64| {
+        let back = stack.word(bp.wrapping_add(8));
+        *bp >= sp && bp.is_multiple_of(8) && back.is_some_and(|back| code.after_call(back))
+    };
+    let below = at.checked_sub(8).and_then(|below| stack.word(below));
+    Some(Regs {
+        pc,
+        sp,
+        bp: below.filter(is_frame),
+    })
+}
+
 /// The chain of a thread whose stack is `stack`: a walk by `tables` from `regs` (where the
 /// tables cover its `pc`), else from the first scanned word; at most `max_frames` frames and
 /// `max_scan` scanned words.
@@ -168,17 +187,11 @@ pub fn chain(
             frames = t.walk(r, code.bias, true, stack, max_frames);
         }
         _ => {
-            if let Some(&(at, word)) = scanned.first()
+            if let Some(from) = first_caller(stack.view(), code)
                 && max_frames > 0
             {
-                frames.push(word);
+                frames.push(from.pc);
                 if let Some(t) = tables {
-                    // The thread's `rbp` belongs to its innermost frame, not to this one.
-                    let from = Regs {
-                        pc: word,
-                        sp: at + 8,
-                        bp: None,
-                    };
                     frames.extend(t.walk(from, code.bias, false, stack, max_frames - 1));
                 }
             }
@@ -202,15 +215,9 @@ pub fn best_into(
     let covered = |pc: u64| tables.is_some_and(|t| t.row(pc.wrapping_sub(code.bias)).is_ok());
     let n = match (tables, regs) {
         (Some(t), Some(r)) if covered(r.pc) => fill(out, t.frames(r, code.bias, true, &stack)),
-        _ => match (return_words(stack, code).next(), out.split_first_mut()) {
-            (Some((at, word)), Some((first, rest))) => {
-                *first = word;
-                // The thread's `rbp` belongs to its innermost frame, not to this one.
-                let from = Regs {
-                    pc: word,
-                    sp: at + 8,
-                    bp: None,
-                };
+        _ => match (first_caller(stack, code), out.split_first_mut()) {
+            (Some(from), Some((first, rest))) => {
+                *first = from.pc;
                 1 + tables.map_or(0, |t| fill(rest, t.frames(from, code.bias, false, &stack)))
             }
             _ => 0,

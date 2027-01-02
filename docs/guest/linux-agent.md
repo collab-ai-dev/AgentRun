@@ -110,11 +110,11 @@ An idle agent (512 MiB guest) holds 3,456 KiB of resident memory and 9 threads (
 | Original thread | 1 | The orphan collector on `SIGCHLD` (as PID 1), and the two accept loops |
 | Runtime workers | One per vCPU, 2 to 8, nice -10 | Every connection, stream, watch and forward, as tasks |
 | Blocking pool | Up to 16 | Transfers' file work (one job a transfer at a time), stats, metrics, workspaces |
-| Birth threads | 4, for the agent's life | Every `fork` and `exec` of a child, side by side; 256 starts wait for one, and one more is refused as `resource_exhausted` before anything is begun |
+| Birth threads | 4, for the agent's life | The start of every child up to its `exec`, side by side; 256 starts wait for one, and one more is refused as `resource_exhausted` before anything is begun |
 | Dedicated threads | One per lifecycle request | Mounts, reclaim, quiesce, thaw, resize |
 | Sentry threads | 2 while a sentry runs, in a sentry guest only | The drain of the sentry's log (64 KiB stack) and the reader of its control connection (256 KiB stack) ([sentry/integration.md](../sentry/integration.md#start)) |
 
-1. A child belongs to the thread that forked it, so every child is born on a birth thread that never exits, not even when
+1. A child belongs to the thread that started it, so every child is born on a birth thread that never exits, not even when
 a start panics. An orphan belongs to the original thread, whose collector waits for that thread's children alone
 (`__WNOTHREAD`): it needs no list of the agent's own children and no lock across a launch, so a program that loads slowly
 delays no other launch, and an own child that ended and still drains hides no orphan.
@@ -220,12 +220,20 @@ starts, and a combination the kernel or bubblewrap would refuse cannot be built.
 
 | `confinement` | What the process holds | Launch |
 |---|---|---|
-| Absent or `none` | What its user holds | Root with pipes and no OOM adjustment: `posix_spawn`, no hook, a bare name looked up in the child's `PATH` first; otherwise `fork` and the hook |
-| `hardened` | No capability in any set, `no_new_privs`, the filter | `fork`; the hook drops the bounding set, clears ambient and inheritable, changes the IDs, sets `no_new_privs`, installs the filter |
-| `sandbox` | bubblewrap's sandbox, as its user; the filter | `fork`; the hook changes the IDs and sets `no_new_privs`, then bubblewrap runs |
+| Absent or `none` | What its user holds | The hook enters the cgroup, begins the session or the group, writes the OOM adjustment and changes the IDs |
+| `hardened` | No capability in any set, `no_new_privs`, the filter | The hook drops the bounding set, clears ambient and inheritable, changes the IDs, sets `no_new_privs`, installs the filter |
+| `sandbox` | bubblewrap's sandbox, as its user; the filter | The hook changes the IDs and sets `no_new_privs`, then bubblewrap runs |
 | `kernel` | What its identity gives it inside the sentry | The sentry's control channel ([sentry/README.md](../sentry/README.md)) |
 
-- The hook runs between fork and exec, makes a fixed list of system calls, and allocates nothing.
+- **A child shares the agent's memory until its `exec`** (`clone` with `CLONE_VM` and `CLONE_VFORK`), whoever it runs as
+and whether it has a terminal: a start copies no page table of the agent and write-protects none of its pages. What the
+child reads is made before it exists: the arguments, the environment, and every file that the program may be, by the
+child's own `PATH`. The hook runs there, on a stack of its own. It makes a fixed list of system calls, allocates nothing
+and takes no lock (test `many_children_start_while_the_process_runs_on`).
+
+- Every signal waits from before the `clone` until the child has given each one that the agent handles its default, so no
+handler of the agent runs in a child. Once the child changes its IDs, the kernel lets only a process with
+`CAP_SYS_PTRACE` trace or read the shared memory; its user can end it, as any process of theirs.
 
 - The filter allows by default and refuses `AF_VSOCK` sockets, netlink other than routing, `io_uring`, the mount system
 calls, `TIOCSTI` and `TIOCLINUX` with `EPERM`, and `clone3` with `ENOSYS`; it kills a call of another architecture or x32.
@@ -234,10 +242,15 @@ It is built once and shared.
 - A `sandbox` runs as a user other than root and names its network (`private` or `shared`) and its deadline (at most
 1 hour). bubblewrap: `--unshare-user --disable-userns --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup`,
 `--unshare-net` for a private network, `--die-with-parent`, `--new-session` without a PTY, `--cap-drop ALL`, a read-only
-`/` with `/run` and `/tmp` private and its own `/proc` and `/dev`, `--seccomp`, `--json-status-fd`, a cleared environment
-set to the process's, `--chdir`. With a workspace it binds each entry of the guest's root read-only on bubblewrap's own
+`/` with `/run` and `/tmp` private and its own `/proc` and `/dev`, `--seccomp`, `--json-status-fd`, `--chdir`. It has the
+process's environment and reads its options from a descriptor, since every user of the guest may read a command line. With a
+workspace it binds each entry of the guest's root read-only on bubblewrap's own
 root, mounts the view at `/workspace` and remounts `/` read-only. At its deadline it is killed (exit 137). A bubblewrap
-that ended without reporting that the command ran ends with exit -1 and `setup_error`.
+that ended without reporting that the command ran ends with exit -1 and `setup_error`. A tools drive built without bubblewrap refuses a
+`sandbox` as `unsupported`.
+
+- `confinement` in the SDK's requests asks for one, and `--hardened`, or `--user NAME --sandbox` with `--share-network`, `--timeout-ms` and
+`--workspace`, of `agentrun sandbox exec` and `pty`.
 
 ### A cgroup of its own
 
@@ -247,7 +260,7 @@ cost; the other two because their next run needs the ports and the locks of ever
 began a session of its own, which no signal to a group or a session reaches.
 
 - A kill signals the group and ends the cgroup with `cgroup.kill`, and with it what is forked meanwhile. SIGTERM goes to the group alone.
-- The child enters between fork and exec, by a file that the agent opened. The cgroup has no controller, so memory is counted and limited in
+- The child enters before its `exec`, by a file that the agent opened. The cgroup has no controller, so memory is counted and limited in
 `user` as before. It is removed once its last process ended and its command is forgotten.
 - The exit states `cpu_time_us`, the cgroup's `usage_usec` once the output drained: the CPU time of the command and of everything it started, in processes that ended as well. The kernel counts it without a controller. What runs on after that is not in it.
 - Where no cgroup can be made or entered (the guest's root may do that to its own hierarchy), a supervised execution and the application run all the same, and a kill reaches their group. An execution that asked is refused as `unsupported`, before its program runs.
@@ -273,7 +286,7 @@ one guest file; the public API is [contracts/api/sandboxes.md](../contracts/api/
 | Characters | UTF-8, no NUL; backslash, double quote, dollar and backtick escaped; multiline values keep literal newlines |
 | Bounds | 128 entries; names at most 256 bytes; values at most 32,768 bytes; at most 131,072 bytes in all |
 | Publication | Present even when empty; atomic rename in the same directory, no sync. One update at a time, from the map it starts from to the map it leaves, so none undoes another; a request that changes nothing answers the held map and writes no file |
-| Permissions | Root-owned directory 0700, file 0600; a configured reader group gets 0750 and 0640 |
+| Permissions | Root-owned directory 0700, file 0600; a configured reader group gets 0750 and 0640. In a sentry guest the directory is also bound read-only into the tenant's tree, and it and the file are the tenant's root's ([boot-contract.md](boot-contract.md)) |
 | Restore | Memory keeps the map, its revision and its epoch; a disk-only boot applies the boot record again |
 
 The file holds user defaults only: per-command overrides and host-only credentials are excluded; `AGENTRUN_INTERNAL_*` names
@@ -520,8 +533,11 @@ that is root's alone. The agent opens the base once, without following a link, a
 operation at a time holds a workspace; every other answers busy at once, retryable. A commit unmounts the overlay and walks the upper and
 the base by descriptor with `O_NOFOLLOW` (an entry swapped for a link fails the commit), keeps each entry's owner, clears setuid and
 setgid, copies no extended attribute, and honours both whiteout forms; at most 128 directories deep. A diff is an OCI image layer of the
-upper (an uncompressed tar in name order with whiteouts and PAX records), streamed as `ResponseData` of 256 KiB. A starting agent clears
-what an earlier boot left; a restore runs the same agent on.
+upper (an uncompressed tar in name order with whiteouts and PAX records), streamed as `ResponseData` of 256 KiB; one of more than 16 MiB, which
+a client would have to hold whole, is refused. A commit ends the workspace; one that fails mounts the overlay again, and the workspace
+stands with what it has changed. A guest has at most 64 workspaces. A starting agent clears
+what an earlier boot left; a restore runs the same agent on. `create_workspace`, `diff_workspace`, `commit_workspace` and
+`delete_workspace` of the SDK, and `agentrun workspace`, ask for them.
 
 ## Lifecycle work
 
@@ -743,6 +759,7 @@ releases. A hello's seed is the one piece the reader does itself.
 |---|---|
 | Malformed frame or length | `invalid_request`, then the connection closes |
 | A cap is full | `resource_exhausted`, retryable; nothing started |
+| A workspace is asked for while another operation or a sandbox holds it | `conflict`, retryable; nothing changed |
 | A peer stops reading its control frames | The connection is dropped |
 | Spawn fails before a child exists | Not remembered: `invalid_request` (program missing or not executable), `resource_exhausted` (short of processes, descriptors or memory), `internal` (any other step) |
 | A child may exist but its outcome is unknown | The key stays `indeterminate` for the sandbox's life |

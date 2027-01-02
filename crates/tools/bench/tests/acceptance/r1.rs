@@ -2,9 +2,9 @@
 //! network processes over the simulated backend) and drives it through the SDK.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use agentrun_sdk::data_plane::{SessionEvent, SessionRequest};
+use agentrun_sdk::data_plane::{Session, SessionEvent, SessionRequest};
 use agentrun_sdk::models::{
     ForkRequest, PauseRequest, ResizeRequest, ResumeRequest, RollbackRequest, SnapshotRequest,
 };
@@ -1587,27 +1587,86 @@ fn restart_adoption() -> Outcome {
     })
 }
 
+/// Reads `session` until its output holds `lines` lines or its connection ends, within [`SETTLE`].
+/// The bytes go onto `seen`.
+async fn read_lines(session: &mut Session, seen: &mut Vec<u8>, lines: usize) -> Outcome {
+    let read = async {
+        while seen.iter().filter(|byte| **byte == b'\n').count() < lines {
+            match session.next().await {
+                Ok(Some(SessionEvent::Output { data, .. })) => seen.extend_from_slice(&data),
+                Ok(Some(other)) => return Err(format!("the session told {other:?}")),
+                Ok(None) | Err(_) => break,
+            }
+        }
+        Ok(())
+    };
+    tokio::time::timeout(SETTLE, read)
+        .await
+        .map_err(|_| "the session neither went on nor ended".to_owned())?
+}
+
 fn restart_network_process() -> Outcome {
+    let service = crate::ports::Echoes::start()?;
     let mut node = node()?;
     let client = node.client()?;
-    let id = node.block_on(async { id_of(&create_running(&client).await?) })?;
+    let mut seen = Vec::new();
+    let (id, mut session, mut stream) = node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let agent = client.agent(&id).await.ctx("connect")?;
+        let script = "stty -onlcr; i=0; while :; do echo $i; i=$((i + 1)); sleep 0.1; done";
+        let request = SessionRequest::pty(["/bin/sh", "-c", script], 24, 80);
+        let mut session = agent.open_session(&request).await.ctx("a session")?;
+        read_lines(&mut session, &mut seen, 5).await?;
+        let stream = service.stream(&client, &id).await?;
+        Ok::<_, String>((id, session, stream))
+    })?;
     node.stop_net();
     ensure!(
         node.live_vmms() == 1,
         "the guest ended with the network process"
     );
+    // Both streams end with the process that carried them: neither caller waits for ever.
+    node.block_on(async {
+        read_lines(&mut session, &mut seen, usize::MAX).await?;
+        stream.ends().await
+    })?;
+    let (session_id, kind, cursor) = (session.session_id, session.kind, session.cursor());
+    let stopped = Instant::now();
     node.start_net()?;
+    let started = stopped.elapsed();
     node.block_on(async {
         let deadline = tokio::time::Instant::now() + SETTLE;
         loop {
             match exec(&client, &id, &["/bin/echo", "again"]).await {
-                Ok((0, out)) if out == "again\n" => return Ok(()),
+                Ok((0, out)) if out == "again\n" => break,
                 other if tokio::time::Instant::now() > deadline => {
                     return Err(format!("the data plane does not serve after the network process restarted: {other:?}"));
                 }
-                _ => tokio::time::sleep(Duration::from_millis(200)).await,
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
             }
         }
+        println!(
+            "  the process listened after {:.0} ms, and the first command was answered after {:.0} ms",
+            started.as_secs_f64() * 1e3,
+            stopped.elapsed().as_secs_f64() * 1e3
+        );
+        // The session ran on in the guest: the next connection reads on from where the last one
+        // ended, and no line is lost or told twice.
+        let agent = client.agent(&id).await.ctx("connect again")?;
+        let attached = agent.attach_session(session_id, kind, cursor).await;
+        let mut session = attached.ctx("attach to the session")?;
+        let before = seen.iter().filter(|byte| **byte == b'\n').count();
+        read_lines(&mut session, &mut seen, before + 20).await?;
+        let told = String::from_utf8_lossy(&seen).into_owned();
+        let lines: Vec<&str> = told.split_inclusive('\n').filter(|line| line.ends_with('\n')).collect();
+        ensure!(lines.len() >= before + 20, "the session ended: {told:?}");
+        ensure!(
+            lines.iter().enumerate().all(|(at, line)| line.trim_end() == at.to_string()),
+            "the session's lines read {told:?}"
+        );
+        service.stream(&client, &id).await.ctx("a new stream")?;
+        client.delete_sandbox(&id).await.ctx("delete")?;
+        Ok::<_, String>(())
     })
 }
 

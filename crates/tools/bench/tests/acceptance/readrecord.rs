@@ -41,10 +41,11 @@ fn nm(binary: &Path, demangle: bool) -> Result<String, String> {
 }
 
 /// The linkage names of the functions of `binary` whose demangled names end with one of
-/// `demangled`, in their order; none from a stripped binary.
+/// `demangled`, in their order, as the file that holds its symbols names them.
 pub(crate) fn linkage_names(binary: &Path, demangled: &[&str]) -> Result<Vec<String>, String> {
-    let raw = nm(binary, false)?;
-    let readable = nm(binary, true)?;
+    let symbols = crate::real::symbols_of(binary)?;
+    let raw = nm(&symbols, false)?;
+    let readable = nm(&symbols, true)?;
     let raw: Vec<&str> = raw.lines().collect();
     let readable: Vec<&str> = readable.lines().collect();
     ensure!(
@@ -109,7 +110,8 @@ pub fn flush_memory_fails() -> Outcome {
         vmm.manifest.memory
     );
     let kit = crate::real::kit()?;
-    let symbols = linkage_names(&kit.agentrund, &MEMORY_FLUSH)?;
+    let symbols = linkage_names(&kit.agentrund, &MEMORY_FLUSH)
+        .map_err(|why| format!("{}{why}", crate::real::NEEDS_KILL_POINTS))?;
     let symbol = symbols.first().ok_or_else(|| {
         format!(
             "{} holds no flush of a read record",

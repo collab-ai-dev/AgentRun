@@ -38,7 +38,7 @@ hyper = { workspace = true, features = ["server", "client", "http2"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
 prost.workspace = true
-rustix = { workspace = true, features = ["fs", "net", "process", "system"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "system", "thread"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -54,6 +54,7 @@ agentrun-uffd-sys.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+rustix = { workspace = true, features = ["mm", "net", "param", "process"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

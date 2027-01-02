@@ -46,3 +46,4 @@
 0045-virtio-devices-input-name-the-finger-take-only-a-fre.patch
 0046-vmm-name-the-queue-and-vsock-changes-in-the-feature-.patch
 0047-virtio-devices-vsock-keep-the-resets-that-the-RX-que.patch
+0048-vmm-a-pause-may-have-the-drives-end-their-requests-.patch

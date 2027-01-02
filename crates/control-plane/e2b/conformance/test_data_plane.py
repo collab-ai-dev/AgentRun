@@ -123,6 +123,7 @@ def case_files_list_rename_remove():
     equal((sbx.files.exists(f"{base}/b.txt"), sbx.files.exists(f"{base}/c.txt")), (False, True), "what exists")
 
 
+@needs("file-metadata")
 def case_files_carry_metadata():
     # What an SDK of a later release sends as `X-Metadata-*` headers of the upload, and reads back with the entry.
     sbx = target.create()

@@ -17,10 +17,16 @@
 //! ([`Engine::pull_in_background`]). Later starts map the decoded files. A boot that comes while
 //! such a pull runs joins it, and the pull goes on as the boot's own would.
 //!
-//! A template pushed at `head` or `hot` is held at its head where such a restore would not wait
-//! for its pull: the node is told each image's chain and holds the tools files it pins, and its
-//! record is kept apart from the templates held whole, so no start resolves it; nothing is
-//! decoded. Its record goes once the template is pulled whole, or once no push names it.
+//! A boot need not wait either, where the template's disk is a chain or holes: the node holds the
+//! template *at its head* and the guest's writer stands on the device that serves the disk's chain
+//! ([`Engine::hold_for_boot`]). The pull goes on behind it, and later boots stand on the decoded
+//! file. A boot that needs the files waits for the pull: one that builds warm stock, and one whose
+//! disks keep versions.
+//!
+//! Held at its head, a template has the tools files it pins, the chain of its disk and of each
+//! image, and its record apart from the templates held whole; nothing is decoded. A push at `head`
+//! or `hot` holds it so ahead of any start. Its record goes once the template is pulled whole, or
+//! once no push names it and no pull of it is waited for.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use agentrun_artifact_format::{DiskChainDocument, DiskLayer};
 use agentrun_chains::names::temporary_name;
+use agentrun_identity::ObjectDigest;
 use agentrun_internal_api::models as internal;
 use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
 use agentrun_vmm_driver::Driver;
@@ -46,8 +53,13 @@ use crate::entry::warm::WarmSpec;
 use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
 use crate::error::{EngineError, Result, StaleInstanceSnafu};
 use crate::ledger::{Charge, Need};
-use crate::subsystems::{FetchPurpose, RemoteFile, ResolvedTemplate, chain_documents};
+use crate::subsystems::{
+    FetchPurpose, HeadDisk, RemoteFile, ResolvedTemplate, ServedChain, ServedClosure, ServedDisk,
+    chain_documents,
+};
 
+/// How long the pull behind a boot over served devices may take.
+pub const BACKGROUND_PULL: Duration = Duration::from_secs(600);
 /// The wait a busy pull advises.
 const BUSY_RETRY_MS: u64 = 1_000;
 
@@ -71,6 +83,8 @@ pub enum TemplateDisk {
 pub struct TemplatePull {
     /// The origin the template is published to.
     pub origin: String,
+    /// The digest of its root's manifest: what holders of its objects are found by.
+    pub source: String,
     /// The template: its reference (the create's), VM, hooks and wire.
     pub template: ResolvedTemplate,
     /// Its writable disk's base.
@@ -246,6 +260,10 @@ impl<D: Driver + 'static> Engine<D> {
         }
         if core.gate.in_inventory() {
             return Err(EngineError::recovering("its inventory"));
+        }
+        if warm.is_none() && self.hold_for_boot(&pull, &options, request.budget)? {
+            request.budget = request.budget.saturating_sub(received.elapsed());
+            return self.create_with(&request, warm, &options);
         }
         let deadline = received + request.budget;
         self.pull_template(&pull, deadline, FetchPurpose::start_waits(), true)?;
@@ -438,7 +456,8 @@ impl<D: Driver + 'static> Engine<D> {
     /// [`Engine::serve_images_for_restore`] says (the start's allowed roots aside).
     fn served_images_of(&self, pull: &TemplatePull) -> Option<Vec<crate::subsystems::ServedImage>> {
         let core = &self.core;
-        if pull.images.is_empty()
+        let chained = matches!(pull.disk, TemplateDisk::Chain { .. });
+        if (pull.images.is_empty() && !chained)
             || !core.assembly.offers_remote()
             || (core.settings.lower_dax && !core.settings.served_pmem_images)
         {
@@ -447,7 +466,7 @@ impl<D: Driver + 'static> Engine<D> {
         self.check_origin(&pull.origin).ok()?;
         pull.images
             .iter()
-            .map(|document| served_image(document, &pull.copies))
+            .map(|document| served_image(document, Some(&pull.copies)))
             .collect()
     }
 
@@ -456,14 +475,13 @@ impl<D: Driver + 'static> Engine<D> {
     /// pins, the chain of its disk and of each image told to the node, and its record held
     /// apart from the templates the node holds whole, naming what the head jobs of its root
     /// read (by `source`, the template's manifest digest, under the copies its push names).
-    /// Nothing is decoded: a restore maps the images from the devices that serve them and pulls
-    /// the template in the background, and a boot pulls it whole. Answers true where the node
-    /// holds the template whole already; false, holding nothing, where a restore would wait for
-    /// the pull instead ([`Engine::serve_images_for_restore`]).
+    /// Nothing is decoded: a start maps the images from the devices that serve them and pulls
+    /// the template in the background. Answers true where the node holds the template whole
+    /// already; false, holding nothing, where a restore would wait for the pull instead
+    /// ([`Engine::serve_images_for_restore`]).
     pub fn hold_template_head(
         &self,
         pull: &TemplatePull,
-        source: &str,
         budget: std::time::Duration,
     ) -> Result<bool> {
         let core = &self.core;
@@ -487,15 +505,7 @@ impl<D: Driver + 'static> Engine<D> {
         // The chains first: a startup checkpoint's lay-out finds its image records' chains.
         // The disk's chain leads them, as it leads the root: untold, the root's own image
         // would have no head for a job to fill, and the template would never state its head.
-        let disk = match &pull.disk {
-            TemplateDisk::Chain { document } => Some(document),
-            TemplateDisk::Holes | TemplateDisk::Image(_) => None,
-        };
-        let mut images = Vec::with_capacity(pull.images.len() + 1);
-        for document in disk.into_iter().chain(&pull.images) {
-            let assembly = chain_documents::tell(&core.settings.data_dir, document, held_at(pull))?;
-            images.push(chain_documents::assembly_text(&assembly));
-        }
+        let head = told_chains(&core.settings.data_dir, pull)?;
         hold_pool(
             core.remote.as_ref(),
             &core.settings.data_dir,
@@ -505,14 +515,7 @@ impl<D: Driver + 'static> Engine<D> {
             &FetchPurpose::later_starts(),
         )?;
         core.assembly
-            .install_template_head(
-                &pull.template,
-                crate::subsystems::TemplateHead {
-                    source: source.to_owned(),
-                    images,
-                    copies: pull.copies.clone(),
-                },
-            )
+            .install_template_head(&pull.template, head)
             .map_err(|error| {
                 fault(
                     &pull.origin,
@@ -522,18 +525,56 @@ impl<D: Driver + 'static> Engine<D> {
         Ok(true)
     }
 
+    /// Makes the template of `pull` ready for a boot with `options` that stands on served devices,
+    /// within `budget`: holds it at its head, and wants it whole behind the boot. Answers false,
+    /// holding nothing, where the boot waits for the pull instead: it allows no served root, a disk
+    /// of it keeps versions, the template's disk is a flat image, or a restore would wait too
+    /// ([`Engine::serve_images_for_restore`]).
+    pub fn hold_for_boot(
+        &self,
+        pull: &TemplatePull,
+        options: &StartOptions,
+        budget: std::time::Duration,
+    ) -> Result<bool> {
+        if !options.stands_on_devices() || matches!(pull.disk, TemplateDisk::Image(_)) {
+            return Ok(false);
+        }
+        // One of a burst finds the head that another holds; the pool may have let a file go.
+        if self
+            .core
+            .served_template(&pull.template.reference)
+            .is_some()
+        {
+            self.hold_pool_of(pull, budget)?;
+        } else if !self.hold_template_head(pull, budget)? {
+            return Ok(false);
+        }
+        if !self.holds_template(&pull.template.reference) {
+            self.pull_in_background(pull.clone(), BACKGROUND_PULL);
+        }
+        Ok(true)
+    }
+
+    /// Whether this node boots the template `reference` with `options` now: it holds it whole, or
+    /// at its head with the devices that serve it.
+    pub fn boots_template(&self, reference: &str, options: &StartOptions) -> bool {
+        self.holds_template(reference)
+            || options.stands_on_devices() && self.core.served_template(reference).is_some()
+    }
+
     /// Whether the node holds the template `reference` at its head, or whole.
     pub fn holds_template_head(&self, reference: &str) -> bool {
         self.core.assembly.holds_template_head(reference) || self.holds_template(reference)
     }
 
-    /// Lets go of the head records of the templates `kept` does not keep; answers how many went.
+    /// Lets go of the head records of the templates `kept` does not keep, but for those that the
+    /// hydration loop is about to pull whole; answers how many went.
     pub fn let_go_template_heads(&self, kept: &dyn Fn(&str) -> bool) -> usize {
         let assembly = &self.core.assembly;
         let mut gone = 0;
         for head in assembly.template_heads() {
             let reference = &head.template.reference;
-            if kept(reference) {
+            if kept(reference) || self.core.hydration.wants_template(reference) {
                 continue;
             }
             match assembly.let_go_template_head(reference) {
@@ -660,8 +701,13 @@ impl<D: Driver + 'static> Engine<D> {
             });
         }
         let template = located(&pull.template, &held)?;
+        let chains = told_chains(&core.settings.data_dir, pull)
+            .inspect_err(|error| {
+                tracing::warn!(template = %template.reference, %error, "the chains of a pulled template are not told");
+            })
+            .ok();
         core.assembly
-            .install_pulled(&template, held.disk.as_deref())
+            .install_pulled(&template, held.disk.as_deref(), chains)
             .map_err(|error| {
                 fault(
                     &pull.origin,
@@ -959,6 +1005,125 @@ pub(super) fn hold_registered_images<D: Driver + 'static>(
     hold_files(core.remote.as_ref(), data_dir, &files, deadline, until).map(drop)
 }
 
+/// What a boot of a template held at its head stands on.
+#[derive(Clone, Debug)]
+pub(crate) struct ServedTemplate {
+    pub(crate) template: ResolvedTemplate,
+    /// The chain of its disk, where it has one, and its images, as the remote process serves them.
+    pub(crate) closure: ServedClosure,
+}
+
+impl<D: Driver + 'static> Core<D> {
+    /// The template `reference` as the node knows it: held whole, or at its head.
+    pub(crate) fn known_template(
+        &self,
+        reference: &str,
+    ) -> std::result::Result<ResolvedTemplate, agentrun_error::BoxError> {
+        self.assembly.resolve_template(reference).or_else(|error| {
+            (self.assembly.template_head(reference))
+                .map(|(template, _)| template)
+                .ok_or(error)
+        })
+    }
+
+    /// What a boot of the template `reference`, held at its head, stands on: none where the node
+    /// holds no head of it, serves no devices now, or was not told a chain or a copy that the boot
+    /// reads.
+    pub(crate) fn served_template(&self, reference: &str) -> Option<ServedTemplate> {
+        if !self.assembly.offers_remote()
+            || (self.settings.lower_dax && !self.settings.served_pmem_images)
+        {
+            return None;
+        }
+        let (template, head) = self.assembly.template_head(reference)?;
+        let closure = self.served_closure_of(reference, head)?;
+        Some(ServedTemplate { template, closure })
+    }
+
+    /// What a boot of the template `reference`, which the node holds whole, stands on where it
+    /// serves what it holds: none where it does not, where the boot needs the files all the same,
+    /// or where the template's disk has no chain.
+    pub(crate) fn served_held_template(
+        &self,
+        reference: &str,
+        options: &super::StartOptions,
+    ) -> Option<ServedClosure> {
+        let serves = self.settings.serve_held_images
+            && options.stands_on_devices()
+            && self.assembly.offers_remote();
+        let head = serves
+            .then(|| self.assembly.template_chains(reference))
+            .flatten()?;
+        self.served_closure_of(reference, head)
+            .filter(|closure| !closure.disks.is_empty())
+    }
+
+    /// The chains that `head` names, as the remote process serves them.
+    fn served_closure_of(
+        &self,
+        reference: &str,
+        head: crate::subsystems::TemplateHead,
+    ) -> Option<ServedClosure> {
+        let mut chains = Vec::with_capacity(head.images.len());
+        for text in &head.images {
+            let assembly = chain_documents::assembly_bytes(text)?;
+            let told = chain_documents::told(&self.settings.data_dir, &assembly)?;
+            let copies = (!head.here).then_some(&head.copies);
+            chains.push(served_image(told.bytes(), copies)?);
+        }
+        let disk = match head.disk {
+            HeadDisk::Image => return None,
+            HeadDisk::Holes => None,
+            HeadDisk::Chain if chains.is_empty() => return None,
+            HeadDisk::Chain => Some(chains.remove(0)),
+        };
+        let mut closure = ServedClosure {
+            source: head.source,
+            artifact: agentrun_identity::ArtifactId::parse(reference).ok(),
+            grants: Vec::new(),
+            memory: None,
+            disks: Vec::new(),
+            images: chains,
+            image_reads: None,
+        };
+        if let Some(disk) = disk {
+            closure.grants = disk.grants;
+            closure.disks.push(ServedDisk {
+                // The layout names the drive, which is the VM's to say.
+                drive: 0,
+                chain: ServedChain {
+                    document: ObjectDigest::of_bytes(disk.manifest.as_bytes()),
+                    manifest: disk.manifest,
+                },
+            });
+        }
+        Some(closure)
+    }
+}
+
+/// The chains of the template of `pull`, told to the node of `data_dir`: its disk's leads them, as
+/// it leads the root.
+fn told_chains(data_dir: &Path, pull: &TemplatePull) -> Result<crate::subsystems::TemplateHead> {
+    let (kind, disk) = match &pull.disk {
+        TemplateDisk::Chain { document } => (HeadDisk::Chain, Some(document)),
+        TemplateDisk::Holes => (HeadDisk::Holes, None),
+        TemplateDisk::Image(_) => (HeadDisk::Image, None),
+    };
+    let images = (disk.into_iter().chain(&pull.images))
+        .map(|document| {
+            let assembly = chain_documents::tell(data_dir, document, held_at(pull))?;
+            Ok(chain_documents::assembly_text(&assembly))
+        })
+        .collect::<Result<_>>()?;
+    Ok(crate::subsystems::TemplateHead {
+        source: pull.source.clone(),
+        disk: kind,
+        images,
+        copies: pull.copies.clone(),
+        here: false,
+    })
+}
+
 /// Where the origin of `pull` holds what the template names.
 fn held_at(pull: &TemplatePull) -> chain_documents::HeldAt<'_> {
     chain_documents::HeldAt {
@@ -971,9 +1136,13 @@ fn held_at(pull: &TemplatePull) -> chain_documents::HeldAt<'_> {
 /// none where the chain does not decode or a layer has no known copy.
 fn served_image(
     document: &[u8],
-    copies: &BTreeMap<String, String>,
+    copies: Option<&BTreeMap<String, String>>,
 ) -> Option<crate::subsystems::ServedImage> {
     let manifest = String::from_utf8(document.to_vec()).ok()?;
+    let Some(copies) = copies else {
+        let grants = Vec::new();
+        return Some(crate::subsystems::ServedImage { manifest, grants });
+    };
     let chain = DiskChainDocument::decode(document).ok()?.into_parts().0;
     let grants = chain
         .lowers

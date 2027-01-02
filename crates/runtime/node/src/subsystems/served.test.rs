@@ -8,11 +8,10 @@ use agentrun_chains::VmDir;
 use agentrun_cow::DeviceDescriptor;
 use agentrun_identity::{BackendId, BackendKind, ExecutionGeneration, ObjectDigest, SandboxId};
 
-use super::{MemoryOpen, PartOpen, ServedRuns};
+use super::{MemoryOpen, MemoryPlay, PartOpen, ServedRuns};
 use crate::subsystems::assembly::{ServedChain, ServedClosure, ServedDisk};
 use crate::subsystems::backings::{BackingKind, ServedBackings};
 use crate::testing::FakeBackings;
-use agentrun_node_channel::records::backing::Playback;
 
 fn sandbox() -> SandboxId {
     SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6").unwrap()
@@ -129,7 +128,13 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
     let closure = closure();
     assert!(!runs.holds(sandbox(), generation));
     let node = runs
-        .open_memory(sandbox(), generation, &closure, Playback::default(), None)
+        .open_memory(
+            sandbox(),
+            generation,
+            &closure,
+            &MemoryPlay::default(),
+            None,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(runs.memory_node(sandbox(), generation), Some(node.node));
@@ -185,6 +190,67 @@ fn a_run_opens_its_backings_and_closes_them_when_its_vmm_exits() {
     assert_eq!(backings.closed.lock().len(), 2);
 }
 
+/// A node that runs a template holds its image decoded: a disk over the template reads that file,
+/// and is known by its whole chain all the same.
+#[test]
+fn a_disk_is_opened_over_the_held_image_of_its_lowest_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    let runs = ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        MemoryOpen::default(),
+    )
+    .over_images_in(vec![dir.path().join("first"), dir.path().join("second")]);
+    let template = crate::testing::image_chain(b"template");
+    let mut document = agentrun_artifact_format::DiskChainDocument::decode(template.as_bytes())
+        .unwrap()
+        .into_parts()
+        .0;
+    let mut written = document.lowers[0].clone();
+    written.name = agentrun_artifact_format::ObjectName::Content(ObjectDigest::of_bytes(b"run"));
+    document.lowers.push(written);
+    let whole = *document.assembly_digest().as_bytes();
+    let frozen = document.freeze().unwrap();
+    let manifest = String::from_utf8(frozen.bytes().to_vec()).unwrap();
+    let mut closure = closure();
+    closure.disks[0].chain = ServedChain {
+        document: ObjectDigest::of_bytes(manifest.as_bytes()),
+        manifest,
+    };
+    let image = decoded_of(&dir.path().join("second"), &template);
+    std::fs::create_dir_all(image.parent().unwrap()).unwrap();
+    let held = agentrun_node_channel::records::backing::HeldBase {
+        image: image.clone(),
+        layers: 1,
+    };
+    for (generation, size, held) in [
+        (1, None, None),
+        (2, Some(4096), None),
+        (3, Some(1 << 30), Some(held)),
+    ] {
+        if let Some(size) = size {
+            let file = std::fs::File::create(&image).unwrap();
+            file.set_len(size).unwrap();
+        }
+        let vm_dir = dir.path().join(format!("vm-{generation}"));
+        std::fs::create_dir(&vm_dir).unwrap();
+        let vm = VmDir::at(&vm_dir);
+        let disk = &closure.disks[0];
+        let generation = ExecutionGeneration(generation);
+        let (base, _) = runs
+            .open_disk(&vm, sandbox(), generation, &closure, disk, None)
+            .unwrap();
+        let root = backings.roots.lock().last().unwrap().clone();
+        assert_eq!(root.held_base, held, "an image of {size:?} bytes");
+        assert_eq!(root.manifest, disk.chain.manifest);
+        let descriptor = DeviceDescriptor::decode(&std::fs::read(vm.file(&base)).unwrap()).unwrap();
+        assert_eq!(descriptor.content, whole);
+    }
+}
+
 /// A close that fails is owed: each later round asks again for that very backing, until the remote
 /// process answers.
 #[test]
@@ -199,9 +265,15 @@ fn a_close_that_failed_is_asked_again_by_its_backing_s_number() {
         MemoryOpen::default(),
     );
     let generation = ExecutionGeneration(3);
-    runs.open_memory(sandbox(), generation, &closure(), Playback::default(), None)
-        .unwrap()
-        .unwrap();
+    runs.open_memory(
+        sandbox(),
+        generation,
+        &closure(),
+        &MemoryPlay::default(),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(runs.close_owed(), vec![]);
     backings.refuse_closes.store(true, Ordering::SeqCst);
     runs.close_run(sandbox(), generation.0);
@@ -235,9 +307,15 @@ fn a_run_s_root_backing_stays_for_its_readers_after_its_vmm_exits() {
     let generation = ExecutionGeneration(3);
     let closure = closure();
     assert!(runs.keep(sandbox(), generation).is_none());
-    runs.open_memory(sandbox(), generation, &closure, Playback::default(), None)
-        .unwrap()
-        .unwrap();
+    runs.open_memory(
+        sandbox(),
+        generation,
+        &closure,
+        &MemoryPlay::default(),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     runs.open_disk(
         &vm,
         sandbox(),
@@ -284,8 +362,12 @@ fn a_run_a_restart_adopted_holds_its_backings_until_its_vmm_exits() {
     runs.launched(sandbox(), generation, backend);
     assert!(runs.holds(sandbox(), generation));
     assert!(!runs.holds(sandbox(), ExecutionGeneration(2)));
-    // It is known by its VMM alone: it names no device, no closure and no ended backing.
+    // It is known by its VMM alone: it names no device and no closure. Its backing's records tell
+    // of the end.
     assert!(!runs.ended(sandbox(), generation));
+    backings.ended.store(true, Ordering::Relaxed);
+    assert!(runs.ended(sandbox(), generation));
+    assert!(!runs.ended(sandbox(), ExecutionGeneration(2)));
     assert_eq!(runs.memory_node(sandbox(), generation), None);
     assert_eq!(runs.memory_run(sandbox()), None);
     assert_eq!(runs.root_run(sandbox()), None);
@@ -314,7 +396,7 @@ fn a_closure_with_no_memory_chain_opens_no_memory_backing() {
             sandbox(),
             ExecutionGeneration(1),
             &closure,
-            Playback::default(),
+            &MemoryPlay::default(),
             None,
         )
         .unwrap()
@@ -394,6 +476,7 @@ impl ServedBackings for LeasedBackings {
         Ok(crate::subsystems::ServedMemory {
             backing,
             node,
+            paged: false,
             descriptor: None,
             base: None,
             hold,
@@ -430,9 +513,15 @@ fn a_run_lets_its_devices_go_before_it_closes_their_backings() {
     let vm = VmDir::at(&vm_dir);
     let generation = ExecutionGeneration(2);
     let closure = closure();
-    runs.open_memory(sandbox(), generation, &closure, Playback::default(), None)
-        .unwrap()
-        .unwrap();
+    runs.open_memory(
+        sandbox(),
+        generation,
+        &closure,
+        &MemoryPlay::default(),
+        None,
+    )
+    .unwrap()
+    .unwrap();
     runs.open_disk(
         &vm,
         sandbox(),
@@ -544,8 +633,14 @@ fn a_run_holds_its_backings_while_their_opens_run() {
         document: ObjectDigest::of_bytes(b"memory"),
     });
     let generation = ExecutionGeneration(1);
-    runs.open_memory(sandbox(), generation, &closure, Playback::default(), None)
-        .unwrap();
+    runs.open_memory(
+        sandbox(),
+        generation,
+        &closure,
+        &MemoryPlay::default(),
+        None,
+    )
+    .unwrap();
     let _ = runs.open_disk(
         &vm,
         sandbox(),
@@ -569,8 +664,14 @@ fn a_run_holds_its_backings_while_their_opens_run() {
     backings.refuse.store(true, Ordering::SeqCst);
     let generation = ExecutionGeneration(3);
     assert!(
-        runs.open_memory(sandbox(), generation, &closure, Playback::default(), None)
-            .is_err()
+        runs.open_memory(
+            sandbox(),
+            generation,
+            &closure,
+            &MemoryPlay::default(),
+            None
+        )
+        .is_err()
     );
     assert!(runs.holds(sandbox(), generation));
     runs.close_run(sandbox(), generation.0);
@@ -854,14 +955,26 @@ fn a_memory_open_the_layout_does_not_map_is_closed_when_the_right_one_opens() {
     let closure = closure();
     // The open sent beside the disks answers, and the layout then opens another device.
     let early = runs
-        .send_memory(sandbox(), generation, &closure, Playback::default(), None)
+        .send_memory(
+            sandbox(),
+            generation,
+            &closure,
+            &MemoryPlay::default(),
+            None,
+        )
         .unwrap()
         .unwrap()
         .wait()
         .unwrap();
     let reopened_before = crate::metrics::METRICS.memory_open_reopened_total.value();
     let mapped = runs
-        .open_memory(sandbox(), generation, &closure, Playback::default(), None)
+        .open_memory(
+            sandbox(),
+            generation,
+            &closure,
+            &MemoryPlay::default(),
+            None,
+        )
         .unwrap()
         .unwrap();
     assert_ne!(early.node, mapped.node);
@@ -894,8 +1007,8 @@ fn a_run_names_the_first_generation_whose_data_its_memory_device_reads() {
         Arc::clone(&backings) as Arc<dyn ServedBackings>,
         MemoryOpen::default(),
     );
-    let (generation, playback) = (ExecutionGeneration(1), Playback::default());
-    runs.open_memory(sandbox(), generation, &closure(), playback, None)
+    let (generation, play) = (ExecutionGeneration(1), MemoryPlay::default());
+    runs.open_memory(sandbox(), generation, &closure(), &play, None)
         .unwrap();
     assert_eq!(runs.running_closures()[0].memory, Some(0));
     let part = |base: Option<&str>| PartOpen {
@@ -906,4 +1019,104 @@ fn a_run_names_the_first_generation_whose_data_its_memory_device_reads() {
     assert_eq!(part(Some("/store/base.img")).reads_from(), 1);
     // With no base to map, the device under the part reads the generations below it.
     assert_eq!(part(None).reads_from(), 0);
+}
+
+/// The pages of a device are every guest's of its chain: a pager serves only where the remote process
+/// presents none, and the node asks for one. It serves one VMM, which it is told of once.
+#[test]
+fn a_pager_serves_a_whole_chain_where_no_device_presents_it() {
+    use agentrun_vmm_driver::{GuestPager as _, PagedVmm};
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    backings.pages.store(true, Ordering::SeqCst);
+    let of = |pager| {
+        let open = MemoryOpen {
+            pager,
+            ..MemoryOpen::default()
+        };
+        Arc::new(ServedRuns::new(
+            Arc::clone(&backings) as Arc<dyn ServedBackings>,
+            open,
+        ))
+    };
+    let (closure, play) = (closure(), MemoryPlay::default());
+    let generation = ExecutionGeneration(3);
+    // With devices the chain is a device's, though the node would take a pager.
+    let runs = of(true);
+    assert!(!runs.pages());
+    let opened = runs.open_memory(sandbox(), ExecutionGeneration(2), &closure, &play, None);
+    assert!(!opened.unwrap().unwrap().paged);
+    assert!(
+        runs.memory_pager(sandbox(), ExecutionGeneration(2))
+            .is_none()
+    );
+
+    backings.no_devices.store(true, Ordering::SeqCst);
+    // A node that does not ask for a pager takes none, whatever the process offers.
+    assert!(!of(false).pages());
+    assert!(runs.pages());
+    let opened = runs.open_memory(sandbox(), generation, &closure, &play, None);
+    let nodes = opened.unwrap().unwrap();
+    assert!(nodes.paged);
+    assert_eq!(runs.memory_node(sandbox(), generation), None);
+    let pager = runs.memory_pager(sandbox(), generation).unwrap();
+    let soon = || Instant::now() + Duration::from_millis(20);
+    // No VMM came: nothing is armed.
+    assert!(pager.armed(soon()).is_err());
+    let vmm = PagedVmm {
+        pid: 77,
+        start_ticks: 5,
+        uid: 0,
+    };
+    assert_eq!(pager.arrive(vmm, soon()).unwrap(), nodes.node);
+    pager.armed(soon()).unwrap();
+
+    let sent = backings.memory.lock();
+    let whole: Vec<bool> = sent.iter().map(|spec| spec.device.is_none()).collect();
+    assert_eq!(whole, [false, true]);
+}
+
+#[test]
+fn a_start_hears_at_once_that_its_pager_ended() {
+    use agentrun_vmm_driver::GuestPager as _;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    backings.pages.store(true, Ordering::SeqCst);
+    backings.no_devices.store(true, Ordering::SeqCst);
+    // The node's settings of playback and of the pager's span go with the open.
+    let open = MemoryOpen {
+        pager: true,
+        playback_install: Some(false),
+        prefetch_pages: 16,
+        ..MemoryOpen::default()
+    };
+    let runs = Arc::new(ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        open,
+    ));
+    let (closure, play) = (closure(), MemoryPlay::default());
+    let generation = ExecutionGeneration(3);
+    runs.open_memory(sandbox(), generation, &closure, &play, None)
+        .unwrap();
+    let sent: Vec<_> = backings
+        .memory
+        .lock()
+        .iter()
+        .map(|spec| (spec.playback_install, spec.prefetch_pages))
+        .collect();
+    assert_eq!(sent, [(Some(false), 16)]);
+    let pager = runs.memory_pager(sandbox(), generation).unwrap();
+    backings.ended.store(true, Ordering::SeqCst);
+    let asked = Instant::now();
+    let refused = pager.armed(asked + Duration::from_secs(60)).unwrap_err();
+    assert!(refused.to_string().contains("ended"), "{refused}");
+    assert!(asked.elapsed() < Duration::from_secs(30));
 }

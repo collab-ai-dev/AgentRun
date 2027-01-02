@@ -10,6 +10,12 @@ publish.workspace = true
 [features]
 # Test guests only: the lock-order record writes its lines to the sink the binary sets.
 lock-order = []
+# Test guests only: a line on standard error at the start and the end of every call.
+trace-calls = []
+# Test guests only: a line on standard error for each call that answers EPERM or EACCES.
+report-refusals = []
+# Test guests only: three calls that stay in the sentry, overflow its stack and panic in it.
+watchdog-probe = []
 # Measurement guests only: a queued waiter counts how far into its look its wake arrived.
 futex-histogram = []
 

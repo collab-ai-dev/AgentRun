@@ -169,6 +169,7 @@ pub fn host(draining: bool) -> facts::HostState {
         pressure: facts::Pressure::Normal as i32,
         host_memory: None,
         host_cpu: None,
+        start_stocks: None,
         traffic_degraded: false,
         draining,
         drain_progress: if draining {

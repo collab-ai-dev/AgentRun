@@ -65,6 +65,7 @@ CAPABILITIES = {
     "volume-write": "the provider volume takes writes",
     "native-api": "the run may call the native API as the tenant",
     "archive": "the tenant has an archive for its paused sandboxes",
+    "file-metadata": "the SDK's daemon keeps what an upload says of a file, as release 0.8.0 does and 0.5.28 does not",
 }
 # The variables that say where a capability is.
 WHERE = {

@@ -528,6 +528,12 @@ impl Hydration {
         });
     }
 
+    /// Whether the template `reference` is wanted whole and not pulled yet.
+    pub(crate) fn wants_template(&self, reference: &str) -> bool {
+        (self.state.lock().templates.iter())
+            .any(|wanted| wanted.pull.template.reference == reference)
+    }
+
     /// Wakes the next pass.
     pub(crate) fn wake(&self) {
         self.state.lock().woken = true;

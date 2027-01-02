@@ -40,8 +40,8 @@ or looked up at every call ([Cache lines](#cache-lines)).
 | Feature | Effect |
 |---|---|
 | `lock-order` | The lock-order record ([The lock-order record](#the-lock-order-record)) |
-| `trace-calls` | One line on standard error at the start and at the end of every call: `agentrun-sentry-trace: <pid> <tid> > <nr> <rdi> <rsi> <rdx> <r10>` and `agentrun-sentry-trace: <pid> <tid> < <nr> <result> <microseconds>`. The result is hexadecimal, or `-<errno>`. `futex` and `clock_gettime` print only their end, and only when one takes 100 ms or longer |
-| `report-refusals` | One line on standard error for each call that answers `EPERM` or `EACCES`: the process, the call number, the first two arguments and the errno |
+| `trace-calls` | One line on standard error at the start and at the end of every call: `agentrun-sentry-trace: <pid> <tid> > <nr> <rdi> <rsi> <rdx> <r10>` and `agentrun-sentry-trace: <pid> <tid> < <nr> <result> <microseconds>`. The result is hexadecimal, or `-<errno>`. The arguments are hexadecimal too. `futex` and `clock_gettime` print only their end, and only when one takes 100 ms or longer. No call is answered inside the guest kernel, so every one has its lines |
+| `report-refusals` | One line on standard error for each call that answers `EPERM` or `EACCES`: `agentrun-sentry-refusal: <pid> <nr> <rdi> <rsi> <errno>` |
 | `watchdog-probe` | Three call numbers far past the table (`0x5e0001` to `0x5e0003`): the first keeps its thread in the sentry for the seconds its first argument names (at most 600), in sleeps of 100 ms that mark no wait; the second overflows the thread's stack in the sentry's code; the third panics |
 | `report-refused-calls` (binary only) | A call the sentry's own filter refuses is reported instead of ending the sentry at once |
 

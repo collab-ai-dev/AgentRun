@@ -244,6 +244,12 @@ impl CompactQueue {
         self.state.lock().without_room.drain().collect()
     }
 
+    /// Whether no thread works the queue: every turn that an event asked for is over.
+    #[cfg(test)]
+    pub(crate) fn rests(&self) -> bool {
+        self.state.lock().threads == 0
+    }
+
     /// How many stores wait, those without room among them, and since when the first of the
     /// queue does.
     pub fn waiting(&self) -> (usize, Option<Instant>) {
