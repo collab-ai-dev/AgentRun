@@ -3,9 +3,11 @@ id: 257
 title: "A template of the node's own file boots over decoded images only, never on a served root"
 type: feature
 labels: [type/feature, area/node, area/remote, priority/p2]
-status: open
+status: closed
 opened: 2026-12-24
+closed: 2027-01-01
 milestone: none
+resolution: "On 2027-01-01 both ran on the x86_64 test host: `scripts/cloudhv-acceptance.sh --served-root` passed with its three root steps (124 steps, none failed), and the boot of `scripts/capture-trim-acceptance.sh --served` stood on one served device."
 ---
 
 ## Summary
@@ -26,7 +28,7 @@ Run the two drills on a host with KVM.
 
 ## Acceptance criteria
 
-- [ ] The three root steps of `scripts/cloudhv-acceptance.sh --served-root` and the boot of `scripts/capture-trim-acceptance.sh --served` run.
+- [x] The three root steps of `scripts/cloudhv-acceptance.sh --served-root` and the boot of `scripts/capture-trim-acceptance.sh --served` run.
 - [x] The rows of `scripts/unported-steps.tsv` that name this issue are removed in the same change.
 
 ## References

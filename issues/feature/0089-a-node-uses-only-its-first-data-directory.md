@@ -55,7 +55,7 @@ None.
 
 ## Acceptance criteria
 
-- [ ] `v08.relief-across-filesystems` runs on a real backend without a fault naming issue 0089.
+- [x] `v08.relief-across-filesystems` runs on a real backend without a fault naming issue 0089. It passed on both VMMs on 2027-01-01.
 - [ ] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References

@@ -3,9 +3,11 @@ id: 258
 title: "The node's file refuses a class disk rate on the Cloud Hypervisor backend"
 type: feature
 labels: [type/feature, area/vmm, priority/p2]
-status: open
+status: closed
 opened: 2026-12-24
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in cc083de3"
 ---
 
 ## Summary

@@ -3,9 +3,11 @@ id: 318
 title: "The Linux suites do not look inside a hub for leftovers, and no test guards the order of a restore's memory slots and events"
 type: test-infra
 labels: [type/test-infra, area/node, area/vmm, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-02
 milestone: none
+resolution: "the suites and the drills look for leftovers, and the order's check fails on a VMM without the kept events"
 ---
 
 ## Summary
@@ -33,7 +35,7 @@ At the end of a drill compare a node's hub with its book: links, neighbours and 
 
 - [x] A test that leaves a permanent neighbour or a conntrack entry on the host fails the suites.
 - [x] A drill fails where a node's hub holds a link, a neighbour or an entry that belongs to no slot.
-- [ ] The order's check passes on the present VMM (it does, on a KVM host) and fails with the patch taken out (not run yet: every binary at hand keeps its events).
+- [x] The order's check passes on the present VMM and fails with the patch taken out. Both ran on a KVM host (2027-01-02), the second against a Firecracker built with its list of kept events off.
 
 ## References
 

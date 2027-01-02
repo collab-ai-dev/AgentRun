@@ -3,9 +3,11 @@ id: 315
 title: "A publication encodes and uploads in turn, and a served disk's import runs on one thread"
 type: performance
 labels: [type/performance, area/publication, area/node, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 13dbc2fe"
 ---
 
 ## Summary

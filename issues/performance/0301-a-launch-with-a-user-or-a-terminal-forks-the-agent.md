@@ -3,9 +3,11 @@ id: 301
 title: "A launch with a user, a terminal or an OOM score forks the whole agent"
 type: performance
 labels: [type/performance, area/guest, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 8ebeed1d"
 ---
 
 ## Summary

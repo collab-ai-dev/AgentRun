@@ -3,9 +3,11 @@ id: 290
 title: "A publication of a sandbox as a template version starts over when its node restarts"
 type: feature
 labels: [type/feature, area/node, area/control-plane, priority/p3]
-status: open
+status: closed
 opened: 2026-12-31
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 08293e55"
 ---
 
 ## Summary

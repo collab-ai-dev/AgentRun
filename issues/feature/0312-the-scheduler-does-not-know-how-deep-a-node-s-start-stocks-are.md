@@ -25,6 +25,17 @@ Each start that finds no VMM process in stock spawns one on its own path. After 
 
 What is left is the measurement: whether the first starts on a cell of two nodes, one of which joined a moment ago, are faster with the preference.
 
+What the preference can win at most was measured on 2027-01-02, on a host that is itself a VM: three forks of eight children on Firecracker with stocks of 4 processes and 16 slots, and three with none, in turns.
+
+| | No stock | Stocks |
+|---|---|---|
+| Children that took a process from stock | 0 of 24 | 12 of 24 |
+| The VMM process, median of a child | 3.8 ms | 0 to 3 µs from stock, else as without |
+| The network slot, median | 3.3 ms | 2.2 ms |
+| The whole start, median of each turn | 256, 219, 258 ms | 261, 244, 226 ms |
+
+So a process from stock saves some 4 ms of a start. Here a start takes a quarter of a second, and its total does not show them: the last box needs a host whose starts take tens of milliseconds.
+
 ## Alternatives considered
 
 - Holding `READY` back until the stocks are full: a node that serves slowly is better than one that does not serve.

@@ -3,9 +3,11 @@ id: 153
 title: "A local resume of a device-served guest's checkpoint plays back the served chain's old prefetch, not the read record its capture kept; a shared device's member keeps no record of its own"
 type: feature
 labels: [type/feature, area/guest, area/publication, area/node, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M8
+resolution: "fixed in 2474809a"
 ---
 
 ## Summary

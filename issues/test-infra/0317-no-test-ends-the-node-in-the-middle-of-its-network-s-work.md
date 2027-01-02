@@ -3,9 +3,11 @@ id: 317
 title: "No test ends the node in the middle of its network's work"
 type: test-infra
 labels: [type/test-infra, area/node, priority/p2]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-01
 milestone: none
+resolution: "fixed in 83e30c6e"
 ---
 
 ## Summary

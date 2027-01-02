@@ -3,9 +3,11 @@ id: 314
 title: "Each restore over a memory part derives the same run table again"
 type: performance
 labels: [type/performance, area/node, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-01
 milestone: none
+resolution: "measured in d4346b28"
 ---
 
 ## Summary

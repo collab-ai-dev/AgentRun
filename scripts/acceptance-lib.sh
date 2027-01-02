@@ -3024,8 +3024,8 @@ acc_pool_stock() {
 # the network process) and, where the file still names a deployment's address, its peer endpoint
 # on loopback (the port after those). Dies unless acc_slot_claim ran first: a node takes a native
 # plane only through a claim. Also gives the node a drill's stocks (acc_pool_stock), and applies
-# what the environment asks of every node: ACC_NODE_LANDLOCK, ACC_CAPTURE_WRITES and
-# ACC_VMM_LANDLOCK (a step this tree cannot take).
+# what the environment asks of every node: ACC_NODE_LANDLOCK and ACC_CAPTURE_WRITES. A VMM always
+# runs under its Landlock ruleset, so a run that asks for another choice dies.
 acc_native_plane() {
   local config="$1" index="${2:-0}" plane prefix uid profile peer
   [[ "${ACC_SLOT_HELD:-0}" == 1 && "${ACC_SLOT:-}" =~ ^[0-9]+$ ]] \
@@ -3059,10 +3059,8 @@ acc_native_plane() {
   acc_pool_stock "${config}"
   [[ -n "${ACC_NODE_LANDLOCK:-}" ]] && acc_toml_set "${config}" node landlock "\"${ACC_NODE_LANDLOCK}\""
   [[ -n "${ACC_CAPTURE_WRITES:-}" ]] && acc_toml_set "${config}" vmm capture_writes "\"${ACC_CAPTURE_WRITES}\""
-  if [[ -n "${ACC_VMM_LANDLOCK:-}" ]]; then
-    acc_unported "ACC_VMM_LANDLOCK=${ACC_VMM_LANDLOCK}" \
-      "the node file has no per-VMM Landlock choice: node.landlock covers the network and remote processes and egress workers only"
-  fi
+  [[ -z "${ACC_VMM_LANDLOCK:-}" || "${ACC_VMM_LANDLOCK}" == required ]] \
+    || acc_die "ACC_VMM_LANDLOCK=${ACC_VMM_LANDLOCK}: every VMM runs under its Landlock ruleset, and no setting changes that"
   ACC_LAST_PLANE_CONFIG="${config}"
   ACC_LAST_PLANE_INDEX="${index}"
   _acc_add_config "${config}"
