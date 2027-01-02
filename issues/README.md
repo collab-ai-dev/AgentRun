@@ -350,7 +350,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0259](feature/0259-a-standalone-node-keeps-no-immutable-copy-of-its-tools-drive.md) | feature | A standalone node boots its configured tools drive in place and keeps no immutable copy of it | open | p3 | none |
 | [0260](test-infra/0260-the-cloud-hypervisor-driver-is-tested-against-a-fake-api-only.md) | test-infra | The Cloud Hypervisor driver's adoption and TAP attachment are tested against a fake API only | closed | p2 | none |
 | [0261](feature/0261-a-replaced-egress-worker-is-taken-only-at-a-node-s-start.md) | feature | A replaced egress worker executable is offered to the supervisor only when the node starts | closed | p3 | none |
-| [0262](test-infra/0262-the-drills-name-bench-programs-that-are-not-built.md) | test-infra | The drills name bench programs that this repository does not build | open | p2 | none |
+| [0262](test-infra/0262-the-drills-name-bench-programs-that-are-not-built.md) | test-infra | The drills name bench programs that this repository does not build | closed | p2 | none |
 | [0263](test-infra/0263-the-bench-sends-no-inline-policy-toolkit-path-or-confinement.md) | test-infra | The bench cannot send an inline network policy, a toolkit mount with its path, or an export path | closed | p3 | none |
 | [0264](test-infra/0264-the-origin-bench-refuses-eleven-options-of-its-populations.md) | test-infra | The origin bench refuses eleven options of its populations: a node's answers name no VMM, image or data directory | open | p3 | none |
 | [0265](feature/0265-a-template-cannot-declare-a-scratch-disk.md) | feature | A template cannot declare a scratch disk | open | p3 | none |
@@ -392,7 +392,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0301](performance/0301-a-launch-with-a-user-or-a-terminal-forks-the-agent.md) | performance | A launch with a user, a terminal or an OOM score forks the whole agent | open | p3 | none |
 | [0302](test-infra/0302-no-bench-measures-the-paths-to-a-guest.md) | test-infra | No bench measures the paths to a guest: the connect, a command, the bytes, many flows | open | p2 | none |
 | [0303](test-infra/0303-no-scenario-joins-both-ingresses-or-has-a-guest-that-breaks-the-wire.md) | test-infra | No scenario joins both ingresses, and none has a guest agent that breaks the wire's rules | closed | p2 | none |
-| [0304](test-infra/0304-the-vsock-devices-have-no-test-under-load.md) | test-infra | The vsock devices of both VMMs have no test with the loads that guests put on them | open | p2 | none |
+| [0304](test-infra/0304-the-vsock-devices-have-no-test-under-load.md) | test-infra | The vsock devices of both VMMs have no test with the loads that guests put on them | closed | p2 | none |
 | [0305](test-infra/0305-drill-steps-are-missing-for-guests-that-fail-to-start-and-for-hooks.md) | test-infra | Drill steps are missing for guests that fail to start, for hooks at an expiry and for a disk that stands still | closed | p2 | none |
 | [0306](feature/0306-the-remote-process-s-end-is-known-from-its-connection-alone.md) | feature | The control process learns that the remote process ended from its connection alone, and has no state for one of another version | closed | p3 | none |
 | [0307](feature/0307-the-sentry-s-rarely-used-socket-features-cannot-be-turned-off.md) | feature | The sentry's rarely used socket features cannot be turned off for a sandbox | open | p2 | none |

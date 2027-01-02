@@ -106,6 +106,20 @@ acc_expect() {
   return 1
 }
 
+# acc_vsock_device <firecracker|cloud-hypervisor> <binary> <kernel> <bench> <guest program>: the loads
+# of guests on the VMM's vsock device, on a guest that the bench boots by hand.
+acc_vsock_device() {
+  local log="${ACC_REPORT_DIR}/vsock-device.log"
+  if [[ ! -x "$4" || ! -x "$5" ]]; then
+    acc_fail "the loads on the vsock device: $4, or $5 for the guest, is not built"
+  elif "$4" --vmm "$1" --binary "$(readlink -f "$2")" --kernel "$(readlink -f "$3")" --guest-program "$5" \
+    > "${ACC_REPORT_DIR}/vsock-device.json" 2> "${log}"; then
+    acc_pass "the loads on the vsock device"
+  else
+    acc_fail "the loads on the vsock device: $(grep -m1 -E "WRONG|^agentrun-bench" "${log}" || tail -1 "${log}")"
+  fi
+}
+
 # acc_now_ms: the wall clock in milliseconds, from bash's own clock. `date +%s%3N` is not portable:
 # a coreutils such as uutils ignores the width of %3N.
 acc_now_ms() {

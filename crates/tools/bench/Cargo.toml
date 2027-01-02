@@ -104,6 +104,16 @@ path = "src/density/main.rs"
 name = "agentrun-bench-start-parts"
 path = "src/start_parts/main.rs"
 
+# The paths into a guest: a command, a file, a port, the network card.
+[[bin]]
+name = "agentrun-bench-guest-paths"
+path = "src/guest_paths/main.rs"
+
+# The loads of guests on a VMM's vsock device, without a node.
+[[bin]]
+name = "agentrun-bench-vsock-device"
+path = "src/vsock_device/main.rs"
+
 # A QUIC peer and its client: what the network drill runs across a guest's egress.
 [[bin]]
 name = "agentrun-bench-quic-transport"

@@ -94,7 +94,7 @@ fn answer_stream(mut stream: TcpStream, stop: &AtomicBool) {
 }
 
 /// Serves every connection `listener` accepts with `each` on a thread of its own, until `stop`.
-fn serve_tcp(
+pub(crate) fn serve_tcp(
     listener: TcpListener,
     stop: &Arc<AtomicBool>,
     each: fn(TcpStream, &AtomicBool),

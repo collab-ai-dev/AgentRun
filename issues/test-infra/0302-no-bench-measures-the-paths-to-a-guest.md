@@ -21,11 +21,13 @@ A change of the relay, of a vsock device, of a window or of the agent's launcher
 Nothing measures:
 
 - the time from a connect to the first byte, split into the dial, the guest's accept and the hello (the agent says when it accepted a connection, and not when it began to listen);
-- a command on a kept connection beside a command on a new one (`--level exec` connects before its clock starts), and what a user, a terminal or a confinement adds;
-- MiB/s and CPU for each GiB through the agent's transfer, a port stream, the guest's network card and a bare vsock connection (`scripts/regression.sh --transfer-bytes` takes a number and uses it for nothing);
-- the network process with thousands of idle sessions, or thousands of new ones a second, and the memory of one;
+- what a confinement adds to a command: none above the default is built;
 - what a probe and a hook cost a node with many idle guests;
-- an hour of creates and deletes, for what it leaves behind.
+- an hour of creates and deletes, for what it leaves behind;
+- what an egress worker costs with 10 and 50 guests. The network drill has the step (`--worker-resources`, 32 GiB of free memory), and it has not run;
+- slot churn, conntrack, the TAP datapath, the hub's hop, the TCP relay and the egress load, which the bench book names too. `scripts/egress-worker-load.sh` takes the load's program as an argument.
+
+`agentrun-bench-guest-paths` measures a command on a kept connection beside one on a new connection, what a user, a terminal and a hold on its whole tree add, and MiB/s and CPU for each GiB through the agent's files, a port stream and the guest's network card. `scripts/linux-kvm-acceptance.sh` runs it, with the bytes of `--transfer-bytes`. `agentrun-bench-hop --cases held` opens sessions through both ingresses, lets them stand and tells the rate, the processor time and the memory of one. `agentrun-bench-vsock-device` has the bytes of one and four streams over a bare vsock connection, with no node. No result of the three is stored, and none ran with thousands.
 
 The bench book also names tracing companions that no file of the tree holds: `scripts/trace-latency.sh` is the only one.
 
@@ -40,7 +42,7 @@ Judge by the drills: they pass at any speed.
 ## Acceptance criteria
 
 - [ ] Each row above has a program, and its result is in `docs/provenance.md` with its host.
-- [ ] `--transfer-bytes` does what it says.
+- [x] `--transfer-bytes` does what it says.
 - [ ] Each of the four judgements named above is made, with its number.
 
 ## References

@@ -3,9 +3,8 @@
 # says what is missing. `*` in a step stands for what the drill fills in. A listed step counts as
 # unported, neither passed nor failed; its line goes in the change that makes it run.
 any	the API server asks adapter profile *	0254
-any	ACC_VMM_LANDLOCK=*	0255
 linux-kvm-acceptance	the sandboxed-exec level	0099
-linux-kvm-acceptance	the guest * bench	0262
+linux-kvm-acceptance	the guest confinement bench	0099
 linux-suites	node pager	0276
 linux-suites	pager takeover	0276
 managed-cell-acceptance	an enforcing round takes both orphans and leaves the archive	0270

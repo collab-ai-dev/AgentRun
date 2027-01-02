@@ -30,7 +30,8 @@
 # AGENTRUN_TOOLS, AGENTRUN_ROOTFS, AGENTRUN_PROBE_V4, AGENTRUN_PROBE_V6, AGENTRUN_DNS_RESOLVER,
 # AGENTRUN_CLOUD_HYPERVISOR_KERNEL); --report-dir to AGENTRUN_ACCEPTANCE_DIR. The levels read
 # AGENTRUN_TEMPLATE [acceptance; a node of its own always holds `acceptance`], AGENTRUN_SAMPLES [30],
-# AGENTRUN_EXEC_SAMPLES [AGENTRUN_SAMPLES], AGENTRUN_POOL_SIZE [4], AGENTRUN_BASELINES
+# AGENTRUN_EXEC_SAMPLES [AGENTRUN_SAMPLES], AGENTRUN_TRANSFER_BYTES [256 MiB],
+# AGENTRUN_TRANSFER_SAMPLES [5], AGENTRUN_POOL_SIZE [4], AGENTRUN_BASELINES
 # [crates/tools/bench/baselines: a directory of baseline files, or one file every level is judged
 # by], AGENTRUN_EXCLUSIVE_HOST, AGENTRUN_COMMIT,
 # AGENTRUN_BURST_CONCURRENCY [AGENTRUN_BURST_SAMPLES=256] and AGENTRUN_DENSITY_BATCH
@@ -41,9 +42,10 @@
 # doctor report first.
 #
 # It measures latency, so it refuses to start beside another node and warns when one appeared
-# before it ended. Steps the tree keeps but cannot take yet are counted apart, as unported: the
-# address-space switcher's self-tests, the guest confinement, exec and transfer benches, and the
-# sandboxed-exec level, which is tried and counts as unported only when the bench refuses it.
+# before it ended. Steps the tree keeps but cannot take yet are counted apart, as unported: the guest
+# confinement bench, and the sandboxed-exec level, which is tried and counts as unported only when
+# the bench refuses it. The address-space switcher's self-tests boot three guests of their own
+# (scripts/aspace-selftests.sh).
 #
 # The last line is `RESULT passed: <counts>; linux-kvm acceptance; report in <dir>`, or the same
 # with `failed`; exit 0 or 1, 2 on a usage error.
@@ -326,7 +328,8 @@ deny = []
 [network.default_policy.allow]
 mode = "unrestricted"
 EOF
-  acc_overlay_template "${node_config}" acceptance "${mount_dir}/rootfs.ext4" "${mount_dir}" "${bin}"
+  acc_overlay_template "${node_config}" acceptance "${mount_dir}/rootfs.ext4" "${mount_dir}" "${bin}" \
+    || acc_die "cannot make the acceptance overlay template"
   acc_toml_valid "${node_config}" || acc_die "the node file ${node_config} does not parse"
   if (( prepare_host )); then
     "${bin}/agentrund" --setup-host --config "${node_config}" > "${report_dir}/setup-host.log" 2>&1 \
@@ -454,17 +457,40 @@ fi
 ported_step "the sandboxed-exec level" "${report_dir}/sandboxed-exec.log" \
   "${bench}" "${common[@]}" --level sandboxed-exec --samples "${samples}" --output "${report_dir}/sandboxed-exec.json"
 
-# The guest benches: each a bench binary of its own.
-for what in confinement exec transfer; do
-  guest_bench="${bin}/agentrun-bench-guest-${what}"
-  if [[ -x "${guest_bench}" ]]; then
-    ported_step "the guest ${what} bench" "${report_dir}/guest-${what}.log" \
-      "${guest_bench}" --endpoint "${endpoint}" --token-file "${tenant_token}" \
-      --template "${template}" ${authority[@]+"${authority[@]}"} --output "${report_dir}/guest-${what}.json"
+# The paths into a guest. Its end of a stream is a program of its own, linked statically: the
+# template may have another C library than this host, or none.
+paths_bench="${bin}/agentrun-bench-guest-paths"
+guest_target="$(uname -m)-unknown-linux-musl"
+guest_program="$(dirname "${bin}")/${guest_target}/release/agentrun-bench-guest"
+if (( ! no_build )); then
+  cargo build --locked --release -p agentrun-bench --bin agentrun-bench-guest-paths \
+    --bin agentrun-bench-vsock-device \
+    > "${report_dir}/guest-build.log" 2>&1
+  cargo build --locked --release -p agentrun-bench-guest --target "${guest_target}" \
+    >> "${report_dir}/guest-build.log" 2>&1
+fi
+guest_paths() { # <part> <flags...>: one part of the bench, judged by whether it measured every kind
+  local part="$1" log="${report_dir}/guest-$1.log"
+  shift
+  if "${paths_bench}" --endpoint "${endpoint}" --token-file "${tenant_token}" --template "${template}" \
+    ${attested[@]+"${attested[@]}"} --output "${report_dir}/guest-${part}.json" "${part}" "$@" \
+    > "${log}" 2>&1; then
+    acc_pass "the guest ${part} bench"
   else
-    acc_unported "the guest ${what} bench" "crates/tools/bench builds no agentrun-bench-guest-${what}"
+    acc_fail "the guest ${part} bench: $(tail -1 "${log}")"
   fi
-done
+}
+attested=()
+[[ "${AGENTRUN_EXCLUSIVE_HOST:-0}" == 1 ]] && attested=(--exclusive-host)
+if [[ -x "${paths_bench}" && -x "${guest_program}" ]]; then
+  guest_paths commands --samples "${AGENTRUN_EXEC_SAMPLES:-${samples}}" --user nobody
+  guest_paths transfer --guest-program "${guest_program}" \
+    --bytes "${AGENTRUN_TRANSFER_BYTES:-268435456}" --samples "${AGENTRUN_TRANSFER_SAMPLES:-5}"
+else
+  acc_fail "the guest benches are not built: ${paths_bench}, and ${guest_program} for the guest"
+fi
+acc_vsock_device firecracker "${firecracker}" "${kernel}" "${bin}/agentrun-bench-vsock-device" "${guest_program}"
+acc_unported "the guest confinement bench" "no confinement above the default is built, so none has a cost"
 
 # The address-space switcher's self-tests, on the runtime's own kernel. A PVM host runs the PVM
 # recipe's guest kernel, which carries no switcher.

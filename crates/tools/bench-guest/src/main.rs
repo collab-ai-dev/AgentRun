@@ -7,6 +7,8 @@
 //! - `echo`: a TCP or UDP echo server, the far end of a round trip or a hop.
 //! - `answer`: an HTTP/1.0 service that answers each request and closes, the far end of a port
 //!   stream whose end is checked; a WebSocket's bytes come back.
+//! - `bytes-serve`, `bytes-ask`: either end of a bulk transfer over TCP; the side that dials says how
+//!   many bytes go which way, and answers one JSON line.
 //! - `first-packet`: the time until a first TCP connect succeeds, after a restore.
 //! - `vsock-connect`, `dns-query`, `sweep`, `udp-ask`: what the guest reaches (isolation checks);
 //!   each answers one JSON line, the last one written.
@@ -33,6 +35,7 @@ use agentrun_allocator as _;
 use clap::{Parser, Subcommand};
 use snafu::ResultExt;
 
+mod bytes;
 mod disk;
 mod error;
 mod freeze;
@@ -42,6 +45,7 @@ mod reach;
 mod report;
 mod selfcheck;
 mod serve;
+mod streams;
 
 use error::{IoSnafu, ReportSnafu, Result};
 use report::GuestReport;
@@ -104,6 +108,21 @@ enum Command {
         #[arg(long)]
         listen: SocketAddr,
     },
+    /// Give or take the bytes that each TCP peer asks for, until killed.
+    BytesServe {
+        /// Where to listen.
+        #[arg(long)]
+        listen: SocketAddr,
+    },
+    /// Dial a `bytes-serve` and move bytes.
+    BytesAsk {
+        #[arg(long)]
+        target: SocketAddr,
+        #[arg(long, value_enum)]
+        way: bytes::Way,
+        #[arg(long)]
+        bytes: u64,
+    },
     /// Dial a vsock port.
     VsockConnect {
         /// The context ID: 2 is the host.
@@ -114,6 +133,11 @@ enum Command {
         /// The bound, in milliseconds.
         #[arg(long, default_value_t = 3_000)]
         bound_ms: u64,
+    },
+    /// Serve the streams of the vsock device's loads until killed.
+    VsockServe {
+        #[arg(long)]
+        port: u32,
     },
     /// Ask a resolver one question over UDP.
     DnsQuery {
@@ -289,6 +313,7 @@ fn one_line(command: &Command, stop: &Arc<AtomicBool>) -> Option<Result<()>> {
             *port,
             Duration::from_millis(*bound_ms),
         )),
+        Command::VsockServe { port } => streams::serve(*port),
         Command::DnsQuery {
             resolver,
             name,
@@ -335,6 +360,14 @@ fn one_line(command: &Command, stop: &Arc<AtomicBool>) -> Option<Result<()>> {
                 *parallel,
                 *all,
             ))
+        }
+        Command::BytesServe { listen } => TcpListener::bind(listen)
+            .context(IoSnafu {
+                what: "binding the listener",
+            })
+            .and_then(|listener| bytes::serve(listener, stop)),
+        Command::BytesAsk { target, way, bytes } => {
+            bytes::ask(*target, *way, *bytes).and_then(|moved| line(&moved))
         }
         Command::UdpAsk { target, timeout_ms } => {
             line(&reach::ask_udp(*target, Duration::from_millis(*timeout_ms)))
@@ -479,6 +512,7 @@ fn run(args: Args) -> Result<()> {
             }
         }
         Command::VsockConnect { .. }
+        | Command::VsockServe { .. }
         | Command::DnsQuery { .. }
         | Command::Sweep { .. }
         | Command::UdpAsk { .. }
