@@ -518,6 +518,35 @@ try:
 except OSError as error:
     print(error.errno)
 '
+rare_py='
+import socket
+
+
+def said(call, *args):
+    try:
+        call(*args)
+        return 0
+    except OSError as error:
+        return error.errno
+
+
+group = socket.inet_aton("224.0.0.251")
+here = socket.inet_aton("127.0.0.1")
+datagram = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+datagram.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, here)
+listener = socket.create_server(("127.0.0.1", 0))
+stream = socket.create_connection(listener.getsockname())
+TCP_CONGESTION, SO_TIMESTAMP = 13, 29
+has = stream.getsockopt(socket.IPPROTO_TCP, TCP_CONGESTION, 16).rstrip(b"\0")
+other = b"cubic" if has == b"reno" else b"reno"
+print(
+    said(datagram.setsockopt, socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, group + here),
+    said(datagram.sendto, b"x", ("224.0.0.251", 9)),
+    said(stream.send, b"x", socket.MSG_OOB),
+    said(stream.setsockopt, socket.IPPROTO_TCP, TCP_CONGESTION, other),
+    said(datagram.setsockopt, socket.SOL_SOCKET, SO_TIMESTAMP, 1),
+)
+'
 pty_py='
 import os
 import pty
@@ -594,6 +623,13 @@ acc_expect "a loopback HTTP server answers itself" 200 \
   "$(tenant exec ${run_as[@]+"${run_as[@]}"} "${id}" -- python3 -c "${http_self_py}" 2>> "${report_dir}/cli.log")"
 acc_expect "accept() on a socket that does not listen fails with errno" 22 \
   "$(tenant exec ${run_as[@]+"${run_as[@]}"} "${id}" -- python3 -c "${accept_unlistened_py}" 2>> "${report_dir}/cli.log")"
+# ENODEV, ENETUNREACH, EOPNOTSUPP, ENOENT and ENOPROTOOPT where the start closes them.
+if [[ "${open_sockets}" == true ]]; then rare="0 0 0 0 0"; else rare="19 101 95 2 92"; fi
+acc_expect "a group's join, a send to it, urgent data, another congestion control and the receive time" "${rare}" \
+  "$(tenant exec ${run_as[@]+"${run_as[@]}"} "${id}" -- python3 -c "${rare_py}" 2>> "${report_dir}/cli.log")"
+if (( network_namespaces > 0 )); then namespace=made; else namespace="Invalid argument"; fi
+acc_expect "a network namespace of a user's own" "${namespace}" \
+  "$(sx "${id}" 'unshare -U -n echo made 2>&1 | grep -oE "made|[^:]*$" | sed "s/^ //"')"
 acc_expect "pty.fork() gives" /dev/pts/0 \
   "$(tenant exec ${run_as[@]+"${run_as[@]}"} "${id}" -- python3 -c "${pty_py}" 2>> "${report_dir}/cli.log")"
 
