@@ -6,7 +6,9 @@ use agentrun_node_store::NodeState;
 
 use super::*;
 use crate::EngineError;
-use crate::entry::disk_versions::tests::{guest_writes, pause, take, versioned};
+use crate::entry::disk_versions::tests::{
+    guest_writes, pause, take, versioned, wait_for_compactions,
+};
 use crate::entry::disk_versions::{AmendVersion, VersionView};
 use crate::entry::owners::{Except, Gathered};
 use crate::testing::{FakeNode, live_mounts, mounted, mutation, sandbox};
@@ -101,6 +103,7 @@ impl Bed {
 
     fn end(&self) {
         self.engine().kill(self.id, mutation()).unwrap();
+        wait_for_compactions(&self.node);
     }
 }
 

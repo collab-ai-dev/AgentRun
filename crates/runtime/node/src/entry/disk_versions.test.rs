@@ -58,6 +58,16 @@ pub(crate) fn take(mutation: crate::Mutation) -> TakeVersion {
     }
 }
 
+/// Waits until every compaction that the calls so far asked for is over. A turn holds its store,
+/// and for moments the lock of the sandbox: a pass that asks for either once goes past it.
+pub(crate) fn wait_for_compactions(node: &FakeNode) {
+    let until = Instant::now() + Duration::from_secs(60);
+    while !node.engine().core.compactions.rests() {
+        assert!(Instant::now() < until, "the compactions do not end");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// The guest writes one block of `byte` at `block` of its data disk.
 pub(crate) fn guest_writes(node: &FakeNode, id: SandboxId, block: u64, byte: u8) {
     guest_writes_to(node, id, Disk::Data, block, byte);
@@ -590,6 +600,7 @@ fn the_versions_of_an_ended_sandbox_go_at_the_sweep() {
     engine.sweep_disk_versions();
     assert!(directory.is_dir(), "a running sandbox keeps its versions");
     engine.kill(id, mutation()).unwrap();
+    wait_for_compactions(&node);
     engine.sweep_disk_versions();
     assert!(!directory.exists());
     assert_eq!(engine.core.stores.open_count(), 0);
@@ -921,6 +932,7 @@ fn clones_of_a_version_write_for_themselves_and_read_on_when_the_source_is_gone(
 
     // The source ends and its store goes: every clone reads on, and takes its next version.
     engine.kill(source, mutation()).unwrap();
+    wait_for_compactions(&node);
     engine.sweep_disk_versions();
     assert!(engine.core.store_root(source).is_none());
     for (clone, version) in clones.iter().zip(&of_clones) {
