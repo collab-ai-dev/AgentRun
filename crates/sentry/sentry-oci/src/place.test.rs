@@ -74,6 +74,15 @@ fn a_missing_working_directory_is_made_through_the_links() {
         make(fd.as_fd(), &parts, Last::Directory, None).unwrap_err(),
         Errno::NOTDIR
     );
+    assert_eq!(
+        make(fd.as_fd(), &["file"], Last::Directory, None).unwrap_err(),
+        Errno::NOTDIR
+    );
+    // A link to a directory is one.
+    assert_eq!(
+        make(fd.as_fd(), &["lib"], Last::Directory, None).unwrap(),
+        Made::Ready
+    );
 }
 
 #[test]
