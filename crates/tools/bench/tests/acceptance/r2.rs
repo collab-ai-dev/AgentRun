@@ -593,7 +593,7 @@ fn startup_hot() -> Outcome {
         let background = || {
             node.log_lines(
                 "control",
-                "a template a restore maps from served devices is pulled in the background",
+                "a template that restores map from served devices is held whole",
             )
         };
         crate::node::until(
@@ -606,7 +606,7 @@ fn startup_hot() -> Outcome {
                 "{error}; its background pulls: {:?}",
                 node.log_lines(
                     "control",
-                    "a template a restore maps from served devices was not pulled"
+                    "a template that restores map from served devices was not pulled"
                 )
             )
         })?;

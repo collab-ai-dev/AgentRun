@@ -680,31 +680,60 @@ pub(crate) fn busy_node(cell: &Cell) -> Option<usize> {
 /// real backend, whose engines run in the nodes' own processes, the node whose control API
 /// answers the sandbox's record in a state other than `ended`.
 pub(crate) fn owner_node(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<usize> {
-    if crate::real::is_real() {
-        let text = id.to_string();
-        let path = format!(
-            "/internal/v1/sandboxes/{text}?tenant_id={}",
-            text.split('-').nth(1).unwrap_or_default()
-        );
-        return cell.nodes.iter().position(|node| {
-            let token = format!("{}-control-token-0123456789", node.setup.name);
-            crate::raw::call(node.api, "GET", &path, &token, &[], None).is_ok_and(|answer| {
-                // The node's record names an ended row `terminal_local`.
-                answer.status == 200
-                    && answer.body["state"]
-                        .as_str()
-                        .is_some_and(|state| state != "terminal_local")
-            })
-        });
+    // The node's record names an ended row `terminal_local`.
+    cell.nodes
+        .iter()
+        .position(|node| recorded_state(node, id).is_some_and(|state| state != "terminal_local"))
+}
+
+/// The state of `id`'s row on `node`, as the node's record names it: of its engine, or over a real
+/// backend, whose engine runs in the node's own process, of its control API.
+fn recorded_state(node: &crate::node::Node, id: &agentrun_sdk::SandboxId) -> Option<String> {
+    if !crate::real::is_real() {
+        let view = node.control().ok()?.engine().get(*id).ok()?;
+        return Some(view.state().as_str().to_owned());
     }
-    cell.nodes.iter().position(|node| {
-        node.control().is_ok_and(|control| {
-            control
-                .engine()
-                .get(*id)
-                .is_ok_and(|view| view.state().short_name() != "ended")
-        })
-    })
+    let text = id.to_string();
+    let path = format!(
+        "/internal/v1/sandboxes/{text}?tenant_id={}",
+        text.split('-').nth(1).unwrap_or_default()
+    );
+    let token = format!("{}-control-token-0123456789", node.setup.name);
+    let answer = crate::raw::call(node.api, "GET", &path, &token, &[], None).ok()?;
+    let state = answer.body["state"].as_str()?;
+    (answer.status == 200).then(|| state.to_owned())
+}
+
+/// The states of a row whose guest runs no more: its checkpoint is sealed, its commit may have been
+/// sent, or its run ended.
+const STOPPED_ROWS: [&str; 3] = ["paused_local_ready", "archiving", "terminal_local"];
+
+/// Waits until the sandbox `id` left the node `source`: no VMM is there and one is elsewhere. It
+/// never runs twice: the source keeps its stopped VM until it hears that its commit was decided, so
+/// a VMM elsewhere may stand beside it, and finds the source's row paused by then.
+fn until_moved(
+    cell: &Cell,
+    id: &agentrun_sdk::SandboxId,
+    source: usize,
+    bound: Duration,
+) -> Outcome {
+    let (mut most, mut beside) = (0, None);
+    crate::node::until("the source empties and the target runs", bound, || {
+        let left = cell.nodes[source].live_vmms();
+        let elsewhere = cell.live_vmms().saturating_sub(left);
+        most = most.max(elsewhere);
+        if left > 0 && elsewhere > 0 && beside.is_none() {
+            beside = recorded_state(&cell.nodes[source], id)
+                .filter(|state| !STOPPED_ROWS.contains(&state.as_str()));
+        }
+        left == 0 && elsewhere == 1
+    })?;
+    ensure!(most <= 1, "{most} VMMs took the sandbox over at once");
+    ensure!(
+        beside.is_none(),
+        "a VMM ran the sandbox elsewhere while its row on the source was {beside:?}"
+    );
+    Ok(())
 }
 
 fn migration_running() -> Outcome {
@@ -719,13 +748,7 @@ fn migration_running() -> Outcome {
         answer.status,
         answer.body
     );
-    // Never two runs: the source's held VM ends only once the commit is decided.
-    let mut most = 0;
-    crate::node::until("the source empties and the target runs", SETTLE, || {
-        most = most.max(cell.live_vmms());
-        cell.nodes[source].live_vmms() == 0 && cell.live_vmms() == 1
-    })?;
-    ensure!(most <= 1, "{most} VMMs ran the sandbox at once");
+    until_moved(&cell, &id, source, SETTLE)?;
     cell.block_on(async {
         until_state(&client, &id, &["running"], SETTLE).await?;
         let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
@@ -1090,16 +1113,7 @@ pub(crate) fn differential_moved(
         answer.status,
         answer.body
     );
-    let mut most = 0;
-    crate::node::until(
-        "the source empties and the target runs",
-        Duration::from_secs(180),
-        || {
-            most = most.max(cell.live_vmms());
-            cell.nodes[source].live_vmms() == 0 && cell.live_vmms() == 1
-        },
-    )?;
-    ensure!(most <= 1, "{most} VMMs ran the sandbox at once");
+    until_moved(cell, id, source, Duration::from_secs(180))?;
     let rounds = rounds_logged(&cell.nodes[source].control_log(), from, id);
     cell.block_on(async {
         until_state(client, id, &["running"], SETTLE).await?;
