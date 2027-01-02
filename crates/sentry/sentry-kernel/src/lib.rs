@@ -21,6 +21,7 @@
 //! | [`lock`], [`lockorder`] | The lock helper, sharing slots, the lock-order record |
 //! | [`refusal`], [`account`] | Refusals and their counts; exits, I/O, call metrics, CPU time |
 //! | [`log`] | The records the core writes |
+//! | `callrecord`, `probe` | In test guests alone: a line for each call, and the calls that break the sentry |
 //!
 //! **The subsystems** each own one module and fill it without editing another's file. Each has
 //! a `register(&mut CallTable)` the dispatch calls once, its part of each state object
@@ -38,6 +39,8 @@
 #![forbid(unsafe_code)]
 
 pub mod account;
+#[cfg(any(test, feature = "trace-calls", feature = "report-refusals"))]
+mod callrecord;
 pub mod change;
 pub mod context;
 pub mod exec;
@@ -55,6 +58,8 @@ pub mod map;
 pub mod mm;
 pub mod net;
 pub mod platform;
+#[cfg(any(test, feature = "watchdog-probe"))]
+mod probe;
 pub mod proc;
 pub mod pseudo;
 pub mod ptrace;

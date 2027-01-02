@@ -417,3 +417,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0326](bug/0326-a-create-that-finds-no-network-answers-owner-unavailable.md) | bug | A node asked directly answers a create that it has no network for with owner_unavailable | closed | p3 | none |
 | [0327](bug/0327-a-restore-that-joins-a-part-device-taken-back-is-refused.md) | bug | After a restart of the remote process a restore that joins a part's memory device is refused | closed | p1 | none |
 | [0328](feature/0328-an-evacuation-shorter-than-a-minute-tries-each-sandbox-once.md) | feature | An evacuation shorter than a minute tries each sandbox once | closed | p3 | none |
+| [0329](feature/0329-three-of-the-sentry-s-test-builds-do-not-exist.md) | feature | Three of the sentry's test builds do not exist: the watchdog probe, the trace of calls, the report of refusals | closed | p3 | none |

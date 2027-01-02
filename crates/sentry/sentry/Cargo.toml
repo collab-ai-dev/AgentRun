@@ -16,6 +16,11 @@ path = "src/main.rs"
 report-refused-calls = []
 # Test guests only: the core's lock-order record.
 lock-order = ["agentrun-sentry-kernel/lock-order"]
+# Test guests only: a line on standard error for every call, or for each refused one.
+trace-calls = ["agentrun-sentry-kernel/trace-calls"]
+report-refusals = ["agentrun-sentry-kernel/report-refusals"]
+# Test guests only: the calls that keep a thread in the sentry, overflow its stack and panic.
+watchdog-probe = ["agentrun-sentry-kernel/watchdog-probe"]
 # Measurement guests only: the record of when a queued waiter's wake arrived, written at the end.
 futex-histogram = ["agentrun-sentry-kernel/futex-histogram"]
 

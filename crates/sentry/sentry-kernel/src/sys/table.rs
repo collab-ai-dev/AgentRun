@@ -125,7 +125,13 @@ pub(crate) fn dispatch(ctx: &mut ThreadContext, nr: u64) -> SysResult<u64> {
     match arm {
         Arm::Handler(h) => h(ctx),
         Arm::Fixed(errno) => Err(errno),
-        Arm::Default => Err(ctx.no_handler(nr)),
+        Arm::Default => {
+            #[cfg(any(test, feature = "watchdog-probe"))]
+            if let Some(answer) = crate::probe::serve(ctx, nr) {
+                return answer;
+            }
+            Err(ctx.no_handler(nr))
+        }
     }
 }
 

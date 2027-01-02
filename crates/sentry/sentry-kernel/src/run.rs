@@ -131,12 +131,15 @@ pub fn guarded_enter(ctx: &mut ThreadContext, count: &mut u32) -> SysResult<Exit
     exit
 }
 
+/// Whether calls may be answered without an exit at all: not in a guest that traces its calls.
+const MAY_ANSWER: bool = cfg!(any(test, not(feature = "trace-calls")));
+
 /// The published answers are wanted when the work word is 0, or exactly a filter that allows
 /// every answered call. A `false` from the space leaves the state for the next enter.
 fn settle_answers(ctx: &mut ThreadContext) {
     let work = ctx.thread.work();
     let (answered, _, _) = ctx.thread.filter_allows();
-    let wanted = work == 0 || (work == SECCOMP_FILTER && answered);
+    let wanted = MAY_ANSWER && (work == 0 || (work == SECCOMP_FILTER && answered));
     if wanted != ctx.answers.enabled && ctx.space.answers(wanted) {
         ctx.answers.enabled = wanted;
     }
@@ -169,7 +172,8 @@ fn settle_file_answers(ctx: &mut ThreadContext) {
 pub fn may_have_file_answers(ctx: &ThreadContext) -> bool {
     let work = ctx.thread.work();
     let (_, files, _) = ctx.thread.filter_allows();
-    (work == 0 || (work == SECCOMP_FILTER && files))
+    MAY_ANSWER
+        && (work == 0 || (work == SECCOMP_FILTER && files))
         && !ctx.thread.creds.in_child_userns()
         && !io::async_signals_regular_io(&ctx.kernel)
 }
@@ -179,7 +183,7 @@ pub fn may_have_file_answers(ctx: &ThreadContext) -> bool {
 pub fn may_have_sink_answer(ctx: &ThreadContext) -> bool {
     let work = ctx.thread.work();
     let (_, _, write) = ctx.thread.filter_allows();
-    work == 0 || (work == SECCOMP_FILTER && write)
+    MAY_ANSWER && (work == 0 || (work == SECCOMP_FILTER && write))
 }
 
 /// Handles one exit (step 5 of the loop).
