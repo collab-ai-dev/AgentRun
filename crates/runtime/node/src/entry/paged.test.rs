@@ -3,10 +3,7 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use agentrun_artifact_format::MemoryChainDocument;
-
 use super::chain_over_layers;
-use crate::entry::publish::tests::served_layers;
 use crate::testing::FakeNode;
 
 /// Only Linux: the pages that a guest wrote into a layer of its memory are those that the layer's
@@ -14,6 +11,10 @@ use crate::testing::FakeNode;
 #[cfg(target_os = "linux")]
 #[test]
 fn the_layers_of_a_checkpoint_are_one_more_generation_of_the_chain_its_pager_serves() {
+    use agentrun_artifact_format::MemoryChainDocument;
+
+    use crate::entry::publish::tests::served_layers;
+
     let node = FakeNode::served_layered();
     let engine = node.engine();
     let (artifact, below) = served_layers(&node, None);

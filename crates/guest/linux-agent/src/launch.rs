@@ -42,6 +42,7 @@ pub(crate) struct Hook {
     /// A session of its own with its input as its terminal, else a process group of its own.
     pub pty: bool,
     pub oom_score_adj: Option<Vec<u8>>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub ids: Option<Ids>,
     /// What the child gives up around its change of IDs.
     pub confine: Confine,
@@ -100,6 +101,7 @@ pub(crate) struct Launch {
     /// Its input, its output and its errors.
     pub stdio: [OwnedFd; 3],
     /// What the program gets beside them, each under its own number.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub kept: Vec<OwnedFd>,
     pub hook: Hook,
 }

@@ -669,7 +669,7 @@ async fn start(
     .await;
     #[cfg(not(target_os = "linux"))]
     let composed = {
-        let _ = probes;
+        let _ = (configuration, probes);
         compose::<agentrun_remote::compose::NoPlane>(settings, composition, None).await
     };
     let Composed {

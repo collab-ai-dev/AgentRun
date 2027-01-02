@@ -247,6 +247,7 @@ pub(crate) enum Confine {
 }
 
 /// The filter as bytes, as bubblewrap reads one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn filter_bytes() -> Vec<u8> {
     let bytes = |insn: &Insn| {
         let [c0, c1] = insn.code.to_ne_bytes();

@@ -45,6 +45,8 @@ mod reach;
 mod report;
 mod selfcheck;
 mod serve;
+// Only Linux has vsock; the logic is tested on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod streams;
 
 use error::{IoSnafu, ReportSnafu, Result};

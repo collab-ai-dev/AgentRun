@@ -66,6 +66,7 @@ pub struct Workspaces {
 pub(crate) struct Held {
     made: Arc<Made>,
     /// Where its overlay is mounted.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) view: String,
 }
 
@@ -217,6 +218,7 @@ impl Workspaces {
     }
 
     /// Has the workspace `id` for a process, which needs its overlay.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn hold_for_process(&self, id: &str) -> Result<Held, AgentError> {
         let held = self.hold(id)?;
         if !held.made.is_mounted.load(Ordering::Acquire) {

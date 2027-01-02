@@ -25,10 +25,10 @@ pub fn run(
     let mut refused = Vec::new();
     for place in places {
         match kernel::Still::of(place) {
-            Ok(still) => {
+            // It goes on as this arm ends.
+            Ok(_still) => {
                 let said = say(&Frozen { frozen: place });
                 std::thread::sleep(held);
-                drop(still);
                 return said;
             }
             Err(error) => refused.push(format!("{}: {error}", place.display())),

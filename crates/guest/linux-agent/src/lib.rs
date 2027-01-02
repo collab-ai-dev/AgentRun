@@ -7,6 +7,8 @@
 
 pub mod android;
 pub mod application;
+// Only a process on Linux uses it all; its logic is tested on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod bubble;
 pub mod cgroup;
 mod confine;
@@ -24,6 +26,8 @@ pub mod guard;
 pub mod hold;
 pub mod idle_caches;
 mod launch;
+// As `bubble`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod layer;
 pub mod log;
 pub mod memory;
