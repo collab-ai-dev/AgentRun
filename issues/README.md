@@ -413,3 +413,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0322](bug/0322-the-remote-process-may-not-read-the-objects-of-declared-templates.md) | bug | With its ruleset on, the remote process may not read the objects of the templates that the node file declares | closed | p2 | none |
 | [0323](bug/0323-a-guest-s-read-fails-while-the-store-has-its-bytes.md) | bug | A guest's read fails with an I/O error while the store still has its bytes | closed | p1 | none |
 | [0324](bug/0324-a-run-whose-device-ended-is-said-to-end-for-its-vmm.md) | bug | A run whose device ended is recorded as the exit of its VMM | closed | p2 | none |
+| [0326](bug/0326-a-create-that-finds-no-network-answers-owner-unavailable.md) | bug | A node asked directly answers a create that it has no network for with owner_unavailable | closed | p3 | none |
