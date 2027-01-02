@@ -34,6 +34,24 @@ images.
 
 `docs/sentry/oci.md`, "The drills", names each drill, its steps and what it passes on.
 
+**Runs**, 2027-01-02, in a census guest of the switcher kernel on nested x86_64 KVM (Linux 6.8 host, 12 processors), one
+guest at a time. The CRI pod's archive was a stand-in made from what the host held: containerd 2.3.2 and crictl 1.36.0 of
+its k3s, CNI plugins of the same, `alpine:3.20` and a pause image around a static program that waits. The pinned archive
+of `scripts/guest/build-oci-drill-assets.sh` needs downloads and was not built.
+
+The first runs found four faults of the runtime and the sentry, each fixed and run again:
+
+| Drill | What it found |
+|---|---|
+| The console | The sentry's pump read a host terminal blocking and held the output; a resize of the console reached no tenant (no console follower ran) |
+| Places | A working directory that is a file was created, and its sentry and mounts stayed |
+| A CRI pod | `crictl exec -i -t`: the terminal answered its group by the table's numbers, and an interactive shell in the container's PID namespace stopped itself |
+| A memory limit | Four allocators at 128 MiB: in two of six runs the hard limit was met, once with an OOM kill of the sentry. The watch waited for the first process's memory while the others charged past it |
+
+The last run, with every fix, passed every drill in one guest: every command 39 checks, the console 12 (`RESIZE_OK`), an
+unfinished create 22, places 34, a memory limit 33, the user namespace 38, the CRI pod 33 (`SANDBOX_READY`, `web-pod`, an
+`inet 10.88.` line, `exec -i -t`, `got-term`, `teardown rc=0`). The memory limit passed twice more alone.
+
 ## Proposed next steps
 
 1. One program with the drills, and a workload for each that the census's runner takes with `--extra`.
@@ -41,9 +59,12 @@ images.
 
 ## Acceptance criteria
 
-- [ ] Each of the eight drills has a script, judged by its own checks.
-- [ ] The six that need no containerd pass in a guest.
-- [ ] The CRI pod passes in a guest.
+- [x] Each of the eight drills has a script, judged by its own checks.
+- [x] The six that need no containerd pass in a guest.
+- [x] The CRI pod passes in a guest (with the stand-in archive above).
+- [ ] The CRI pod passes with the pinned archive of `scripts/guest/build-oci-drill-assets.sh`.
+- [ ] The node drill: a node's sentry guest runs the first three drills through a test-only init of the template's tools
+  drive, and the node's acceptance reads their results.
 
 ## References
 
