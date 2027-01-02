@@ -89,6 +89,8 @@ pub struct MemoryWatch {
     list: Vec<Victim>,
     /// When the watch last ended a process.
     ended_at: Option<Duration>,
+    /// The held memory and the hard limit's events at the last end.
+    at_end: (u64, u64),
 }
 
 /// What a look did.
@@ -108,6 +110,7 @@ impl MemoryWatch {
             text: vec![0u8; TEXT],
             list: Vec::with_capacity(LIST),
             ended_at: None,
+            at_end: (0, 0),
         }
     }
 
@@ -156,12 +159,13 @@ impl MemoryWatch {
             return Look::Nothing;
         }
         // 6. The memory of the process ended last is on its way back: to end another frees nothing
-        // sooner.
+        // sooner. Unless others still charge past it: held memory grew since that end, or the hard
+        // limit was met, and the guest kernel's OOM killer is a second away.
         let recent = self
             .ended_at
             .is_some_and(|at| cg.now().saturating_sub(at) < EXIT_WAIT);
-        if recent && ender.last_holds_memory() {
-            self.recover(cg, high, reading.max_events);
+        if recent && ender.last_holds_memory() && !grows(&reading, high, self.at_end) {
+            self.recover(cg, high, self.at_end);
             return Look::Nothing;
         }
         // 7. The choice, against memory.max, or memory.high where max is "max" or unread.
@@ -183,17 +187,20 @@ impl MemoryWatch {
         };
         ender.end(&victim, cause);
         self.ended_at = Some(cg.now());
+        self.at_end = (reading.held().0, reading.max_events);
         // 8. Wait for the memory to come back.
-        self.recover(cg, high, reading.max_events);
+        self.recover(cg, high, self.at_end);
         Look::Ended(cause)
     }
 
-    fn recover(&mut self, cg: &dyn Cgroup, high: u64, max_events: u64) {
+    /// Waits for the memory to come back, or for others to charge on past `at` (the held memory
+    /// and the hard limit's events it counts from): either lifts the gap.
+    fn recover(&mut self, cg: &dyn Cgroup, high: u64, at: (u64, u64)) {
         let until = cg.now() + RECOVER;
         while cg.now() < until {
             cg.pause(RECOVER_PERIOD);
             if let Some(r) = self.reading(cg)
-                && (r.held().0.saturating_add(margin(high)) < high || r.max_events > max_events)
+                && (r.held().0.saturating_add(margin(high)) < high || grows(&r, high, at))
             {
                 self.judge.lift_gap();
                 return;
@@ -212,6 +219,12 @@ impl MemoryWatch {
         let n = cg.read(file, &mut self.text).ok()?;
         parse_limit(&self.text[..n]).ok().flatten()
     }
+}
+
+/// Whether memory is still charged past `at`, the held memory and the hard limit's events of an
+/// end: held memory grew by more than the margin, or the hard limit was met.
+fn grows(reading: &MemoryLook, high: u64, at: (u64, u64)) -> bool {
+    reading.held().0 > at.0.saturating_add(margin(high)) || reading.max_events > at.1
 }
 
 #[cfg(test)]
