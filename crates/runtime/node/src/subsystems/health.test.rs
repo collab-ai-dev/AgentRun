@@ -136,12 +136,12 @@ fn a_channel_that_reads_a_withdrawn_judgement_refuses_at_once() {
 }
 
 /// A remote process that answers one watch with `beats`, each written in two halves `gap`
-/// apart, then holds the connection open until `hold` ends.
+/// apart, then holds the connection open until `hold` returns.
 fn beating_server(
     socket: PathBuf,
     beats: Vec<wire::Status>,
     gap: Duration,
-    hold: Duration,
+    hold: impl FnOnce() + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     beating_server_of(ContractVersion::REMOTE, socket, beats, gap, hold)
 }
@@ -152,7 +152,7 @@ fn beating_server_of(
     socket: PathBuf,
     beats: Vec<wire::Status>,
     gap: Duration,
-    hold: Duration,
+    hold: impl FnOnce() + Send + 'static,
 ) -> std::thread::JoinHandle<()> {
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || {
@@ -177,20 +177,27 @@ fn beating_server_of(
             std::thread::sleep(gap);
             stream.write_all(second).unwrap();
         }
-        std::thread::sleep(hold);
+        hold();
     })
+}
+
+/// A hold that ends when the answered sender is dropped: a test that the host keeps waiting between
+/// its steps finds the connection open all the same.
+fn until_dropped() -> (std::sync::mpsc::Sender<()>, impl FnOnce() + Send + 'static) {
+    let (release, released) = std::sync::mpsc::channel();
+    let hold = move || {
+        let _ = released.recv_timeout(Duration::from_secs(60));
+    };
+    (release, hold)
 }
 
 #[test]
 fn a_watch_reads_beats_cut_across_reads_and_answers_none_when_none_comes() {
     let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();
     let socket = dir.path().join("r.sock");
-    let server = beating_server(
-        socket.clone(),
-        vec![serving(), status(false, true, 7)],
-        Duration::from_millis(30),
-        Duration::from_millis(300),
-    );
+    let (release, hold) = until_dropped();
+    let beats = vec![serving(), status(false, true, 7)];
+    let server = beating_server(socket.clone(), beats, Duration::from_millis(30), hold);
     let mut watch = RemoteChannel::new(&socket).watch().unwrap();
     let first = watch.beat_within(Duration::from_secs(2)).unwrap().unwrap();
     assert_eq!(first.phase, wire::Phase::Serving as i32);
@@ -202,6 +209,7 @@ fn a_watch_reads_beats_cut_across_reads_and_answers_none_when_none_comes() {
             .unwrap()
             .is_none()
     );
+    drop(release);
     server.join().unwrap();
     // The process ended the watch.
     assert!(watch.beat_within(Duration::from_secs(1)).is_err());
@@ -221,14 +229,12 @@ fn judged_within(health: &RemoteHealth, wanted: Health, most: Duration) -> Durat
 fn the_watch_thread_judges_a_live_process_and_one_that_is_gone() {
     let dir = tempfile::Builder::new().prefix("rh").tempdir().unwrap();
     let socket = dir.path().join("r.sock");
-    let server = beating_server(
-        socket.clone(),
-        vec![serving(), serving(), serving()],
-        Duration::from_millis(5),
-        Duration::from_millis(400),
-    );
+    let (release, hold) = until_dropped();
+    let beats = vec![serving(), serving(), serving()];
+    let server = beating_server(socket.clone(), beats, Duration::from_millis(5), hold);
     let health = RemoteHealth::watch(RemoteChannel::new(&socket)).unwrap();
     judged_within(&health, Health::Serving, Duration::from_secs(5));
+    drop(release);
     server.join().unwrap();
     // The server is gone and nothing listens: down once the watch ends and no dial reaches it.
     judged_within(&health, Health::Down, Duration::from_secs(5));
@@ -248,7 +254,7 @@ fn a_process_of_another_version_is_told_apart_from_one_that_is_down() {
         socket.clone(),
         vec![serving()],
         Duration::ZERO,
-        Duration::ZERO,
+        || {},
     );
     let error = RemoteChannel::new(&socket)
         .watch()
@@ -293,7 +299,7 @@ fn a_process_that_ended_is_down_at_once_though_its_connection_is_held_open() {
         ..serving()
     };
     // The server stands for the child that holds the connection of the process.
-    let hold = Duration::from_secs(3);
+    let hold = || std::thread::sleep(Duration::from_secs(3));
     let server = beating_server(socket.clone(), vec![beat], Duration::ZERO, hold);
     let health = RemoteHealth::watch(RemoteChannel::new(&socket)).unwrap();
     judged_within(&health, Health::Serving, Duration::from_secs(20));
@@ -319,7 +325,7 @@ fn a_process_that_is_not_the_one_named_is_not_watched() {
             start_time,
             ..serving()
         };
-        let hold = Duration::from_millis(100);
+        let hold = || std::thread::sleep(Duration::from_millis(100));
         let server = beating_server(socket.clone(), vec![beat], Duration::ZERO, hold);
         // The server's thread binds the socket before it answers.
         let mut watch = RemoteChannel::new(&socket).watch().unwrap();
