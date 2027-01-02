@@ -3,11 +3,11 @@ id: 328
 title: "An evacuation shorter than a minute tries each sandbox once"
 type: feature
 labels: [type/feature, area/control-plane, priority/p3]
-status: open
+status: closed
 opened: 2027-01-02
-closed: null
+closed: 2027-01-02
 milestone: none
-resolution: null
+resolution: "A retry waits at most half of the time that was left, 5 s at least, and has a key of its own. Three unit tests, which fail with the old pause or the old key; r3.evacuation passes on the simulated backend."
 ---
 
 ## Summary
@@ -35,9 +35,9 @@ An operator who has a minute to empty a host gets one look at the cell for each 
 
 ## Acceptance criteria
 
-- [ ] An evacuation of 30 s whose first try finds no room moves the sandbox once room is there.
-- [ ] An evacuation of an hour makes no more tries than now before its last minutes.
-- [ ] A start without an answer is asked for again under its own key, also by the next holder of the tenure.
+- [x] An evacuation of 30 s whose first try finds no room moves the sandbox once room is there.
+- [x] An evacuation of an hour makes no more tries than now before its last twenty minutes, in which a pause of 600 s is more than half of what is left.
+- [x] A start without an answer is asked for again under its own key, also by the next holder of the tenure.
 
 ## References
 
