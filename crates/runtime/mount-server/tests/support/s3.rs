@@ -33,6 +33,13 @@ struct Object {
     metadata: Metadata,
 }
 
+/// What an answer had of an object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sent {
+    pub key: String,
+    pub bytes: std::ops::Range<u64>,
+}
+
 /// How a request fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -108,6 +115,8 @@ pub struct FakeS3 {
     /// `<method> <key>` of each request that was done, in order; the method of a copy is `COPY`,
     /// and that of a listing `LIST`, of a prefix or, with a `*`, of one directory.
     log: Arc<Mutex<Vec<String>>>,
+    /// What the store sent of its objects, in order.
+    answers: Arc<Mutex<Vec<Sent>>>,
     /// Absent in the store's own threads.
     accepting: Option<Arc<Accepting>>,
 }
@@ -140,6 +149,7 @@ impl FakeS3 {
             sent: Arc::default(),
             rules: Arc::default(),
             log: Arc::default(),
+            answers: Arc::default(),
             accepting: None,
         };
         let fake = FakeS3 {
@@ -243,6 +253,11 @@ impl FakeS3 {
     /// The requests done since the last call: `<method> <key>`.
     pub fn take_log(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock())
+    }
+
+    /// What the store sent of its objects since the last call.
+    pub fn take_answers(&self) -> Vec<Sent> {
+        std::mem::take(&mut *self.answers.lock())
     }
 
     /// The multipart uploads that are open.
@@ -465,6 +480,14 @@ impl FakeS3 {
                 for (name, value) in metadata {
                     said.push_str(&format!("x-amz-meta-{name}: {value}\r\n"));
                 }
+                let sends = |from: usize, to: usize| {
+                    if method == "GET" {
+                        self.answers.lock().push(Sent {
+                            key: key.clone(),
+                            bytes: from as u64..to as u64,
+                        });
+                    }
+                };
                 match headers.get("range").and_then(|r| r.strip_prefix("bytes=")) {
                     Some(range) => {
                         let (first, last) = range.split_once('-').unwrap();
@@ -472,6 +495,7 @@ impl FakeS3 {
                         let last: usize = last.parse::<usize>().unwrap().min(bytes.len() - 1);
                         let length = (last + 1 - first) as u64;
                         self.sent.fetch_add(length, Ordering::SeqCst);
+                        sends(first, last + 1);
                         (
                             206,
                             format!(
@@ -481,7 +505,10 @@ impl FakeS3 {
                             bytes[first..=last].to_vec(),
                         )
                     }
-                    None => (200, said, bytes.clone()),
+                    None => {
+                        sends(0, bytes.len());
+                        (200, said, bytes.clone())
+                    }
                 }
             }
             "PUT" => {

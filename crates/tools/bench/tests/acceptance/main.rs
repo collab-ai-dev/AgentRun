@@ -61,6 +61,7 @@ mod readrecord;
 mod real;
 mod recorded;
 mod rest;
+mod restorereads;
 mod retired;
 mod runner;
 mod sdksuite;

@@ -12,6 +12,7 @@
 //! the store or to the other node. No request of a guest may fail, and nothing may read other bytes
 //! than it has to.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -95,6 +96,20 @@ const OF_THE_PEER: [(&str, Trouble); 3] = [
     ("a peer that died", Trouble::PeerDies),
     ("a peer that starts again", Trouble::PeerStarts),
 ];
+
+/// Puts the objects of the registered templates into `store`, and answers their keys: the harness
+/// publishes a template's root into a directory.
+pub(crate) fn fill(cell: &Cell, store: &FakeS3) -> Result<BTreeSet<String>, String> {
+    let objects = std::fs::read_dir(cell.root.join("origin").join("objects"));
+    let mut keys = BTreeSet::new();
+    for object in objects.ctx("the published objects")?.flatten() {
+        let bytes = std::fs::read(object.path()).ctx("a published object")?;
+        let key = format!("objects/{}", object.file_name().to_string_lossy());
+        store.put(&key, &bytes);
+        keys.insert(key);
+    }
+    Ok(keys)
+}
 
 /// Has `trouble` last for so long, and ends it.
 fn endure(store: &FakeS3, peer: &mut Node, trouble: Trouble, lasts: Duration) -> Outcome {
@@ -221,13 +236,7 @@ fn run(troubles: &[(&str, Trouble)], peers: bool, longest: Duration) -> Outcome 
         troubles.len() - 1
     );
     cell.register_running_template("base", &runs, &format!("test -e {KEPT}/ready"))?;
-    // The harness publishes a template's root into a directory: the store gets the same objects.
-    let objects = std::fs::read_dir(cell.root.join("origin").join("objects"));
-    for object in objects.ctx("the published objects")?.flatten() {
-        let bytes = std::fs::read(object.path()).ctx("a published object")?;
-        let name = object.file_name();
-        store.put(&format!("objects/{}", name.to_string_lossy()), &bytes);
-    }
+    fill(&cell, &store)?;
     let (client, template) = crate::r2::prepare_registered(&cell, "base")?;
     if peers {
         store.first_byte_ms.store(LINK_MS, Ordering::SeqCst);

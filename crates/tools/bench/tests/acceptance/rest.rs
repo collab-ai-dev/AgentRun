@@ -590,6 +590,12 @@ fn further() -> Vec<Scenario> {
             "A node goes with its directory while a device serves its guest: the next node that starts on the host deletes the device, and its own guest runs on one",
             crate::retired::retired_for_good,
         ),
+        Scenario::run(
+            "further.40-what-a-restore-asks",
+            "R2",
+            "What a restore asks the object store for on a node that was given the template at its head, hot and whole: nothing twice, and nothing at all where the node has it whole",
+            crate::restorereads::what_a_restore_asks,
+        ),
     ]
 }
 

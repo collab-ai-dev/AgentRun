@@ -14,7 +14,6 @@ The release asks for five bursts of 1,000 placed creates of application template
 
 ## What is not validated
 
-- The requests each level costs a restore: at `full` none, at `hot` none for documents, bitmaps and indexes, at `head` one for the root and otherwise pages.
 - The times of the bursts behind a link whose round trip and queue the scenario measured itself.
 
 ## Current environment and why it falls short
@@ -31,13 +30,20 @@ The x86_64 KVM acceptance host with the kit environment (`kit-fc.sh` or `kit-ch.
 
 ## Proposed next steps
 
-- An S3 origin for the acceptance cell: the loopback server of `crates/common/origin/tests`, behind `Link` of `crates/tools/bench/tests/acceptance/link.rs` with a delay before each connection's first byte.
-- A small scenario over it that bounds the origin requests of a restore at each level.
+- A delay of the store's first bytes: `Link` of `crates/tools/bench/tests/acceptance/link.rs` before the store that `further.40-what-a-restore-asks` runs.
 - A release scenario that calls the population runner behind a 30 ms link, measures the round trip through the link itself, and answers that it needs a host where the kit, the link or the machine is absent.
 
 ## Acceptance criteria
 
-- [ ] The small scenario passes on both VMMs and fails for a build that makes one more request.
+- [x] The small scenario passes on both VMMs and fails for a build that makes one more request. `further.40-what-a-restore-asks`, 2027-01-02, one restore at each level:
+
+  | Level | Firecracker | Cloud Hypervisor |
+  |---|---|---|
+  | `head` | 75 pieces, 17.3 MB | 69 pieces, 17.6 MB |
+  | `hot` | 1 piece, 48 KB | none |
+  | `full` | none | none |
+
+  No piece was sent twice, and no root was asked for. With a node that asks the origin once more after each read that a guest waits for, the scenario fails at `head` and names the 46 pieces that were sent again.
 - [ ] The release scenario refuses to run behind a link that it did not measure.
 - [ ] Workspace tests and `python3 scripts/verify.py` stay green.
 
