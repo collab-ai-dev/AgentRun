@@ -484,7 +484,7 @@ pub fn stat(ctx: &ThreadContext, p: &Arc<Process>, t: Option<&Arc<Thread>>) -> S
     let (tty_nr, tpgid) = match &tty {
         Some(t) => (
             ((crate::pseudo::pty::PTS_MAJOR + (t.index() >> 8)) << 8 | (t.index() & 0xff)) as i64,
-            i64::from(t.foreground()),
+            i64::from(local(ctx, t.foreground())),
         ),
         None => (0, -1),
     };

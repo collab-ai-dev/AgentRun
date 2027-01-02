@@ -133,6 +133,7 @@ pub const RLIMIT_NOFILE: u32 = 7;
 pub const RLIMIT_SIGPENDING: u32 = 11;
 pub const RLIMIT_NICE: u32 = 13;
 pub const TIOCSCTTY: u64 = 0x540e;
+pub const TIOCGWINSZ: u64 = 0x5413;
 pub const FIONREAD: u64 = 0x541b;
 
 /// `openat2(dir, path, how)`.

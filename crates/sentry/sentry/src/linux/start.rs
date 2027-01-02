@@ -22,7 +22,7 @@ use super::confine::{self, Copy, Rule};
 use super::host::{HostParts, Identity, LinuxHost};
 use super::platform::{FdOut, LinuxPlatform, MemoryFiles, Pause, StderrOut};
 use super::sys::{self, args, plain};
-use crate::backend::{KernelBackend, check_period};
+use crate::backend::{Console, KernelBackend, check_period};
 use crate::cli::{BindSource, Options, WatchdogAction};
 use crate::control::Broadcast;
 use crate::control::server::Server;
@@ -548,6 +548,7 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
         platform,
         early_off: Arc::clone(&early_off),
         ended_space: parking_lot::Mutex::new(None),
+        console: Console::new(o.console_fd.and_then(super::platform::device_of)),
     });
     let server = Server::new(
         backend.clone(),
@@ -594,6 +595,9 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
                 return Ok(0);
             };
             start_memory_watch(cgroup, &backend, log, &early_off);
+            if let Some(console) = o.console_fd {
+                start_console_follower(console, &backend, log);
+            }
             let mut sweep = sweep;
             let ended = Arc::clone(&events);
             let end_thread = crate::spawn::spawn(crate::endwait::STACK, move || {
@@ -860,7 +864,7 @@ fn spawn_program(kernel: &Arc<Kernel>, o: &Options, program: &[Vec<u8>]) -> Resu
     let mut attached = Vec::new();
     for target in 0..3 {
         let copy = sys::fcntl(target, libc::F_DUPFD_CLOEXEC, 3).map_err(fail("dup a stream"))?;
-        let (status, kind) = super::platform::describe(copy as i32);
+        let (status, kind) = super::platform::describe(copy as i32, false);
         attached.push(agentrun_sentry_kernel::fs::Attached {
             target,
             fd: agentrun_sentry_kernel::platform::HostFd::new(copy as i32, Arc::clone(host)),
@@ -905,6 +909,44 @@ fn serve_side(fd: i32, server: Arc<Server>, log: &Arc<Log>) {
             &[("error", Value::Int(i64::from(ended.errno)))],
         );
     });
+}
+
+/// The stack of the console follower.
+const CONSOLE_STACK: usize = 64 * 1024;
+
+/// The console follower: a 64 KiB thread that reads each `SIGWINCH` and sizes every terminal on
+/// the console as the console is.
+fn start_console_follower(console: i32, backend: &Arc<KernelBackend>, log: &Arc<Log>) {
+    let off = |errno: i32| {
+        log.write(
+            Level::Warn,
+            Limit::None,
+            "console follower off",
+            &[("errno", Value::Int(i64::from(errno)))],
+        );
+    };
+    let reader = match super::platform::winch_reader() {
+        Ok(fd) => fd,
+        Err(e) => return off(e.0),
+    };
+    let b = Arc::clone(backend);
+    let started = crate::spawn::spawn(CONSOLE_STACK, move || {
+        // One `signalfd_siginfo`: what it says does not matter, the console's size does.
+        let mut record = [0u8; 128];
+        loop {
+            match sys::read(reader, &mut record) {
+                Ok(_) => {}
+                Err(e) if e == Errno::EINTR => continue,
+                Err(_) => return,
+            }
+            if let Some((rows, columns)) = super::platform::window_of(console) {
+                b.size_console(rows, columns);
+            }
+        }
+    });
+    if let Err(e) = started {
+        off(e.raw_os_error().unwrap_or(0));
+    }
 }
 
 /// The memory watch: with a cgroup whose four files open, a 128 KiB thread.
