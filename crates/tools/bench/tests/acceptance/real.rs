@@ -1022,6 +1022,10 @@ struct Debugger {
     target: Mutex<Option<(u32, Arc<HeldSignal>)>>,
 }
 
+/// How long a debugger may take to set its breakpoint: a scenario that arms two still has the time
+/// to say which did not.
+const ARMED_WITHIN: Duration = Duration::from_secs(60);
+
 /// A kill point's held state and the condition its waiters sleep on.
 type HeldSignal = (Mutex<Held>, Condvar);
 
@@ -1059,6 +1063,25 @@ impl Drop for Debugger {
             eprintln!("a kill point's debugger left its process unclean: {error}");
         }
     }
+}
+
+/// The threads of process `pid` by their state and, where one sleeps in the kernel, by where: a
+/// debugger waits for a thread in state `D` before it says anything.
+fn threads_of(pid: u32) -> String {
+    let mut counted = std::collections::BTreeMap::<String, usize>::new();
+    for task in std::fs::read_dir(format!("/proc/{pid}/task"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let read = |name: &str| std::fs::read_to_string(task.path().join(name)).unwrap_or_default();
+        let status = read("status");
+        let state = status.lines().find_map(|line| line.strip_prefix("State:"));
+        let at = format!("{} at {}", state.unwrap_or("gone").trim(), read("wchan"));
+        *counted.entry(at).or_default() += 1;
+    }
+    let said = counted.iter().map(|(at, n)| format!("{n} {at}"));
+    said.collect::<Vec<_>>().join(", ")
 }
 
 /// Whether process `pid`, where it still runs, is traced by no one and holds no trap (`int3`)
@@ -1261,7 +1284,7 @@ impl KillPoint {
         *self.gdb.target.lock() = Some((pid, Arc::clone(&self.state)));
         let armed = {
             let (held, changed) = &*self.state;
-            let deadline = Instant::now() + Duration::from_secs(120);
+            let deadline = Instant::now() + ARMED_WITHIN;
             let mut guard = held.lock();
             while !guard.armed && !guard.ended {
                 if changed.wait_until(&mut guard, deadline).timed_out() {
@@ -1276,7 +1299,8 @@ impl KillPoint {
             Ok(())
         } else {
             Err(format!(
-                "the debugger did not arm {name} ({symbol}) in process {pid}"
+                "the debugger did not arm {name} ({symbol}) in process {pid}, whose threads are {}",
+                threads_of(pid)
             ))
         }
     }
