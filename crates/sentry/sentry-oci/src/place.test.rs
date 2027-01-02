@@ -78,7 +78,15 @@ fn a_missing_working_directory_is_made_through_the_links() {
         make(fd.as_fd(), &["file"], Last::Directory, None).unwrap_err(),
         Errno::NOTDIR
     );
-    // A link to a directory is one.
+}
+
+/// Only Linux has an open that follows a link and keeps it within the root. Elsewhere no link is
+/// followed, so one is no directory there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_link_to_a_directory_is_one() {
+    let dir = root();
+    let fd = open_root(dir.path()).unwrap();
     assert_eq!(
         make(fd.as_fd(), &["lib"], Last::Directory, None).unwrap(),
         Made::Ready
