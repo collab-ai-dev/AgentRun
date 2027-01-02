@@ -127,6 +127,13 @@ lock-free in the loop and re-read inside the hold. Test:
 
 The commit message records `ptw116` (as `ptw115`): every part passes against sandbox-lab `68803deb47`.
 
+**2027-01-02, a census in one guest.** A smaller run than the gate's, on a virtual x86_64 host with nested KVM and
+12 CPUs, with no network: of the census, the 76 workloads that need neither the network nor an image, each in the modes
+that it names, the fuzz for 60 seconds. 75 pass. `timer-probe` needs `go`, which that host lacks. Two failures were
+faults of the scripts, repaired and run again: `conc-probe` gave `wait -n` a job that could end before the wait, and
+`pty-jobs-probe` lost text that came in one read with the word it waited for. The agent's five drills pass. The gate
+itself, the soak, gVisor's suite and the runtime images did not run there.
+
 ## Proposed next steps
 
 - A regression with `--reference-ref` and the soak.
@@ -142,8 +149,8 @@ The commit message records `ptw116` (as `ptw115`): every part passes against san
 - [x] `census` passes with all 97 workloads (`pt55`).
 - [ ] The gate passes in full with `--reference-ref` and a soak. (`pt97` passed with sandbox-lab's builds as the
   reference, without a soak; the commit message records the same for `w116`.)
-- [ ] `python3 scripts/verify.py --only sentry-lists,view-matrix` and the gate's 34 tests pass on the Mac and on
-  the lab host.
+- [x] `python3 scripts/verify.py --only sentry-lists,view-matrix` and the gate's tests pass on the Mac and on
+  the lab host. (2027-01-02: both, with the gate's 38 tests.)
 
 ## References
 

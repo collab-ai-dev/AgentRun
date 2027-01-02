@@ -149,11 +149,12 @@ PY
 python3 -u pools.py
 
 echo "== wait -n"
-# A fresh shell, whose list of ended jobs holds none of the thousands above.
+# A fresh shell, whose list of ended jobs holds none of the thousands above. Each job ends while the
+# shell waits: bash 5.2 does not count one that ended before (`wait -n` answers 127 for it).
 bash -c '
 sleep 0.3 &
 sleep 0.1 &
-( exit 3 ) &
+( sleep 0.2; exit 3 ) &
 s=""
 for i in 1 2 3; do wait -n; s="$s $?"; done
 printf "%s\n" $s | sort -n | tr "\n" " "
