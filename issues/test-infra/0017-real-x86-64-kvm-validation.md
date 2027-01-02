@@ -79,6 +79,23 @@ working tree of issues 0053 to 0070.
 Not run in this pass: the sentry rows, Windows and macOS guests, PVM, `r1.burst.1000` and density,
 and the publication of a device-served root (issue 0012).
 
+## Runs on nested x86_64 KVM (2027-01-01 and 2027-01-02)
+
+A virtual machine of 12 processors (AMD Ryzen 9 3900X, Linux 6.8) that others use too, one guest's run at a time. It
+says what works. It says nothing of cost, of load or of density, and it is no bare-metal host.
+
+| Row | Result |
+|---|---|
+| Sentry: a tenant in the sentry, through the node's API | `scripts/sentry-acceptance.sh` on Firecracker: 55 checks, none failed; with `--user-namespace` 64, none failed; with the rare socket features closed 55, none failed |
+| Sentry: the agent's own sentry, and its view of the mounts | The agent's five drills pass: a killed sentry leaves no bind and no control directory; one that closes its connection is ended and its processes end with 137; an early and a late mount are in the view, a strict release with a holder answers busy and puts the bind back, and after the holder's end the mount leaves; a launch keeps its OOM score; a tenant with no root runs in a sentry without a capability |
+| Sentry: the census | 75 of its 76 workloads that need neither the network nor an image (issue 0210) |
+| Mobility | `r3.migration.running`, `named.rounds-differential` and `named.rounds-differential.restored` pass on both VMMs |
+| Memory: the startup shed | `r1.startup.shed` passes on both VMMs |
+| Publication: a root that a device serves | `r2.published-trees` passes on both VMMs |
+
+Still without a run: the OCI runtime's drills (issue 0330); gVisor's suite, the cost exit and the fast path on a real switcher host; Windows and macOS guests;
+PVM; `r1.burst.1000` and the density figures.
+
 ## Acceptance criteria
 
 - [ ] Every row of the table has a run on real hardware with its result linked here.

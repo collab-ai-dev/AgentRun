@@ -283,7 +283,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0187](bug/0187-the-view-s-nodev-was-never-enforced-and-a-change-through-proc-fd-ignored-its-mount.md) | bug | The view's `nodev` was never enforced, and a change through `/proc/self/fd/N` ignored the mount its open went through | closed | p2 | S10 |
 | [0188](bug/0188-an-xattr-get-of-a-dev-pts-node-answered-enodata.md) | bug | An xattr get of a node of `/dev/pts` answered `ENODATA` where native answers `ENOTSUP` | closed | p2 | S10 |
 | [0189](bug/0189-the-remaining-census-and-runtime-differences.md) | bug | The remaining census and runtime differences (umbrella record) | in-progress | p2 | S10 |
-| [0190](test-infra/0190-the-agent-s-five-sentry-drills.md) | test-infra | The agent's five sentry drills: written | in-progress | p2 | S10 |
+| [0190](test-infra/0190-the-agent-s-five-sentry-drills.md) | test-infra | The agent's five sentry drills: written | closed | p2 | S10 |
 | [0191](bug/0191-a-process-s-proc-directory-named-root-as-owner.md) | bug | A process's `/proc` directory named root as owner and refused a reader that shared no user namespace | closed | p2 | S10 |
 | [0192](bug/0192-a-working-directory-deeper-than-a-path-refused-its-next-name.md) | bug | A working directory deeper than one path could hold refused its next name | closed | p2 | S10 |
 | [0193](bug/0193-a-file-named-through-proc-self-fd-was-the-tree-s-to-answer-for.md) | bug | A file named through `/proc/self/fd` was the tree's to answer for, not its own place's | closed | p2 | S10 |
@@ -418,3 +418,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0327](bug/0327-a-restore-that-joins-a-part-device-taken-back-is-refused.md) | bug | After a restart of the remote process a restore that joins a part's memory device is refused | closed | p1 | none |
 | [0328](feature/0328-an-evacuation-shorter-than-a-minute-tries-each-sandbox-once.md) | feature | An evacuation shorter than a minute tries each sandbox once | closed | p3 | none |
 | [0329](feature/0329-three-of-the-sentry-s-test-builds-do-not-exist.md) | feature | Three of the sentry's test builds do not exist: the watchdog probe, the trace of calls, the report of refusals | closed | p3 | none |
+| [0330](test-infra/0330-the-oci-runtime-s-drills-have-no-script.md) | test-infra | Seven of the OCI runtime's drills have no script | open | p2 | S10 |
