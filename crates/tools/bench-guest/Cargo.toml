@@ -21,9 +21,10 @@ snafu.workspace = true
 # The reach probes: vsock dials and ICMP echoes through safe socket calls.
 socket2.workspace = true
 
-# The self-check writer's direct I/O flag.
+# The self-check writer's direct I/O flag, the freeze of a filesystem, and the mount of `/proc` and the
+# descriptors where this is the guest's first process.
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix.workspace = true
+rustix = { workspace = true, features = ["mount", "process"] }
 
 [dev-dependencies]
 parking_lot.workspace = true

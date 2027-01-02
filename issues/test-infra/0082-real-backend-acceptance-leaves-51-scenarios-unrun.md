@@ -72,7 +72,7 @@ Progress on this branch: each scenario below now has a real-backend body (`Scena
 
 The two drills ran with a guest kernel of an older recipe, whose check was a note for these runs. They say nothing of Cloud Hypervisor, of a kernel of today's recipe, or of load. `cell-mounts` and `cell-e2b` with live mounts were not run: the second needs port 443, which that host uses.
 
-Still `Scenario::linux`: `named.shared-device-failure` (0163), `r2.cold-restores` (0164), `v13.recorder-network` and the four R4 scenarios.
+Still `Scenario::linux`: the four R4 scenarios, whose guest images and hosts are missing. `named.shared-device-failure` (0163), `r2.cold-restores` (0164) and `v13.recorder-network` have bodies now.
 
 ## Proposed next steps
 

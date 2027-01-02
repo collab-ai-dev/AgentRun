@@ -466,7 +466,7 @@ impl Poller {
 }
 
 /// The lines of a node's configuration that put its origin across the link.
-fn origin_lines(store: &FakeS3) -> String {
+pub(crate) fn origin_lines(store: &FakeS3) -> String {
     format!(
         "\n[artifact_storage.origin]\nkind = \"s3\"\nid = \"origin-a\"\nendpoint = \"{}\"\nregion = \"us-east-1\"\nbucket = \"{}\"\ncredentials = {{ kind = \"static\", access_key_id = \"{}\", secret_access_key = \"secret-of-the-link\" }}\n",
         store.endpoint(),

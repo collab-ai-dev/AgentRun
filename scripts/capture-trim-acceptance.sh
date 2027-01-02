@@ -38,6 +38,9 @@ usage: scripts/capture-trim-acceptance.sh --image FILE --mount DIR [options]
   --dns-resolver ADDR:PORT  a resolver reachable over UDP and TCP ($AGENTRUN_DNS_RESOLVER)
   --size SIZE               scratch filesystem size (24G)
   --disk-size SIZE          the template's root grown to this size; its guest needs 2 GiB free (4G)
+  --download-mib N          what a download writes (512; at least 64). Where the scratch lies in the
+                            host's memory its writes count toward the guest's VMM, which a large
+                            download then ends for want of memory
   --served                  serve the template as a remote image and count the served disk
   --port-base PORT          first of three loopback ports (2795 + 1000 x the slot)
   --report-dir DIR          summary, logs and configuration (mktemp -d /tmp/capture-trim-acceptance.XXXXXX)
@@ -57,6 +60,7 @@ probe_v6="${AGENTRUN_PROBE_V6:-}"
 dns_resolver="${AGENTRUN_DNS_RESOLVER:-}"
 size="24G"
 disk_size="4G"
+download_mib=512
 served=0
 port_base=""
 report_dir=""
@@ -75,6 +79,7 @@ while (( $# > 0 )); do
     --dns-resolver) (( $# >= 2 )) || usage; dns_resolver="$2"; shift 2 ;;
     --size) (( $# >= 2 )) || usage; size="$2"; shift 2 ;;
     --disk-size) (( $# >= 2 )) || usage; disk_size="$2"; shift 2 ;;
+    --download-mib) (( $# >= 2 )) || usage; download_mib="$2"; shift 2 ;;
     --served) served=1; shift ;;
     --port-base) (( $# >= 2 )) || usage; port_base="$2"; shift 2 ;;
     --report-dir) (( $# >= 2 )) || usage; report_dir="$2"; shift 2 ;;
@@ -93,6 +98,8 @@ for value in "${image}" "${mount_dir}" "${firecracker}" "${kernel}" "${tools}" "
 done
 [[ "${port_base}" =~ ^[0-9]+$ ]] && (( 10#${port_base} > 0 && 10#${port_base} + 2 < 65536 )) || usage
 port_base=$(( 10#${port_base} ))
+[[ "${download_mib}" =~ ^[0-9]{1,6}$ ]] && (( 10#${download_mib} >= 64 )) || usage
+download_mib=$(( 10#${download_mib} ))
 acc_args_checked
 
 [[ -n "${report_dir}" ]] || report_dir="$(mktemp -d /tmp/capture-trim-acceptance.XXXXXX)"
@@ -492,7 +499,7 @@ os.sync()
 write_workload() { # <sandbox-id> <download|package-tree|build-tree>
   case "$2" in
     download)
-      tenant exec "$1" -- sh -c 'mkdir -p /root/w && dd if=/dev/urandom of=/root/w/download bs=1M count=512 2>/dev/null && sync' ;;
+      tenant exec "$1" -- sh -c "mkdir -p /root/w && dd if=/dev/urandom of=/root/w/download bs=1M count=${download_mib} 2>/dev/null && sync" ;;
     package-tree)
       tenant exec "$1" -- python3 -c "${package_tree_py}" ;;
     build-tree)
@@ -604,13 +611,13 @@ if (( served )); then
   acc_pass "a boot of the template on a served root (${devices} device(s))"
   served_record boot-first 0
   served_record boot-again 0
-  download=$(( 512 * mib ))
-  succeeds "a 512 MiB download written and deleted between two captures" tenant exec "${sandbox}" -- sh -c \
-    'mkdir -p /root/w && dd if=/dev/urandom of=/root/w/download bs=1M count=512 2>/dev/null && sync && rm -rf /root/w && sync'
+  download=$(( download_mib * mib ))
+  writes="mkdir -p /root/w && dd if=/dev/urandom of=/root/w/download bs=1M count=${download_mib} 2>/dev/null && sync"
+  succeeds "a ${download_mib} MiB download written and deleted between two captures" \
+    tenant exec "${sandbox}" -- sh -c "${writes} && rm -rf /root/w && sync"
   served_record download-between "${download}"
   expect_small_delta "a download that came and went between captures" "${recorded}" "${download}"
-  succeeds "a 512 MiB download written" tenant exec "${sandbox}" -- sh -c \
-    'mkdir -p /root/w && dd if=/dev/urandom of=/root/w/download bs=1M count=512 2>/dev/null && sync'
+  succeeds "a ${download_mib} MiB download written" tenant exec "${sandbox}" -- sh -c "${writes}"
   served_record download-captured "${download}"
   succeeds "the captured download deleted" tenant exec "${sandbox}" -- sh -c 'rm -rf /root/w && sync'
   served_record download-deleted "${download}"

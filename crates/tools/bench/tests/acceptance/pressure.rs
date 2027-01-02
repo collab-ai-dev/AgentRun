@@ -234,8 +234,20 @@ fn shards_of(shards: &[&LoopFs], id: &SandboxId) -> Vec<usize> {
         .collect()
 }
 
-fn non_empty(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
+/// The decoded images in the data directory `data`, each name with its size. A store also keeps
+/// marks of its own beside them.
+fn images_in(data: &Path) -> Vec<(String, u64)> {
+    let entries = std::fs::read_dir(data.join("decoded"));
+    entries
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| {
+            let size = entry.metadata().map_or(0, |meta| meta.len());
+            (entry.file_name().to_string_lossy().into_owned(), size)
+        })
+        .filter(|(name, _)| name.ends_with(".img"))
+        .collect()
 }
 
 /// A template that stands on a copy of [`TEMPLATE`]'s disk in another data directory.
@@ -305,15 +317,16 @@ pub fn relief_across_filesystems() -> Outcome {
     let shards = [&d0, &d1];
     // The template is decoded in one shard, its home, and a boot of it runs there.
     let homes: Vec<usize> = (0..2)
-        .filter(|&at| non_empty(&shards[at].mount.join("decoded")))
+        .filter(|&at| !images_in(&shards[at].mount).is_empty())
         .collect();
     ensure!(
         homes.len() == 1,
-        "{} data shards hold the template's decoded image, not one",
-        homes.len()
+        "{} data shards hold the template's decoded image, not one: {:?}",
+        homes.len(),
+        shards.map(|shard| images_in(&shard.mount))
     );
     ensure!(
-        !non_empty(&system.join("decoded")),
+        images_in(&system).is_empty(),
         "the system directory holds a decoded image"
     );
     let (at, other) = (homes[0], 1 - homes[0]);

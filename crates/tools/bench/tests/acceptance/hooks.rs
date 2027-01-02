@@ -10,10 +10,15 @@
 //! further.23-hooks-that-abort: a second template whose hooks abort what asked them. Its
 //! `before_checkpoint` exits 9 while `/var/tmp/before.refuse` exists and outlives its limit, deaf
 //! to `SIGTERM`, while `/var/tmp/before.hang` does; its `after_restore` exits 9 while
-//! `/var/tmp/after.refuse` exists.
+//! `/var/tmp/after.refuse` exists. Its `before_checkpoint` counts its runs, and takes
+//! [`SLOW_HOOK_SECS`] while `/var/tmp/before.slow` exists, in which the node's process dies.
+//!
+//! further.26-hooks-over-http: a template whose `before_checkpoint` is a request to a service of
+//! the guest, and whose `after_restore` nobody waits for.
 
 use std::time::{Duration, Instant};
 
+use agentrun_sdk::data_plane::ExecRequest;
 use agentrun_sdk::models::{PauseRequest, ResumeRequest, SnapshotRequest};
 use agentrun_sdk::{Client, SandboxId, SnapshotOutcome};
 use serde_json::{Value, json};
@@ -23,7 +28,7 @@ use crate::ensure;
 use crate::further::sh;
 use crate::node::{Node, NodeSetup};
 use crate::runner::Outcome;
-use crate::steps::{Ctx, code_of, id_of, model, state};
+use crate::steps::{Ctx, code_of, id_of, model, state, until_state};
 
 /// The hooked template.
 pub const HOOKED: &str = "hooked";
@@ -113,35 +118,43 @@ timeout_ms = 30000
     ))
 }
 
-/// The template whose hooks abort.
+/// The template whose hooks abort, and the same one that pauses its disks alone where an expiry's
+/// hook aborts.
 const STRICT: &str = "strict";
+const STRICT_DISKS: &str = "strictdisks";
 /// How long its `before_checkpoint` may run.
 const STRICT_LIMIT: Duration = Duration::from_secs(3);
 
-const STRICT_BEFORE: &str = "if [ -e /var/tmp/before.hang ]; then trap '' TERM; while :; do sleep 1; done; fi; \
+/// How long a slow run of it takes, within its limit.
+const SLOW_HOOK_SECS: u64 = 2;
+
+const STRICT_BEFORE: &str = "echo run >> /var/tmp/before.runs; \
+     if [ -e /var/tmp/before.hang ]; then trap '' TERM; while :; do sleep 1; done; fi; \
+     if [ -e /var/tmp/before.slow ]; then sleep 2; fi; \
      test ! -e /var/tmp/before.refuse || exit 9";
 const STRICT_AFTER: &str = "test ! -e /var/tmp/after.refuse || exit 9";
 
-fn strict_lines() -> Result<String, String> {
+fn strict_lines(name: &str, at_expiry: &str) -> Result<String, String> {
     let kit = crate::real::kit()?;
     Ok(format!(
         r#"
-[template.artifacts.{STRICT}]
+[template.artifacts.{name}]
 backend = "{backend}"
 remote_rootfs = {{ manifest_path = "{manifest}" }}
 
-[template.artifacts.{STRICT}.start]
+[template.artifacts.{name}.start]
 argv = ["/bin/sleep", "2147483647"]
 env = {{}}
 readiness = {{ probe = {{ kind = "exec", argv = ["true"] }}, period_ms = 200, timeout_secs = 120 }}
 
-[template.artifacts.{STRICT}.start.hooks.before_checkpoint]
+[template.artifacts.{name}.start.hooks.before_checkpoint]
 action = {{ kind = "exec", argv = ["/bin/sh", "-c", {STRICT_BEFORE:?}] }}
 mode = "sync"
 on_failure = "abort"
 timeout_ms = {limit}
+on_expiry_abort = "{at_expiry}"
 
-[template.artifacts.{STRICT}.start.hooks.after_restore]
+[template.artifacts.{name}.start.hooks.after_restore]
 action = {{ kind = "exec", argv = ["/bin/sh", "-c", {STRICT_AFTER:?}] }}
 mode = "sync"
 on_failure = "abort"
@@ -158,7 +171,7 @@ timeout_ms = 10000
 pub fn hooks_that_abort() -> Outcome {
     crate::real::needs_real("the hooks are commands of a guest")?;
     let mut setup = NodeSetup::standalone("node-a");
-    setup.extra = strict_lines()?;
+    setup.extra = strict_lines(STRICT, "kill")? + &strict_lines(STRICT_DISKS, "filesystem_only")?;
     let mut node = Node::new(setup)?;
     node.start()?;
     let client = node.client()?;
@@ -250,7 +263,201 @@ pub fn hooks_that_abort() -> Outcome {
             );
         }
         client.delete_sandbox(&id).await.ctx("delete")?;
-        Ok(())
+        Ok::<_, String>(())
+    })?;
+    node.block_on(an_expiry_whose_hook_aborts(&client))?;
+    a_node_that_dies_in_a_hook(&mut node, &client)
+}
+
+/// An expiry that pauses asks the hook once: where it aborts, the sandbox ends, or its disks alone
+/// are paused, as its template says.
+async fn an_expiry_whose_hook_aborts(client: &Client) -> Outcome {
+    let over: &[&str] = &["ended", "terminal_local", "gone"];
+    for (template, wanted) in [(STRICT, over), (STRICT_DISKS, &["paused"])] {
+        let request = model(json!({
+            "source": {"kind": "boot", "template": template},
+            "lifecycle": {"ttl_secs": 12, "on_expiry": "pause", "expiry_pause_kind": "memory"}
+        }))?;
+        let id = id_of(&client.create_sandbox(&request).await.ctx(template)?)?;
+        let (code, _) = sh(client, &id, "touch /var/tmp/before.refuse").await?;
+        ensure!(code == 0, "the flag before.refuse answered {code}");
+        let read = until_state(client, &id, wanted, SETTLE).await?;
+        if template == STRICT_DISKS {
+            let paused = read.ok_or("a paused sandbox has a record")?;
+            let kind = serde_json::to_value(paused.pause_kind).ctx("the pause's kind")?;
+            ensure!(
+                kind == json!("filesystem_only"),
+                "{template}: the pause's kind is {kind}"
+            );
+            client.delete_sandbox(&id).await.ctx("delete")?;
+        }
+    }
+    Ok(())
+}
+
+/// The node's process dies while the hook of a snapshot runs: the guest runs on, and the next
+/// process finishes the snapshot without a second run of the hook.
+fn a_node_that_dies_in_a_hook(node: &mut Node, client: &Client) -> Outcome {
+    let runs = "wc -l < /var/tmp/before.runs";
+    let id = node.block_on(async {
+        let request = model(json!({"source": {"kind": "boot", "template": STRICT}}))?;
+        let created = client.create_sandbox(&request).await;
+        let id = id_of(&created.ctx("a second create")?)?;
+        let (code, _) = sh(
+            client,
+            &id,
+            ": > /var/tmp/before.runs; touch /var/tmp/before.slow",
+        )
+        .await?;
+        ensure!(code == 0, "the flag before.slow answered {code}");
+        Ok::<_, String>(id)
+    })?;
+    let snapshot = || model::<SnapshotRequest>(json!({}));
+    let asked = {
+        let (client, request) = (client.clone(), snapshot()?);
+        node.runtime
+            .spawn(async move { client.snapshot_sandbox(&id, &request).await.map(|_| ()) })
+    };
+    std::thread::sleep(Duration::from_secs(SLOW_HOOK_SECS) / 2);
+    node.crash();
+    asked.abort();
+    node.start_control()?;
+    node.block_on(async {
+        until_state(client, &id, &["running"], SETTLE).await?;
+        // The next snapshot waits for what the one before left, and runs its own hook.
+        let deadline = Instant::now() + SETTLE;
+        while let Err(error) = client.snapshot_sandbox(&id, &snapshot()?).await {
+            ensure!(
+                Instant::now() < deadline,
+                "no snapshot after the restart: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let (_, ran) = sh(client, &id, runs).await?;
+        ensure!(
+            ran.trim() == "2",
+            "the hook ran {} times for two snapshots",
+            ran.trim()
+        );
+        client.delete_sandbox(&id).await.ctx("delete")?;
+        Ok::<_, String>(())
+    })
+}
+
+/// The template whose hooks are a request, and a command that nobody waits for.
+const ASKED: &str = "asked";
+/// The port of the guest's service that hears the request.
+const ASKED_PORT: u16 = 18_090;
+/// How long its `after_restore` takes.
+const UNAWAITED_SECS: u64 = 8;
+
+fn asked_lines() -> Result<String, String> {
+    let kit = crate::real::kit()?;
+    let after = format!("sleep {UNAWAITED_SECS}; echo ran >> /var/tmp/after.runs");
+    Ok(format!(
+        r#"
+[template.artifacts.{ASKED}]
+backend = "{backend}"
+remote_rootfs = {{ manifest_path = "{manifest}" }}
+
+[template.artifacts.{ASKED}.start]
+argv = ["/bin/sleep", "2147483647"]
+env = {{}}
+readiness = {{ probe = {{ kind = "exec", argv = ["true"] }}, period_ms = 200, timeout_secs = 120 }}
+
+[template.artifacts.{ASKED}.start.hooks.before_checkpoint]
+action = {{ kind = "http", port = {ASKED_PORT}, path = "/before" }}
+mode = "sync"
+on_failure = "abort"
+timeout_ms = 3000
+
+[template.artifacts.{ASKED}.start.hooks.after_restore]
+action = {{ kind = "exec", argv = ["/bin/sh", "-c", {after:?}] }}
+mode = "async"
+on_failure = "ignore"
+timeout_ms = 30000
+"#,
+        backend = crate::real::backend().node_file_name(),
+        manifest = kit.root_manifest.display(),
+    ))
+}
+
+/// Waits until the hook of `id` that nobody waits for has run.
+async fn unawaited_ran(client: &Client, id: &SandboxId) -> Outcome {
+    let deadline = Instant::now() + Duration::from_secs(UNAWAITED_SECS) + SETTLE;
+    while sh(client, id, "test -e /var/tmp/after.runs").await?.0 != 0 {
+        ensure!(
+            Instant::now() < deadline,
+            "the asynchronous hook never ended"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Ok(())
+}
+
+/// A hook over HTTP stops a pause while nothing hears it, and lets it pass once a service of the
+/// guest answers. A resume does not wait for a hook that runs beside it.
+pub fn hooks_over_http() -> Outcome {
+    crate::real::needs_real("the hooks reach a service and a shell of a guest")?;
+    crate::isolation::program()?;
+    let mut setup = NodeSetup::standalone("node-a");
+    setup.extra = asked_lines()?;
+    let mut node = Node::new(setup)?;
+    node.start()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let request = model(json!({"source": {"kind": "boot", "template": ASKED}}))?;
+        let created = client.create_sandbox(&request).await;
+        let id = id_of(&created.ctx("a create of the template")?)?;
+        let local = || model::<PauseRequest>(json!({"retention": "node_local"}));
+        let refused = client.pause_sandbox(&id, &local()?).await;
+        let code = match &refused {
+            Ok(outcome) => format!("{outcome:?}"),
+            Err(error) => code_of(error),
+        };
+        ensure!(
+            code == "invalid_request",
+            "nothing hears the hook: the pause answered {code}"
+        );
+        // A guest whose pause was given up runs on, and is told so by its `after_restore`.
+        unawaited_ran(&client, &id).await?;
+        let (code, _) = sh(&client, &id, "rm /var/tmp/after.runs").await?;
+        ensure!(code == 0, "the first run's file is not removed: {code}");
+
+        crate::isolation::install(&client, &id).await?;
+        let agent = client.agent(&id).await.ctx("connect to the guest agent")?;
+        let listen = format!("127.0.0.1:{ASKED_PORT}");
+        let program = crate::isolation::GUEST_PROGRAM;
+        let service = agent
+            .exec(&ExecRequest::new([program, "answer", "--listen", &listen]))
+            .await;
+        let _service = service.ctx("start the guest's service")?;
+        let listens = format!("grep -qi ':{ASKED_PORT:04X} ' /proc/net/tcp");
+        let deadline = Instant::now() + SETTLE;
+        while sh(&client, &id, &listens).await?.0 != 0 {
+            ensure!(
+                Instant::now() < deadline,
+                "the guest's service never listened"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let paused = client.pause_sandbox(&id, &local()?).await;
+        paused.ctx("a pause whose hook is answered")?;
+
+        let resumed = client
+            .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+            .await;
+        resumed.ctx("a resume")?;
+        let (code, _) = sh(&client, &id, "test ! -e /var/tmp/after.runs").await?;
+        ensure!(
+            code == 0,
+            "the resume waited for a hook that is asynchronous"
+        );
+        unawaited_ran(&client, &id).await?;
+        let (_, ran) = sh(&client, &id, "wc -l < /var/tmp/after.runs").await?;
+        ensure!(ran.trim() == "1", "the hook ran {} times", ran.trim());
+        client.delete_sandbox(&id).await.ctx("delete")?;
+        Ok::<_, String>(())
     })
 }
 

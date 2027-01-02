@@ -102,6 +102,10 @@ fail on.
 correctness sees it. The test `a_restore_asks_its_origin_for_what_it_always_did_and_for_no_byte_twice` holds one restore, and three at once, to
 the requests, bytes and devices it names. A change that moves them changes the figures, and its commit says why.
 
+11. **A guest that hangs is described while it hangs.** At half of a burst's bound, and again 2 s later, the harness reads the state and the
+kernel stack of each thread of its VMM, the end of the VMM's log, and what the remote process has open for it (scenario
+`further.34-guest-that-hangs`). After the teardown only a timeout is left.
+
 ## Hostile bytes
 
 A decoder that takes bytes from outside the process's own trust has property tests over arbitrary bytes and over valid messages with bytes or

@@ -13,7 +13,8 @@
 use std::time::{Duration, Instant};
 
 use agentrun_sdk::data_plane::{
-    ExecRequest, Liveness, LivenessProbe, RestartPolicy, Supervision, TcpLivenessProbe,
+    ExecEvent, ExecRequest, Liveness, LivenessProbe, RestartPolicy, Supervision, TcpLivenessProbe,
+    UploadOptions,
 };
 use agentrun_sdk::{Client, SandboxId};
 use serde_json::{Value, json};
@@ -779,6 +780,75 @@ async fn diagnostics(node: &Node, client: &Client, faults: &mut Vec<String>) -> 
     Ok(())
 }
 
+/// How long the guest's root stands still under an upload, and how soon a command beside it must
+/// answer.
+const FROZEN_SECS: u64 = 8;
+const BESIDE: Duration = Duration::from_secs(4);
+
+/// An upload to a filesystem that stands still waits for it and holds up no command; once the
+/// filesystem goes on, the file is whole.
+async fn frozen_root(client: &Client, id: &SandboxId, faults: &mut Vec<String>) -> Outcome {
+    let agent = client.agent(id).await.ctx("connect to the guest agent")?;
+    crate::isolation::install(client, id).await?;
+    // One process holds the freeze and ends it, so nothing has to start in between. An overlay
+    // does not freeze: its disk does.
+    let request = ExecRequest::new([
+        crate::isolation::GUEST_PROGRAM,
+        "freeze",
+        "--seconds",
+        &FROZEN_SECS.to_string(),
+        "/",
+        "/run/agentrun-storage/root",
+    ]);
+    let mut freeze = agent.exec(&request).await.ctx("freeze the root")?;
+    loop {
+        match freeze.next().await.ctx("the freeze")? {
+            Some(ExecEvent::Output { data, .. }) if data.starts_with(b"{\"frozen\"") => break,
+            Some(ExecEvent::Output { .. }) => {}
+            other => return Err(format!("the root did not freeze: {other:?}")),
+        }
+    }
+    let frozen = Instant::now();
+    let bytes = vec![0x5a_u8; 1 << 20];
+    let path = "/var/tmp/uploaded-while-frozen";
+    let upload = async {
+        let options = UploadOptions::default();
+        let done = agent.upload_bytes(path, &bytes, &options).await;
+        (done.map(|_| ()), frozen.elapsed())
+    };
+    let beside = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let asked = Instant::now();
+        let answer = sh(client, id, "echo beside").await;
+        (answer, asked.elapsed())
+    };
+    let ((uploaded, took), (answer, answered)) = tokio::join!(upload, beside);
+    println!(
+        "  beside an upload to a frozen root a command took {:.0} ms; the upload ended after {:.1} s",
+        answered.as_secs_f64() * 1e3,
+        took.as_secs_f64()
+    );
+    if answered > BESIDE || !matches!(&answer, Ok((0, out)) if out.trim() == "beside") {
+        faults.push(format!(
+            "beside an upload to a frozen root a command answered {answer:?} after {answered:?}"
+        ));
+    }
+    if let Err(error) = uploaded {
+        faults.push(format!("the upload failed after the thaw: {error}"));
+        return Ok(());
+    }
+    if took < Duration::from_secs(FROZEN_SECS / 2) {
+        faults.push(format!(
+            "the root stood still, and the upload ended after {took:?}"
+        ));
+    }
+    let back = agent.download_bytes(path).await.ctx("read it back")?;
+    if back != bytes {
+        faults.push("the file uploaded over a freeze reads back otherwise".to_owned());
+    }
+    Ok(())
+}
+
 pub fn guest_health() -> Outcome {
     crate::real::needs_real("the workload cgroup, its OOM kills and the guard are a real guest's")?;
     let mut setup = NodeSetup::standalone("node-a");
@@ -794,6 +864,7 @@ pub fn guest_health() -> Outcome {
         oom_kills(&node, &client, &id, &mut faults).await?;
         supervised(&node, &client, &id, &mut faults).await?;
         unresponsive(&node, &client, &id, &mut faults).await?;
+        frozen_root(&client, &id, &mut faults).await?;
         client
             .delete_sandbox(&id)
             .await

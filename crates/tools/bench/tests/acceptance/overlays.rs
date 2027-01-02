@@ -166,13 +166,48 @@ pub(crate) async fn boot(client: &Client, template: &str) -> Result<SandboxId, S
     )
 }
 
-/// Publishes the sandbox `id` as the next version of `name`; answers the version it registered.
+/// Publishes the sandbox `id` as the next version of `name`, without its memory; answers the
+/// version it registered.
 pub(crate) async fn publish_version(
     client: &Client,
     id: &SandboxId,
     name: &str,
 ) -> Result<Value, String> {
+    publish_version_with(client, id, name, "none").await
+}
+
+/// Whether the run's nodes take the disk of a guest that runs on, which a version is published from.
+/// Nodes of Cloud Hypervisor do not: there, a publication of `id` as the next version of `name` has
+/// to be refused as unsupported, and the guest to run on.
+pub(crate) async fn publishes(client: &Client, id: &SandboxId, name: &str) -> Result<bool, String> {
+    if crate::real::backend() != crate::real::Backend::CloudHypervisor {
+        return Ok(true);
+    }
     let request = model(json!({"name": name, "origin": "origin-a", "memory": "none"}))?;
+    match client.publish_sandbox_template(id, &request).await {
+        Err(error)
+            if error.status() == Some(400)
+                && crate::steps::code_of(&error) == "unsupported_combination" => {}
+        answer => return Err(format!("a publication on this VMM answers {answer:?}")),
+    }
+    let (code, said) = sh(client, id, "echo runs").await?;
+    ensure!(
+        code == 0 && said.trim() == "runs",
+        "after the refusal a command ends {code} with `{said}`"
+    );
+    println!("  this VMM's nodes refuse a publication of a guest that runs on");
+    Ok(false)
+}
+
+/// Publishes the sandbox `id` as the next version of `name` with the memory that `memory` says;
+/// answers the version it registered.
+pub(crate) async fn publish_version_with(
+    client: &Client,
+    id: &SandboxId,
+    name: &str,
+    memory: &str,
+) -> Result<Value, String> {
+    let request = model(json!({"name": name, "origin": "origin-a", "memory": memory}))?;
     let operation = client
         .publish_sandbox_template(id, &request)
         .await
@@ -268,7 +303,9 @@ pub fn overlay_templates() -> Outcome {
             &dir.path().join(format!("origin-{name}")),
             tenant.as_str(),
         )?;
-        cell.register_root_template(name, &encoded.manifest(), None)?;
+        // The image has no shell that the SDK's commands run in.
+        let start = crate::cell::plain_start();
+        cell.register_root_template(name, &encoded.manifest(), Some(start))?;
         manifests.push((name, encoded.manifest()));
     }
     let (source_layers, _) = overlay_of(&manifests[1].1)?;
@@ -315,6 +352,9 @@ pub fn overlay_templates() -> Outcome {
         served >= 1.0,
         "no boot of a template that the node did not hold stood on served devices"
     );
+    if !cell.block_on(publishes(&client, &id, "layered"))? {
+        return Ok(());
+    }
     let version = cell.block_on(publish_version(&client, &id, "layered"))?;
     ensure!(
         version["version"] == json!(2),

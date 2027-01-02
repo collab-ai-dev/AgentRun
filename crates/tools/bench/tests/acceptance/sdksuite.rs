@@ -173,12 +173,8 @@ fn conformance(runner: impl Fn(&Path) -> Command) -> Outcome {
     cell.register_root_template("base", sdk_root, None)?;
     cell.register_root_template("snap", sdk_root, None)?;
     crate::r2::prepare_registered(&cell, "snap")?;
-    let idle = serde_json::json!({
-        "argv": ["/bin/sleep", "86400"],
-        "env": {},
-        "readiness": {"probe": {"kind": "exec", "argv": ["/bin/true"]}, "period_ms": 100, "timeout_secs": 60},
-    });
-    cell.register_root_template("plain", &crate::real::kit()?.root_manifest, Some(idle))?;
+    let plain = crate::cell::plain_start();
+    cell.register_root_template("plain", &crate::real::kit()?.root_manifest, Some(plain))?;
 
     let suite = cell.root.join("suite");
     std::fs::create_dir_all(suite.join("js")).ctx("the suite's directory")?;

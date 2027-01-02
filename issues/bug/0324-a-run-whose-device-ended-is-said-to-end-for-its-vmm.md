@@ -3,11 +3,11 @@ id: 324
 title: A run whose device ended is recorded as the exit of its VMM
 type: bug
 labels: [type/bug, area/node, priority/p2]
-status: open
+status: closed
 opened: 2027-01-02
-closed: null
+closed: 2027-01-02
 milestone: none
-resolution: null
+resolution: "a backing's own record says that it ended, and the run's end names it; three rounds of named.shared-device-failure passed on both VMMs"
 ---
 
 ## Summary
@@ -40,7 +40,7 @@ The judge of an exit reads the records of the run's backings before the release 
 
 - [x] A VMM that exits after its backing ended ends its run with `backing_lost`, and one whose backings serve on ends it with `vmm_exited`.
 - [x] The same holds for a run that the control process adopted at a restart.
-- [ ] `named.shared-device-failure` passes three rounds on both VMMs.
+- [x] `named.shared-device-failure` passes three rounds on both VMMs.
 
 ## References
 

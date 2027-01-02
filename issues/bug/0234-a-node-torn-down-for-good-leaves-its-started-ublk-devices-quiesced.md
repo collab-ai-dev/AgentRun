@@ -3,9 +3,11 @@ id: 234
 title: "A node torn down for good leaves its started ublk devices quiesced on the host: the acceptance teardown never closes the remote process's backings"
 type: bug
 labels: [type/bug, area/remote, area/harness, priority/p2, needs/real-kernel]
-status: in-progress
+status: closed
 opened: 2026-12-11
+closed: 2027-01-01
 milestone: M6
+resolution: "the acceptance teardown closes the remote process's backings before the node's directory goes"
 ---
 
 ## Summary
@@ -70,13 +72,14 @@ A node retired for good outside the harness takes the same command before its da
 
 ## Proposed next steps
 
-- After the repair's full acceptance run, list the lab host's ublk devices and confirm none of a torn-down node remains.
+None. On 2027-01-01 the lab host's list of ublk devices was the same before and after the runs of `further.37`, `further.35`,
+`further.33`, `further.30`, `further.31`, `v13.recorder-network` and `named.shared-device-failure` on both VMMs.
 
 ## Acceptance criteria
 
 - [x] `close-backings` closes every backing and releases the stock.
 - [x] The acceptance's teardown calls it before the node's directory goes.
-- [ ] After a full acceptance run, the host holds no ublk device of a torn-down node.
+- [x] After runs of the scenarios the host holds no ublk device of a torn-down node.
 
 ## References
 

@@ -14,10 +14,13 @@
 //!   line for each, until killed.
 //! - `selfcheck`: the self-check's writer: acknowledged values on a direct-I/O disk file and in
 //!   anonymous memory, scanned on request; one line per write and no report.
+//! - `vsock-serve`: the guest's end of the vsock device's loads; it can be the guest's first and only
+//!   process.
+//! - `freeze`: a filesystem that stands still for a time; one JSON line once it does.
 //! - `disk-fill`, `disk`: a file of random bytes, and a load of synced writes or of mixed direct
 //!   I/O over it, whose longest request is named; one JSON line.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
@@ -32,6 +35,7 @@ use snafu::ResultExt;
 
 mod disk;
 mod error;
+mod freeze;
 mod outage;
 mod probe;
 mod reach;
@@ -171,6 +175,14 @@ enum Command {
         /// The sleep after each pair of random writes, in microseconds.
         #[arg(long, default_value_t = 4000)]
         pace_us: u64,
+    },
+    /// Freeze a filesystem for a time.
+    Freeze {
+        /// Directories: the filesystem of the first that takes a freeze is held.
+        #[arg(required = true)]
+        places: Vec<std::path::PathBuf>,
+        #[arg(long, default_value_t = 5)]
+        seconds: u64,
     },
     /// Fill a file with random bytes and sync it.
     DiskFill {
@@ -353,6 +365,9 @@ fn one_line(command: &Command, stop: &Arc<AtomicBool>) -> Option<Result<()>> {
                     })
             },
         ),
+        Command::Freeze { places, seconds } => {
+            freeze::run(places, Duration::from_secs(*seconds), |frozen| line(frozen))
+        }
         Command::DiskFill { file, mib } => disk::fill(file, mib << 20),
         Command::Disk {
             file,
@@ -469,6 +484,9 @@ fn run(args: Args) -> Result<()> {
         | Command::UdpAsk { .. }
         | Command::Listen { .. }
         | Command::Selfcheck { .. }
+        | Command::Freeze { .. }
+        | Command::BytesServe { .. }
+        | Command::BytesAsk { .. }
         | Command::DiskFill { .. }
         | Command::Disk { .. }
         | Command::Outage { .. }

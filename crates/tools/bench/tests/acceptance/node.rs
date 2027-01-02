@@ -240,6 +240,8 @@ pub struct NodeSetup {
     pub extra: String,
     /// The CA that its control process trusts for what it fetches, instead of the host's.
     pub trusts: Option<PathBuf>,
+    /// Whether it is given a durable origin.
+    pub origin: bool,
 }
 
 /// What a managed node holds of its cell.
@@ -270,6 +272,17 @@ impl NodeSetup {
             cell: None,
             extra: String::new(),
             trusts: None,
+            origin: true,
+        }
+    }
+
+    /// A standalone node without a durable origin whose boots stand on the devices that serve the
+    /// chain of a template it holds: with an origin they never do.
+    pub fn serving_held(name: &str) -> NodeSetup {
+        NodeSetup {
+            extra: "\n[remote_block]\nserve_held_images = true\n".to_owned(),
+            origin: false,
+            ..NodeSetup::standalone(name)
         }
     }
 }
@@ -547,6 +560,13 @@ fn node_file(
         || format!("{}/origin", root.display()),
         |managed| managed.origin.display().to_string(),
     );
+    let origin = if setup.origin {
+        format!(
+            "[artifact_storage.origin]\nkind = \"filesystem\"\nid = \"origin-a\"\nroot = \"{origin}\"\n"
+        )
+    } else {
+        String::new()
+    };
     // The default port is one that the shell drills on this host give a node of theirs.
     let network_metrics = free_port()?;
     let root_path = root;
@@ -620,11 +640,7 @@ metrics_listen = "127.0.0.1:{network_metrics}"
 listen = "127.0.0.1:{data}"
 forwarded_metadata_key_file = "{root}/{OWN_FILES}/forwarding.key"
 
-[artifact_storage.origin]
-kind = "filesystem"
-id = "origin-a"
-root = "{origin}"
-"#,
+{origin}"#,
         name = setup.name,
     ))
     .and_then(|base| {
@@ -1132,6 +1148,14 @@ impl Node {
         }
     }
 
+    /// The network process, where it is a process of its own.
+    pub fn net_process(&self) -> Result<&Proc, String> {
+        match &self.net {
+            Some(Side::Real(process)) => Ok(process),
+            _ => Err("the network process is none of its own, or does not run".to_owned()),
+        }
+    }
+
     /// Starts a control process over the node's files and host, and waits until it served its
     /// inventory.
     pub fn start_control(&mut self) -> Outcome {
@@ -1299,7 +1323,7 @@ impl Node {
     }
 
     /// Stops the control process, leaving the network and remote processes up.
-    fn stop_control(&mut self) {
+    pub fn stop_control(&mut self) {
         match self.control.take() {
             Some(Control::Sim(control)) => control.stop(),
             Some(Control::Real(process)) => process.stop(Duration::from_secs(15)),

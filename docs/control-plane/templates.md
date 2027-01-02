@@ -251,8 +251,9 @@ taken or is moved ([D-58](../decisions/register.md#deviations-from-sandbox-lab))
 
    A build that fails leaves its operation failed with the code and the retryability of the error that ended it: a fill that failed or
 stalled is retryable (`artifact_unavailable`); a refused combination and a failed step or stop are not. The worker does not retry;
-the caller asks again where the error is retryable. A node restart forgets the build: its operation then has no disposition, and
-the caller asks again. `hydrate: false` fills nothing for the build's guests, its recording restore included, and fills no image
+the caller asks again where the error is retryable. A node that restarts forgets the build and has no disposition of its operation:
+the worker then asks it for the same build again, under the same operation. A node that is no longer admitted ends the operation with a retryable
+error. `hydrate: false` fills nothing for the build's guests, its recording restore included, and fills no image
 first: the guests read their origins while the build lasts. Measured (M-292): 20 builds fetched 1,978-2,006 MiB against 5,957 MiB,
 each later build about 0.6 s longer.
 

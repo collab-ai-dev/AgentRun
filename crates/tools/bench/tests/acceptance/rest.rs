@@ -176,12 +176,13 @@ fn named() -> Vec<Scenario> {
             "Every route of the node's public API answers what its description says",
             crate::r1::contract_public_routes,
         ),
-        Scenario::linux(
+        Scenario::run(
             "named.shared-device-failure",
             "R2",
             "A memory device failing under its members ends them; a new restore starts another device (V20)",
-            "memory devices are ublk devices of the remote process, Linux only",
-        ),
+            crate::devicelost::shared_device_failure,
+        )
+        .within(Duration::from_secs(600)),
         Scenario::run(
             "named.delayed-collector-delete",
             "R2",
@@ -288,12 +289,13 @@ fn vectors() -> Vec<Scenario> {
             "Planned versus captured metadata mismatch refuses the encode",
             v12,
         ),
-        Scenario::linux(
+        Scenario::run(
             "v13.recorder-network",
             "R2",
-            "Recorder network effects and failed cleanup",
-            "the recorder's connections go through the egress workers and nf_tables of a native network",
-        ),
+            "A startup build's recorder speaks through the build's network, and a killed node keeps no guest of the build",
+            crate::recorded::recorder_network,
+        )
+        .within(Duration::from_secs(600)),
         Scenario::run(
             "v14.offer-cleanup",
             "R2",
@@ -378,6 +380,13 @@ fn further() -> Vec<Scenario> {
             crate::trims::capture_trims,
         )
         .within(Duration::from_secs(1200)),
+        Scenario::run(
+            "further.33-served-disk-growth",
+            "R2",
+            "What a guest on a served disk writes and deletes between two captures is in neither",
+            crate::trims::served_disk_growth,
+        )
+        .within(Duration::from_secs(600)),
         Scenario::run(
             "further.05-hydration",
             "R2",
@@ -511,6 +520,69 @@ fn further() -> Vec<Scenario> {
             "R1",
             "Open port and command streams live through two snapshots and a fork, and the child takes new ones",
             crate::ports::open_streams_live_through_checkpoints,
+        ),
+        Scenario::run(
+            "further.26-hooks-over-http",
+            "R1",
+            "A hook that is a request to the guest's own service stops a pause while nothing hears it, and a resume does not wait for an asynchronous hook",
+            crate::hooks::hooks_over_http,
+        ),
+        Scenario::run(
+            "further.27-starts-that-fail",
+            "R1",
+            "A create answers what its application or its guest failed with: an application that ends or is never ready, a VMM that dies, a guest that stands still",
+            crate::starts::starts_that_fail,
+        ),
+        Scenario::run(
+            "further.28-held-stream-and-idle-time",
+            "R1",
+            "A silent stream keeps its sandbox running past the sandbox's idle time, and the pause follows its close",
+            crate::ports::a_held_stream_holds_the_idle_time,
+        ),
+        Scenario::run(
+            "further.29-network-process-in-trouble",
+            "R1",
+            "What clients see while the network process stands still, while one of them reads nothing, while it has no descriptor left, and while it hands over to a successor",
+            crate::netstates::network_process_in_trouble,
+        ),
+        Scenario::run(
+            "further.30-origin-in-trouble",
+            "R2",
+            "Guests read on while the object store is slow, refuses, says nothing, cuts its answers short or sends other bytes",
+            crate::origintrouble::an_origin_in_trouble,
+        )
+        .within(Duration::from_secs(600)),
+        Scenario::run(
+            "further.31-peer-in-trouble",
+            "R2",
+            "Guests read on while the node that sends them their bytes stands still, dies or starts again",
+            crate::origintrouble::a_peer_in_trouble,
+        )
+        .within(Duration::from_secs(600)),
+        Scenario::run(
+            "further.25-greetings",
+            "R1",
+            "An agent that greets the node late or in pieces starts, one that answers wrongly ends its start at once, and one that does not answer ends it at the node's bound",
+            crate::greetings::greetings,
+        ),
+        Scenario::run(
+            "further.34-guest-that-hangs",
+            "R1",
+            "A burst describes the VMM of a guest that does not answer while it hangs: its threads, its log and what is open for it",
+            crate::hung::a_guest_that_hangs,
+        ),
+        Scenario::run(
+            "further.36-version-with-its-memory",
+            "R2",
+            "A version published with its source's memory: its process finds on the disk what it remembers, in the source and in a guest started from the version",
+            crate::published::published_with_memory,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
+            "further.37-node-retired-for-good",
+            "R1",
+            "A node goes with its directory while a device serves its guest: the next node that starts on the host deletes the device, and its own guest runs on one",
+            crate::retired::retired_for_good,
         ),
     ]
 }

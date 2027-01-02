@@ -246,12 +246,13 @@ names another checkpoint. (e) `snapshot.mode = full` on Firecracker.
 
 **V13 Recorder network effects and failed cleanup.** R2, M7.
 
-- Inputs: a startup build of a template whose application connects at start to `allowed.test` and to a denied address; (a) the recorder's
-kill fails; (b) `SIGKILL` of the control process during the record.
+- Inputs: a startup build of a template whose application connects, over and over, to an allowed address and to one of the node's own,
+which every policy denies; (a) the recorder's kill fails; (b) `SIGKILL` of the control process during the record. (a) is a test of the
+lifecycle that the node gives a build's sandbox; the scenario does (b).
 
 - Expected: the recorder's connections go out under the build's egress policy (the denied address stays denied); (a) the recorder ends by
 its bound (the build's budget plus 300 s) and one sweep; (b) no sandbox of role `build` is left once the node serves; the recorder's ID is
-derived from the build's operation, so a replayed build finds it.
+derived from the build's operation, so a replayed build finds it, and the operation succeeds.
 
 - Anchors: `control-plane/templates.md#startup-checkpoints`, `contracts/identity.md#how-a-sandbox-id-is-born`.
 
@@ -323,7 +324,7 @@ its 60 s lease; C2 takes the tenure at a higher fence, finishes the condemnation
 
 **V20 A shared device that fails while members hold it open.** R2, M6.
 
-- Inputs: memory device D of chain X serves members S1 and S2; a test double fails D's queue ring; S3, a restore of the same checkpoint, starts.
+- Inputs: memory device D of chain X serves members S1 and S2; something else on the host stops D, so that the driver ends its queues; S3, a restore of the same checkpoint, starts.
 
 - Expected: D's state is `ended` before its record's last write and before the stop; the keepers end S1 and S2; S3 does not join D and starts
 another device; D's delete waits for every open. A single failed read instead fails that request with `EIO` and D serves on. S1 and S2 end

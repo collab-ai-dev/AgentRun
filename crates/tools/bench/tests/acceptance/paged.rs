@@ -206,6 +206,7 @@ pub fn paged_checkpoints() -> Outcome {
     let cell = Cell::new(&CellSetup {
         nodes: 2,
         replicas: 1,
+        node: crate::node::disk_room(),
         ..CellSetup::default()
     })?;
     let client = cell.client(0)?;

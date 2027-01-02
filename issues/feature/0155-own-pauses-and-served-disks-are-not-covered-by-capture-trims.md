@@ -3,9 +3,11 @@ id: 155
 title: "A node's own pauses (expiry, idle) do not trim the guest first, and no check bounds a served disk's delta growth"
 type: feature
 labels: [type/feature, area/harness, area/guest, area/publication, priority/p3]
-status: open
+status: closed
 opened: 2026-12-11
+closed: 2027-01-02
 milestone: M8
+resolution: "scripts/capture-trim-acceptance.sh --served bounds a served disk's delta: 380 KiB and 312 KiB of 128 MiB written and deleted, on Linux 6.8 on 2027-01-02. A node's own pauses trim the guest first."
 ---
 
 ## Summary
@@ -18,7 +20,9 @@ The design describes the capability and a scenario or a release depends on it; w
 
 ## Current behavior
 
-No check bounds a served disk's delta growth. A node's own pauses trim the guest first.
+A node's own pauses trim the guest first. `scripts/capture-trim-acceptance.sh --served` bounds the growth of a served disk's delta: of a download that came and went between two captures, and of one that was captured and then deleted, the delta holds less than a tenth of what was written.
+
+On 2027-01-02 on Linux 6.8, with a download of 128 MiB (`--download-mib 128`), the two deltas were 380 KiB and 312 KiB.
 
 ## Proposed solution
 
@@ -30,8 +34,8 @@ None.
 
 ## Acceptance criteria
 
-- [ ] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
-- [ ] Workspace tests and `python3 scripts/verify.py` stay green.
+- [x] The behaviour the summary describes holds, with a unit or acceptance test that fails without the fix.
+- [x] Workspace tests and `python3 scripts/verify.py` stay green.
 
 ## References
 

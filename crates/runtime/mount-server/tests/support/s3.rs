@@ -42,6 +42,8 @@ pub enum Failure {
     AnswerLost,
     /// The answer's body ends after this many bytes.
     Cut(usize),
+    /// The answer's body is as long as it has to be, and a byte of each page of it is another.
+    Damaged,
 }
 
 /// A failure of the next `times` requests of `method` for a key that ends in `key`. The method of
@@ -223,6 +225,11 @@ impl FakeS3 {
         });
     }
 
+    /// Ends every failure that [`FakeS3::fail`] began.
+    pub fn heal(&self) {
+        self.rules.lock().clear();
+    }
+
     /// How many requests began while no other waited for its first byte, since the last call: all
     /// of them where a client waits for one after the other, however slow the host is.
     pub fn take_alone(&self) -> usize {
@@ -317,6 +324,11 @@ impl FakeS3 {
                 "HTTP/1.1 {status} X\r\ncontent-length: {}\r\n{extra}\r\n",
                 payload.len()
             );
+            if failure == Some(Failure::Damaged) {
+                for page in payload.chunks_mut(4 << 10) {
+                    page[0] ^= 0xff;
+                }
+            }
             if let Some(Failure::Cut(most)) = failure {
                 payload.truncate(most);
                 let _ = writer.write_all(head.as_bytes());
