@@ -242,10 +242,15 @@ It is built once and shared.
 - A `sandbox` runs as a user other than root and names its network (`private` or `shared`) and its deadline (at most
 1 hour). bubblewrap: `--unshare-user --disable-userns --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup`,
 `--unshare-net` for a private network, `--die-with-parent`, `--new-session` without a PTY, `--cap-drop ALL`, a read-only
-`/` with `/run` and `/tmp` private and its own `/proc` and `/dev`, `--seccomp`, `--json-status-fd`, a cleared environment
-set to the process's, `--chdir`. With a workspace it binds each entry of the guest's root read-only on bubblewrap's own
+`/` with `/run` and `/tmp` private and its own `/proc` and `/dev`, `--seccomp`, `--json-status-fd`, `--chdir`. It has the
+process's environment and reads its options from a descriptor, since every user of the guest may read a command line. With a
+workspace it binds each entry of the guest's root read-only on bubblewrap's own
 root, mounts the view at `/workspace` and remounts `/` read-only. At its deadline it is killed (exit 137). A bubblewrap
-that ended without reporting that the command ran ends with exit -1 and `setup_error`.
+that ended without reporting that the command ran ends with exit -1 and `setup_error`. A tools drive built without bubblewrap refuses a
+`sandbox` as `unsupported`.
+
+- `confinement` in the SDK's requests asks for one, and `--hardened`, or `--user NAME --sandbox` with `--share-network`, `--timeout-ms` and
+`--workspace`, of `agentrun sandbox exec` and `pty`.
 
 ### A cgroup of its own
 
@@ -528,8 +533,11 @@ that is root's alone. The agent opens the base once, without following a link, a
 operation at a time holds a workspace; every other answers busy at once, retryable. A commit unmounts the overlay and walks the upper and
 the base by descriptor with `O_NOFOLLOW` (an entry swapped for a link fails the commit), keeps each entry's owner, clears setuid and
 setgid, copies no extended attribute, and honours both whiteout forms; at most 128 directories deep. A diff is an OCI image layer of the
-upper (an uncompressed tar in name order with whiteouts and PAX records), streamed as `ResponseData` of 256 KiB. A starting agent clears
-what an earlier boot left; a restore runs the same agent on.
+upper (an uncompressed tar in name order with whiteouts and PAX records), streamed as `ResponseData` of 256 KiB; one of more than 16 MiB, which
+a client would have to hold whole, is refused. A commit ends the workspace; one that fails mounts the overlay again, and the workspace
+stands with what it has changed. A guest has at most 64 workspaces. A starting agent clears
+what an earlier boot left; a restore runs the same agent on. `create_workspace`, `diff_workspace`, `commit_workspace` and
+`delete_workspace` of the SDK, and `agentrun workspace`, ask for them.
 
 ## Lifecycle work
 
@@ -751,6 +759,7 @@ releases. A hello's seed is the one piece the reader does itself.
 |---|---|
 | Malformed frame or length | `invalid_request`, then the connection closes |
 | A cap is full | `resource_exhausted`, retryable; nothing started |
+| A workspace is asked for while another operation or a sandbox holds it | `conflict`, retryable; nothing changed |
 | A peer stops reading its control frames | The connection is dropped |
 | Spawn fails before a child exists | Not remembered: `invalid_request` (program missing or not executable), `resource_exhausted` (short of processes, descriptors or memory), `internal` (any other step) |
 | A child may exist but its outcome is unknown | The key stays `indeterminate` for the sandbox's life |

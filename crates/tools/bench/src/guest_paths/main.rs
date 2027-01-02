@@ -2,7 +2,7 @@
 //!
 //! - `commands`: the time of one short command over a connection that is there already and over a
 //!   new one, the latter split into its ticket, its connection and the command; and what a user, a
-//!   terminal or a hold on all that the command starts adds.
+//!   confinement, a terminal or a hold on all that the command starts adds.
 //! - `transfer`: MiB/s each way, and the processor time of the node and of the VMM for each GiB,
 //!   through the agent's files, through a stream to a guest's port and, where the host names an
 //!   address that the guest may dial, through the guest's network card.

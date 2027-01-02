@@ -144,6 +144,25 @@ async fn the_agent_stream_runs_a_command_a_pty_and_a_file_transfer() {
 }
 
 #[tokio::test]
+async fn a_workspace_is_made_read_as_a_layer_committed_and_dropped() {
+    let mock = node(|_| Reply::Agent(Hello::Ready)).await;
+    let client = client(mock.endpoint());
+    let agent = client.agent(&id()).await.unwrap();
+    assert_eq!(agent.create_workspace("/srv", None).await.unwrap(), "fresh");
+    let named = agent.create_workspace("/srv", Some("w1")).await.unwrap();
+    assert_eq!(named, "w1");
+    // The layer comes in frames before the answer that ends it.
+    let layer = agent.diff_workspace("w1").await.unwrap();
+    assert_eq!(layer, b"a layer in two"[..]);
+    // One that lacks bytes is no layer.
+    assert!(agent.diff_workspace("short").await.is_err());
+    let done = agent.commit_workspace("w1").await.unwrap();
+    assert_eq!((done.files_changed, done.bytes_written), (2, 9));
+    assert!(agent.delete_workspace("w1").await.unwrap());
+    assert!(!agent.delete_workspace("gone").await.unwrap());
+}
+
+#[tokio::test]
 async fn a_create_s_ticket_opens_the_stream_without_another_call() {
     let mock = Mock::start(|_| Reply::Agent(Hello::Ready)).await;
     let client = client("http://127.0.0.1:1".to_string());

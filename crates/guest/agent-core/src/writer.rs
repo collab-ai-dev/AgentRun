@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use agentrun_guest_wire::{GuestFrame, StreamFrame};
+use bytes::Bytes;
 use parking_lot::Mutex;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -237,6 +238,43 @@ impl Outbox {
     pub(crate) async fn closed(&self) {
         let mut closed = self.closed.clone();
         let _ = closed.wait_for(|closed| *closed).await;
+    }
+}
+
+/// Where a request's operation puts the bytes that come before its answer. They go the way of the
+/// answer, so none comes after it.
+#[derive(Debug)]
+pub struct AnswerData {
+    outbox: Outbox,
+    request_id: u64,
+    sent: u64,
+}
+
+impl AnswerData {
+    /// The bytes that one frame carries at most.
+    pub const CHUNK: usize = 256 << 10;
+
+    pub(crate) fn new(outbox: Outbox, request_id: u64) -> AnswerData {
+        AnswerData {
+            outbox,
+            request_id,
+            sent: 0,
+        }
+    }
+
+    /// Sends `data`, which follows what was sent before it; waits for room. An error says that the
+    /// connection ended, and with it whoever asked.
+    pub async fn send(&mut self, mut data: Bytes) -> std::io::Result<()> {
+        while !data.is_empty() {
+            let chunk = data.split_to(data.len().min(AnswerData::CHUNK));
+            let length = chunk.len() as u64;
+            let frame = crate::frames::response_data(self.request_id, self.sent, chunk)
+                .map_err(std::io::Error::other)?;
+            (self.outbox.data.send(Frame::Split(frame), None).await)
+                .map_err(|Closed| std::io::Error::from(std::io::ErrorKind::BrokenPipe))?;
+            self.sent += length;
+        }
+        Ok(())
     }
 }
 

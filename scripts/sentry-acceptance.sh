@@ -695,10 +695,19 @@ if [[ "${user_namespace}" == true && "${tenant_root}" == true ]]; then
 fi
 
 acc_note "6. confinement and supervision"
-confinement_why="the agentrun CLI's sandbox exec has no --hardened, --sandbox or --timeout-ms options, and its SDK sends no confinement"
-# The agent refuses any confinement but the sentry's; no client here can ask for one.
-acc_unported "a hardened command is refused" "${confinement_why}"
-acc_unported "a bubblewrap sandbox is refused" "${confinement_why}"
+# The agent refuses any confinement but the sentry's, and says so.
+refuses() { # <step> <exec options...>
+  local step="$1" out; shift
+  out="$(tenant exec "$@" "${id}" -- true 2>&1)" && { acc_fail "${step}: it ran"; return; }
+  printf '%s\n' "${out}" >> "${report_dir}/cli.log"
+  if grep -q "runs every process inside its sentry" <<< "${out}"; then
+    acc_pass "${step}"
+  else
+    acc_fail "${step}: $(tail -n 1 <<< "${out}")"
+  fi
+}
+refuses "a hardened command is refused" ${run_as[@]+"${run_as[@]}"} --hardened
+refuses "a bubblewrap sandbox is refused" --user "${image_user}" --sandbox
 start_supervised "${id}" flaky 'sleep 1; exit 3'
 if await_restarts "${id}" flaky 1 60; then
   acc_pass "a failing command is started again"

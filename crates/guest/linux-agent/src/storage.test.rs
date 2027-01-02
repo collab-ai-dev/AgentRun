@@ -1,6 +1,8 @@
 use agentrun_guest_wire::operations::{BlockRoot, NfsMount, ToolkitGuestMount};
 
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::testing::in_a_mount_namespace;
 
 /// One mount of the fake table.
 #[derive(Clone, Debug)]
@@ -991,33 +993,6 @@ fn a_sentry_guests_live_mount_and_placeholders_land_in_the_tree() {
         .unwrap();
     assert_eq!(release.calls(), ["release /data strict=true"]);
     assert_eq!(sys.calls(), [format!("unmount {TREE}/data force=false")]);
-}
-
-/// Runs `test` on a thread in a mount namespace of its own, every mount private, so nothing it
-/// mounts reaches the host's namespace; with no root it is skipped.
-#[cfg(target_os = "linux")]
-fn in_a_mount_namespace(test: impl FnOnce() + Send + 'static) {
-    if !rustix::process::geteuid().is_root() {
-        eprintln!("skipped: a mount namespace of its own needs root");
-        return;
-    }
-    let joined = std::thread::spawn(move || {
-        #[allow(unsafe_code)]
-        // SAFETY: only the mount namespace is unshared, never the descriptor table, so no thread
-        // observes descriptors of another table.
-        unsafe { rustix::thread::unshare_unsafe(rustix::thread::UnshareFlags::NEWNS) }.unwrap();
-        rustix::mount::mount_change(
-            "/",
-            rustix::mount::MountPropagationFlags::PRIVATE
-                | rustix::mount::MountPropagationFlags::REC,
-        )
-        .unwrap();
-        test();
-    })
-    .join();
-    if let Err(panic) = joined {
-        std::panic::resume_unwind(panic);
-    }
 }
 
 // Mounts need root and a namespace of the test's own; `RESOLVE_IN_ROOT` is Linux's.

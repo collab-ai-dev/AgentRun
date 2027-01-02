@@ -14,9 +14,11 @@ use agentrun_guest_wire::operations::{
 pub use agentrun_guest_wire::operations::{
     CreateSessionResponse as SessionCreated, ExecAccepted, ExecResult, FileKind,
     FileStatResponse as FileStat, HttpLivenessProbe, Liveness, LivenessProbe, OutputStream,
-    RestartPolicy, SessionExitFrame as SessionExit, SessionKind, Supervision, TcpLivenessProbe,
-    TransferCommit, TransferResult,
+    RestartPolicy, SandboxNetwork, SessionExitFrame as SessionExit, SessionKind, Supervision,
+    TcpLivenessProbe, TransferCommit, TransferResult, WorkspaceCommitResponse as WorkspaceCommit,
 };
+
+use std::time::Duration;
 
 use crate::error::{InvalidArgumentSnafu, Result};
 
@@ -39,6 +41,80 @@ impl From<&RunAs> for wire::RunAs {
     }
 }
 
+/// How a process is confined inside the guest, beyond what its user may do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Confinement {
+    /// It has no capability and gains none, and a filter refuses it sockets to the host, netlink
+    /// but for routing, `io_uring`, mounts and the injection of terminal input.
+    Hardened,
+    /// A sandbox of its own, which a process of a user other than root may have.
+    Sandbox(SandboxOptions),
+    /// The sentry of a guest that was built with one: every process of such a guest runs in it.
+    Kernel,
+}
+
+/// The sandbox of one process: namespaces of its own, no capability, the filter of a hardened
+/// process, and the guest's files read-only with a `/run` and a `/tmp` of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxOptions {
+    /// Whether it has the guest's network or one of its own with nobody else in it.
+    pub network: SandboxNetwork,
+    /// How long it may run, at most an hour; it is killed then, and its exit code is 137.
+    pub timeout: Duration,
+    /// The workspace that it finds at `/workspace`, which it may write and nobody else has
+    /// meanwhile ([`AgentConnection::create_workspace`](super::AgentConnection::create_workspace)).
+    pub workspace: Option<String>,
+}
+
+impl SandboxOptions {
+    /// The longest that a sandbox runs.
+    pub const TIMEOUT_MOST: Duration = Duration::from_secs(3_600);
+
+    /// A sandbox with a network of its own that runs for `timeout` at most.
+    pub fn new(timeout: Duration) -> Self {
+        SandboxOptions {
+            network: SandboxNetwork::Private,
+            timeout,
+            workspace: None,
+        }
+    }
+}
+
+/// The wire's confinement of a process of `run_as`. What the agent refuses whatever the guest is
+/// like is refused before it is sent.
+fn confinement_to_wire(
+    confinement: Option<&Confinement>,
+    run_as: Option<&RunAs>,
+) -> Result<Option<wire::Confinement>> {
+    let refused = |reason: &str| {
+        InvalidArgumentSnafu {
+            what: "confinement",
+            reason: reason.to_string(),
+        }
+        .fail()
+    };
+    Ok(Some(match confinement {
+        None => return Ok(None),
+        Some(Confinement::Hardened) => wire::Confinement::Hardened(wire::HardenedConfinement {}),
+        Some(Confinement::Kernel) => wire::Confinement::Kernel(wire::KernelConfinement {}),
+        Some(Confinement::Sandbox(options)) => {
+            if !matches!(run_as, Some(RunAs::User { .. })) {
+                return refused("a sandboxed process runs as a user other than root");
+            }
+            if options.timeout > SandboxOptions::TIMEOUT_MOST {
+                return refused("a sandboxed process runs for an hour at most");
+            }
+            wire::Confinement::Sandbox(wire::SandboxConfinement {
+                network: options.network,
+                timeout_ms: u32::try_from(options.timeout.as_millis())
+                    .unwrap_or(u32::MAX)
+                    .max(1),
+                workspace_id: options.workspace.clone(),
+            })
+        }
+    }))
+}
+
 /// A command to run in the guest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecRequest {
@@ -47,6 +123,8 @@ pub struct ExecRequest {
     pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
     pub run_as: Option<RunAs>,
+    /// How it is confined beyond its user; `None` is not at all.
+    pub confinement: Option<Confinement>,
     /// Makes the execution the sandbox's one running command of this name (1 to 128
     /// characters): while it runs, an execute naming it starts nothing and answers it.
     pub name: Option<String>,
@@ -117,7 +195,7 @@ impl ExecRequest {
             cwd: self.cwd.clone(),
             env: (!self.env.is_empty()).then(|| self.env.clone()),
             run_as: self.run_as.as_ref().map(Into::into),
-            confinement: None,
+            confinement: confinement_to_wire(self.confinement.as_ref(), self.run_as.as_ref())?,
             name: self.name.clone(),
             supervision: self.supervision.clone(),
             whole_tree: self.whole_tree.then_some(true),
@@ -139,6 +217,8 @@ pub struct SessionRequest {
     pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
     pub run_as: Option<RunAs>,
+    /// How it is confined beyond its user; `None` is not at all.
+    pub confinement: Option<Confinement>,
 }
 
 impl SessionRequest {
@@ -156,12 +236,13 @@ impl SessionRequest {
             cwd: None,
             env: BTreeMap::new(),
             run_as: None,
+            confinement: None,
         }
     }
 
     /// The wire's request.
-    pub(crate) fn to_wire(&self) -> CreateSessionRequest {
-        CreateSessionRequest {
+    pub(crate) fn to_wire(&self) -> Result<CreateSessionRequest> {
+        Ok(CreateSessionRequest {
             argv: self.argv.clone(),
             columns: self.columns,
             cwd: self.cwd.clone(),
@@ -169,9 +250,9 @@ impl SessionRequest {
             kind: self.kind,
             rows: self.rows,
             run_as: self.run_as.as_ref().map(Into::into),
-            confinement: None,
+            confinement: confinement_to_wire(self.confinement.as_ref(), self.run_as.as_ref())?,
             output_window: None,
-        }
+        })
     }
 }
 

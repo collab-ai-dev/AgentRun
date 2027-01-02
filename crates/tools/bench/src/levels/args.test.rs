@@ -76,7 +76,6 @@ fn the_reference_s_long_level_names_are_accepted() {
 #[test]
 fn a_level_not_yet_ported_is_refused_with_its_cause() {
     for level in [
-        "sandboxed-exec",
         "data-plane-exec-rtt",
         "managed-cell-warm",
         "managed-cell-snapshot",
@@ -133,14 +132,14 @@ fn a_target_is_required_only_where_there_is_one() {
 #[test]
 fn a_guest_that_runs_is_named_to_the_levels_of_one_guest() {
     let sandbox = "s";
-    for level in ["exec", "pause"] {
+    for level in ["exec", "sandboxed-exec", "pause"] {
         assert_eq!(
             parse(&["--level", level, "--sandbox", sandbox]).check(),
             Ok(())
         );
     }
     let refused = refusal(&["--level", "warm", "--sandbox", sandbox]);
-    assert!(refused.contains("--level pause"), "{refused}");
+    assert!(refused.contains("sandboxed-exec or pause"), "{refused}");
 }
 
 #[test]
@@ -412,7 +411,7 @@ fn the_network_may_be_turned_off_as_the_cell_drills_do() {
 
 #[test]
 fn a_report_only_run_checks_nothing_else() {
-    let args = parse(&["--level", "sandboxed-exec", "--report-only", "/r.json"]);
+    let args = parse(&["--level", "data-plane-exec-rtt", "--report-only", "/r.json"]);
     assert_eq!(args.check(), Ok(()));
 }
 

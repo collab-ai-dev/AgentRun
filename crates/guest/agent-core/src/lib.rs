@@ -59,3 +59,4 @@ pub use rest::{DaemonGroup, REST_AFTER, Rest, Talk};
 pub use room::WriteTries;
 pub use supervise::{SUPERVISED_MOST, SupervisionTimings};
 pub use tally::Tally;
+pub use writer::AnswerData;

@@ -21,13 +21,14 @@ A change of the relay, of a vsock device, of a window or of the agent's launcher
 Nothing measures:
 
 - the time from a connect to the first byte, split into the dial, the guest's accept and the hello (the agent says when it accepted a connection, and not when it began to listen);
-- what a confinement adds to a command: none above the default is built;
 - what a probe and a hook cost a node with many idle guests;
 - an hour of creates and deletes, for what it leaves behind;
 - what an egress worker costs with 10 and 50 guests. The network drill has the step (`--worker-resources`, 32 GiB of free memory), and it has not run;
 - slot churn, conntrack, the TAP datapath, the hub's hop, the TCP relay and the egress load, which the bench book names too. `scripts/egress-worker-load.sh` takes the load's program as an argument.
 
-`agentrun-bench-guest-paths` measures a command on a kept connection beside one on a new connection, what a user, a terminal and a hold on its whole tree add, and MiB/s and CPU for each GiB through the agent's files, a port stream and the guest's network card. `scripts/linux-kvm-acceptance.sh` runs it, with the bytes of `--transfer-bytes`. `agentrun-bench-hop --cases held` opens sessions through both ingresses, lets them stand and tells the rate, the processor time and the memory of one. `agentrun-bench-vsock-device` has the bytes of one and four streams over a bare vsock connection, with no node. No result of the three is stored, and none ran with thousands.
+`agentrun-bench-guest-paths` measures a command on a kept connection beside one on a new connection, what a user, a confinement, a terminal and a hold on its whole tree add, and MiB/s and CPU for each GiB through the agent's files, a port stream and the guest's network card. `scripts/linux-kvm-acceptance.sh` runs it, with the bytes of `--transfer-bytes`. `agentrun-bench-hop --cases held` opens sessions through both ingresses, lets them stand and tells the rate, the processor time and the memory of one. `agentrun-bench-vsock-device` has the bytes of one and four streams over a bare vsock connection, with no node. No result of the three is stored, and none ran with thousands.
+
+The confinements were measured once, with five commands each, in the KVM drill of 2027-01-02 (Firecracker, on a shared host that is itself a VM, so these are no record): the median of a command on a kept connection is 1.3 ms as root and as a user, 1.5 ms hardened and 5.7 ms sandboxed.
 
 The bench book also names tracing companions that no file of the tree holds: `scripts/trace-latency.sh` is the only one.
 

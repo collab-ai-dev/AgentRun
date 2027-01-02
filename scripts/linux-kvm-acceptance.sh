@@ -42,9 +42,7 @@
 # doctor report first.
 #
 # It measures latency, so it refuses to start beside another node and warns when one appeared
-# before it ended. Steps the tree keeps but cannot take yet are counted apart, as unported: the guest
-# confinement bench, and the sandboxed-exec level, which is tried and counts as unported only when
-# the bench refuses it. The address-space switcher's self-tests boot three guests of their own
+# before it ended. The address-space switcher's self-tests boot three guests of their own
 # (scripts/aspace-selftests.sh).
 #
 # The last line is `RESULT passed: <counts>; linux-kvm acceptance; report in <dir>`, or the same
@@ -415,24 +413,6 @@ level() { # <name> <bench flags...>: one level to <name>.json, judged by its bas
   esac
 }
 
-# ported_step <step> <log> <command...>: a step this tree may not have ported. Its own refusal of
-# what it was asked decides: refused, the step is not yet ported; run and failed, it failed.
-ported_step() {
-  local step="$1" log="$2" status=0 refusal
-  shift 2
-  "$@" > "${log}" 2>&1 || status=$?
-  if (( status == 0 )); then
-    acc_pass "${step}"
-    return 0
-  fi
-  refusal="$(grep -m1 -iE "invalid value|unrecognized|unexpected argument|unknown (level|argument|subcommand)|not (yet )?ported|unsupported" "${log}")"
-  if [[ -n "${refusal}" ]]; then
-    acc_unported "${step}" "${refusal}"
-  else
-    acc_fail "${step} failed (${status}); see ${log}"
-  fi
-}
-
 # Every test target compiles, the Linux-only ones included, before anything is measured.
 if (( ! no_build )); then
   if cargo test --locked --workspace --no-run --config 'build.rustflags=["-Dwarnings"]' \
@@ -454,8 +434,7 @@ if [[ -n "${AGENTRUN_DENSITY_BATCH:-}" ]]; then
   level density --level density --vcpus 2 --mem-mib 2048 --batch-size "${AGENTRUN_DENSITY_BATCH}" \
     --samples "${AGENTRUN_DENSITY_SAMPLES:-3}" --density-settle-secs "${AGENTRUN_DENSITY_SETTLE_SECS:-20}"
 fi
-ported_step "the sandboxed-exec level" "${report_dir}/sandboxed-exec.log" \
-  "${bench}" "${common[@]}" --level sandboxed-exec --samples "${samples}" --output "${report_dir}/sandboxed-exec.json"
+level sandboxed-exec --level sandboxed-exec --samples "${samples}"
 
 # The paths into a guest. Its end of a stream is a program of its own, linked statically: the
 # template may have another C library than this host, or none.
@@ -483,14 +462,14 @@ guest_paths() { # <part> <flags...>: one part of the bench, judged by whether it
 attested=()
 [[ "${AGENTRUN_EXCLUSIVE_HOST:-0}" == 1 ]] && attested=(--exclusive-host)
 if [[ -x "${paths_bench}" && -x "${guest_program}" ]]; then
-  guest_paths commands --samples "${AGENTRUN_EXEC_SAMPLES:-${samples}}" --user nobody
+  # As root, as a user, hardened and sandboxed, among the rest.
+  guest_paths commands --samples "${AGENTRUN_EXEC_SAMPLES:-${samples}}" --user nobody --confined
   guest_paths transfer --guest-program "${guest_program}" \
     --bytes "${AGENTRUN_TRANSFER_BYTES:-268435456}" --samples "${AGENTRUN_TRANSFER_SAMPLES:-5}"
 else
   acc_fail "the guest benches are not built: ${paths_bench}, and ${guest_program} for the guest"
 fi
 acc_vsock_device firecracker "${firecracker}" "${kernel}" "${bin}/agentrun-bench-vsock-device" "${guest_program}"
-acc_unported "the guest confinement bench" "no confinement above the default is built, so none has a cost"
 
 # The address-space switcher's self-tests, on the runtime's own kernel. A PVM host runs the PVM
 # recipe's guest kernel, which carries no switcher.

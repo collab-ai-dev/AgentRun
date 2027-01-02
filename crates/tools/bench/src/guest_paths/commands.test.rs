@@ -20,6 +20,12 @@ fn a_run_without_samples_is_refused() {
 }
 
 #[test]
+fn the_confined_kinds_need_a_user_who_is_not_root() {
+    assert!(args(&["--user", "nobody", "--confined"]).confined);
+    assert!(Cli::try_parse_from(["bench", "--confined"]).is_err());
+}
+
+#[test]
 fn each_kind_has_its_figures_and_a_refused_one_has_none() {
     let samples = BTreeMap::from([
         ("kept".to_owned(), vec![1.0, 2.0, 3.0]),

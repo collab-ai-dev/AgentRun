@@ -7,7 +7,9 @@
 
 pub mod android;
 pub mod application;
+pub mod bubble;
 pub mod cgroup;
+mod confine;
 pub mod cpus;
 pub mod damon;
 pub mod diagnostics;
@@ -22,6 +24,7 @@ pub mod guard;
 pub mod hold;
 pub mod idle_caches;
 mod launch;
+mod layer;
 pub mod log;
 pub mod memory;
 pub mod metadata;
@@ -42,9 +45,13 @@ pub mod spawn;
 pub mod start;
 pub mod storage;
 pub mod tenant;
+#[cfg(test)]
+#[path = "testing.test.rs"]
+mod testing;
 pub mod users;
 pub mod vsock;
 pub mod within;
+pub mod workspaces;
 
 /// The wire version line the binary's bytes carry; a tools build reads it from the bytes, so it
 /// works for an agent of another architecture.

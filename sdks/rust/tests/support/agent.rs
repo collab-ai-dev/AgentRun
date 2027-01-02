@@ -20,7 +20,7 @@ use agentrun_desktop_protocol::bounds::WINDOWS_HELPER_PATH;
 use agentrun_guest_wire::agent::v1::output_credit::Process as Credited;
 use agentrun_guest_wire::agent::v1::{
     ExecutionCredit, ExecutionOutput, FileCredit, FileOutput, GuestEnvelope, HostEnvelope,
-    OutputStream, SessionOutput, guest_envelope, host_envelope,
+    OutputStream, ResponseData, SessionOutput, guest_envelope, host_envelope,
 };
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -455,6 +455,38 @@ impl<W: AsyncWrite + Unpin> Agent<W> {
                     )
                     .await;
                 }
+            }
+            "create_workspace" => {
+                let id = payload["workspace_id"].as_str().unwrap_or("fresh");
+                let made = json!({"workspace_id": id});
+                self.respond(request_id, "workspace_created", Some(made))
+                    .await;
+            }
+            // A layer in two frames; the answer of one workspace states more than it sent.
+            "diff_workspace" => {
+                let id = payload["workspace_id"].clone();
+                for (offset, data) in [(0, &b"a layer "[..]), (8, b"in two")] {
+                    self.send(frame(guest_envelope::Payload::ResponseData(ResponseData {
+                        request_id,
+                        data: Bytes::from_static(data),
+                        offset,
+                    })))
+                    .await;
+                }
+                let bytes = if id == "short" { 15 } else { 14 };
+                let diff = json!({"workspace_id": id, "bytes": bytes});
+                self.respond(request_id, "workspace_diff", Some(diff)).await;
+            }
+            "commit_workspace" => {
+                let done = json!({"workspace_id": payload["workspace_id"],
+                    "files_changed": 2, "bytes_written": 9});
+                self.respond(request_id, "workspace_committed", Some(done))
+                    .await;
+            }
+            "delete_workspace" => {
+                let deleted = json!({"deleted": payload["workspace_id"] != "gone"});
+                self.respond(request_id, "workspace_deleted", Some(deleted))
+                    .await;
             }
             "open_transfer" => {
                 let path = payload["path"].as_str().unwrap().to_string();

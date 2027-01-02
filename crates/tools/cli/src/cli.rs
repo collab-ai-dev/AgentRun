@@ -69,6 +69,10 @@ pub enum Command {
     /// Files of a running sandbox: upload, download, stat.
     #[command(subcommand)]
     Files(FilesCommand),
+    /// Workspaces of a running sandbox, which confined commands write into in place of a directory:
+    /// create, diff, commit, delete.
+    #[command(subcommand)]
+    Workspace(WorkspaceCommand),
     /// Network policy versions, and offline compilation of a policy document.
     #[command(subcommand)]
     Policy(PolicyCommand),
@@ -589,8 +593,10 @@ pub struct ExecArgs {
     pub user: Option<String>,
     /// Runs the command in the Android of an Android sandbox, not beside it: with the environment
     /// that Android gives its services.
-    #[arg(long, conflicts_with_all = ["cwd", "env", "user", "name"])]
+    #[arg(long, conflicts_with_all = ["cwd", "env", "user", "name", "hardened", "sandbox"])]
     pub android: bool,
+    #[command(flatten)]
+    pub confine: ConfineArgs,
     /// Makes the command the sandbox's one running command of this name: while it runs, another
     /// exec of the name starts nothing and joins it.
     #[arg(long)]
@@ -636,6 +642,7 @@ impl ExecArgs {
                 .user
                 .clone()
                 .map(|name| agentrun_sdk::data_plane::RunAs::User { name }),
+            confinement: self.confine.confinement(),
             name: self.name.clone(),
             supervision: self.supervision(),
             whole_tree: self.whole_tree,
@@ -661,6 +668,48 @@ impl ExecArgs {
         Some(agentrun_sdk::data_plane::Supervision {
             liveness,
             restart: self.restart.map(Restart::policy),
+        })
+    }
+}
+
+/// How a command of `sandbox exec` or `sandbox pty` is confined inside the guest.
+#[derive(Debug, Default, Args)]
+pub struct ConfineArgs {
+    /// Runs it without a capability and behind a filter that refuses it sockets to the host, mounts
+    /// and what else no workload needs of the guest's kernel.
+    #[arg(long, conflicts_with = "sandbox")]
+    pub hardened: bool,
+    /// Runs it in a sandbox of its own inside the guest: it sees no other process, reads the
+    /// guest's files and writes none but its own `/tmp` and its workspace.
+    #[arg(long, requires = "user")]
+    pub sandbox: bool,
+    /// Leaves the sandbox the guest's network; it has one of its own, with nobody in it, by default.
+    #[arg(long, requires = "sandbox")]
+    pub share_network: bool,
+    /// How long the sandbox may run; it is killed then and exits with 137.
+    #[arg(long, value_name = "MS", default_value_t = 60_000, value_parser = clap::value_parser!(u32).range(1..=3_600_000), requires = "sandbox")]
+    pub timeout_ms: u32,
+    /// The workspace that the sandbox finds at `/workspace`, as `workspace create` names it.
+    #[arg(long, value_name = "ID", requires = "sandbox")]
+    pub workspace: Option<String>,
+}
+
+impl ConfineArgs {
+    /// The confinement asked for; none is the guest's default.
+    pub fn confinement(&self) -> Option<agentrun_sdk::data_plane::Confinement> {
+        use agentrun_sdk::data_plane::{Confinement, SandboxNetwork, SandboxOptions};
+        if self.hardened {
+            return Some(Confinement::Hardened);
+        }
+        self.sandbox.then(|| {
+            Confinement::Sandbox(SandboxOptions {
+                network: match self.share_network {
+                    true => SandboxNetwork::Shared,
+                    false => SandboxNetwork::Private,
+                },
+                timeout: std::time::Duration::from_millis(self.timeout_ms.into()),
+                workspace: self.workspace.clone(),
+            })
         })
     }
 }
@@ -700,8 +749,10 @@ pub struct PtyArgs {
     #[arg(long)]
     pub user: Option<String>,
     /// Runs the program in the Android of an Android sandbox, not beside it.
-    #[arg(long, conflicts_with = "user")]
+    #[arg(long, conflicts_with_all = ["user", "hardened", "sandbox"])]
     pub android: bool,
+    #[command(flatten)]
+    pub confine: ConfineArgs,
     /// The program; a shell by default.
     #[arg(last = true)]
     pub argv: Vec<String>,
@@ -885,6 +936,41 @@ pub enum FilesCommand {
         /// Reads a symbolic link itself rather than its target.
         #[arg(long)]
         no_follow: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkspaceCommand {
+    /// Makes a workspace over a guest directory: `sandbox exec --sandbox --workspace` writes into
+    /// it, and the directory stays as it is until the workspace is committed.
+    Create {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        /// The guest's directory; no link may lead to it.
+        base: String,
+        /// The workspace's ID; a fresh one by default.
+        #[arg(long, value_name = "ID")]
+        name: Option<String>,
+    },
+    /// Writes what a workspace changed into a local file (or `-` for standard output): an
+    /// uncompressed image layer, of 16 MiB at most.
+    Diff {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        workspace: String,
+        local: PathBuf,
+    },
+    /// Writes what a workspace changed into its directory, and ends the workspace.
+    Commit {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        workspace: String,
+    },
+    /// Drops a workspace and what it changed.
+    Delete {
+        #[arg(value_parser = parse_sandbox)]
+        id: SandboxId,
+        workspace: String,
     },
 }
 

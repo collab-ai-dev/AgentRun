@@ -591,6 +591,12 @@ fn further() -> Vec<Scenario> {
             crate::retired::retired_for_good,
         ),
         Scenario::run(
+            "further.39-confined-commands",
+            "R1",
+            "Commands at each confinement in a real guest: what a hardened and a sandboxed one may do, and a workspace that is read, held, resumed, committed and dropped",
+            crate::confined::confined_commands,
+        ),
+        Scenario::run(
             "further.40-what-a-restore-asks",
             "R2",
             "What a restore asks the object store for on a node that was given the template at its head, hot and whole: nothing twice, and nothing at all where the node has it whole",

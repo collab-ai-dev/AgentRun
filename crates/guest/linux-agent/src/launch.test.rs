@@ -2,6 +2,7 @@ use std::io::Read as _;
 use std::os::fd::OwnedFd;
 
 use super::{Hook, Launch, start};
+use crate::confine::Confine;
 
 /// A launch of `argv`, and the read ends of its output and its errors.
 fn launch(argv: &[&str]) -> (Launch, std::io::PipeReader, std::io::PipeReader) {
@@ -16,12 +17,14 @@ fn launch(argv: &[&str]) -> (Launch, std::io::PipeReader, std::io::PipeReader) {
             child_output.into(),
             child_errors.into(),
         ],
+        kept: Vec::new(),
         hook: Hook {
             door: None,
             must_enter: false,
             pty: false,
             oom_score_adj: None,
             ids: None,
+            confine: Confine::Free,
         },
     };
     (launch, output, errors)
@@ -204,6 +207,81 @@ fn as_another_user_a_child_holds_that_user_s_ids_alone() {
     assert!(rustix::process::geteuid().is_root());
     let own = std::fs::read_to_string("/proc/self/oom_score_adj").unwrap();
     assert_ne!(own.trim(), "345");
+}
+
+/// The value of `name` in a `/proc/PID/status`.
+#[cfg(target_os = "linux")]
+fn field<'a>(status: &'a str, name: &str) -> &'a str {
+    let line = status.lines().find(|line| line.starts_with(name)).unwrap();
+    line.split_ascii_whitespace().nth(1).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn hardened() -> Confine {
+    Confine::Hardened {
+        filter: crate::confine::filter(),
+        privileged: rustix::process::geteuid().is_root(),
+    }
+}
+
+/// Linux: the capabilities, the flag and the filter are its kernel's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hardened_child_holds_no_capability_and_gains_none() {
+    let (mut launch, output, _errors) = launch(&["cat", "/proc/self/status"]);
+    launch.hook.confine = hardened();
+    let status = said(launch, output);
+    for set in ["CapInh:", "CapPrm:", "CapEff:", "CapAmb:"] {
+        assert_eq!(field(&status, set), "0000000000000000", "{set}");
+    }
+    if rustix::process::geteuid().is_root() {
+        // Root's own programs give it nothing back either.
+        assert_eq!(field(&status, "Uid:"), "0");
+        assert_eq!(field(&status, "CapBnd:"), "0000000000000000");
+    }
+    assert_eq!(field(&status, "NoNewPrivs:"), "1");
+    assert_eq!(field(&status, "Seccomp:"), "2");
+    // Nothing of it is this process's.
+    let own = std::fs::read_to_string("/proc/self/status").unwrap();
+    assert_eq!(field(&own, "Seccomp:"), "0");
+    assert_eq!(field(&own, "NoNewPrivs:"), "0");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn as_another_user_a_hardened_child_holds_no_capability() {
+    let (mut launch, output, _errors) = launch(&["cat", "/proc/self/status"]);
+    launch.hook.confine = hardened();
+    let Some(launch) = as_another_user(launch) else {
+        return;
+    };
+    let status = said(launch, output);
+    assert_eq!(field(&status, "Uid:"), "54321");
+    for set in ["CapInh:", "CapPrm:", "CapEff:", "CapBnd:", "CapAmb:"] {
+        assert_eq!(field(&status, set), "0000000000000000", "{set}");
+    }
+    assert_eq!(field(&status, "Seccomp:"), "2");
+}
+
+/// Linux: a sandbox's program reads its options from a descriptor of the agent's.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_child_gets_the_descriptors_that_are_kept_for_it_and_no_other() {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd as _;
+    let (kept, mut into) = std::io::pipe().unwrap();
+    let (other, _open) = std::io::pipe().unwrap();
+    into.write_all(b"an option").unwrap();
+    drop(into);
+    let (kept, other) = (OwnedFd::from(kept), OwnedFd::from(other));
+    let script = format!(
+        "cat /proc/self/fd/{}; test -e /proc/self/fd/{} || echo ' alone'",
+        kept.as_raw_fd(),
+        other.as_raw_fd()
+    );
+    let (mut launch, output, _errors) = launch(&["sh", "-c", &script]);
+    launch.kept = vec![kept];
+    assert_eq!(said(launch, output), "an option alone\n");
 }
 
 /// What a start costs the thread that makes it: with the memory shared, and as a fork makes it,

@@ -38,10 +38,10 @@ pub use process::{
     SessionEvents, SessionInputHandle, StreamCursor,
 };
 pub use wire::{
-    DownloadOptions, ExecAccepted, ExecRequest, ExecResult, FileKind, FileStat, HttpLivenessProbe,
-    Liveness, LivenessProbe, OutputStream, RestartPolicy, RunAs, SessionCreated, SessionExit,
-    SessionKind, SessionRequest, Supervision, TcpLivenessProbe, TransferCommit, TransferResult,
-    UploadOptions,
+    Confinement, DownloadOptions, ExecAccepted, ExecRequest, ExecResult, FileKind, FileStat,
+    HttpLivenessProbe, Liveness, LivenessProbe, OutputStream, RestartPolicy, RunAs, SandboxNetwork,
+    SandboxOptions, SessionCreated, SessionExit, SessionKind, SessionRequest, Supervision,
+    TcpLivenessProbe, TransferCommit, TransferResult, UploadOptions, WorkspaceCommit,
 };
 
 use crate::client::{Client, REQUEST_ID_HEADER, answer_error, random};

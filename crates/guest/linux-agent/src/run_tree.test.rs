@@ -129,6 +129,8 @@ async fn in_a_cgroup_of_its_own_a_command_ends_with_what_began_a_session() {
         privileged: true,
         oom: Arc::default(),
         trees: Some(RunTrees::under(&workload.0)),
+        bubblewrap: std::path::PathBuf::new(),
+        workspaces: None,
     };
     let births = crate::spawn::Births::start().unwrap();
     // The shell waits for its input, or ends at once; the daemon is of no group and no session of
@@ -219,6 +221,8 @@ async fn in_a_cgroup_of_its_own_a_command_s_time_holds_what_its_children_used() 
         privileged: true,
         oom: Arc::default(),
         trees: Some(RunTrees::under(&workload.0)),
+        bubblewrap: std::path::PathBuf::new(),
+        workspaces: None,
     };
     let births = crate::spawn::Births::start().unwrap();
     // The child counts, and the shell that started it does nothing but wait for it.
@@ -262,6 +266,8 @@ async fn where_no_cgroup_can_be_made_or_entered_only_a_command_that_needs_one_is
             privileged: false,
             oom: Arc::default(),
             trees,
+            bubblewrap: std::path::PathBuf::new(),
+            workspaces: None,
         };
         let start = |whole_tree| {
             let spec = LaunchSpec {

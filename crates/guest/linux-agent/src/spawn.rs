@@ -10,7 +10,8 @@
 //!   other child pays nothing for it.
 //! - What a child does before it runs its program is a fixed list of system calls
 //!   ([`crate::launch`]): the cgroup, the session or group, the terminal, the OOM score, the
-//!   groups and the IDs.
+//!   groups and the IDs, and what a confined one gives up ([`crate::confine`]). A sandboxed one
+//!   runs bubblewrap, which runs the command ([`crate::bubble`]).
 //! - On Linux, each child's pidfd tells when the leader ended, with a wait that does not consume
 //!   the status: the leader stays unreaped until its output drains.
 
@@ -25,16 +26,18 @@ use agentrun_agent_core::{
     BoxFuture, ExitInfo, LaunchKind, LaunchSpec, ProcessControl, ProcessInput, ProcessOutput,
     Signal, SpawnError, SpawnedProcess, WholeTree, WriteTries,
 };
-use agentrun_guest_wire::operations::{Confinement, OutputStream};
+use agentrun_guest_wire::operations::{Confinement, OutputStream, SandboxConfinement};
 use parking_lot::{Condvar, Mutex};
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::oneshot;
 
+use crate::confine::Confine;
 use crate::launch::{Child, Hook, Ids, Launch, NOT_ENTERED};
 use crate::oom::OomRecord;
 use crate::run_tree::{RunTree, RunTrees};
 use crate::users::{Identity, environment, resolve};
+use crate::workspaces::Held;
 
 /// The birth threads.
 pub(crate) const BIRTH_THREADS: usize = 4;
@@ -328,6 +331,10 @@ pub struct Launcher {
     /// The cgroups of the commands that end with everything they started, in an agent that has
     /// the guest's cgroups.
     pub trees: Option<Arc<RunTrees>>,
+    /// The program that makes a sandbox.
+    pub bubblewrap: std::path::PathBuf,
+    /// What a sandbox may write into.
+    pub workspaces: Option<Arc<crate::workspaces::Workspaces>>,
 }
 
 /// The refusal of a start that failed before a child existed.
@@ -379,19 +386,24 @@ pub fn start(
 
 /// Builds and starts a process, on a birth thread.
 pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, SpawnError> {
-    match &spec.confinement {
-        None | Some(Confinement::None(_)) => {}
+    let unsupported = |why| SpawnError::refused(agentrun_agent_core::unsupported(why));
+    let (confine, sandbox) = match &spec.confinement {
+        None | Some(Confinement::None(_)) => (Confine::Free, None),
         Some(Confinement::Kernel(_)) => {
-            return Err(SpawnError::refused(agentrun_agent_core::unsupported(
-                "this guest was not built with the sentry",
-            )));
+            return Err(unsupported("this guest was not built with the sentry"));
         }
-        Some(_) => {
-            return Err(SpawnError::refused(agentrun_agent_core::unsupported(
-                "this agent confines no process yet",
-            )));
+        Some(_) if !cfg!(target_os = "linux") => {
+            return Err(unsupported("only a Linux kernel confines a process"));
         }
-    }
+        Some(Confinement::Hardened(_)) => {
+            let hardened = Confine::Hardened {
+                filter: crate::confine::filter(),
+                privileged: launcher.privileged,
+            };
+            (hardened, None)
+        }
+        Some(Confinement::Sandbox(asked)) => (Confine::NoNewPrivileges, Some(asked.clone())),
+    };
     // Two looks at the files' versions: their text is read again only once it changed.
     let (passwd, group) = launcher.users.read();
     let identity: Identity =
@@ -399,6 +411,11 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
     if !identity.is_root() && !launcher.privileged {
         return Err(SpawnError::refused(agentrun_agent_core::unsupported(
             "this agent cannot change a process's user",
+        )));
+    }
+    if sandbox.is_some() && identity.is_root() {
+        return Err(SpawnError::refused(agentrun_agent_core::invalid(
+            "a sandboxed process runs as a user other than root",
         )));
     }
     let program = spec.argv[0].clone();
@@ -428,6 +445,7 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
                 .map(|gid| rustix::process::Gid::from_raw(*gid))
                 .collect(),
         }),
+        confine,
     };
     let refused = |error: std::io::Error| spawn_refusal(&error, &program);
     let (stdio, streams) = match spec.kind {
@@ -441,12 +459,30 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
             ([clone()?, clone()?, slave], Streams::Pty { master })
         }
     };
+    let boxed = match sandbox {
+        Some(asked) => {
+            // A command of a workspace works in it, unless it names another place.
+            let directory = match (&spec.cwd, &asked.workspace_id) {
+                (None, Some(_)) => crate::bubble::WORKSPACE.to_owned(),
+                _ => directory,
+            };
+            sandboxed(launcher, &asked, &hook, directory, spec.argv)?
+        }
+        None => Boxed {
+            argv: spec.argv,
+            kept: Vec::new(),
+            directory,
+            sandbox: None,
+            workspace: None,
+        },
+    };
     let born = Instant::now();
     let launch = Launch {
-        argv: spec.argv,
+        argv: boxed.argv,
         environment,
-        directory,
+        directory: boxed.directory,
         stdio,
+        kept: boxed.kept,
         hook,
     };
     let (child, watch) = crate::launch::start(launch).map_err(refused)?;
@@ -458,7 +494,92 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
         born,
         oom: Arc::clone(&launcher.oom),
         tree,
+        sandbox: boxed.sandbox,
+        workspace: boxed.workspace,
     })
+}
+
+/// A command as the child runs it.
+struct Boxed {
+    argv: Vec<String>,
+    kept: Vec<OwnedFd>,
+    directory: String,
+    sandbox: Option<Sandbox>,
+    workspace: Option<Held>,
+}
+
+/// What is kept of a sandbox while its process runs.
+#[derive(Debug)]
+struct Sandbox {
+    /// What bubblewrap tells of the command.
+    #[cfg(target_os = "linux")]
+    status: crate::bubble::Status,
+    /// How long the process may run.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    most: Duration,
+}
+
+/// `argv` in the sandbox that `asked` names.
+#[cfg(target_os = "linux")]
+fn sandboxed(
+    launcher: &Launcher,
+    asked: &SandboxConfinement,
+    hook: &Hook,
+    directory: String,
+    argv: Vec<String>,
+) -> Result<Boxed, SpawnError> {
+    let unsupported = |why| SpawnError::refused(agentrun_agent_core::unsupported(why));
+    if !launcher.bubblewrap.is_file() {
+        return Err(unsupported("the guest's tools have no bubblewrap"));
+    }
+    let workspace = match (&asked.workspace_id, &launcher.workspaces) {
+        (None, _) => None,
+        (Some(id), Some(workspaces)) => Some(
+            workspaces
+                .hold_for_process(id)
+                .map_err(SpawnError::refused)?,
+        ),
+        (Some(_), None) => return Err(unsupported("this guest has no workspaces")),
+    };
+    let wrapped = crate::bubble::wrap(
+        &launcher.bubblewrap,
+        &crate::bubble::Asked {
+            network: asked.network,
+            workspace: workspace.as_ref().map(|held| held.view.as_str()),
+            pty: hook.pty,
+            directory: &directory,
+        },
+        argv,
+    )
+    .map_err(|error| {
+        let refusal = format!("cannot make a sandbox ready: {error}");
+        SpawnError::refused(agentrun_agent_core::internal(refusal))
+    })?;
+    Ok(Boxed {
+        argv: wrapped.argv,
+        kept: wrapped.kept,
+        // bubblewrap enters the command's own directory, in the sandbox.
+        directory: "/".to_owned(),
+        sandbox: Some(Sandbox {
+            status: wrapped.status,
+            most: Duration::from_millis(asked.timeout_ms.into()),
+        }),
+        workspace,
+    })
+}
+
+/// Another system's start refuses every sandbox before this.
+#[cfg(not(target_os = "linux"))]
+fn sandboxed(
+    _launcher: &Launcher,
+    _asked: &SandboxConfinement,
+    _hook: &Hook,
+    _directory: String,
+    _argv: Vec<String>,
+) -> Result<Boxed, SpawnError> {
+    Err(SpawnError::refused(agentrun_agent_core::unsupported(
+        "only a Linux kernel confines a process",
+    )))
 }
 
 /// A child's input, output and errors as pipes: the child's ends, and the agent's.
@@ -562,6 +683,8 @@ pub struct Started {
     born: Instant,
     oom: Arc<OomRecord>,
     tree: Option<RunTree>,
+    sandbox: Option<Sandbox>,
+    workspace: Option<Held>,
 }
 
 impl std::fmt::Debug for Started {
@@ -588,6 +711,8 @@ pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
         born,
         oom,
         tree,
+        sandbox,
+        workspace,
     } = started;
     let watched = watch.on_runtime().map_err(undriven)?;
     let mut pty = None;
@@ -637,6 +762,8 @@ pub fn drive(started: Started) -> Result<SpawnedProcess, SpawnError> {
             born,
             oom,
             tree: Mutex::new(tree),
+            sandbox: Mutex::new(sandbox),
+            workspace: Mutex::new(workspace),
         }),
     })
 }
@@ -762,6 +889,11 @@ struct LinuxProcess {
     /// The cgroup of a command that ends with everything it started, until nothing is left in it.
     /// Taken under `leader`'s lock.
     tree: Mutex<Option<RunTree>>,
+    /// The sandbox it runs in, until somebody waits for its end.
+    sandbox: Mutex<Option<Sandbox>>,
+    /// The workspace it has, until it is reaped. What a sandbox that was killed still has running
+    /// dies with it, and writes no more than the call it is in.
+    workspace: Mutex<Option<Held>>,
 }
 
 impl LinuxProcess {
@@ -813,9 +945,12 @@ impl ProcessControl for LinuxProcess {
     fn exited(&self) -> BoxFuture<ExitInfo> {
         let watch = self.watch.lock().take();
         let child = self.child.lock().take();
+        let sandbox = self.sandbox.lock().take();
+        let born = self.born;
         Box::pin(async move {
-            match (watch, child) {
-                (Some(watch), Some(child)) => wait_leader(watch, child).await,
+            match (watch, child, sandbox) {
+                (Some(watch), Some(child), None) => wait_leader(watch, child).await,
+                (Some(watch), Some(_), Some(sandbox)) => wait_sandbox(watch, sandbox, born).await,
                 _ => std::future::pending().await,
             }
         })
@@ -854,6 +989,7 @@ impl ProcessControl for LinuxProcess {
         }
         left |= tree.is_some();
         *leader = Leader::Reaped { left };
+        drop(self.workspace.lock().take());
     }
 
     fn end_left(&self) -> bool {
@@ -888,6 +1024,56 @@ impl ProcessControl for LinuxProcess {
 
 #[cfg(target_os = "linux")]
 async fn wait_leader(readable: Watched, _child: Child) -> ExitInfo {
+    match leader_ended(&readable).await {
+        Ok(status) => ExitInfo::ended(exit_code(status.exit_status(), status.terminating_signal())),
+        Err(lost) => lost,
+    }
+}
+
+/// Waits for the end of a sandbox's process and ends one that runs at its deadline. The end of
+/// bubblewrap is the command's only where the command ran: it says so itself, and one that was
+/// killed says nothing.
+#[cfg(target_os = "linux")]
+async fn wait_sandbox(readable: Watched, sandbox: Sandbox, born: Instant) -> ExitInfo {
+    let deadline = tokio::time::Instant::from_std(born + sandbox.most);
+    let status = match tokio::time::timeout_at(deadline, leader_ended(&readable)).await {
+        Ok(ended) => ended,
+        Err(_) => {
+            // Everything in the sandbox dies with its bubblewrap.
+            let _ = rustix::process::pidfd_send_signal(
+                readable.get_ref(),
+                rustix::process::Signal::KILL,
+            );
+            leader_ended(&readable).await
+        }
+    };
+    let status = match status {
+        Ok(status) => status,
+        Err(lost) => return lost,
+    };
+    if let Some(signal) = status.terminating_signal() {
+        return ExitInfo::ended(exit_code(None, Some(signal)));
+    }
+    match sandbox.status.command_ended() {
+        Some(code) => ExitInfo::ended(code),
+        None => ExitInfo::unknown(format!(
+            "the sandbox did not run the command: bubblewrap ended with {} and says why in the \
+             process's errors",
+            status.exit_status().unwrap_or(-1)
+        )),
+    }
+}
+
+/// Another system starts no sandbox.
+#[cfg(not(target_os = "linux"))]
+async fn wait_sandbox(_watch: Watched, _sandbox: Sandbox, _born: Instant) -> ExitInfo {
+    ExitInfo::unknown("only a Linux kernel confines a process")
+}
+
+/// Waits for a leader's end and leaves its status to be taken; an error is what to tell of an end
+/// that is not known.
+#[cfg(target_os = "linux")]
+async fn leader_ended(readable: &Watched) -> Result<rustix::process::WaitIdStatus, ExitInfo> {
     use rustix::process::{WaitId, WaitIdOptions, waitid};
 
     // The pidfd tells of its end; its status is taken once its output drained.
@@ -901,14 +1087,12 @@ async fn wait_leader(readable: Watched, _child: Child) -> ExitInfo {
             WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
         );
         match looked {
-            Ok(Some(status)) => {
-                let code = exit_code(status.exit_status(), status.terminating_signal());
-                return ExitInfo::ended(code);
-            }
+            Ok(Some(status)) => return Ok(status),
             Ok(None) => guard.clear_ready(),
             Err(rustix::io::Errno::INTR) => {}
             Err(error) => {
-                return ExitInfo::unknown(format!("the exit status is lost: {error}"));
+                let lost = ExitInfo::unknown(format!("the exit status is lost: {error}"));
+                return Err(lost);
             }
         }
     }

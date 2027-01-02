@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use agentrun_bench::head::{Figures, Metrics};
 use agentrun_bench::levels::error::{NodeSnafu, Result};
 use agentrun_bench::stats::Summary;
-use agentrun_sdk::data_plane::{AgentConnection, ExecRequest, RunAs, SessionEvent, SessionRequest};
+use agentrun_sdk::data_plane::{
+    AgentConnection, Confinement, ExecRequest, RunAs, SandboxOptions, SessionEvent, SessionRequest,
+};
 use agentrun_sdk::{Error as SdkError, SandboxId};
 use serde::Serialize;
 
@@ -28,7 +30,13 @@ pub(crate) struct Args {
     /// The guest's user that one kind runs the command as; without it the kind is left out.
     #[arg(long)]
     user: Option<String>,
+    /// Runs the command as that user hardened and in a sandbox of its own too.
+    #[arg(long, requires = "user")]
+    confined: bool,
 }
+
+/// How long a sandboxed command may run.
+const SANDBOXED_BOUND: Duration = Duration::from_secs(60);
 
 impl Args {
     pub(crate) fn check(&self) -> Result<()> {
@@ -46,6 +54,10 @@ enum Kind {
     Kept,
     /// As another user.
     User,
+    /// As that user without a capability and behind the agent's filter.
+    Hardened,
+    /// As that user in a sandbox of its own.
+    Sandbox,
     /// In a terminal.
     Terminal,
     /// Held with all that it starts.
@@ -59,6 +71,8 @@ impl Kind {
         match self {
             Kind::Kept => "kept",
             Kind::User => "user",
+            Kind::Hardened => "hardened",
+            Kind::Sandbox => "sandbox",
             Kind::Terminal => "terminal",
             Kind::WholeTree => "whole_tree",
             Kind::New => "new",
@@ -139,9 +153,14 @@ async fn sample(
     let start = Instant::now();
     match kind {
         Kind::Kept => command(kept, &request).await?,
-        Kind::User => {
+        Kind::User | Kind::Hardened | Kind::Sandbox => {
             let name = args.user.clone().unwrap_or_default();
             request.run_as = Some(RunAs::User { name });
+            request.confinement = match kind {
+                Kind::Hardened => Some(Confinement::Hardened),
+                Kind::Sandbox => Some(Confinement::Sandbox(SandboxOptions::new(SANDBOXED_BOUND))),
+                _ => None,
+            };
             command(kept, &request).await?;
         }
         Kind::WholeTree => {
@@ -172,6 +191,9 @@ pub(crate) async fn run(guests: &Guests, id: &SandboxId, args: &Args) -> Result<
     let mut kinds = vec![Kind::Kept, Kind::New, Kind::Terminal, Kind::WholeTree];
     if args.user.is_some() {
         kinds.push(Kind::User);
+    }
+    if args.confined {
+        kinds.extend([Kind::Hardened, Kind::Sandbox]);
     }
     let kept = (guests.client().agent(id).await)
         .map_err(|error| failed("the connection to the guest's agent", &error))?;

@@ -94,15 +94,13 @@ impl Level {
             | Level::Snapshot
             | Level::Template
             | Level::Exec
+            | Level::SandboxedExec
             | Level::Supply
             | Level::Density
             | Level::Arrival
             | Level::Fanout
             | Level::Churn
             | Level::Pause => None,
-            Level::SandboxedExec => {
-                Some("the node's exec request names no confinement level to run the command at")
-            }
             Level::DataPlaneExecRtt => Some(
                 "the round trip goes through the public ingress under a connect ticket, which this bench neither issues nor carries",
             ),
@@ -324,10 +322,11 @@ pub struct LevelArgs {
     /// The commit of the tree under test, as the report names it.
     #[arg(long)]
     pub commit: Option<String>,
-    /// The command the exec level runs, and the pause level right after each resume.
+    /// The command the exec levels run, and the pause level right after each resume.
     #[arg(long, num_args = 1.., default_values_t = ["true".to_owned()])]
     pub exec_argv: Vec<String>,
-    /// The user the exec level's command runs as, by name.
+    /// The user the exec levels' command runs as, by name: the guest's root by default, and
+    /// `nobody` for the sandboxed-exec level, whose command may not be root's.
     #[arg(long)]
     pub sandbox_user: Option<String>,
     /// How long a restored guest's network probe may take.
@@ -486,8 +485,15 @@ impl LevelArgs {
                     .to_owned(),
             );
         }
-        if self.sandbox.is_some() && !matches!(self.level, Level::Exec | Level::Pause) {
-            return Err("--sandbox names the guest of --level exec or --level pause".to_owned());
+        if self.sandbox.is_some()
+            && !matches!(
+                self.level,
+                Level::Exec | Level::SandboxedExec | Level::Pause
+            )
+        {
+            return Err(
+                "--sandbox names the guest of --level exec, sandboxed-exec or pause".to_owned(),
+            );
         }
         if self.from_snapshot.is_some() && !matches!(self.level, Level::Snapshot | Level::Fanout) {
             return Err(

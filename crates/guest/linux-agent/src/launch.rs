@@ -16,6 +16,8 @@ use std::ffi::CString;
 use std::io::{Error, Result};
 use std::os::fd::OwnedFd;
 
+use crate::confine::Confine;
+
 /// Where a program named without a path is looked for, in an environment without a `PATH`.
 const DEFAULT_PATH: &str = "/usr/local/bin:/bin:/usr/bin";
 
@@ -41,6 +43,8 @@ pub(crate) struct Hook {
     pub pty: bool,
     pub oom_score_adj: Option<Vec<u8>>,
     pub ids: Option<Ids>,
+    /// What the child gives up around its change of IDs.
+    pub confine: Confine,
 }
 
 impl Hook {
@@ -67,12 +71,20 @@ impl Hook {
             rustix::io::write(&fd, value)?;
         }
         #[cfg(target_os = "linux")]
+        self.confine.before_ids()?;
+        #[cfg(target_os = "linux")]
         if let Some(ids) = &self.ids {
             // The groups are set before the IDs drop the right to change them. The calling thread
             // is the whole process.
             rustix::thread::set_thread_groups(&ids.groups)?;
             rustix::thread::set_thread_res_gid(ids.gid, ids.gid, ids.gid)?;
             rustix::thread::set_thread_res_uid(ids.uid, ids.uid, ids.uid)?;
+        }
+        #[cfg(target_os = "linux")]
+        self.confine.after_ids()?;
+        #[cfg(not(target_os = "linux"))]
+        if self.confine != Confine::Free {
+            return Err(std::io::ErrorKind::Unsupported.into());
         }
         Ok(())
     }
@@ -87,6 +99,8 @@ pub(crate) struct Launch {
     pub directory: String,
     /// Its input, its output and its errors.
     pub stdio: [OwnedFd; 3],
+    /// What the program gets beside them, each under its own number.
+    pub kept: Vec<OwnedFd>,
     pub hook: Hook,
 }
 
@@ -162,6 +176,7 @@ mod linux {
         environment: *const *const c_char,
         directory: &'a CString,
         stdio: &'a [OwnedFd; 3],
+        kept: &'a [OwnedFd],
         hook: &'a Hook,
         /// Why the child gave up, as an OS error; 0 until then.
         failed: AtomicI32,
@@ -196,6 +211,7 @@ mod linux {
             environment: environment_at.as_ptr(),
             directory: &directory,
             stdio: &stdio,
+            kept: &launch.kept,
             hook: &launch.hook,
             failed: AtomicI32::new(0),
         };
@@ -293,6 +309,10 @@ mod linux {
             rustix::stdio::dup2_stdin(input)?;
             rustix::stdio::dup2_stdout(output)?;
             rustix::stdio::dup2_stderr(errors)?;
+            // The child has descriptors of its own, so the agent's stay as they are.
+            for kept in self.kept {
+                rustix::io::fcntl_setfd(kept, rustix::io::FdFlags::empty())?;
+            }
             rustix::process::chdir(self.directory)?;
             self.hook.run()?;
             take_signals_again();

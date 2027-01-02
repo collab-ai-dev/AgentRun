@@ -187,6 +187,19 @@ pub(crate) fn file_output(
     }))
 }
 
+/// Bytes that come before the answer of a request.
+pub(crate) fn response_data(
+    request_id: u64,
+    offset: u64,
+    data: Bytes,
+) -> Result<StreamFrame, Error> {
+    guest_frame(guest_envelope::Payload::ResponseData(pb::ResponseData {
+        request_id,
+        data,
+        offset,
+    }))
+}
+
 /// The credit of an upload or an input: the host may send up to `up_to`.
 pub(crate) fn credit_frame(of: CreditOf, up_to: u64) -> Result<Vec<u8>, Error> {
     use guest_envelope::Payload;

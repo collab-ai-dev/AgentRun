@@ -13,7 +13,7 @@ use agentrun_agent_state::SeedPlan;
 use agentrun_guest_wire::AgentError;
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, BootMarks, FileStatRequest, FileStatResponse, IdleReclaim,
-    RootfsState,
+    RootfsState, WorkspaceDeleteResponse, WorkspaceDiffResponse,
 };
 use parking_lot::Mutex;
 
@@ -92,6 +92,8 @@ pub struct LinuxGuest {
     pub diagnostics: crate::diagnostics::Recorder,
     /// The agent's own sentry, in a sentry guest: every execution and session runs in it.
     pub sentry: Option<crate::sentry::AgentSentry>,
+    /// The workspaces of sandboxed commands; a sentry guest has none.
+    pub workspaces: Option<Arc<crate::workspaces::Workspaces>>,
 }
 
 impl LinuxGuest {
@@ -125,6 +127,62 @@ impl LinuxGuest {
                 retryable: true,
             }),
         }
+    }
+}
+
+/// Runs `work`, which blocks on the disk, on a thread of its own.
+fn on_disk<T: Send + 'static>(
+    workspaces: &Option<Arc<crate::workspaces::Workspaces>>,
+    work: impl FnOnce(&crate::workspaces::Workspaces) -> Result<T, AgentError> + Send + 'static,
+) -> BoxFuture<Result<T, AgentError>> {
+    let Some(workspaces) = workspaces.clone() else {
+        return Box::pin(async {
+            Err(agentrun_agent_core::unsupported(
+                "a sentry guest has no workspaces",
+            ))
+        });
+    };
+    Box::pin(async move {
+        // A commit that was begun runs to its end, whether or not somebody still waits for it.
+        tokio::task::spawn_blocking(move || work(&workspaces))
+            .await
+            .map_err(|error| {
+                agentrun_agent_core::internal(format!("the work on a workspace broke off: {error}"))
+            })?
+    })
+}
+
+/// Sends what is written to it before an answer, on a thread that may wait.
+struct Before {
+    data: agentrun_agent_core::AnswerData,
+    runtime: tokio::runtime::Handle,
+    held: Vec<u8>,
+}
+
+impl Before {
+    fn send(&mut self) -> std::io::Result<()> {
+        let held = bytes::Bytes::from(std::mem::take(&mut self.held));
+        self.runtime.block_on(self.data.send(held))
+    }
+}
+
+impl std::io::Write for Before {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let room = agentrun_agent_core::AnswerData::CHUNK - self.held.len();
+        let taken = bytes.get(..room).unwrap_or(bytes);
+        if self.held.capacity() == 0 {
+            self.held
+                .reserve_exact(agentrun_agent_core::AnswerData::CHUNK);
+        }
+        self.held.extend_from_slice(taken);
+        if self.held.len() == agentrun_agent_core::AnswerData::CHUNK {
+            self.send()?;
+        }
+        Ok(taken.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.send()
     }
 }
 
@@ -309,6 +367,30 @@ impl GuestPlatform for LinuxGuest {
         crate::file_watch::watch(&self.places, request)
     }
 
+    fn operate_streaming(
+        &self,
+        operation: PlatformOperation,
+        data: agentrun_agent_core::AnswerData,
+    ) -> BoxFuture<Result<AgentResponse, AgentError>> {
+        let AgentRequest::DiffWorkspace(request) = operation.request else {
+            return self.operate(operation);
+        };
+        let runtime = tokio::runtime::Handle::current();
+        on_disk(&self.workspaces, move |workspaces| {
+            let mut before = Before {
+                data,
+                runtime,
+                held: Vec::new(),
+            };
+            let most = agentrun_guest_wire::MAX_STREAMED_ANSWER_BYTES as u64;
+            let bytes = workspaces.diff(&request.workspace_id, &mut before, most)?;
+            Ok(AgentResponse::WorkspaceDiff(WorkspaceDiffResponse {
+                bytes,
+                workspace_id: request.workspace_id,
+            }))
+        })
+    }
+
     fn operate(
         &self,
         operation: PlatformOperation,
@@ -363,6 +445,24 @@ impl GuestPlatform for LinuxGuest {
                         .restart(&key, &request)
                         .await
                         .map(AgentResponse::Application)
+                });
+            }
+            AgentRequest::CreateWorkspace(request) => {
+                return on_disk(&self.workspaces, move |workspaces| {
+                    (workspaces.create(&request)).map(AgentResponse::WorkspaceCreated)
+                });
+            }
+            AgentRequest::CommitWorkspace(request) => {
+                return on_disk(&self.workspaces, move |workspaces| {
+                    (workspaces.commit(&request.workspace_id))
+                        .map(AgentResponse::WorkspaceCommitted)
+                });
+            }
+            AgentRequest::DeleteWorkspace(request) => {
+                return on_disk(&self.workspaces, move |workspaces| {
+                    let deleted = workspaces.delete(&request.workspace_id)?;
+                    let answer = WorkspaceDeleteResponse { deleted };
+                    Ok(AgentResponse::WorkspaceDeleted(answer))
                 });
             }
             AgentRequest::GetDiagnostics(request) => {

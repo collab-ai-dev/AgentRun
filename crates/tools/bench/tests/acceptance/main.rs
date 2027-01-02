@@ -18,6 +18,7 @@ mod cell;
 mod churn;
 mod cli;
 mod cold;
+mod confined;
 mod density;
 mod devicelost;
 mod devicestart;

@@ -17,6 +17,7 @@ use agentrun_guest_wire::{AgentError, IdempotencyKey};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::error::unsupported;
+use crate::writer::AnswerData;
 
 /// A boxed future the platform answers with.
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -356,6 +357,16 @@ pub trait GuestPlatform: Send + Sync + 'static {
     ) -> BoxFuture<Result<AgentResponse, AgentError>> {
         let name = operation.name();
         Box::pin(async move { Err(unsupported(format!("this guest does not run `{name}`"))) })
+    }
+
+    /// Runs an ordinary operation that puts bytes before its answer: into `data`, in their order.
+    fn operate_streaming(
+        &self,
+        operation: PlatformOperation,
+        data: AnswerData,
+    ) -> BoxFuture<Result<AgentResponse, AgentError>> {
+        drop(data);
+        self.operate(operation)
     }
 
     /// Runs a lifecycle or recovery operation, on a thread of its own. Blocks.

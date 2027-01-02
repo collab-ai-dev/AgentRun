@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use agentrun_sdk::SandboxId;
+use agentrun_sdk::data_plane::{Confinement, RunAs, SandboxOptions};
 use agentrun_sdk::models::{CreateSandboxRequest, WarmProfileRequest};
 use serde_json::{Value, json};
 use snafu::ResultExt as _;
@@ -25,7 +26,7 @@ use crate::levels::baseline::Baseline;
 use crate::levels::churn;
 use crate::levels::error::{EXIT_USAGE, LevelsError, NodeSnafu, ReadFileSnafu, Result, UsageSnafu};
 use crate::levels::metrics::{self, NamedPhase, PoolServed};
-use crate::levels::node::{Created, Node, build_startup, create_request};
+use crate::levels::node::{Created, Node, build_startup, create_request, exec_request};
 use crate::levels::pause;
 use crate::levels::report::{
     BurstFigures, CreateCounts, DensityFigures, LevelReport, Population, RateFigures,
@@ -35,6 +36,11 @@ use crate::levels::stock;
 /// The note a warm or arrival report carries: the node keeps refilling its stock beside the
 /// takes, which a stock nothing refills would not.
 pub const REFILL_NOTE: &str = "the warm profile route keeps at least one of its stock wanted, so the node refills the stock beside the takes: no stock nothing refills can be held";
+
+/// The user of a sandboxed command where the run names none: every guest's password file has it.
+const SANDBOXED_USER: &str = "nobody";
+/// How long a sandboxed command may run.
+const SANDBOXED_BOUND: Duration = Duration::from_secs(60);
 
 /// Runs the level `args` names and answers its report; `baseline` bounds its stall. A run its
 /// first error ended has a report too, which says so in `failure`: it holds no figure, and what
@@ -134,7 +140,7 @@ async fn run_level(
         Level::Template => template(&node, args, quiet, &mut report).await,
         Level::Snapshot => snapshot(&node, args, quiet, &mut report).await,
         Level::Warm => warm(&node, args, &mut report).await,
-        Level::Exec => exec(&node, args, &mut report).await,
+        Level::Exec | Level::SandboxedExec => exec(&node, args, &mut report).await,
         Level::Supply => supply(&node, args, &mut report).await,
         Level::Density => density(&node, args, &mut report).await,
         Level::Arrival => arrival(&node, args, &mut report).await,
@@ -694,12 +700,18 @@ pub(crate) async fn one_guest(node: &Node, args: &LevelArgs) -> Result<(SandboxI
 /// Execs in one guest: `--sandbox`, else one booted for the level.
 async fn exec(node: &Node, args: &LevelArgs, report: &mut LevelReport) -> Result<()> {
     let (id, created) = one_guest(node, args).await?;
+    let mut request = exec_request(&args.exec_argv, args.sandbox_user.as_deref());
+    if args.level == Level::SandboxedExec {
+        request.run_as.get_or_insert_with(|| RunAs::User {
+            name: SANDBOXED_USER.to_owned(),
+        });
+        let options = SandboxOptions::new(SANDBOXED_BOUND);
+        request.confinement = Some(Confinement::Sandbox(options));
+    }
     let mut spans = Vec::new();
     let outcome = async {
         for round in 0..args.warmup + args.samples() {
-            let span = node
-                .exec(&id, &args.exec_argv, args.sandbox_user.as_deref())
-                .await?;
+            let span = node.run(&id, &request).await?;
             if round >= args.warmup {
                 spans.push(span);
             }

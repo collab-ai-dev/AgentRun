@@ -164,12 +164,12 @@ fn the_pool_attributions_are_the_reference_s_five() {
 
 #[test]
 fn a_level_not_yet_ported_never_runs() {
-    let refused = run(&args(&["--level", "sandboxed-exec"]), None).unwrap_err();
+    let refused = run(&args(&["--level", "data-plane-exec-rtt"]), None).unwrap_err();
     assert_eq!(refused.exit_code(), crate::levels::error::EXIT_USAGE);
     assert!(
         refused
             .to_string()
-            .starts_with("not yet ported: --level sandboxed-exec")
+            .starts_with("not yet ported: --level data-plane-exec-rtt")
     );
 }
 
