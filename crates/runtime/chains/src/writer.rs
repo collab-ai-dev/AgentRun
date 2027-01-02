@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agentrun_block_sys::DataExtents;
-use agentrun_cow::PositionalIo;
-use agentrun_cow::delta::{DeltaHeader, FlushPolicy, HEADER, ParentKind, PartKind, PayloadCache};
+use agentrun_cow::delta::{
+    BLOCK, DeltaHeader, FlushPolicy, HEADER, Ownership, ParentKind, PartKind, PayloadCache,
+};
 use agentrun_cow::file::{
     create_delta, create_uncached_delta, lock_exclusive, seal_file, unseal_file,
 };
+use agentrun_cow::{FileIo as _, PositionalIo};
 use snafu::{ResultExt, ensure};
 
 use crate::chain::header_of;
@@ -222,6 +224,50 @@ fn lock_writer(path: &Path, wait: Duration) -> Result<File> {
         })?;
     lock_exclusive(&file, path, wait).context(DeltaSnafu)?;
     Ok(file)
+}
+
+/// The map bytes written at once by [`mark_zero`]: those of 128 MiB of the disk.
+static ZERO_MARKS: [u8; 32 << 10] = [Ownership::Zero.as_byte(); 32 << 10];
+
+/// Has the `blocks` of the writer at `path`, which no engine holds, read as zero whatever its
+/// parent holds. An engine opens the whole chain to do so; here nothing below the writer is opened,
+/// and it may be out of this process's reach. What the writer held of the blocks is given back.
+pub fn mark_zero(path: &Path, blocks: &[std::ops::Range<u64>]) -> Result<()> {
+    let file = lock_writer(path, LOCK_WAIT)?;
+    let header = header_of(path)?;
+    let layout = header.layout();
+    ensure!(
+        !header.sealed && blocks.iter().all(|range| range.end <= layout.blocks),
+        RefusedSnafu {
+            reason: "a sealed writer, or a block past the writer's end, is not marked as zero",
+        }
+    );
+    let io = PositionalIo::new(file);
+    for range in blocks {
+        let mut at = range.start;
+        while at < range.end {
+            let count = (range.end - at).min(ZERO_MARKS.len() as u64);
+            let marks = usize::try_from(count).unwrap_or(ZERO_MARKS.len());
+            std::os::unix::fs::FileExt::write_all_at(
+                io.file(),
+                ZERO_MARKS.get(..marks).unwrap_or(&ZERO_MARKS),
+                layout.map_offset() + at,
+            )
+            .context(IoSnafu {
+                op: "record zeros in a writer's map",
+                path,
+            })?;
+            // A block that keeps its payload would be data again once the map is rebuilt.
+            let start = layout.payload_offset + at * BLOCK;
+            let end = (start + count * BLOCK).min(layout.file_length());
+            io.punch_hole(start, end - start).context(IoSnafu {
+                op: "give back what a writer held",
+                path,
+            })?;
+            at += count;
+        }
+    }
+    Ok(())
 }
 
 /// Seals the writer at `path`, which no engine holds: takes its lock, rebuilds its map from its

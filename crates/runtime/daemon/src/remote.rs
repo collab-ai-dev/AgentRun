@@ -20,10 +20,11 @@ use agentrun_node_config::NodeConfiguration;
 use agentrun_remote::channel::PeerCheck;
 use agentrun_remote::compose::{Composed, Composition, compose, origin_config};
 use agentrun_remote::copies::CellCalls;
+use agentrun_remote::driver::LeftGuests;
 use agentrun_remote::process::{
     ProcessLock, RemoteProcess, Runtimes, bind_socket, check_threads, descriptor_need,
-    forbid_dumps, mark_io_flusher, raise_descriptor_limit, reserve_block_descriptors,
-    size_descriptor_table, state_memory,
+    forbid_dumps, give_up_tracing, mark_io_flusher, raise_descriptor_limit,
+    reserve_block_descriptors, size_descriptor_table, state_memory,
 };
 use agentrun_remote::service::{Phase, RemoteService};
 use agentrun_remote::settings::ProcessSettings;
@@ -42,6 +43,7 @@ pub const START_ORDER: &[Step] = &[
     step("take the descriptors systemd kept"),
     step("check the thread bound against the host's limits"),
     step("claim the stores for this boot of the host"),
+    step("take the guests an earlier process paged; give up tracing"),
     step(LANDLOCK),
     step("lock the remote lock"),
     step("raise the descriptor limit and mark an I/O flusher"),
@@ -166,7 +168,8 @@ pub fn own_start_time() -> u64 {
 /// The ublk device plane of a Linux host that qualifies ublk: the host's capabilities decided
 /// for the remote process, the driver's features read, the mark minted in
 /// `pool.ublk.mark_directory`, its starts supplied by the device stock (`pool.ublk`).
-/// Without `probes` (embedded, with no host qualification) no plane runs.
+/// Without `probes` (embedded, with no host qualification) no plane runs, and neither does one on a
+/// host without the driver whose guests may be paged.
 #[cfg(target_os = "linux")]
 fn device_plane(
     configuration: &NodeConfiguration,
@@ -181,6 +184,7 @@ fn device_plane(
     use agentrun_remote::driver::ahead::{AheadPlane, AheadSettings, StartedAhead};
     use agentrun_remote::driver::stock::{PlaneStock, StockSettings};
     use agentrun_remote::driver::stocked::StockedPlane;
+    use agentrun_remote::driver::ublk::{HostDevices, UblkPlane};
     let Some(probes) = probes else {
         return Ok(None);
     };
@@ -189,7 +193,7 @@ fn device_plane(
     let host = HostCapabilities::decide(Process::Remote, &wanted, &prober, &CAPABILITY_ENABLED)
         .map_err(boxed("qualify the host"))?;
     let workers = configuration.remote.device_control_workers;
-    let plane = agentrun_remote::driver::ublk::UblkPlane::on_host(
+    let devices = UblkPlane::on_host(
         u32::try_from(settings.bounds.device_ring_threads).unwrap_or(u32::MAX),
         u32::try_from(settings.bounds.device_io_threads).unwrap_or(u32::MAX),
         (workers > 0).then_some(workers),
@@ -198,7 +202,13 @@ fn device_plane(
         &settings.unit.system_dir,
     )
     .map_err(boxed("start the ublk device plane"))?;
-    let plane = std::sync::Arc::new(plane);
+    let plane = match devices {
+        HostDevices::Served(plane) => std::sync::Arc::new(plane),
+        HostDevices::None { why } => {
+            goes_without_devices(configuration.remote_memory.userfaultfd, &why)?;
+            return Ok(None);
+        }
+    };
     let pool = &configuration.pool.ublk;
     let stock_settings =
         StockSettings::new(pool, configuration.remote_memory.device_queues, settings);
@@ -213,6 +223,24 @@ fn device_plane(
         ahead_settings,
     );
     Ok(Some(StockedPlane::new(plane, stock, ahead)))
+}
+
+/// Whether the remote process of a host that serves no block device, for the reason `why`, starts
+/// all the same: only where the node lets a pager serve its guests' memory instead. Everywhere else
+/// the missing driver is a fault of the host's set-up, and the start is refused.
+#[cfg(any(target_os = "linux", test))]
+fn goes_without_devices(pager: agentrun_node_config::Choice, why: &str) -> Result<()> {
+    if pager == agentrun_node_config::Choice::Off {
+        return Err(DaemonError::refused(format!(
+            "this host serves no block device of the remote process ({why}): it needs the ublk \
+             driver, or remote_memory.userfaultfd for a pager of its guests' memory"
+        )));
+    }
+    tracing::warn!(
+        why,
+        "this host serves no block device: guests' memory comes from a pager, and disks are laid out whole"
+    );
+    Ok(())
 }
 
 /// The remote process's calls to its cell: a client of the API servers at
@@ -386,6 +414,7 @@ pub fn composition(
         // The runtimes are handed over where the process builds them.
         device_reads: None,
         background: None,
+        left_guests: Arc::default(),
     })
 }
 
@@ -481,7 +510,15 @@ pub fn run(
     let probes = mode
         .qualify_host
         .then(|| crate::backend::probe_context(Some(configuration)));
+    let mut left_guests = LeftGuests::default();
     if mode.qualify_host {
+        // Before the ruleset: a process that it holds traces none outside it. The records are of
+        // this boot, for the stores are claimed.
+        progress.enter("take the guests an earlier process paged; give up tracing");
+        if settings.driver.pager.is_some_and(|terms| terms.takes_over) {
+            left_guests = agentrun_remote::driver::left_guests(&settings.unit.system_dir);
+        }
+        give_up_tracing().map_err(boxed("give up tracing"))?;
         progress.enter(LANDLOCK);
         crate::restrict::restrict("remote process", configuration.node.landlock, |abi| {
             crate::restrict::remote(abi, configuration, &settings)
@@ -564,16 +601,11 @@ pub fn run(
                 manager.feed_watchdog(alive, stop).await;
             }));
         };
-        let process = start(
-            configuration,
-            &settings,
-            listener,
-            ready,
-            probes,
-            device_reads,
-            background,
-        )
-        .await?;
+        let mut own = own_composition(configuration, &settings)?;
+        own.device_reads = Some(device_reads);
+        own.background = Some(background);
+        own.left_guests = Arc::new(left_guests);
+        let process = start(configuration, &settings, own, listener, ready, probes).await?;
 
         progress.enter("serve");
         manager.status("serving");
@@ -609,28 +641,25 @@ pub fn run(
     served
 }
 
+/// What this process is composed of under `configuration`.
+fn own_composition(
+    configuration: &NodeConfiguration,
+    settings: &ProcessSettings,
+) -> Result<Composition> {
+    let pid = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
+    // Each end of the channel checks its peer: the control process runs as this account.
+    let peer = PeerCheck::only(rustix::process::getuid().as_raw());
+    composition(configuration, settings, pid, own_start_time(), peer)
+}
+
 async fn start(
     configuration: &NodeConfiguration,
     settings: &ProcessSettings,
+    composition: Composition,
     listener: tokio::net::UnixListener,
     ready: impl FnOnce(&Arc<RemoteService>),
     probes: Option<agentrun_capability::ProbeContext>,
-    device_reads: tokio::runtime::Handle,
-    background: tokio::runtime::Handle,
 ) -> Result<RemoteProcess> {
-    let pid = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
-    let start_time = own_start_time();
-    // Each end of the channel checks its peer: the control process runs as this account.
-    let uid = rustix::process::getuid().as_raw();
-    let mut composition = composition(
-        configuration,
-        settings,
-        pid,
-        start_time,
-        PeerCheck::only(uid),
-    )?;
-    composition.device_reads = Some(device_reads);
-    composition.background = Some(background);
     #[cfg(target_os = "linux")]
     let composed = compose(
         settings,

@@ -4,13 +4,13 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use agentrun_node_config::NodeConfiguration;
+use agentrun_node_config::{Choice, NodeConfiguration};
 use agentrun_remote::service::Phase;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Progressing, REOPENING_STALL, SERVING_STALL, hydration_dirs, run, settings, sparse_cache_dir,
-    start_time_of,
+    Progressing, REOPENING_STALL, SERVING_STALL, goes_without_devices, hydration_dirs, run,
+    settings, sparse_cache_dir, start_time_of,
 };
 use crate::start::RunMode;
 use crate::testkit::{node_file, notified, short_dir, wait_for};
@@ -211,4 +211,17 @@ async fn a_process_that_reopens_backings_makes_progress_while_their_count_moves(
     let stall = u64::try_from(SERVING_STALL.as_millis()).unwrap();
     assert!(judge.judge(Phase::Serving, stall - 1, 4));
     assert!(!judge.judge(Phase::Serving, stall, 4));
+}
+
+#[test]
+fn a_host_without_the_device_driver_starts_only_where_guests_are_paged() {
+    let refused = goes_without_devices(Choice::Off, "no control file").unwrap_err();
+    let text = refused.to_string();
+    assert!(
+        text.contains("(no control file)") && text.contains("remote_memory.userfaultfd"),
+        "{text}"
+    );
+    for pager in [Choice::Auto, Choice::On] {
+        goes_without_devices(pager, "no control file").unwrap();
+    }
 }

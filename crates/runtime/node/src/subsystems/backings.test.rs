@@ -409,6 +409,67 @@ fn a_root_read_record_is_flushed_by_its_kind_then_read_from_the_root_backing_s_r
     );
 }
 
+/// A memory open that asks for no device is answered by a pager: the socket that it takes the VMM at,
+/// its receipt once it is armed, and what its guest gave back.
+#[test]
+fn a_memory_open_without_a_device_is_a_pager_s() {
+    let dir = tempfile::Builder::new().prefix("bk").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let wire::request::Request::OpenMemory(open) = read_request(&mut stream) else {
+            panic!("an open of memory");
+        };
+        let spec: MemoryBackingSpec = serde_json::from_slice(&open.spec).unwrap();
+        assert!(spec.device.is_none());
+        std::fs::create_dir_all(&spec.state_dir).unwrap();
+        let owner = MemoryBackingOwner {
+            version: RecordVersion::CURRENT,
+            backing: 13,
+            pid: 77,
+            start_time: 5,
+            sandbox: spec.sandbox,
+            execution: spec.execution,
+            incarnation: spec.incarnation.clone(),
+            listener_path: spec.listener_path.clone(),
+            ended: false,
+        };
+        let opened = wire::answer::Answer::Opened(wire::Record {
+            json: serde_json::to_vec(&owner).unwrap(),
+        });
+        send_frame(&mut stream, &envelope(opened), None).unwrap();
+        (stream, spec)
+    });
+    let backings = RemoteBackings::new(RemoteChannel::new(&socket), dir.path(), "epoch");
+    let spec = MemoryBackingSpec {
+        device: None,
+        ..memory_spec(dir.path())
+    };
+    let served = backings.open_memory(spec).unwrap();
+    let (_stream, asked) = server.join().unwrap();
+    assert!(served.paged);
+    assert_eq!(served.node, asked.listener_path);
+    assert_eq!(served.hold.armed_for().unwrap(), None);
+    let receipt = agentrun_node_channel::records::backing::ArmedPagerReceipt {
+        version: RecordVersion::CURRENT,
+        sandbox: asked.sandbox,
+        execution: asked.execution,
+        vmm: 4_321,
+        image_bytes: 1 << 20,
+        generations: 1,
+    };
+    let armed = (asked.state_dir).join(agentrun_node_channel::records::backing::MEMORY_ARMED);
+    std::fs::write(&armed, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    assert_eq!(served.hold.armed_for().unwrap(), Some(4_321));
+    // No pager kept records there: the capture is told so, and not that nothing was given back.
+    assert!(
+        backings
+            .given_back(asked.sandbox, asked.execution, 256)
+            .is_err()
+    );
+}
+
 /// The remote process writes a backing's end in its owner's record, and its channel is not asked.
 #[test]
 fn the_records_of_a_backing_say_that_it_ended() {

@@ -100,3 +100,15 @@ fn a_device_adds_alike_where_its_compared_bits_are_the_process_s_own() {
     assert!(!caps.adds_alike(own & !UBLK_F_USER_COPY));
     assert!(!caps.adds_alike(own & !UBLK_F_USER_RECOVERY_REISSUE));
 }
+
+#[test]
+fn only_a_missing_driver_is_told_as_one() {
+    // No control file; a file with no driver behind it; a file that takes no command.
+    for errno in [2, 6, 19, 95] {
+        assert!(says_no_driver(errno), "{errno}");
+    }
+    // Permission, and a process or a system out of descriptors or memory: devices may be there.
+    for errno in [1, 5, 11, 12, 13, 22, 23, 24] {
+        assert!(!says_no_driver(errno), "{errno}");
+    }
+}

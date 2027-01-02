@@ -45,6 +45,7 @@ mod livemounts;
 mod mountruns;
 mod netstates;
 mod node;
+mod nodevices;
 mod origintrouble;
 mod outage;
 mod overlays;

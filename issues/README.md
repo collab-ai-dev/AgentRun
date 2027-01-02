@@ -364,7 +364,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0273](bug/0273-a-failed-take-of-an-offer-keeps-the-charge-of-its-stock.md) | bug | A failed take of an offer keeps the charge of its stock until the next count | closed | p3 | none |
 | [0274](feature/0274-the-workers-of-a-host-may-lease-more-udp-ports-than-it-has.md) | feature | The workers of a host may lease more UDP ports than the host has | closed | p3 | none |
 | [0275](feature/0275-no-trusted-direct-route-is-built.md) | feature | No trusted direct route is built | closed | p3 | none |
-| [0276](test-infra/0276-three-named-suites-have-no-test.md) | test-infra | Three of the named Linux suites have no test | open | p3 | none |
+| [0276](test-infra/0276-three-named-suites-have-no-test.md) | test-infra | Three of the named Linux suites have no test | closed | p3 | none |
 | [0277](feature/0277-a-live-mount-lists-its-whole-prefix-at-its-start.md) | feature | A live mount lists its whole prefix before it serves | closed | p2 | none |
 | [0278](feature/0278-a-live-mount-reads-a-file-whole-on-its-first-use.md) | feature | A live mount fetches a whole file at its first read or write | closed | p2 | none |
 | [0279](feature/0279-a-live-mount-keeps-no-mode-owner-time-or-link.md) | feature | A live mount keeps no mode, owner, time or link past its server | closed | p3 | none |
@@ -408,7 +408,7 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0317](test-infra/0317-no-test-ends-the-node-in-the-middle-of-its-network-s-work.md) | test-infra | No test ends the node in the middle of its network's work | closed | p2 | none |
 | [0318](test-infra/0318-the-linux-suites-do-not-look-inside-a-hub-for-leftovers.md) | test-infra | The Linux suites do not look inside a hub for leftovers, and no test guards the order of a restore's memory slots and events | closed | p3 | none |
 | [0319](feature/0319-a-plain-command-cannot-ask-for-a-cgroup-of-its-own.md) | feature | A plain command cannot ask for a cgroup of its own, and no CPU time of a command is told | closed | p3 | none |
-| [0320](feature/0320-no-plan-gives-a-guest-to-the-page-fault-handler.md) | feature | No plan gives a guest to the page fault handler | open | p3 | none |
+| [0320](feature/0320-no-plan-gives-a-guest-to-the-page-fault-handler.md) | feature | No plan gives a guest to the page fault handler | closed | p3 | none |
 | [0321](bug/0321-a-published-versions-startup-checkpoint-has-no-network.md) | bug | The startup checkpoint of a version published from a sandbox has no NIC, so no start with a network restores it | closed | p1 | none |
 | [0322](bug/0322-the-remote-process-may-not-read-the-objects-of-declared-templates.md) | bug | With its ruleset on, the remote process may not read the objects of the templates that the node file declares | closed | p2 | none |
 | [0323](bug/0323-a-guest-s-read-fails-while-the-store-has-its-bytes.md) | bug | A guest's read fails with an I/O error while the store still has its bytes | closed | p1 | none |

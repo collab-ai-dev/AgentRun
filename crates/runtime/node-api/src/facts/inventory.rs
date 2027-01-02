@@ -26,11 +26,20 @@ pub trait NetworkReach: std::fmt::Debug + Send + Sync {
     fn reached(&self) -> Vec<internal::NodeNetworkRequirement>;
 }
 
+/// What the remote process serves now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RemoteServes {
+    /// Roots, which stand on its devices.
+    pub(crate) roots: bool,
+    /// Memory: from its devices, or by a pager where it presents none.
+    pub(crate) memory: bool,
+}
+
 /// What of an inventory moves while the process runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Standing {
-    /// The remote process serves.
-    pub(crate) serves: bool,
+    /// What the remote process serves.
+    pub(crate) remote: RemoteServes,
     /// The requirements of a sandbox's network the node meets.
     pub(crate) reached: Vec<internal::NodeNetworkRequirement>,
     /// The live mount providers whose server just failed to run.
@@ -235,18 +244,19 @@ pub(crate) fn states_remote(settings: &NodeApiSettings) -> bool {
             .contains(&internal::RootfsRealization::Served)
 }
 
-/// What the settings state of memory and roots while the remote process `serves` or not: every
-/// memory backend and a served root stand on its devices, an assembled root on none.
-pub(crate) fn sources(settings: &NodeApiSettings, serves: bool) -> Sources {
+/// What the settings state of memory and roots while the remote process `serves` so much: every
+/// memory backend reads through it, a served root stands on its devices and an assembled one on
+/// none. A start names the one backend there is, whichever way the node reads through it.
+pub(crate) fn sources(settings: &NodeApiSettings, serves: RemoteServes) -> Sources {
     let memory: Vec<i32> = settings
         .memory_backends
         .iter()
         .map(|backend| memory_backend(*backend) as i32)
         .collect();
-    let (roots, withdrawn_roots): (Vec<_>, Vec<_>) = settings
-        .root_realizations
-        .iter()
-        .partition(|realization| serves || **realization == internal::RootfsRealization::Assembled);
+    let (roots, withdrawn_roots): (Vec<_>, Vec<_>) =
+        settings.root_realizations.iter().partition(|realization| {
+            serves.roots || **realization == internal::RootfsRealization::Assembled
+        });
     let root = |realizations: Vec<&internal::RootfsRealization>| {
         sorted(
             realizations
@@ -255,7 +265,7 @@ pub(crate) fn sources(settings: &NodeApiSettings, serves: bool) -> Sources {
                 .collect(),
         )
     };
-    let (memory_backends, withdrawn_memory_backends) = if serves {
+    let (memory_backends, withdrawn_memory_backends) = if serves.memory {
         (sorted(memory), Vec::new())
     } else {
         (Vec::new(), sorted(memory))
@@ -319,7 +329,7 @@ pub(crate) fn inventory<D: Driver + 'static>(
     let beat_interval_secs =
         u32::try_from(settings.beat_interval.as_secs().max(1)).unwrap_or(u32::MAX);
     let format = restore_format(engine);
-    let sources = sources(settings, standing.serves);
+    let sources = sources(settings, standing.remote);
     let (current_template, qualified_templates) = cpu_templates(engine, settings);
     Ok(facts::NodeInventory {
         version: Some(FACT_PLANE),

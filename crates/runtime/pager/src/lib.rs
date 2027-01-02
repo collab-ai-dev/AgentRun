@@ -1,5 +1,5 @@
-//! The memory pager: a `userfaultfd` pager that serves a whole memory chain to a VMM, built and
-//! off by default.
+//! The memory pager: a `userfaultfd` pager that serves a whole memory chain to a VMM, on a host
+//! that has no device for it. It is off by default.
 //!
 //! - [`GenerationChain`]: which generation owns each page, zero or data, and where a data page
 //!   lies in its generation's packed data; a window of it is a part.
@@ -20,8 +20,8 @@
 //!   [`ReadingMark`], [`VmRecord`]; what a successor ([`Inherited`]) and a capture take of them.
 //! - [`Pager`], the fault loop ([`Pager::serve`]) over a [`FaultSource`], with the playback that it
 //!   installs behind the guest ([`PlaybackInstall`]); Linux only: its
-//!   arming over a [`HandshakeSocket`], a replacement's [`take_over`], and the `userfaultfd` as
-//!   the fault source.
+//!   arming over a [`HandshakeSocket`], a replacement's [`take_over`] and the guests that it takes
+//!   at its start ([`LeftGuests`]), and the `userfaultfd` as the fault source.
 
 #![forbid(unsafe_code)]
 
@@ -35,6 +35,7 @@ mod geometry;
 #[cfg(target_os = "linux")]
 mod handshake;
 mod inflight;
+mod left;
 mod metrics;
 mod peer;
 mod playback;
@@ -52,8 +53,8 @@ pub use chain::{GenerationChain, GenerationPages, PageSource};
 pub use decoded::{DecodedGeneration, WeakGeneration};
 pub use error::{PagerError, Result};
 pub use fault::{
-    DEFER_WAIT, EVENTS_PER_READ, FaultEnd, FaultSource, HANDSHAKE_WAIT, INLINE_ZERO_FAULTS, Pager,
-    PagerParts, PagerSettings, PlaybackInstall,
+    Arming, DEFER_WAIT, EVENTS_PER_READ, FaultEnd, FaultSource, HANDSHAKE_WAIT, INLINE_ZERO_FAULTS,
+    Pager, PagerParts, PagerSettings, PlaybackInstall,
 };
 pub use fetch::{
     DataReader, Fetched, LARGEST_WARM, Landed, PageFetch, PlaybackFetch, Warm, error_chain,
@@ -64,6 +65,7 @@ pub use geometry::{GuestRegion, MAX_HANDSHAKE_BYTES, MAX_REGIONS, Regions};
 #[cfg(target_os = "linux")]
 pub use handshake::{Armed, HandshakeSocket, VmmWatch, take_over};
 pub use inflight::{Claim, InFlight, Released, SpanGuard};
+pub use left::LeftGuests;
 pub use metrics::{METRICS, PagerMetrics};
 pub use peer::{PeerIdentity, read_start_time, staging_name, start_time_of};
 pub use playback::{

@@ -16,7 +16,7 @@ use agentrun_domain::SandboxClass;
 use agentrun_error::Disposition;
 use agentrun_guest_wire::RestoreSeed;
 use agentrun_identity::{
-    ExecutionGeneration, ExecutionId, OperationId, SandboxId, Tenancy, TenantId,
+    ArtifactId, ExecutionGeneration, ExecutionId, OperationId, SandboxId, Tenancy, TenantId,
 };
 use agentrun_vmm_driver::{
     Driver, DriverError, EndpointKind, EndpointOwner, ExitStatus, MemorySource, NetworkAttachment,
@@ -61,6 +61,8 @@ pub(crate) struct RestoreInput<'a> {
     /// device of the generations below it that the part's device presents: a chain over a
     /// template pushed here.
     pub part: Option<crate::flat::RemotePart>,
+    /// The checkpoint; none for one that the node's store does not name.
+    pub artifact: Option<ArtifactId>,
     /// When the sandbox has its guest give back its caches; none is never.
     pub idle_reclaim: Option<agentrun_domain::IdleReclaimAsk>,
     /// Gives the run its network, which holds its slot by then: its admission, with the servers
@@ -188,6 +190,14 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             location: snafu::location!(),
         }));
     }
+    // Before the start takes a process or a network: it may have to encode what the last run wrote.
+    let paged = match &input.artifact {
+        Some(artifact) if guard.mapped().is_none() && input.part.is_none() => {
+            crate::entry::paged::chain_over_layers(core, input.checkpoint, artifact)
+                .map_err(not_started)?
+        }
+        _ => None,
+    };
     timeline.lap(PhaseLabel::Validate);
     // A filesystem's daemon serves one connection: one the earlier run's device ended starts
     // again before the restore adds the device.
@@ -278,6 +288,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             crate::flat::PlannedMemory {
                 image: guard.mapped(),
                 part: input.part.as_ref(),
+                paged: paged.as_ref(),
             },
         )
         .map_err(|error| {
@@ -353,7 +364,9 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         core.flat_builds
             .note_beside(part.chain, input.sandbox.tenant(), input.checkpoint);
     }
-    // A served closure's memory is the remote process's memory device, which the VMM maps.
+    // A served closure's memory is what the remote process's pager gives its guest, or the process's
+    // memory device, which the VMM maps.
+    let pager = core.assembly.memory_pager(input.sandbox, input.generation);
     let device = match core.assembly.memory_device(input.sandbox, input.generation) {
         Some(node) => Some(
             EndpointOwner::from_path("memory device", EndpointKind::Device, &node).map_err(
@@ -379,7 +392,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         })?),
         None => None,
     };
-    let memory = match (&layered, lent_device) {
+    let mapped_from = match (&layered, lent_device) {
         // Layers a checkpoint of the run wrote over the device lie over it: the device is the
         // base the plan's runs fall through to.
         (Some(layered), Some(_)) if !layered.layers.is_empty() => MemorySource::Layers {
@@ -398,6 +411,13 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             lineage: &laid.memory.lineage,
         },
     };
+    let memory = match (&pager, &layered) {
+        (Some(pager), Some(layered)) => MemorySource::Pager {
+            pager: pager.as_ref(),
+            base: &layered.base,
+        },
+        _ => mapped_from,
+    };
     let mapped = guard.mapped();
     let form = memory_map(
         mapped.is_some(),
@@ -408,6 +428,10 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             .as_ref()
             .is_some_and(|layered| !layered.layers.is_empty()),
     );
+    let form = match &pager {
+        Some(_) => RestoredMemory::Paged,
+        None => form,
+    };
     METRICS.restore_memory_total.with(form).inc();
     timeline.say("memory", form.text());
     tracing::info!(

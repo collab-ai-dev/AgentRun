@@ -71,7 +71,7 @@ unimplemented when a template names it.
 | `erofs_utils` | control | required | `mkfs.erofs` from erofs-utils 1.9.4 or later | Refused (outside the simulated backend) |
 | `nf_tables_destroy`, `conntrack`, `ip_forwarding`, `neighbour_limits`, `tun`, `native_network` | control | required with native networking | [node/network/topology.md](../node/network/topology.md#host-requirements) | Refused |
 | `local_bind_detection` | network | required | [node/network/egress-workers.md](../node/network/egress-workers.md) | Refused |
-| `ublk` | remote | required where the node serves a device | The ublk control device and its feature word | Refused |
+| `ublk` | remote | required where the node serves a device | The ublk control device and its feature word | Refused; with `remote_memory.userfaultfd` on or `auto` the remote process presents no device ([node/ublk-devices.md](../node/ublk-devices.md#the-drivers-capabilities)) |
 | `firecracker_io_uring` | control | optional (no setting) | A kernel newer than 5.10.51 | Drives run synchronously |
 | `firecracker_direct_io` | control | optional (no setting) | A loop drive opens `O_DIRECT` | Host block devices use the page cache |
 | `firecracker_discard` | control | optional (`vmm.firecracker.discard_writable_drives`, `on`) | A writable `Async` drive with discard | No drive offers discard |
@@ -87,7 +87,7 @@ unimplemented when a template names it.
 | `landlock` | control | **required** | The kernel's Landlock ABI is 4 or later; each VMM is restricted at `min(kernel ABI, 6)` | The host fails qualification `host.landlock` and the node does not start ([D-18](../decisions/register.md#deviations-from-sandbox-lab)) |
 | `process_landlock` | network, remote, egress workers | optional (`node.landlock`, `off`) | As `landlock` | Those processes hold no ruleset ([security/isolation.md](../security/isolation.md#the-rulesets-of-the-node-processes)) |
 | `cgroup_io`, `cgroup_pids` | control | optional (`vmm.cgroup_io`, `vmm.cgroup_pids`, `auto`) | The root delegates the controller | The controller is not enabled. Without `io` the bytes a VMM reads and writes are not counted: they are missing from the sandbox's usage and its [metrics](../operations/metrics.md#control-process). Without `pids` a VMM's tasks are bounded by the node's group alone |
-| `userfaultfd` | control | optional (`remote_memory.userfaultfd`, `off`) | `/dev/userfaultfd` with missing faults and the event of a discard | No pager (no plan takes one) |
+| `userfaultfd` | control | optional (`remote_memory.userfaultfd`, `off`) | `/dev/userfaultfd` with missing faults and the event of a discard | No pager: on a host without `ublk` a published memory is laid out whole before its guest starts |
 | `lower_dax` | control | optional (`remote_block.lower_dax`, `auto`) | The pmem device proof: four guests at once each run from a read-only pmem device mounted with DAX | Overlay images are block devices |
 | `ublk_worker_recovery` | remote | optional (`remote_block.device.worker_recovery`, `auto`) | `UBLK_F_USER_RECOVERY` with re-issue | A device whose worker dies fails its I/O |
 | `ublk_user_copy` | remote | optional (no setting) | `UBLK_F_USER_COPY` | The remote process serves no device |

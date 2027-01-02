@@ -33,7 +33,7 @@ use crate::channel::PeerCheck;
 use crate::channel::server::ChannelSettings;
 use crate::copies::{CellCalls, CellCopies};
 use crate::documents::DocumentFetches;
-use crate::driver::{DeviceDriver, DevicePlane};
+use crate::driver::{DeviceDriver, DevicePlane, Paging};
 use crate::durable::{DurableOrigin, PublishPermits};
 use crate::error::{IoSnafu, LayerSnafu, OriginSnafu, Result};
 use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
@@ -88,6 +88,8 @@ pub struct Composition {
     /// run that no stopped guest waits for; none leaves both on the runtime that starts the
     /// process.
     pub background: Option<Handle>,
+    /// The guests that an earlier process paged, taken while this one still reached their VMMs.
+    pub left_guests: Arc<agentrun_pager::LeftGuests>,
 }
 
 /// Loads the range identity at `path`, or mints it where no file exists: 32 random bytes, mode
@@ -410,13 +412,28 @@ pub async fn compose<P: DevicePlane + 'static>(
                 composition.device_reads.clone().unwrap_or(runtime),
             )
             .with_peers(peer_client)
+            .with_left(composition.left_guests)
             .with_decoded_option(
                 decoded
                     .clone()
                     .map(|cache| cache as Arc<dyn agentrun_layer_codec::DecodedBlocks>),
             ),
         ),
-        None => Arc::new(NoDriver),
+        // A guest's memory still comes from here where the node lets its faults be answered.
+        None => match settings.driver.pager {
+            Some(terms) => Arc::new(
+                Paging::new(
+                    terms,
+                    fill_sources,
+                    &held.objects,
+                    settings.driver.reads,
+                    runtime,
+                    peer_client,
+                )
+                .with_left(composition.left_guests),
+            ),
+            None => Arc::new(NoDriver),
+        },
     };
     let backings = Backings::new(
         driver,

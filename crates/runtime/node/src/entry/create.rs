@@ -1721,6 +1721,7 @@ impl<D: Driver + 'static> Engine<D> {
             let planned = crate::flat::PlannedMemory {
                 image: mapped.as_ref(),
                 part: template_part.as_ref(),
+                paged: None,
             };
             if !options.roots.assembled
                 || core
@@ -1902,6 +1903,7 @@ impl<D: Driver + 'static> Engine<D> {
             class: Some(request.class),
             limits: Some(request.limits),
             part: template_part,
+            artifact: Some(artifact_id),
             idle_reclaim: options.idle_reclaim,
             admit: &|| self.admit_network(&admitted, generation, &mounted, warm),
         };
@@ -2589,6 +2591,7 @@ impl<D: Driver + 'static> Engine<D> {
         kp::kp_fz1(&operation);
         // A VMM that dies meanwhile keeps its layout until the seal took the disks.
         let release = core.hold_release(backend);
+        let discards = core.assembly.memory_discards(sandbox, generation);
         let sealed = core
             .driver
             .checkpoint(
@@ -2597,6 +2600,7 @@ impl<D: Driver + 'static> Engine<D> {
                 agentrun_vmm_driver::CaptureRequest {
                     dir: &staging,
                     memory: core.assembly.memory_form(sandbox, generation),
+                    discards: discards.as_deref(),
                     deadline: Instant::now() + core.settings.hook_bound,
                 },
             )

@@ -26,6 +26,7 @@ use crate::auth::Credentials;
 use crate::boundary::BODY_LIMIT;
 use crate::control::ControlVerbs;
 use crate::error::{NodeApiError, NotServingSnafu, Result, StoreSnafu};
+use crate::facts::inventory::RemoteServes;
 use crate::facts::{CatalogIndex, FactStreamServer, RosterFeed, StatePublisher};
 use crate::placement::{PlacementServer, PlacementState};
 use crate::public::PublicRoutes;
@@ -146,15 +147,20 @@ impl<D: Driver + 'static> Shared<D> {
     /// the node's network reaches now.
     pub(crate) async fn inventory(&self) -> Result<facts::NodeInventory> {
         // A node that states nothing the remote process serves never asks it.
-        let serves = if crate::facts::inventory::states_remote(&self.settings) {
-            self.run(LaneKind::Reads, |engine| Ok(engine.offers_remote()))
-                .await?
+        let remote = if crate::facts::inventory::states_remote(&self.settings) {
+            self.run(LaneKind::Reads, |engine| {
+                Ok(RemoteServes {
+                    roots: engine.offers_remote(),
+                    memory: engine.offers_remote_memory(),
+                })
+            })
+            .await?
         } else {
-            true
+            RemoteServes::default()
         };
         let reach = self.settings.network_reach.as_ref();
         let standing = crate::facts::inventory::Standing {
-            serves,
+            remote,
             reached: reach.map(|reach| reach.reached()).unwrap_or_default(),
             away: crate::facts::inventory::providers_away(self.settings.mount_plane.as_deref()),
         };

@@ -434,7 +434,7 @@ fn the_node_file_gives_the_disks_their_writers_folds_and_memory_opens() {
     let plain = agentrun_node::subsystems::LocalSettings::new("/d", "/t", "m");
     let told = local(&configuration).unwrap();
     assert_eq!((told.writer, told.fold), (plain.writer, plain.fold));
-    let open = super::memory_open(&configuration);
+    let open = super::memory_open(&configuration, false);
     assert_eq!(open, agentrun_node::subsystems::MemoryOpen::default());
 
     configuration.local_cow.allocate_ahead_kib = 0;
@@ -454,7 +454,7 @@ fn the_node_file_gives_the_disks_their_writers_folds_and_memory_opens() {
     configuration.remote_block.device.queue_depth = 32;
     configuration.remote_block.device.max_io_bytes = 128 << 10;
     configuration.remote_read.guest_read_deadline_secs = 12;
-    let open = super::memory_open(&configuration);
+    let open = super::memory_open(&configuration, false);
     assert_eq!(
         (open.queues, open.queue_depth, open.max_io_bytes),
         (2, 32, 128 << 10)

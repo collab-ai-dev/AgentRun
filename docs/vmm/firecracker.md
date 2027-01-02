@@ -253,7 +253,7 @@ and its egress limiter.
 for a VM that takes its written pages from pagemap ([Written pages](#written-pages)); `PUT /memory-layers` for a layered
 memory ([Memory layers](#memory-layers)); `PUT /memory-read-advice` where the restore reads a page at a time
 ([Memory read advice](#memory-read-advice)); `PUT /snapshot/load` with `resume_vm: false`, the memory backend (`Uffd` for
-a pager; `File` for an image, a layered memory's base or a device), `track_dirty_pages` as at boot, `huge_pages: "None"`
+a pager, by the link `restore.pager` of its socket in the run directory; `File` for an image, a layered memory's base or a device), `track_dirty_pages` as at boot, `huge_pages: "None"`
 whatever the snapshot recorded, `vsock_override.uds_path` naming this VM's socket, and `network_overrides` naming each
 interface's inherited TAP as `fd:<n>`; then `PATCH /drives/<id>` and `PATCH /network-interfaces/<id>` writing every limiter
 whole, before the vCPUs run (none where neither the snapshot nor the sandbox has a disk or egress bucket,
@@ -464,7 +464,7 @@ none new (the ioctl is already allowed on the VMM thread, and the size query run
 | API | `PUT /snapshot/load` takes `mem_runs`: an array of `[offset, length]` pairs of u64 bytes, in order. Outside the runs the file is holes |
 | Check | Each run has a non-zero length, starts at or after the end of the run before it, and ends within the file's size, taken as [Block device size](#block-device-size) says; otherwise the load fails 400 and the process exits, as after every failed restore. An empty array means the file is all holes. Absent, the load seeks |
 | Ownership | The runs belong to the one load request that names them: a load that fails before it maps leaves nothing for a later load of the process |
-| Node | The node's rule is [node/memory/layers.md](../node/memory/layers.md#data-runs-of-the-base); a pager restore names no runs |
+| Node | The node's rule is [node/memory/layers.md](../node/memory/layers.md#data-runs-of-the-base); a pager's restore names no runs |
 | Proof | Required (`firecracker_memory_runs`): a VMM asked to load a missing state file with `mem_runs: []` refuses the file, not the field |
 
 Measured (M-269): 9,000 VMM seeks against 96,000 in three bursts of 1,000 creates of one template, and a load

@@ -240,6 +240,11 @@ pub trait BackingDriver: Send + Sync + fmt::Debug {
         ctx: OpenContext,
     ) -> Result<Box<dyn ServedBacking>>;
 
+    /// Whether it opens a memory backing that names no device.
+    fn pages_memory(&self) -> bool {
+        false
+    }
+
     /// What a device this driver creates does when its server dies; `None` where it creates
     /// none.
     fn device_recovery(&self) -> Option<agentrun_node_channel::remote::v1::DeviceRecovery> {

@@ -36,9 +36,9 @@ stop. A writer has at most as many frames given out as there are threads and wri
 byte what one thread writes and has the same name. A frame that fails, or whose codec panics, fails its writer alone. Any other
 encode compresses on the thread it runs on.
 
-A capture whose memory is a Diff **answers before its memory is a chain**. Only a running handoff's held capture after rounds, and a
-pause or fork source of a guest a pager serves, is a Diff ([node/memory/layers.md](../node/memory/layers.md#takeover)); a pause or a
-fork source of any other guest is Layered and has no pending encode. Its seal checks
+A capture whose memory is a Diff **answers before its memory is a chain**. Only a running handoff's held capture after rounds is a
+Diff; every pause and fork source is Layered and has no pending encode. One over a chain that a pager served is encoded by whoever needs
+its chain first: its publication, or a resume here ([node/memory/layers.md](../node/memory/layers.md#when-a-pager-serves)). Its seal checks
 what can refuse the checkpoint (the parent chain readable and with room; the discarded pages; the read
 record), and writes a **pending encode** in the transaction that commits the seal.
 

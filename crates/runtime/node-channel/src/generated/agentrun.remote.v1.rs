@@ -476,6 +476,10 @@ pub struct Status {
     /// last. Added in 9.2.
     #[prost(bool, tag = "11")]
     pub device_room_low: bool,
+    /// Whether it opens a memory backing that names no device: a pager of its own
+    /// answers the page faults of that guest.
+    #[prost(bool, tag = "12")]
+    pub pages_memory: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OpenedRootfs {

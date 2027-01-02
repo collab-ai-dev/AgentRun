@@ -5,7 +5,7 @@ use agentrun_capability::{HostCapabilities, HostCapability};
 use agentrun_vmm_ir::{HostProofs, KvmAbiClass};
 
 /// The proofs of a Firecracker node: the vCPU cgroup proof, a plugged and an unplugged memory
-/// step, a memory device, and pmem over a served block device. A feature the process did not
+/// step, a memory device, pmem over a served block device, and a descriptor of page faults. A feature the process did not
 /// decide, or decided off, is unproved, so each VM that needs it is refused `unsupported`.
 pub fn firecracker_proofs(capabilities: &HostCapabilities) -> HostProofs {
     let on = |capability| capabilities.is_enabled(capability);
@@ -16,6 +16,7 @@ pub fn firecracker_proofs(capabilities: &HostCapabilities) -> HostProofs {
         memory_shrink: grow && on(HostCapability::FirecrackerMemoryUnplug),
         memory_device: on(HostCapability::FirecrackerMemoryDevice),
         pmem_over_served_device: on(HostCapability::FirecrackerPmemDevice),
+        pager: on(HostCapability::Userfaultfd),
     }
 }
 
@@ -73,7 +74,7 @@ impl CloudHypervisorFacts {
 /// threaded `cpu` controller under the node's leaves and the host kernel, with no VM (a vCPU
 /// thread whose move fails stops before its first guest instruction, and the VM fails); a grow
 /// and a shrink from the memory resize proof, a shrink only with the grow. The backend offers a
-/// memory device and pmem over a served device with no proof, so neither is proved here.
+/// memory device and pmem over a served device with no proof, and no pager, so none is proved here.
 pub fn cloud_hypervisor_proofs(facts: &CloudHypervisorFacts) -> HostProofs {
     HostProofs {
         vcpu_cgroup: facts.vcpu_resize().is_ok(),
@@ -81,6 +82,7 @@ pub fn cloud_hypervisor_proofs(facts: &CloudHypervisorFacts) -> HostProofs {
         memory_shrink: facts.memory_grow && facts.memory_shrink,
         memory_device: false,
         pmem_over_served_device: false,
+        pager: false,
     }
 }
 

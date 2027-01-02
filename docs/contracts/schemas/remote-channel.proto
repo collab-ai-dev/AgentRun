@@ -386,6 +386,9 @@ message Status {
   // Whether a start that adds a ublk device would take one of the host's
   // last. Added in 9.2.
   bool device_room_low = 11;
+  // Whether it opens a memory backing that names no device: a pager of its own
+  // answers the page faults of that guest.
+  bool pages_memory = 12;
 }
 
 message OpenedRootfs {

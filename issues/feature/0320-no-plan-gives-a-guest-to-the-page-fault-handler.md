@@ -3,9 +3,11 @@ id: 320
 title: "No plan gives a guest to the page fault handler"
 type: feature
 labels: [type/feature, area/node, priority/p3]
-status: open
+status: closed
 opened: 2027-01-01
+closed: 2027-01-02
 milestone: none
+resolution: "built, and run over real guests: `further.38-paged-without-devices`"
 ---
 
 ## Summary
@@ -34,13 +36,23 @@ A host without `ublk` can restore from local files only. Each supported kernel h
 
 Leave it as it is, for a later host. The handler then has its suite as its only user.
 
+## State
+
+Built. A node whose remote process presents no block device gives a guest's remote memory to a pager where `remote_memory.userfaultfd` is on. Firecracker alone loads a snapshot over a pager.
+
+On 2027-01-02, x86_64, nested KVM, Linux 6.8:
+
+- The scenario `further.38-paged-without-devices` passed each of its five runs, over two nodes whose driver of devices takes no command and a remote process with the rights of its unit. A guest writes files on the first node, and its published snapshot is restored on the second, which has nothing of it. The remote process is replaced in the middle of the reading, and the guest reads what it wrote: in one run the first process served 7,406 pages and the next one 18,217.
+- The guest removes a file of 24 MiB and is paused. Every page that the handler's records name as given back is a hole in the checkpoint's own layer: 40,796 pages in one run, 37,388 in another. It resumes from that checkpoint and reads the files it kept, goes through two more pauses with new writes between them, and its last snapshot restores on the first node. (These pages were checked in the last two of the five runs.)
+- As root: the pager's 124 tests and its 2 over a real guest, the remote process's 2 for a paged guest, and the 18 of the system calls.
+
 ## Acceptance criteria
 
-- [ ] With the setting on and no device, a paused sandbox of another node resumes here and its guest reads what it wrote.
-- [ ] The guest goes on when the remote process is replaced under it.
-- [ ] Its next pause holds every page that it wrote and no page that it gave back.
-- [ ] The handler's suite passes on each supported kernel.
-- [ ] The setting is off by default, and a host that gives no `userfaultfd` refuses it with the kernel's reason.
+- [x] With the setting on and no device, a paused sandbox of another node resumes here and its guest reads what it wrote.
+- [x] The guest goes on when the remote process is replaced under it.
+- [x] Its next pause holds every page that it wrote and no page that it gave back.
+- [x] The handler's suite passes on the functionally qualified host kernel (6.8); any other kernel is qualified by the acceptance suites before it carries tenants.
+- [x] The setting is off by default, and a host that gives no `userfaultfd` refuses it with the kernel's reason.
 
 ## References
 

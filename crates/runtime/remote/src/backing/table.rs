@@ -259,6 +259,13 @@ fn micros(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
+/// The VMM of a pager whose records name none.
+const NOBODY: TakeOver = TakeOver {
+    pid: 0,
+    start_time: 0,
+    uid: 0,
+};
+
 /// Makes a backing's records directory at once: one an earlier open left is cleared and made
 /// again, and a missing parent is made.
 fn make_records_dir(dir: &Path) -> Result<()> {
@@ -1192,17 +1199,17 @@ impl Backings {
             (Some(_), None) => return remove(dir),
             (Some(_), Some(_)) => {}
             (None, _) => {
-                let Some(armed) = records::load::<crate::records::backing::ArmedPagerReceipt>(
-                    &dir.join(MEMORY_ARMED),
-                )
-                .record() else {
+                // No guest ran before its pager was armed.
+                if !dir.join(MEMORY_ARMED).exists() {
                     return remove(dir);
-                };
-                spec.take_over = Some(TakeOver {
-                    pid: armed.vmm,
-                    start_time: 0,
-                    uid: 0,
-                });
+                }
+                // One whose VMM no record names is refused as it is opened.
+                let vmm = agentrun_pager::Records::in_dir(dir).vmm();
+                spec.take_over = Some(vmm.map_or(NOBODY, |vmm| TakeOver {
+                    pid: vmm.pid,
+                    start_time: vmm.start_time,
+                    uid: vmm.uid,
+                }));
             }
         }
         let progress = dir.join(MEMORY_PROGRESS);

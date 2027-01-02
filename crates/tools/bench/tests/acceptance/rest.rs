@@ -591,6 +591,13 @@ fn further() -> Vec<Scenario> {
             crate::retired::retired_for_good,
         ),
         Scenario::run(
+            "further.38-paged-without-devices",
+            "R2",
+            "On hosts without a device driver a pager serves a restored guest's memory, goes on when its process is replaced, and the guest's own checkpoints hold what it wrote",
+            crate::nodevices::paged_without_devices,
+        )
+        .within(Duration::from_secs(900)),
+        Scenario::run(
             "further.39-confined-commands",
             "R1",
             "Commands at each confinement in a real guest: what a hardened and a sandboxed one may do, and a workspace that is read, held, resumed, committed and dropped",

@@ -91,6 +91,41 @@ pub fn bind_memory_device(
     Ok(device.size)
 }
 
+/// Names the chain whose digest is `content`, an image of `size` bytes, in `vm` as the base
+/// `descriptor` that a memory writer stands on where a pager serves the chain: no device presents
+/// it, the alias [`MEMORY_DEVICE_ALIAS`] leads nowhere, and a reader of the chain finds its device
+/// gone.
+pub fn bind_paged_memory(vm: &VmDir, descriptor: &str, size: u64, content: [u8; 32]) -> Result<()> {
+    let nothing = ExpectedDevice {
+        device_number: NO_DEVICE.0,
+        size,
+        disk_sequence: NO_DEVICE.1,
+    };
+    bind(
+        vm,
+        MEMORY_DEVICE_ALIAS,
+        descriptor,
+        Path::new("no-device"),
+        nothing,
+        content,
+    )
+}
+
+/// The number and the disk sequence that [`bind_paged_memory`] names: no device has them, as the
+/// kernel counts its disks from one up.
+const NO_DEVICE: (u64, u64) = (0, u64::MAX);
+
+/// The size of the chain that the descriptor `name` in `vm` names where a pager serves it
+/// ([`bind_paged_memory`]); none where `name` is no descriptor, or a device's.
+pub fn paged_memory(vm: &VmDir, name: &str) -> Option<u64> {
+    let mut head = Vec::new();
+    // A base file is the guest's whole memory: no more of it is read than a descriptor has.
+    let file = fs::File::open(vm.file(name)).ok()?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, 4096), &mut head).ok()?;
+    let descriptor = DeviceDescriptor::decode(&head).ok()?;
+    ((descriptor.device_number, descriptor.disk_sequence) == NO_DEVICE).then_some(descriptor.size)
+}
+
 /// Whether the device that the descriptor `name` in `vm` binds is there, so that a chain over it can
 /// be read. Its presenter takes it away when the VMM's run is released, and the device that has its
 /// number then is another.
@@ -202,6 +237,19 @@ fn bind(
         op: "link a served device",
         path: &alias_path,
     })?;
+    describe(vm, alias, name, device, content).inspect_err(|_| {
+        let _ = fs::remove_file(&alias_path);
+    })
+}
+
+/// Writes the descriptor `name` of the device that `alias` leads to.
+fn describe(
+    vm: &VmDir,
+    alias: &str,
+    name: &str,
+    device: ExpectedDevice,
+    content: [u8; 32],
+) -> Result<()> {
     let descriptor = DeviceDescriptor {
         size: device.size,
         device_number: device.device_number,
@@ -216,7 +264,6 @@ fn bind(
     let written = fs::write(&staged, &bytes).and_then(|()| fs::rename(&staged, &path));
     if let Err(error) = written {
         let _ = fs::remove_file(&staged);
-        let _ = fs::remove_file(&alias_path);
         return Err(error).context(IoSnafu {
             op: "write a device descriptor",
             path: &path,

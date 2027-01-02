@@ -108,7 +108,7 @@ and lost, so that nobody tries it again without new evidence.
 | Hydration of running chains, bitmaps first and data newest first, so guests depend on no origin | [node/remote-process.md](../node/remote-process.md#the-hydration-pass) | M-34 |
 | Hot data held ahead of starts under a budget | [node/remote-process.md](../node/remote-process.md#hot-data) | M-302 |
 | Each served chain's metadata decoded once per process; checked chain documents cached | [node/memory/README.md](../node/memory/README.md#memory-chains) | goal |
-| The pager (off): spans of 64 pages cut at served pages, faults coalesced, zero faults answered in the loop, pieces installed without a wake and woken once | [node/memory/layers.md](../node/memory/layers.md#the-fault-loop) | goal |
+| The pager (off by default): spans of 64 pages cut at served pages, faults coalesced, zero faults answered in the loop, pieces installed without a wake and woken once | [node/memory/layers.md](../node/memory/layers.md#the-fault-loop) | goal |
 | Written pages from the dirty log, not pagemap | [node/memory/capture.md](../node/memory/capture.md) | M-57 |
 | The dirty log after the first capture of a guest that runs on | [node/memory/capture.md](../node/memory/capture.md#start-the-dirty-log-after-the-first-capture) | M-98 |
 | Captures written with `O_DIRECT`, no page cache charged | [node/memory/capture.md](../node/memory/capture.md#the-paused-capture) | M-30, M-56 |

@@ -537,7 +537,7 @@ pub struct RemoteMemorySettings {
     pub prefetch_pages: u32,
     /// A replacement remote process takes a pager's guest over.
     pub pager_recovery: bool,
-    /// The pager: no plan takes it while it is off.
+    /// The pager: it serves a guest's memory where the remote process presents no device.
     pub userfaultfd: Choice,
     /// The sparse chunk cache; shares `remote_block`'s where unset.
     pub sparse_cache_dir: Option<PathBuf>,

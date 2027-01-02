@@ -204,6 +204,7 @@ fn scratch_disks_join_the_vm_through_the_driver_and_leave_with_the_sandbox() {
             CaptureRequest {
                 dir: &snapshots,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(30),
             },
         )

@@ -33,7 +33,9 @@ LimitCORE=0
 # It checks its own thread bound at start.
 TasksMax=infinity
 NoNewPrivileges=yes
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_RESOURCE CAP_SYS_NICE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN CAP_IPC_LOCK
+# CAP_SYS_PTRACE: a start takes the userfaultfds of the guests that the process before it paged out
+# of their VMMs, and gives the right up before it reads anything else.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_SYS_RESOURCE CAP_SYS_NICE CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN CAP_IPC_LOCK
 
 [Install]
 WantedBy=multi-user.target

@@ -236,7 +236,7 @@ mod linux {
                     loop {
                         let report = Report {
                             faults: METRICS.faults(),
-                            read: pager.read_record().count(),
+                            read: pager.read_record().reads() as u64,
                             played: METRICS.pages_played(),
                             removed: pager.removed().count(),
                             discards: METRICS.ranges_removed(),
@@ -247,9 +247,10 @@ mod linux {
                 }
             };
             let receipt = dir.join("pager.armed.json");
+            let armed = || write_replacing(&receipt, b"{}");
             let vmm = VmmWatch::of(&peer).unwrap();
             tokio::select! {
-                end = pager.serve(Some(&receipt), !first, vmm.ended()) => {
+                end = pager.serve(Some(Box::new(armed)), !first, vmm.ended()) => {
                     assert_eq!(end.unwrap(), FaultEnd::VmmExited);
                 }
                 _ = report => {}

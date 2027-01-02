@@ -901,12 +901,14 @@ fn pause_steps<D: Driver + 'static>(
     // A VMM that dies meanwhile keeps its layout until the seal took the disks.
     let _release = core.hold_release(backend);
     let memory = core.assembly.memory_form(sandbox, generation);
+    let discards = core.assembly.memory_discards(sandbox, generation);
     let checkpointed = core.driver.checkpoint(
         operation,
         &live.vm,
         CaptureRequest {
             dir: &run.staging,
             memory,
+            discards: discards.as_deref(),
             deadline: Instant::now() + core.settings.hook_bound,
         },
     );

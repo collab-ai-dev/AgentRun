@@ -5,7 +5,8 @@ use agentrun_remote_reads::{Engine, EngineSettings};
 
 use super::{
     DiscoveryRecords, ProcessLock, RemoteUnit, STOP_FETCHES, apply_hints, bind_socket,
-    descriptor_need, end_within, raise_descriptor_limit, refuse_other_major, size_descriptor_table,
+    descriptor_need, end_within, give_up_tracing, raise_descriptor_limit, refuse_other_major,
+    size_descriptor_table,
 };
 use crate::testkit::content;
 
@@ -213,5 +214,30 @@ fn a_runtime_runs_no_more_work_at_once_than_the_bound_counts() {
     assert_eq!(
         most(&runtimes.device_reads, DEVICE_READS_BLOCKING + 3),
         DEVICE_READS_BLOCKING
+    );
+}
+
+// Only Linux has capabilities.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_thread_that_gave_up_tracing_has_every_other_right_it_had() {
+    use rustix::thread::{CapabilitySet, capabilities};
+    // A right is a thread's own: this one's ends with it.
+    let (before, after) = std::thread::spawn(|| {
+        let before = capabilities(None).unwrap();
+        give_up_tracing().unwrap();
+        (before, capabilities(None).unwrap())
+    })
+    .join()
+    .unwrap();
+    assert!(!after.permitted.contains(CapabilitySet::SYS_PTRACE));
+    assert!(!after.effective.contains(CapabilitySet::SYS_PTRACE));
+    assert_eq!(
+        before.permitted.difference(CapabilitySet::SYS_PTRACE),
+        after.permitted
+    );
+    assert_eq!(
+        before.effective.difference(CapabilitySet::SYS_PTRACE),
+        after.effective
     );
 }

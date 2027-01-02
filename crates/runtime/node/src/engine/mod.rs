@@ -1072,6 +1072,12 @@ impl<D: Driver + 'static> Engine<D> {
         self.core.assembly.offers_remote()
     }
 
+    /// Whether a restore reads its memory through the remote process now: from a device of its, or
+    /// by a pager where it presents none. As [`Engine::offers_remote`], it may block.
+    pub fn offers_remote_memory(&self) -> bool {
+        self.offers_remote() || self.core.assembly.pages_memory()
+    }
+
     /// The launches the launch ledger holds.
     pub fn launches_admitted(&self) -> usize {
         self.core.launch_ledger.lock().len()

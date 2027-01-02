@@ -508,6 +508,31 @@ fn the_firecracker_driver_is_composed_from_the_node_file_and_the_host() {
     }
     assert!(host_config.change_owners);
 
+    // A VMM opens the host's `userfaultfd` only on a node that pages guests.
+    let opened = |capabilities: &HostCapabilities| {
+        let inputs = BackendInputs {
+            configuration: &configuration,
+            owner_key: OwnerKey::from_bytes([7; 32]),
+            runtime: runtime.handle().clone(),
+            capabilities,
+            host: Some(&host),
+            netns: "/run/netns/ariso-abc".into(),
+        };
+        firecracker_config(&inputs).unwrap().1.ruleset.devices
+    };
+    assert_eq!(opened(&capabilities), [PathBuf::from("/dev/kvm")]);
+    let pages = HostCapabilities::decide(
+        Process::Control,
+        &[
+            (HostCapability::Landlock, None),
+            (HostCapability::Userfaultfd, Some(Setting::On)),
+        ],
+        &Present,
+        &CapabilityFamily::new(),
+    );
+    let devices = ["/dev/kvm", "/dev/userfaultfd"].map(PathBuf::from);
+    assert_eq!(opened(&pages.unwrap()), devices);
+
     // Without the host's facts, or with a binary that lacks a required flag, it is refused.
     let bare = BackendInputs {
         host: None,

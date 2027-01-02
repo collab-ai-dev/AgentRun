@@ -1262,6 +1262,7 @@ dependencies = [
  "agentrun-node-config",
  "agentrun-node-store",
  "agentrun-origin",
+ "agentrun-pager",
  "agentrun-placement-actor",
  "agentrun-publication",
  "agentrun-remote-reads",

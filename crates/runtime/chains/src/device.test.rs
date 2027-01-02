@@ -1,7 +1,10 @@
 use agentrun_block_sys::ExpectedDevice;
 use agentrun_cow::DeviceDescriptor;
 
-use super::{bind_device, check_bound, device_alias, device_stands, open_present};
+use super::{
+    MEMORY_DEVICE_ALIAS, bind_device, bind_paged_memory, check_bound, device_alias, device_stands,
+    open_present, paged_memory,
+};
 use crate::root::VmDir;
 
 #[test]
@@ -99,4 +102,28 @@ fn a_file_in_a_device_s_place_is_held_to_what_its_chain_says_of_the_device() {
     assert!(check_bound(dir.path(), "pinned.base", &short).is_err());
     std::fs::write(dir.path().join("torn.base"), b"torn").unwrap();
     assert!(check_bound(dir.path(), "torn.base", &whole).is_err());
+}
+
+/// A writer stands on a chain that a pager serves as on one whose device went: nothing opens it.
+#[test]
+fn a_paged_chain_is_named_by_its_size_and_content_and_no_device_presents_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let vm = VmDir::at(dir.path());
+    bind_paged_memory(&vm, "memory.base", 8 << 20, [5; 32]).unwrap();
+    let bytes = std::fs::read(vm.file("memory.base")).unwrap();
+    assert_eq!(DeviceDescriptor::decode(&bytes).unwrap().content, [5; 32]);
+    assert_eq!(paged_memory(&vm, "memory.base"), Some(8 << 20));
+    assert!(std::fs::symlink_metadata(vm.file(MEMORY_DEVICE_ALIAS)).is_ok());
+    assert!(!device_stands(&vm, "memory.base").unwrap());
+    // A device's descriptor, a file of memory and no file are no paged chain.
+    let device = ExpectedDevice {
+        device_number: 1,
+        size: 4096,
+        disk_sequence: 1,
+    };
+    let name = bind_device(&vm, 0, &dir.path().join("ublkb7"), device, [1; 32]).unwrap();
+    assert_eq!(paged_memory(&vm, &name), None);
+    std::fs::write(vm.file("image"), vec![0; 8192]).unwrap();
+    assert_eq!(paged_memory(&vm, "image"), None);
+    assert_eq!(paged_memory(&vm, "nothing"), None);
 }

@@ -3,8 +3,6 @@
 # says what is missing. `*` in a step stands for what the drill fills in. A listed step counts as
 # unported, neither passed nor failed; its line goes in the change that makes it run.
 any	the API server asks adapter profile *	0254
-linux-suites	node pager	0276
-linux-suites	pager takeover	0276
 managed-cell-acceptance	an enforcing round takes both orphans and leaves the archive	0270
 origin-populations	--prefault-threads *	0264
 origin-populations	--prefault-threads-node *	0264

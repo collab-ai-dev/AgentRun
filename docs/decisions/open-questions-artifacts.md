@@ -146,8 +146,8 @@ of requests in flight of each device a backing reads through, beside the count o
 
 ### The selected result outside a handoff
 
-[artifacts/encode.md](../artifacts/encode.md#the-selected-result) owes a pending encode only for a Diff capture, which no plan makes
-while the pager is off except a handoff's held capture. **Reading taken**: the node keeps the `memory_encodes` rows, settles them from
+[artifacts/encode.md](../artifacts/encode.md#the-selected-result) owes a pending encode only for a Diff capture, which is a handoff's
+held capture alone. **Reading taken**: the node keeps the `memory_encodes` rows, settles them from
 the row by the selected-result protocol under one singleflight per artifact (kill points E1 to E4), installs the artifact projection in
 the checkpoint's record (`memory_chain`) and the sandbox projection in the paused row's snapshot, and a kill of the paused sandbox ends
 its row. A held capture after rounds writes the row; its encoder is the publisher that encoded the rounds, for every caller and for the node's own worker.

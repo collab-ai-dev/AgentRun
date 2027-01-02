@@ -83,7 +83,7 @@ impl ErrorExt for PagerError {
 
 impl PagerError {
     /// A refusal of `what` for `reason`.
-    pub(crate) fn refused(what: &'static str, reason: impl Into<String>) -> Self {
+    pub fn refused(what: &'static str, reason: impl Into<String>) -> Self {
         RefusedSnafu {
             what,
             reason: reason.into(),

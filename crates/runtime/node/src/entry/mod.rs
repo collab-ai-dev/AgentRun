@@ -52,6 +52,7 @@ pub(crate) mod network_mend;
 pub(crate) mod owed_encodes;
 pub(crate) mod own_pauses;
 pub(crate) mod owners;
+pub(crate) mod paged;
 mod patch;
 pub(crate) mod pause;
 pub(crate) mod policy_update;

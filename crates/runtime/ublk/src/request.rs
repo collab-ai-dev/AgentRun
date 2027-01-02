@@ -23,7 +23,10 @@ use crate::spares::SpareShard;
 /// Linux error numbers a request is answered with (the kernel reads them, whatever the
 /// platform this code is tested on).
 pub mod errno {
+    pub const ENOENT: i32 = 2;
     pub const EIO: i32 = 5;
+    pub const ENXIO: i32 = 6;
+    pub const ENODEV: i32 = 19;
     pub const EINVAL: i32 = 22;
     pub const EROFS: i32 = 30;
     pub const EOPNOTSUPP: i32 = 95;

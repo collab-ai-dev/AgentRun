@@ -614,6 +614,8 @@ pub enum RestoredMemory {
     LayersDevice,
     /// The device of its chain.
     Device,
+    /// Nothing: a pager gives its guest each page of its chain.
+    Paged,
     /// The checkpoint's layers over their base.
     Layers,
     /// The checkpoint's own memory file.
@@ -630,6 +632,7 @@ impl RestoredMemory {
             RestoredMemory::PartDevice => "part-device",
             RestoredMemory::LayersDevice => "layers+device",
             RestoredMemory::Device => "device",
+            RestoredMemory::Paged => "paged",
             RestoredMemory::Layers => "layers",
             RestoredMemory::File => "file",
         }

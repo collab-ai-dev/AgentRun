@@ -777,8 +777,9 @@ fn memory_settings(configuration: &NodeConfiguration, lower_dax: bool) -> String
 }
 
 /// How a restore opens the memory that the remote process serves: a device of the shape that
-/// process keeps started ahead, which it reads from the same settings.
-fn memory_open(configuration: &NodeConfiguration) -> MemoryOpen {
+/// process keeps started ahead, which it reads from the same settings; or, with `pager`, no device
+/// where that process has a pager.
+fn memory_open(configuration: &NodeConfiguration, pager: bool) -> MemoryOpen {
     use agentrun_node_channel::records::backing::Playback as Played;
     use agentrun_node_config::Playback;
     let memory = &configuration.remote_memory;
@@ -802,6 +803,7 @@ fn memory_open(configuration: &NodeConfiguration) -> MemoryOpen {
             Playback::RecordedOrNewest => Played::RecordedOrNewest,
         },
         playback_budget_pages: playback_mib.saturating_mul((1 << 20) / 4_096),
+        pager,
     }
 }
 
@@ -1677,7 +1679,14 @@ impl<B: Backend> ControlProcess<B> {
         local.data_dirs = settings.data_dirs.clone();
         apply_disk_settings(&mut local, &configuration)
             .map_err(|error| DaemonError::component("read [local_cow]", BoxError::new(error)))?;
-        local.served_memory = memory_open(&configuration);
+        let pager = match agentrun_vmm_driver::Driver::capabilities(&driver).restore_pager {
+            agentrun_vmm_ir::Support::Yes => true,
+            agentrun_vmm_ir::Support::AfterProof => {
+                (qualified.capabilities).is_enabled(HostCapability::Userfaultfd)
+            }
+            agentrun_vmm_ir::Support::No => false,
+        };
+        local.served_memory = memory_open(&configuration, pager);
         local.probe_file_systems = real;
         let assembly: Arc<dyn StartAssembly> = Arc::new(
             LocalAssembly::open(local)

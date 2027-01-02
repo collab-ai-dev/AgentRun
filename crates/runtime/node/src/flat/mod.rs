@@ -79,6 +79,9 @@ pub struct PlannedMemory<'a> {
     /// The remote part of the closure's chain above a template pushed here, which the run maps
     /// from its device over the template's generations.
     pub part: Option<&'a RemotePart>,
+    /// The chain that a pager serves in place of the one that the checkpoint's record names: that
+    /// chain with the layers of the checkpoint's hold as its newest generation.
+    pub paged: Option<&'a crate::subsystems::ServedChain>,
 }
 
 /// The image a restore maps as its memory with no device, under the lease its start holds.

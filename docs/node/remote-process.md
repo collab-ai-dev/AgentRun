@@ -40,7 +40,9 @@ that the kernel pipes to, and for as long as a core is written the process holds
 
 3. Claim the hydration directories, `published/`, the peer imports and the records of backings and stocked
 devices for this boot of the host ([node/disks/roots.md](disks/roots.md#data-directories)), before the ruleset
-confines the process to them. The control process claims the first three too: the second finds them claimed.
+confines the process to them. The control process claims the first three too: the second finds them claimed. Then take the
+`userfaultfd` of each guest that an earlier process paged ([memory/layers.md](memory/layers.md#takeover)), give up
+`CAP_SYS_PTRACE`, and enter the process's own ruleset ([security/isolation.md](../security/isolation.md#the-rulesets-of-the-node-processes)).
 
 4. Lock `<run_dir>/remote.lock` with a POSIX record lock; another holder refuses the start (two
 processes would serve one address space twice). The kernel drops a record lock as it closes a dead

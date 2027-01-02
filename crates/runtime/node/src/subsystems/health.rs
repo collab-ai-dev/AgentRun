@@ -86,6 +86,7 @@ struct Beat {
     at: Instant,
     serving: bool,
     devices: bool,
+    pages: bool,
     unanswered: Duration,
     room_low: bool,
 }
@@ -148,6 +149,7 @@ impl RemoteHealth {
             at,
             serving: status.phase == wire::Phase::Serving as i32,
             devices: status.devices.is_some(),
+            pages: status.pages_memory,
             unanswered: Duration::from_millis(status.unanswered_ms),
             room_low: status.device_room_low,
         });
@@ -227,6 +229,13 @@ impl RemoteHealth {
     /// The judgement now.
     pub fn judged(&self) -> (Health, String) {
         self.judge(Instant::now())
+    }
+
+    /// Whether it serves now and pages guests' memory, with devices or without.
+    pub fn pages(&self) -> bool {
+        let (judged, _) = self.judged();
+        matches!(judged, Health::Serving | Health::NotServing)
+            && (self.seen.lock().beat).is_some_and(|beat| beat.serving && beat.pages)
     }
 
     /// Whether the last beat said that the host holds nearly as many ublk devices as its driver

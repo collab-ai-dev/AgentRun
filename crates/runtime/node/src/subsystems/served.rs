@@ -12,8 +12,9 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use agentrun_artifact_format::DiskChainDocument;
+use agentrun_artifact_format::{DiskChainDocument, PAGE_SIZE};
 use agentrun_chains::{ExpectedDevice, VmDir, bind_device};
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
@@ -22,11 +23,12 @@ use agentrun_node_channel::records::backing::{
     DevicePart, HeldBase, ImageReadsRef, LowerSpec, MemoryBackingSpec, MemoryDeviceSpec, Playback,
     RootfsBackingSpec,
 };
+use agentrun_vmm_driver::{GuestDiscards, GuestPager, PagedVmm};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
 use crate::subsystems::assembly::{RunningClosure, ServedClosure, ServedDisk};
-use crate::subsystems::backings::{BackingHold, BackingKind, ServedBackings};
+use crate::subsystems::backings::{BackingHold, BackingKind, ExpectedVmm, ServedBackings};
 use crate::subsystems::chain_documents;
 
 /// How a restore opens its memory. Its device's shape is the one that the remote process keeps
@@ -45,6 +47,9 @@ pub struct MemoryOpen {
     pub playback: Playback,
     /// The pages of it at most (`remote_memory.playback_budget_mib`).
     pub playback_budget_pages: u64,
+    /// Whether a pager serves a run's whole chain where the remote process offers one and presents
+    /// no device (`remote_memory.userfaultfd`, on a node whose VMM takes one).
+    pub pager: bool,
 }
 
 impl Default for MemoryOpen {
@@ -56,6 +61,7 @@ impl Default for MemoryOpen {
             fault_deadline_ms: 30_000,
             playback: Playback::RecordedOrNewest,
             playback_budget_pages: (1 << 30) / 4096,
+            pager: false,
         }
     }
 }
@@ -132,6 +138,7 @@ impl SentMemoryOpen<'_> {
         let served = answered?;
         let nodes = MemoryNodes {
             node: served.node.clone(),
+            paged: served.paged,
             descriptor: served.descriptor,
             base: served.base,
         };
@@ -142,6 +149,7 @@ impl SentMemoryOpen<'_> {
             run.closure
                 .get_or_insert_with(|| Arc::new(self.closure.clone()));
             run.memory_from = self.part.as_ref().map_or(0, PartOpen::reads_from);
+            run.paged = served.paged;
             run.memory.replace((backing, served.node, served.hold))
         };
         // A device opened beside the disks that the layout does not map: the run maps this
@@ -169,8 +177,11 @@ impl SentMemoryOpen<'_> {
 /// The nodes of a run's memory devices.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemoryNodes {
-    /// The device: the whole chain's, or a part's.
+    /// The device: the whole chain's, or a part's. Where a pager serves the whole chain, the
+    /// socket it takes the run's VMM at.
     pub node: PathBuf,
+    /// Whether a pager serves it, and no device.
+    pub paged: bool,
     /// A part's descriptor as the remote process wrote it.
     pub descriptor: Option<PathBuf>,
     /// The device of the generations below a part, where its device presents them.
@@ -278,6 +289,8 @@ pub(crate) fn images_to_serve(
 #[derive(Debug, Default)]
 struct ServedRun {
     memory: Option<(u64, PathBuf, Box<dyn BackingHold>)>,
+    /// A pager serves the memory: its path is the socket that the pager takes the VMM at.
+    paged: bool,
     /// The first generation of the chain whose data the memory device reads.
     memory_from: usize,
     roots: Vec<(u32, u64, Box<dyn BackingHold>)>,
@@ -316,6 +329,117 @@ impl Drop for KeptRoot {
     }
 }
 
+/// How often a start looks whether the pager of its guest went on. Each look costs the start at most
+/// this much.
+const PAGER_LOOK: Duration = Duration::from_micros(200);
+
+/// The pager that serves the memory of one run.
+#[derive(Debug)]
+pub(crate) struct RunPager {
+    runs: Arc<ServedRuns>,
+    sandbox: SandboxId,
+    generation: ExecutionGeneration,
+    /// Where it takes its VMM.
+    socket: PathBuf,
+}
+
+impl RunPager {
+    /// Looks at the backing until `reached` answers; refuses where it ended, or at `deadline`.
+    fn wait<T>(
+        &self,
+        what: &str,
+        deadline: Instant,
+        reached: impl Fn(&dyn BackingHold) -> Result<Option<T>, BoxError>,
+    ) -> Result<T, BoxError> {
+        let refused = |why: &str| {
+            BoxError::new(crate::error::EngineError::RemoteRefused {
+                what: what.to_owned(),
+                reason: why.to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            })
+        };
+        loop {
+            {
+                let runs = self.runs.runs.lock();
+                let run = runs.get(&(self.sandbox, self.generation.0));
+                let Some((_, _, hold)) = run.and_then(|run| run.memory.as_ref()) else {
+                    return Err(refused("its run is released"));
+                };
+                if let Some(found) = reached(hold.as_ref())? {
+                    return Ok(found);
+                }
+                if hold.ended() {
+                    return Err(refused("its backing ended"));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(refused("the start's time is over"));
+            }
+            std::thread::sleep(PAGER_LOOK);
+        }
+    }
+}
+
+impl GuestPager for RunPager {
+    fn arrive(&self, vmm: PagedVmm, deadline: Instant) -> Result<PathBuf, BoxError> {
+        let pid = i32::try_from(vmm.pid).map_err(|_| {
+            BoxError::new(crate::error::EngineError::invalid(format!(
+                "a VMM's process id {}",
+                vmm.pid
+            )))
+        })?;
+        let vmm = ExpectedVmm {
+            pid,
+            start_time: vmm.start_ticks,
+            uid: vmm.uid,
+        };
+        let told = std::cell::Cell::new(false);
+        self.wait("a pager's socket", deadline, |hold| {
+            if !told.replace(true) {
+                hold.expect_vmm(vmm)?;
+            }
+            // Renamed into its place once it listens.
+            let listens = std::fs::symlink_metadata(&self.socket).is_ok();
+            Ok(listens.then(|| self.socket.clone()))
+        })
+    }
+
+    fn armed(&self, deadline: Instant) -> Result<(), BoxError> {
+        self.wait("a pager's receipt", deadline, |hold| {
+            Ok(hold.armed_for()?.map(|_| ()))
+        })
+    }
+}
+
+/// What the paged guest of one run gave back. It outlives this process's memory of the run: the
+/// pager keeps its records on disk, and a restart finds them.
+#[derive(Debug)]
+pub(crate) struct RunDiscards {
+    runs: Arc<ServedRuns>,
+    sandbox: SandboxId,
+    generation: ExecutionGeneration,
+    /// The bytes of the guest's memory.
+    size: u64,
+}
+
+impl GuestDiscards for RunDiscards {
+    fn given_back(&self) -> Result<Vec<std::ops::Range<u64>>, BoxError> {
+        let pages = self.size.div_ceil(PAGE_SIZE);
+        let backings = &self.runs.backings;
+        let given = backings.given_back(self.sandbox, self.generation.0, pages)?;
+        let mut ranges: Vec<std::ops::Range<u64>> = Vec::new();
+        for page in given.iter_ones() {
+            let at = page * PAGE_SIZE;
+            match ranges.last_mut() {
+                Some(last) if last.end == at => last.end += PAGE_SIZE,
+                _ => ranges.push(at..at + PAGE_SIZE),
+            }
+        }
+        Ok(ranges)
+    }
+}
+
 /// The runs that stand on backings, by sandbox and generation, and the VMM each one runs in.
 #[derive(Debug)]
 pub(crate) struct ServedRuns {
@@ -351,6 +475,12 @@ impl ServedRuns {
     /// Whether backings serve now.
     pub(crate) fn serves(&self) -> bool {
         self.backings.serves()
+    }
+
+    /// Whether a pager serves the whole chain of a run that opens its memory now: only where the
+    /// process presents no device, whose pages every guest of a chain shares.
+    pub(crate) fn pages(&self) -> bool {
+        self.memory.pager && !self.backings.serves() && self.backings.pages()
     }
 
     /// Why backings are withdrawn now; none while they are not.
@@ -585,7 +715,8 @@ impl ServedRuns {
             prefetch_pages: 0,
             fault_deadline_ms: self.memory.fault_deadline_ms,
             take_over: None,
-            device: Some(MemoryDeviceSpec {
+            // A part lies over a base that the run maps: a device alone presents it.
+            device: (part.is_some() || !self.pages()).then(|| MemoryDeviceSpec {
                 queues: self.memory.queues,
                 queue_depth: self.memory.queue_depth,
                 max_io_bytes: self.memory.max_io_bytes,
@@ -733,7 +864,41 @@ impl ServedRuns {
         self.runs
             .lock()
             .get(&(sandbox, generation.0))
+            .filter(|run| !run.paged)
             .and_then(|run| run.memory.as_ref().map(|(_, node, _)| node.clone()))
+    }
+
+    /// What the guest of the run of `sandbox` at `generation` gave back, whose memory of `size`
+    /// bytes a pager serves.
+    pub(crate) fn discards(
+        self: &Arc<Self>,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        size: u64,
+    ) -> RunDiscards {
+        RunDiscards {
+            runs: Arc::clone(self),
+            sandbox,
+            generation,
+            size,
+        }
+    }
+
+    /// The pager of the memory of the run of `sandbox` at `generation`, where one serves it.
+    pub(crate) fn memory_pager(
+        self: &Arc<Self>,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Option<RunPager> {
+        let runs = self.runs.lock();
+        let run = (runs.get(&(sandbox, generation.0))).filter(|run| run.paged)?;
+        let (_, socket, _) = run.memory.as_ref()?;
+        Some(RunPager {
+            runs: Arc::clone(self),
+            sandbox,
+            generation,
+            socket: socket.clone(),
+        })
     }
 
     /// The VMM `backend_id` runs the run of `sandbox` at `generation`. A run this process

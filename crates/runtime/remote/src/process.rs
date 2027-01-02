@@ -232,6 +232,34 @@ pub fn forbid_dumps() -> Result<()> {
     }
 }
 
+/// Gives up the right to trace other processes, for good and for every thread that starts later: the
+/// process has one thread, and it has taken what it needs of the VMMs. Nothing off Linux.
+pub fn give_up_tracing() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::thread::{CapabilitySet, capabilities, set_capabilities};
+        let refused = |error: rustix::io::Errno| {
+            StartSnafu {
+                reason: format!("the right to trace is not given up: {error}"),
+            }
+            .build()
+        };
+        let mut sets = capabilities(None).map_err(refused)?;
+        for set in [
+            &mut sets.effective,
+            &mut sets.permitted,
+            &mut sets.inheritable,
+        ] {
+            set.remove(CapabilitySet::SYS_PTRACE);
+        }
+        set_capabilities(None, sets).map_err(refused)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
 /// Marks the process an I/O flusher, so its writes are not throttled behind the page cache it
 /// would clean. Nothing off Linux.
 pub fn mark_io_flusher() -> Result<()> {

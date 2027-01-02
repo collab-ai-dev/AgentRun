@@ -537,6 +537,8 @@ impl<D: Driver + 'static> Engine<D> {
         // backing restores memory from a file, decoded from the chain into the file the chain
         // stands for, and lays every disk out.
         let serves = core.assembly.offers_remote();
+        // A pager serves the memory chain of a process that presents no device too.
+        let serves_memory = serves || core.assembly.pages_memory();
         // A chained disk is served where the start allows it and the node serves, laid out
         // where the start allows assembly, and refused before any fetch otherwise.
         let serve_disks = serves && roots.served && remote.served.is_some();
@@ -554,7 +556,7 @@ impl<D: Driver + 'static> Engine<D> {
                     .with_subject(RefusalSubject::RootRealization(roots.subject())),
             ));
         }
-        let laid_memory = match (&remote.served, serves) {
+        let laid_memory = match (&remote.served, serves_memory) {
             (Some(served), false) => served.memory.as_ref().map(|chain| (served, chain)),
             _ => None,
         };
@@ -715,9 +717,13 @@ impl<D: Driver + 'static> Engine<D> {
                 None => chained.push((disk, document)),
             }
         }
-        let (laid_disks, served) = match (&remote.served, serves) {
+        let (laid_disks, served) = match (&remote.served, serves_memory) {
             (Some(served), true) => {
                 let mut served = served.clone();
+                if !serves {
+                    // No device presents an image: the start maps those that it decodes.
+                    served.images.clear();
+                }
                 let mut laid = Vec::new();
                 for (disk, document) in chained {
                     if !serve_disks {
@@ -762,9 +768,13 @@ impl<D: Driver + 'static> Engine<D> {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(error);
         }
-        if let Err(error) =
-            self.settle_diff_memory(operation, &staging, remote, laid_memory.as_ref(), serves)
-        {
+        if let Err(error) = self.settle_diff_memory(
+            operation,
+            &staging,
+            remote,
+            laid_memory.as_ref(),
+            serves_memory,
+        ) {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(error);
         }

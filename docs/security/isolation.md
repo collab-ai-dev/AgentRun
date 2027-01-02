@@ -84,7 +84,7 @@ revoke the old ceiling's policy version, which closes every running binding of i
 | Process | Account | Privilege |
 |---|---|---|
 | Control | root | Builds slots and the policy table; spawns VMMs; `NoNewPrivileges` and a `CapabilityBoundingSet` of what it uses (every VMM inherits that bound); no Landlock (it mounts slot namespaces and reaches VMMs an earlier process started) |
-| Remote | root | `NoNewPrivileges`, a bounding set; [a Landlock ruleset of its own](#the-rulesets-of-the-node-processes) |
+| Remote | root | `NoNewPrivileges`, a bounding set; `CAP_SYS_PTRACE` only until it has taken the `userfaultfd`s of the guests that the process before it paged ([takeover](../node/memory/layers.md#takeover)), before its ruleset and its first thread; [a Landlock ruleset of its own](#the-rulesets-of-the-node-processes) |
 | Network | `agentrun-net` | `CAP_NET_BIND_SERVICE`, `CAP_DAC_OVERRIDE`; `NoNewPrivileges`; `@system-service` system-call filter, with the three Landlock calls named beside it ([operations/units-and-manifests.md](../operations/units-and-manifests.md#node-units)); no namespace creation; [a Landlock ruleset of its own](#the-rulesets-of-the-node-processes) |
 | Egress workers | `agentrun-net`, transient units | `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_NET_BIND_SERVICE`; `NoNewPrivileges`; network namespaces only; [a Landlock ruleset each](#the-rulesets-of-the-node-processes) |
 | Public ingress | `agentrun-ingress` | No capability; `NoNewPrivileges`; read-only configuration |

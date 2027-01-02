@@ -53,9 +53,14 @@ fn remote_settings() -> NodeApiSettings {
     }
 }
 
+/// A remote process that presents devices, or none.
+fn serves(roots: bool, memory: bool) -> RemoteServes {
+    RemoteServes { roots, memory }
+}
+
 #[test]
 fn a_serving_remote_process_states_its_root_and_memory_served() {
-    let stated = sources(&remote_settings(), true);
+    let stated = sources(&remote_settings(), serves(true, true));
     assert_eq!(
         stated.memory_backends,
         [facts::MemoryBackend::Device as i32]
@@ -72,7 +77,7 @@ fn a_serving_remote_process_states_its_root_and_memory_served() {
 
 #[test]
 fn a_remote_process_that_is_down_withdraws_its_root_and_memory_alone() {
-    let stated = sources(&remote_settings(), false);
+    let stated = sources(&remote_settings(), serves(false, false));
     assert!(stated.memory_backends.is_empty());
     assert_eq!(
         stated.withdrawn_memory_backends,
@@ -89,12 +94,30 @@ fn a_remote_process_that_is_down_withdraws_its_root_and_memory_alone() {
 }
 
 #[test]
+fn a_remote_process_that_pages_guests_without_devices_serves_their_memory_alone() {
+    let stated = sources(&remote_settings(), serves(false, true));
+    assert_eq!(
+        stated.memory_backends,
+        [facts::MemoryBackend::Device as i32]
+    );
+    assert!(stated.withdrawn_memory_backends.is_empty());
+    assert_eq!(
+        stated.root_realizations,
+        [facts::RootRealization::Assembled as i32]
+    );
+    assert_eq!(
+        stated.withdrawn_root_realizations,
+        [facts::RootRealization::Served as i32]
+    );
+}
+
+#[test]
 fn a_node_that_states_nothing_remote_is_never_moved_by_the_remote_process() {
     assert!(!states_remote(&NodeApiSettings::default()));
     assert!(states_remote(&remote_settings()));
     assert_eq!(
-        sources(&NodeApiSettings::default(), false),
-        sources(&NodeApiSettings::default(), true)
+        sources(&NodeApiSettings::default(), serves(false, false)),
+        sources(&NodeApiSettings::default(), serves(true, true))
     );
 }
 
@@ -102,10 +125,10 @@ fn a_node_that_states_nothing_remote_is_never_moved_by_the_remote_process() {
 fn the_revision_moves_once_for_each_change_of_the_remote_process_and_of_the_network() {
     let revision = Revision::default();
     let v4 = || vec![internal::NodeNetworkRequirement::EgressConnectV4];
-    let at = |serves, reached| {
+    let at = |up, reached| {
         let away = Vec::new();
         let standing = Standing {
-            serves,
+            remote: serves(up, up),
             reached,
             away,
         };

@@ -48,10 +48,11 @@ local layer. No memory image is cloned, and no memory image is written out again
 
 A guest restored from a startup checkpoint, from a checkpoint on its node, from a flat image or over a memory device, and a
 booted guest, is mapped over a base, so every pause and fork source of it is Layered, except a startup build's capture,
-which is the base itself. A guest a pager serves (the pager is off, [layers.md](layers.md#the-pager)) is the one other case:
-its pause or fork source is a **Diff** over the chain it was paged from, whose given-back pages are the pager's published
-bitmap and its journal up to the stop's watermark and whose read record is the pages the pager served; it is encoded after
-the seal, as a handoff's Diff is ([artifacts/encode.md](../../artifacts/encode.md)).
+which is the base itself. A guest a pager serves (the pager is off by default, [layers.md](layers.md#the-pager)) is the one other case:
+its pause or fork source is Layered too, over a hole of the guest's size that stands for the chain it was paged from. Its first
+capture's given-back pages are the pager's published bitmap and its journal up to the stop's watermark, and its read record is the
+pages the pager served. A resume here, or the publication, encodes its layers as one generation over that chain
+([layers.md](layers.md#when-a-pager-serves)).
 
 ## Memory chains
 
@@ -145,7 +146,8 @@ device, and over a device. The planner offers both, mapped first:
 A part whose generations hold no page of data (the guest wrote zeros only, or gave memory back) has no device to present: such a
 chain is restored over the device of the whole chain.
 
-A restore of remote memory takes the **memory device**, the one remote memory backend. A restore the
+A restore of remote memory takes the **memory device**, the one remote memory backend; a node with a [pager](layers.md#when-a-pager-serves)
+and no device offers it under the same name. A restore the
 device cannot take (not qualified, a guest past the mapping bound) is refused `infeasible`, to be
 placed on another node. While the remote process is not serving, or the host's ublk devices are nearly
 all taken, the node starts with the device withdrawn: a restore that needs it is refused as retryable, and local

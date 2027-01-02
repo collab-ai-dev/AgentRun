@@ -103,8 +103,8 @@ namespace. No backend opens a TAP by name.
 ### Memory at restore
 
 `restore` takes one of: a local image (with its lineage), a memory device, or the layers the node
-planned over a base ([node/memory/layers.md](../node/memory/layers.md)); a pager arm exists for the
-pager, which no plan takes. Before `restore`, the control process may call `read_ahead` with the runs
+planned over a base ([node/memory/layers.md](../node/memory/layers.md)), or a pager, where the backend loads over one:
+the driver names its process to it, loads over the socket that it is given, and waits until the pager serves. Before `restore`, the control process may call `read_ahead` with the runs
 a guest restored from an image reads first; it is advice.
 
 | `restore.mode` | Firecracker | Cloud Hypervisor |

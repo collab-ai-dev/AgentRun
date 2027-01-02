@@ -91,6 +91,7 @@ impl NodeFeatures {
                 memory_shrink: false,
                 memory_device: false,
                 pmem_over_served_device: false,
+                pager: false,
             },
         }
     }

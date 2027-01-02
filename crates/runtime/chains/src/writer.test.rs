@@ -132,6 +132,48 @@ fn the_node_seals_a_writer_no_engine_holds_and_unseals_one_no_chain_links() {
     assert!(!is_sealed(&path).unwrap());
 }
 
+/// Nothing that the writer stands on is there: a pager gave its guest the chain below.
+#[test]
+fn blocks_are_marked_as_zero_where_the_parent_is_out_of_reach() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocks = 40_000u64;
+    let options = WriterOptions {
+        payload_cache: PayloadCache::PageCache,
+        ..WriterOptions::default()
+    };
+    let writer = Writer::create(
+        dir.path(),
+        "memory.cow",
+        ParentKind::DeviceDescriptor,
+        "memory.base",
+        blocks * BLOCK,
+        options,
+    )
+    .unwrap();
+    let layout = writer.header.layout();
+    let file = File::options().write(true).open(&writer.path).unwrap();
+    for block in [3, 7] {
+        let write = std::os::unix::fs::FileExt::write_all_at;
+        let (payload, map) = (layout.payload_offset, layout.map_offset());
+        write(&file, &[9; 4096], payload + block * BLOCK).unwrap();
+        write(&file, &[Ownership::Data.as_byte()], map + block).unwrap();
+    }
+    // More than one write of marks, and a block that the guest had written.
+    mark_zero(&writer.path, &[7..8, 100..39_000]).unwrap();
+    assert!(mark_zero(&writer.path, std::slice::from_ref(&(39_999..40_001))).is_err());
+    seal(&writer.path).unwrap();
+    let map = crate::index::sealed_map(&writer.path).unwrap();
+    let of = |ownership| map.owned().filter(move |(_, owned)| *owned == ownership);
+    assert_eq!(
+        of(Ownership::Data).map(|(at, _)| at).collect::<Vec<_>>(),
+        [3]
+    );
+    let zeros: Vec<u64> = of(Ownership::Zero).map(|(at, _)| at).collect();
+    assert_eq!((zeros[0], zeros[1], zeros.len()), (7, 100, 38_901));
+    // A sealed writer is the checkpoint's.
+    assert!(mark_zero(&writer.path, std::slice::from_ref(&(0..1))).is_err());
+}
+
 #[test]
 fn a_writer_stands_again_over_the_parent_of_the_one_that_was_sealed() {
     let dir = tempfile::tempdir().unwrap();

@@ -261,6 +261,7 @@ pub struct Cell {
     own_sources: bool,
     /// Whether the nodes serve their data plane over TLS alone.
     pub owner_tls: bool,
+    no_devices: bool,
 }
 
 /// The links between one node and its cell: its calls to the cell, and the cell's calls and
@@ -318,6 +319,8 @@ pub struct CellSetup {
     pub own_sources: bool,
     /// The nodes serve their data plane over TLS alone, and not in cleartext.
     pub owner_tls: bool,
+    /// The remote processes of the nodes find no device driver on the host.
+    pub no_devices: bool,
 }
 
 impl Default for CellSetup {
@@ -337,6 +340,7 @@ impl Default for CellSetup {
             later: 0,
             own_sources: false,
             owner_tls: false,
+            no_devices: false,
         }
     }
 }
@@ -777,6 +781,7 @@ impl Cell {
             links: Vec::new(),
             own_sources: setup.own_sources,
             owner_tls: setup.owner_tls,
+            no_devices: setup.no_devices,
         };
         for index in 0..cell.replicas.len() {
             cell.start_replica(index)?;
@@ -1335,6 +1340,7 @@ impl Cell {
             extra,
             trusts: self.own_sources.then(|| files.ca.clone()),
             origin: true,
+            no_devices: self.no_devices,
         };
         let mut node = Node::managed(
             setup,

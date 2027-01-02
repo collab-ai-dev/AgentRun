@@ -581,6 +581,12 @@ pub trait StartAssembly: Send + Sync {
         false
     }
 
+    /// Whether a pager of the remote process serves the whole memory chain of a run laid out now,
+    /// in place of a device: so it may where the process presents no device at all.
+    fn pages_memory(&self) -> bool {
+        false
+    }
+
     /// Whether a further start may stand on the remote process's devices now: it serves, and the
     /// host has room for its devices.
     fn offers_remote(&self) -> bool {
@@ -678,6 +684,26 @@ pub trait StartAssembly: Send + Sync {
         _sandbox: SandboxId,
         _generation: ExecutionGeneration,
     ) -> Option<PathBuf> {
+        None
+    }
+
+    /// The pager of the memory that the restore laid out for the run of `sandbox` at `generation`
+    /// runs on, where its closure's memory is served so; none maps it.
+    fn memory_pager(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Option<Box<dyn agentrun_vmm_driver::GuestPager>> {
+        None
+    }
+
+    /// Where the next capture of the run of `sandbox` at `generation` reads what its guest gave
+    /// back: none where no pager serves the run, or an earlier capture took its pages.
+    fn memory_discards(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Option<Box<dyn agentrun_vmm_driver::GuestDiscards>> {
         None
     }
 

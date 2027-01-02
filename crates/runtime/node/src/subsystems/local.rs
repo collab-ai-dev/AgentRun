@@ -43,6 +43,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use agentrun_artifact_format::MemoryChainDocument;
 use agentrun_chains::capture::link_base_into;
 use agentrun_chains::cut::{BaseSource, Drive, DriveUpdater, Served, served_by_seal};
 use agentrun_chains::index::{build_owners, index_fits, write_index};
@@ -1880,6 +1881,7 @@ impl LocalAssembly {
         let crate::flat::PlannedMemory {
             image: memory,
             part,
+            paged: whole,
         } = planned;
         // A recorder restores over the closure it was given, with no playback: it would record
         // its own playback.
@@ -1889,10 +1891,15 @@ impl LocalAssembly {
             None => self.settings.served_memory.playback,
         };
         let records = recording.is_some();
-        let served = match recording {
+        let mut served = match recording {
             Some(closure) => Some(closure),
             None => ServedClosure::read(checkpoint)?,
         };
+        // The run stands on the chain that has the checkpoint's own layers in it, and its next
+        // capture lies over that one.
+        if let (Some(closure), Some(chain)) = (&mut served, whole) {
+            closure.memory = Some(chain.clone());
+        }
         // A recorder maps its images as the build did; any other restore maps each image it does
         // not hold decoded from the device that serves it.
         let images = match &served {
@@ -1909,8 +1916,7 @@ impl LocalAssembly {
         let hold = self.open_hold(&name).ok();
         // The remote part the held memory chain holds, where it holds one: the run maps it from
         // its filled copy or its own device, never from the whole chain's.
-        let held = hold
-            .as_ref()
+        let held = (hold.as_ref().filter(|_| whole.is_none()))
             .and_then(|hold| held_part(hold, &memory_head(&name)));
         // What the captured run read first is what the next one reads first. The chain's own order
         // is that of whoever its publication recorded.
@@ -1976,16 +1982,18 @@ impl LocalAssembly {
         laps.lap("part");
         let spec = disks?;
         let mut early: EarlyMemory = None;
-        let mut device = None;
+        let (mut device, mut paged) = (None, None);
         if let Some((open, nodes)) = opened {
             let nodes = nodes?;
             match open {
                 Some(open) => early = Some((open, nodes)),
                 None => {
-                    device = served
-                        .as_ref()
-                        .and_then(|closure| closure.memory.as_ref())
-                        .map(|chain| (nodes.node, chain));
+                    let chain = (served.as_ref()).and_then(|closure| closure.memory.as_ref());
+                    if nodes.paged {
+                        paged = chain;
+                    } else {
+                        device = chain.map(|chain| (nodes.node, chain));
+                    }
                 }
             }
         }
@@ -2080,6 +2088,27 @@ impl LocalAssembly {
                 UnderPart::Device(Path::new(""), *part.chain.as_bytes()),
                 part,
             )?;
+            self.layered.lock().insert((sandbox, generation.0), layered);
+            return Ok(LaidOutRestore {
+                spec,
+                memory: RestoreMemory {
+                    image,
+                    lineage: Vec::new(),
+                },
+                mode: RestoreMode::Mmap,
+            });
+        }
+        // The pager gives a guest its chain's pages alone: layers that a hold keeps over the chain
+        // are to be a generation of the chain before its restore is laid out.
+        if let Some(chain) = paged {
+            if (hold.as_ref().filter(|_| whole.is_none())).is_some_and(|hold| {
+                fs::symlink_metadata(hold.dir().join(memory_head(&name))).is_ok()
+            }) {
+                return Err(invalid(format!(
+                    "the checkpoint {name} keeps layers over a chain that a pager serves"
+                )));
+            }
+            let layered = self.stand_on_pages(vm, chain)?;
             self.layered.lock().insert((sandbox, generation.0), layered);
             return Ok(LaidOutRestore {
                 spec,
@@ -2368,6 +2397,33 @@ impl LocalAssembly {
             self.settings.writer,
         )
         .map_err(chain_error("create a memory writer over a served device"))?;
+        Ok(LayeredMemory {
+            base: vm.file(agentrun_chains::MEMORY_DEVICE_ALIAS),
+            layers: Vec::new(),
+            runs: None,
+        })
+    }
+
+    /// Names `chain`, which a pager serves, as the memory base of `vm`, with a writer over it for
+    /// the next capture. Nothing is mapped: no layer, and a base that leads nowhere.
+    fn stand_on_pages(&self, vm: &VmDir, chain: &ServedChain) -> Result<LayeredMemory, BoxError> {
+        let document = MemoryChainDocument::decode(chain.manifest.as_bytes())
+            .map_err(|error| invalid(format!("a memory chain does not decode: {error}")))?;
+        let size = document
+            .total_pages()
+            .saturating_mul(agentrun_artifact_format::PAGE_SIZE);
+        let content = *chain.document.as_bytes();
+        agentrun_chains::bind_paged_memory(vm, MEMORY_BASE, size, content)
+            .map_err(chain_error("name a paged memory chain"))?;
+        agentrun_chains::Writer::create(
+            vm.path(),
+            MEMORY_WRITER,
+            ParentKind::DeviceDescriptor,
+            MEMORY_BASE,
+            size,
+            self.settings.writer,
+        )
+        .map_err(chain_error("create a memory writer over a paged chain"))?;
         Ok(LayeredMemory {
             base: vm.file(agentrun_chains::MEMORY_DEVICE_ALIAS),
             layers: Vec::new(),
@@ -3358,6 +3414,13 @@ impl LocalAssembly {
         given_back: &[std::ops::Range<u64>],
     ) -> Result<Option<runs::RunPlan>, BoxError> {
         let is_over_device = memory_on_device(dir);
+        if agentrun_chains::paged_memory(&VmDir::at(dir), MEMORY_BASE).is_some() {
+            // The pages below are the pager's alone. What the guest gave back is zero in the layer,
+            // or the next restore would find in it what the chain holds of the page.
+            agentrun_chains::mark_zero(writer, given_back)
+                .map_err(chain_error("mark the pages that a guest gave back"))?;
+            return Ok(None);
+        }
         if is_over_device
             && !agentrun_chains::device_stands(&VmDir::at(dir), MEMORY_BASE)
                 .map_err(chain_error("look for a memory chain's device"))?
@@ -4295,6 +4358,10 @@ impl StartAssembly for LocalAssembly {
         self.served.as_ref().is_some_and(|served| served.serves())
     }
 
+    fn pages_memory(&self) -> bool {
+        self.settings.layered_memory && self.served.as_ref().is_some_and(|served| served.pages())
+    }
+
     fn remote_withdrawn(&self) -> Option<String> {
         self.served.as_ref()?.withdrawn()
     }
@@ -4378,6 +4445,30 @@ impl StartAssembly for LocalAssembly {
         self.served
             .as_ref()
             .and_then(|served| served.memory_node(sandbox, generation))
+    }
+
+    fn memory_pager(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Option<Box<dyn agentrun_vmm_driver::GuestPager>> {
+        let pager = self.served.as_ref()?.memory_pager(sandbox, generation)?;
+        Some(Box::new(pager))
+    }
+
+    fn memory_discards(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Option<Box<dyn agentrun_vmm_driver::GuestDiscards>> {
+        let served = self.served.as_ref()?;
+        let dir = self.run_dir(sandbox, generation);
+        let size = agentrun_chains::paged_memory(&VmDir::at(&dir), MEMORY_BASE)?;
+        // A layer below the writer is an earlier capture's: a page that the guest gave back and
+        // wrote before it is in that layer.
+        let chain = DiskChain::from_writer(&dir, MEMORY_WRITER).ok()?;
+        (chain.sealed().is_empty())
+            .then(|| Box::new(served.discards(sandbox, generation, size)) as _)
     }
 
     fn running_closures(&self) -> Vec<crate::subsystems::RunningClosure> {

@@ -476,6 +476,7 @@ impl ServedBackings for LeasedBackings {
         Ok(crate::subsystems::ServedMemory {
             backing,
             node,
+            paged: false,
             descriptor: None,
             base: None,
             hold,
@@ -1018,4 +1019,94 @@ fn a_run_names_the_first_generation_whose_data_its_memory_device_reads() {
     assert_eq!(part(Some("/store/base.img")).reads_from(), 1);
     // With no base to map, the device under the part reads the generations below it.
     assert_eq!(part(None).reads_from(), 0);
+}
+
+/// The pages of a device are every guest's of its chain: a pager serves only where the remote process
+/// presents none, and the node asks for one. It serves one VMM, which it is told of once.
+#[test]
+fn a_pager_serves_a_whole_chain_where_no_device_presents_it() {
+    use agentrun_vmm_driver::{GuestPager as _, PagedVmm};
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    backings.pages.store(true, Ordering::SeqCst);
+    let of = |pager| {
+        let open = MemoryOpen {
+            pager,
+            ..MemoryOpen::default()
+        };
+        Arc::new(ServedRuns::new(
+            Arc::clone(&backings) as Arc<dyn ServedBackings>,
+            open,
+        ))
+    };
+    let (closure, play) = (closure(), MemoryPlay::default());
+    let generation = ExecutionGeneration(3);
+    // With devices the chain is a device's, though the node would take a pager.
+    let runs = of(true);
+    assert!(!runs.pages());
+    let opened = runs.open_memory(sandbox(), ExecutionGeneration(2), &closure, &play, None);
+    assert!(!opened.unwrap().unwrap().paged);
+    assert!(
+        runs.memory_pager(sandbox(), ExecutionGeneration(2))
+            .is_none()
+    );
+
+    backings.no_devices.store(true, Ordering::SeqCst);
+    // A node that does not ask for a pager takes none, whatever the process offers.
+    assert!(!of(false).pages());
+    assert!(runs.pages());
+    let opened = runs.open_memory(sandbox(), generation, &closure, &play, None);
+    let nodes = opened.unwrap().unwrap();
+    assert!(nodes.paged);
+    assert_eq!(runs.memory_node(sandbox(), generation), None);
+    let pager = runs.memory_pager(sandbox(), generation).unwrap();
+    let soon = || Instant::now() + Duration::from_millis(20);
+    // No VMM came: nothing is armed.
+    assert!(pager.armed(soon()).is_err());
+    let vmm = PagedVmm {
+        pid: 77,
+        start_ticks: 5,
+        uid: 0,
+    };
+    assert_eq!(pager.arrive(vmm, soon()).unwrap(), nodes.node);
+    pager.armed(soon()).unwrap();
+
+    let sent = backings.memory.lock();
+    let whole: Vec<bool> = sent.iter().map(|spec| spec.device.is_none()).collect();
+    assert_eq!(whole, [false, true]);
+}
+
+#[test]
+fn a_start_hears_at_once_that_its_pager_ended() {
+    use agentrun_vmm_driver::GuestPager as _;
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let backings = Arc::new(FakeBackings {
+        dir: dir.path().to_path_buf(),
+        ..FakeBackings::default()
+    });
+    backings.pages.store(true, Ordering::SeqCst);
+    backings.no_devices.store(true, Ordering::SeqCst);
+    let open = MemoryOpen {
+        pager: true,
+        ..MemoryOpen::default()
+    };
+    let runs = Arc::new(ServedRuns::new(
+        Arc::clone(&backings) as Arc<dyn ServedBackings>,
+        open,
+    ));
+    let (closure, play) = (closure(), MemoryPlay::default());
+    let generation = ExecutionGeneration(3);
+    runs.open_memory(sandbox(), generation, &closure, &play, None)
+        .unwrap();
+    let pager = runs.memory_pager(sandbox(), generation).unwrap();
+    backings.ended.store(true, Ordering::SeqCst);
+    let asked = Instant::now();
+    let refused = pager.armed(asked + Duration::from_secs(60)).unwrap_err();
+    assert!(refused.to_string().contains("ended"), "{refused}");
+    assert!(asked.elapsed() < Duration::from_secs(30));
 }

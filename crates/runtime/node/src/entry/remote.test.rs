@@ -1176,12 +1176,18 @@ fn a_node_that_serves_no_memory_refuses_a_chain_that_does_not_decode_before_any_
 /// A memory chain of `pages` zero pages encoded into the node's publication store, as a peer
 /// import installs one: its manifest text.
 fn stored_memory_chain(node: &FakeNode, artifact: ArtifactId, pages: u64) -> String {
+    stored_chain_of(
+        node,
+        artifact,
+        &vec![0; usize::try_from(pages).unwrap() * 4096],
+    )
+}
+
+/// The chain of one generation of `memory`, whose objects the node holds.
+fn stored_chain_of(node: &FakeNode, artifact: ArtifactId, memory: &[u8]) -> String {
     let work = tempfile::tempdir().unwrap();
     let image = work.path().join("memory");
-    std::fs::File::create(&image)
-        .unwrap()
-        .set_len(pages * 4096)
-        .unwrap();
+    std::fs::write(&image, memory).unwrap();
     let state = work.path().join("state");
     std::fs::write(&state, b"vm state").unwrap();
     let store = agentrun_publication::store::PublicationStore::open(
@@ -1195,7 +1201,7 @@ fn stored_memory_chain(node: &FakeNode, artifact: ArtifactId, pages: u64) -> Str
             state: &state,
             regions: &[agentrun_artifact_format::Region {
                 guest_base: 0,
-                len: pages * 4096,
+                len: memory.len() as u64,
             }],
             vmm: agentrun_artifact_format::VmmIdentity {
                 backend: "simulated".to_owned(),
@@ -2308,4 +2314,46 @@ fn a_fetched_closure_comes_to_the_home_of_its_template() {
     let id = start(&other, &disk);
     assert_eq!(placed(&node, &other, id), second);
     assert!(decoded_images(&node).is_empty());
+}
+
+/// A node whose remote process presents no device and pages guests' memory: the chain is served all
+/// the same, the disk is laid out, and the VMM is given the pager.
+#[test]
+fn a_node_without_devices_pages_the_memory_and_lays_the_disk_out() {
+    let node = FakeNode::served_layered();
+    node.backings.pages.store(true, Ordering::SeqCst);
+    node.backings.no_devices.store(true, Ordering::SeqCst);
+    let (mut remote, disk, drive) = published_served(&node);
+    // Memory of zeros alone would be an empty image here, and no page of it asked for.
+    let mut memory = vec![0; 256 * 4096];
+    memory[3 * 4096..][..4096].fill(7);
+    let chain = stored_chain_of(&node, remote.artifact_id, &memory);
+    if let Some(served) = remote.served.as_mut() {
+        served.memory = Some(ServedChain {
+            document: agentrun_identity::ObjectDigest::of_bytes(chain.as_bytes()),
+            manifest: chain,
+        });
+    }
+    let id = sandbox();
+    let created = (node.engine())
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+        )
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    assert!(node.backings.roots.lock().is_empty());
+    let calls = node.host.calls();
+    let record = crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id);
+    let closure = PathBuf::from(&record.unwrap().directory);
+    let served = crate::subsystems::ServedClosure::read(&closure).unwrap();
+    let opened = node.backings.memory.lock();
+    assert_eq!(opened.len(), 1, "{calls:?}");
+    assert!(opened[0].device.is_none());
+    assert!(calls.contains(&"restore over a pager"), "{calls:?}");
+    let served = served.unwrap();
+    assert!(served.disks.is_empty() && served.images.is_empty());
+    assert!(served.memory.is_some());
+    assert!(closure.join(image_name(drive)).is_file());
 }

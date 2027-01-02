@@ -466,6 +466,7 @@ impl SimBackend {
             } else {
                 request.memory
             },
+            discards: None,
             ..*request
         };
         self.check_memory_form(vm, request, operation)?;

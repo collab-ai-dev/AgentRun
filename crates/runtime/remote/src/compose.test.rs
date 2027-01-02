@@ -106,6 +106,7 @@ fn composition(root: &Path, origin: bool) -> Composition {
         cell: None,
         device_reads: None,
         background: None,
+        left_guests: Arc::default(),
     }
 }
 

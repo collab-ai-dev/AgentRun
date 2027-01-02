@@ -1455,7 +1455,7 @@ async fn a_backing_s_broker_reads_under_the_driver_s_terms() {
         ..DriverSettings::default()
     };
     let (driver, _) = driver_with(dir.path(), Arc::new(Kernel::default()), settings);
-    let broker = driver
+    let broker = (driver.reading)
         .broker_for(agentrun_remote_reads::BrokerKind::Memory, None, None, None)
         .unwrap();
     let settings = broker.settings();
@@ -1480,7 +1480,7 @@ async fn only_the_open_that_founds_an_image_device_has_what_plays_it_back() {
         let records = dir.path().join(format!("member-{backing}"));
         std::fs::create_dir_all(&records).unwrap();
         off_runtime(move || {
-            let broker = driver
+            let broker = (driver.reading)
                 .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
                 .unwrap();
             let ctx = member(&records, None, backing);
@@ -1546,7 +1546,7 @@ async fn an_image_plays_back_its_record_in_the_document_the_spec_names_else_its_
         digest: name.to_string(),
         size: reads.bytes().len() as u64,
     };
-    let broker = driver
+    let broker = (driver.reading)
         .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
         .unwrap();
     // The document is read ahead of the startup class, whatever fills wait while a guest reads.
@@ -1652,7 +1652,7 @@ async fn the_images_of_a_start_are_played_back_together_and_once() {
     });
     let (first, _) = open_images(&driver, dir.path(), &spec, 1);
     let first = first.unwrap();
-    let broker = driver
+    let broker = (driver.reading)
         .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
         .unwrap();
     // The layer's data begins after its header of 4 KiB.
@@ -1732,7 +1732,7 @@ async fn a_disk_whose_base_is_founded_plays_back_its_chain_s_first_reads_once() 
         let mut spec = crate::testkit::root_spec(dir.path(), 1, "i");
         spec.manifest = text.clone();
         let first = open_images(&driver, dir.path(), &spec, 1).0.unwrap();
-        let broker = driver
+        let broker = (driver.reading)
             .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
             .unwrap();
         // The layer's data begins after its header of 4 KiB.
@@ -1856,7 +1856,7 @@ async fn a_restore_asks_its_origin_for_what_it_always_did_and_for_no_byte_twice(
         let backings: Vec<_> = (opens.into_iter())
             .map(|open| open.join().unwrap().unwrap())
             .collect();
-        let broker = driver
+        let broker = (driver.reading)
             .broker_for(agentrun_remote_reads::BrokerKind::Disk, None, None, None)
             .unwrap();
         let until = std::time::Instant::now() + Duration::from_secs(10);
@@ -2362,7 +2362,7 @@ async fn a_new_process_gives_every_backing_its_devices_again() {
     // The device below the part is one of its own: the whole chain has a generation more.
     assert!(devices[2].base.is_some() && devices[2].base != devices[0].device);
     assert_eq!(
-        driver.generations.len(),
+        driver.reading.generations.len(),
         2,
         "three devices of one chain hold it once"
     );

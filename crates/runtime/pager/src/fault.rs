@@ -16,7 +16,6 @@
 
 use std::ops::Range;
 use std::os::fd::AsRawFd;
-use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -36,9 +35,10 @@ use crate::geometry::Regions;
 use crate::inflight::{Claim, InFlight};
 use crate::metrics::PagerMetrics;
 use crate::playback::windows;
+use crate::reads::ReadRecord;
 use crate::sets::PageSet;
 use crate::span::{Span, SpanSource, plan_span};
-use crate::succession::{ReadingMark, RemovalJournal, write_replacing};
+use crate::succession::{ReadingMark, RemovalJournal};
 
 /// Events read at most at once.
 pub const EVENTS_PER_READ: usize = 64;
@@ -104,6 +104,10 @@ pub struct PlaybackInstall {
     pub at_once: usize,
 }
 
+/// What a pager calls once, just before its first wait: who waits for its receipt may let the guest
+/// run from then on.
+pub type Arming<'a> = Box<dyn FnOnce() -> Result<()> + Send + 'a>;
+
 /// How a pager ended without failing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultEnd {
@@ -119,7 +123,7 @@ pub struct Pager<F: FaultSource> {
     regions: Regions,
     removed: PageSet,
     served: PageSet,
-    read_record: PageSet,
+    reads: Arc<ReadRecord>,
     inflight: Arc<InFlight>,
     // Data installs take it for read, removals for write: the install-time removal check is
     // the one ordering point between a copy resolved before a discard and the discard.
@@ -188,7 +192,7 @@ impl<F: FaultSource> Pager<F> {
         Ok(Arc::new(Pager {
             removed: PageSet::new(pages),
             served: PageSet::new(pages),
-            read_record: PageSet::new(pages),
+            reads: Arc::new(ReadRecord::behind(pages, &parts.playback.plan)),
             inflight: InFlight::new(),
             install: RwLock::new(()),
             journal: Mutex::new(parts.journal),
@@ -220,9 +224,9 @@ impl<F: FaultSource> Pager<F> {
         &self.served
     }
 
-    /// The data pages served: the read record.
-    pub fn read_record(&self) -> &PageSet {
-        &self.read_record
+    /// The data pages that the guest read first, in order, behind what is played back to it.
+    pub fn read_record(&self) -> &Arc<ReadRecord> {
+        &self.reads
     }
 
     /// Wakes every registered region: a fault a predecessor read and never answered is sent
@@ -236,20 +240,21 @@ impl<F: FaultSource> Pager<F> {
         Ok(())
     }
 
-    /// The fault loop. `receipt`, where given, is published just before the first wait; a
-    /// takeover wakes every region after it and plays nothing back. It ends once `vmm_ended` does:
-    /// the descriptor says nothing of an address space that is gone while this process holds it.
+    /// The fault loop. `armed`, where given, is called just before the first wait, and a failure of
+    /// it ends the loop; a takeover wakes every region after it and plays nothing back. It ends once
+    /// `vmm_ended` does: the descriptor says nothing of an address space that is gone while this
+    /// process holds it.
     pub async fn serve(
         self: &Arc<Self>,
-        receipt: Option<&Path>,
+        armed: Option<Arming<'_>>,
         takeover: bool,
         vmm_ended: impl Future<Output = ()>,
     ) -> Result<FaultEnd> {
         let fd = F::readable(&self.uffd).context(IoSnafu {
             op: "register the userfaultfd",
         })?;
-        if let Some(path) = receipt {
-            write_replacing(path, b"{\"armed\":true}")?;
+        if let Some(armed) = armed {
+            armed()?;
         }
         // Ends with the loop, however that ends.
         let mut playback = JoinSet::new();
@@ -582,7 +587,6 @@ impl<F: FaultSource> Pager<F> {
                         let done = out.done / PAGE_SIZE;
                         if done > 0 {
                             self.served.insert(page..page + done);
-                            self.read_record.insert(page..page + done);
                             installed += done;
                             page += done;
                         }
@@ -612,6 +616,7 @@ impl<F: FaultSource> Pager<F> {
         if installed > 0 {
             // The pages already installed are woken however the span ended.
             let _ = self.uffd.wake(host, installed * PAGE_SIZE);
+            self.reads.record(span.first, installed);
             self.metrics.served(installed);
         }
         match stop {

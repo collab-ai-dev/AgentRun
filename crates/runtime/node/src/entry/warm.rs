@@ -1192,6 +1192,7 @@ impl<D: Driver + 'static> Engine<D> {
             // The stock's build limits.
             limits: Some(resuming.record.limits()),
             part: None,
+            artifact: (resuming.record.snapshot.as_ref()).map(|snapshot| snapshot.artifact_id),
             // The take's own: what the restore says needs no second connection.
             idle_reclaim: options.idle_reclaim,
             admit: &|| {

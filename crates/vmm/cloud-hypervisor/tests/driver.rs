@@ -1186,6 +1186,7 @@ fn a_snapshot_pauses_captures_cuts_and_resumes() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1286,6 +1287,7 @@ fn a_capture_that_fails_after_the_pause_resumes_the_guest() {
     let request = CaptureRequest {
         dir: &dir,
         memory: MemoryForm::Image,
+        discards: None,
         deadline: Instant::now() + Duration::from_secs(10),
     };
     let error = node.driver.snapshot(op(), &vm, request).unwrap_err();
@@ -1308,6 +1310,7 @@ fn a_capture_that_fails_after_the_pause_resumes_the_guest() {
             &vm,
             CaptureRequest {
                 memory: MemoryForm::Diff,
+                discards: None,
                 ..request
             },
         )
@@ -1336,6 +1339,7 @@ fn a_capture_refuses_what_its_vmm_left_in_the_staging_directory() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1371,6 +1375,7 @@ fn a_capture_into_a_staging_directory_seals_under_its_checkpoint_s_name() {
             CaptureRequest {
                 dir: &odd,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1421,6 +1426,7 @@ fn snapshot_of(
             CaptureRequest {
                 dir: &dir,
                 memory,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1506,6 +1512,7 @@ fn a_capture_with_no_writer_or_a_sealed_one_is_refused_before_the_pause() {
     let request = CaptureRequest {
         dir: &dir,
         memory: MemoryForm::Layered,
+        discards: None,
         deadline: Instant::now() + Duration::from_secs(10),
     };
     let error = node.driver.snapshot(op(), &vm, request).unwrap_err();
@@ -1533,6 +1540,7 @@ fn a_failed_image_capture_leaves_no_image() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1556,6 +1564,7 @@ fn a_held_capture_seals_in_place_and_resume_held_runs_it_on_a_child() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1612,6 +1621,7 @@ fn a_checkpoint_whose_vmm_dies_in_its_seal_is_sealed_by_the_node_and_stands() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1647,6 +1657,7 @@ fn a_checkpoint_stops_its_vm_and_its_caller_ends_it() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -1672,6 +1683,7 @@ fn checkpoint_into(
     let request = CaptureRequest {
         dir,
         memory: MemoryForm::Image,
+        discards: None,
         deadline: Instant::now() + Duration::from_secs(10),
     };
     node.driver.checkpoint(op(), vm, request)
@@ -1840,6 +1852,7 @@ fn checkpoint_of_guest(node: &Node, description: &VmDescription) -> PathBuf {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -2378,6 +2391,7 @@ fn a_guest_with_a_filesystem_is_restored_by_a_copy_and_its_device_added_after() 
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -2648,6 +2662,7 @@ fn held_capture(node: &Node, vm: &ChVm, dir: &Path) -> agentrun_vmm_driver::Capt
             CaptureRequest {
                 dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -2814,6 +2829,7 @@ fn a_failed_capture_after_rounds_gives_them_back_and_leaves_no_diff() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )
@@ -2842,6 +2858,7 @@ fn a_failed_capture_after_rounds_gives_them_back_and_leaves_no_diff() {
             CaptureRequest {
                 dir: &dir,
                 memory: MemoryForm::Image,
+                discards: None,
                 deadline: Instant::now() + Duration::from_secs(10),
             },
         )

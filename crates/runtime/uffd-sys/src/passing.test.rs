@@ -69,6 +69,18 @@ fn a_descriptor_is_found_by_its_link() {
 }
 
 #[test]
+fn a_link_that_cannot_be_read_is_not_told_as_none() {
+    let dir = tempfile::tempdir().unwrap();
+    // No link: `read_link` refuses it, as the kernel does for a process that may not be traced.
+    std::fs::write(dir.path().join("4"), "").unwrap();
+    let path = dir.path().to_str().unwrap();
+    let error = find_link(path, USERFAULTFD_LINK).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    std::os::unix::fs::symlink(USERFAULTFD_LINK, dir.path().join("7")).unwrap();
+    assert_eq!(find_link(path, USERFAULTFD_LINK).unwrap(), 7);
+}
+
+#[test]
 fn a_process_without_one_is_told_from_one_that_holds_a_userfaultfd() {
     // A child, for the other tests of this process open descriptors of their own meanwhile.
     let mut child = std::process::Command::new("cat")

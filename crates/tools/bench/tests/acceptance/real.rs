@@ -663,6 +663,20 @@ pub fn remove_network_names(node: &str) {
     }
 }
 
+/// The unit that runs the remote process.
+const REMOTE_UNIT: &str = include_str!("../../../../../deploy/systemd/agentrund-remote.service");
+
+/// The bounding set that `unit` leaves its process, as `setpriv` takes it.
+fn bounding_set(unit: &str) -> String {
+    let named = unit
+        .lines()
+        .filter_map(|line| line.strip_prefix("CapabilityBoundingSet="));
+    let rights = named
+        .flat_map(str::split_whitespace)
+        .map(|right| format!(",+{}", right.trim_start_matches("CAP_").to_lowercase()));
+    format!("-all{}", rights.collect::<String>())
+}
+
 /// How a node's process is started.
 #[derive(Clone, Copy, Debug)]
 enum Launch<'a> {
@@ -671,6 +685,9 @@ enum Launch<'a> {
     Root(Option<&'a Path>),
     /// As root, stopped before its `exec` until a debugger continues it.
     Stopped,
+    /// As root with the rights of the remote process's unit, in a mount namespace whose
+    /// `/dev/ublk-control` takes no command.
+    NoDevices,
     /// As the network account of this UID.
     Net(u32),
 }
@@ -701,6 +718,13 @@ impl Proc {
     /// process before the daemon runs, and continues it.
     pub fn spawn_stopped(args: &[&str], log: &Path, notify: Option<&Path>) -> Result<Proc, String> {
         Proc::spawn_as(args, log, notify, Launch::Stopped)
+    }
+
+    /// Starts the remote process with `args` as its unit does on a host without the driver of devices
+    /// in user space: in a mount namespace of its own, where the driver's control file is one that
+    /// takes no command.
+    pub fn spawn_without_devices(args: &[&str], log: &Path) -> Result<Proc, String> {
+        Proc::spawn_as(args, log, None, Launch::NoDevices)
     }
 
     /// The network process, run as its unit runs it: the network account, with
@@ -752,6 +776,19 @@ impl Proc {
             Launch::Stopped => {
                 let mut command = Command::new("bash");
                 command.args(["-c", r#"kill -STOP "$$"; exec "$@""#, "_"]);
+                command.arg(&kit.agentrund);
+                command
+            }
+            Launch::NoDevices => {
+                let mut command = Command::new("unshare");
+                command.args(["--mount", "--propagation", "private", "bash", "-c"]);
+                // A host without the driver has no such file to lay another over.
+                command.arg(
+                    r#"f=/dev/ublk-control; [ ! -e $f ] || mount --bind /dev/zero $f || exit; exec "$@""#,
+                );
+                // With no right that its unit does not leave it.
+                command.args(["_", "setpriv", "--no-new-privs", "--bounding-set"]);
+                command.arg(bounding_set(REMOTE_UNIT)).arg("--");
                 command.arg(&kit.agentrund);
                 command
             }

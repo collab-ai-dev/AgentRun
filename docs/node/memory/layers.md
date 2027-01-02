@@ -139,8 +139,8 @@ process when its base and layers are local.
 Each restore logs one line at `info`, `a restore's memory is mapped`, with the sandbox, the flat image it maps (if
 any) and `memory`: `image+part` (a flat image with the filled part of the chain's newer generations laid over it),
 `image+part-device` (a flat image with a device of those generations over it), `image`, `part-device`,
-`layers+device` (the checkpoint's layers over the closure's device), `device`, `layers`, or `file` (the checkpoint's
-own memory file).
+`layers+device` (the checkpoint's layers over the closure's device), `device`, `paged` (a [pager](#the-pager) serves the whole chain),
+`layers`, or `file` (the checkpoint's own memory file).
 
 A restore may advise how the kernel reads the base: `random` while at least `burst_restores_at`
 restores of the driver are unanswered, `normal` after the burst, for wholly local memory; a memory that
@@ -451,17 +451,47 @@ time against 389-528 ms reading around; with 8 guests on a device, 1,585 against
 
 ## The pager
 
-A `userfaultfd` pager in the remote process can serve a whole memory chain to a VMM. It is built and
-**off**: no plan takes it (`remote_memory.userfaultfd = off`). It is kept, with its protocol, for a later use, so it is
-specified here in full.
+A `userfaultfd` pager in the remote process serves a whole memory chain to a VMM, on a host that has no device for it. It is
+**off** by default (`remote_memory.userfaultfd = off`).
+
+### When a pager serves
+
+A start takes a pager where all of this holds, and a device or local files otherwise:
+
+1. The setting is `auto` or `on`, and the host's proof found a `userfaultfd`. With `on`, a host without one is refused with the
+kernel's reason.
+
+2. The backend loads a snapshot over a pager: Firecracker does, Cloud Hypervisor does not.
+
+3. The remote process serves, says in its status that it pages guests, and presents no device. The pages of a device are
+shared by every guest of its chain and a pager's are each guest's own, so a device is always taken first.
+
+4. The checkpoint's closure names its memory as a chain. Such a node fetches a published closure as one with devices does, except
+that its disks are laid out and its overlay images are decoded here.
+
+A pager gives its guest the pages of one chain, and the VMM maps no layer over them. So a resume here of a checkpoint that keeps
+memory layers over such a chain first encodes those layers as one more generation of the chain, as the
+checkpoint's publication does, into the node's publication store; where that publication already wrote the chain, it is taken from there. The
+remote process reads the new generation from that store and the ones below it from wherever they are. The run's record names the new
+chain, and the run's next capture lies over that one. Once no run and no checkpoint stands on the chain, its objects go with the other
+objects of the store that nobody names.
+
+A capture of a paged guest writes a layer with the pages that the guest wrote, by KVM's dirty log
+([capture.md](capture.md#start-the-dirty-log-after-the-first-capture)). Nothing below the layer can be read by the control process, so
+its seal joins no runs; what the guest gave back before the run's first capture is the layer's as zero
+([capture.md](capture.md#given-back-ranges)).
+
+A paged run ends when its backing ends: a fault that cannot be served must not wait for ever. A remote process that is replaced takes
+the guest over ([takeover](#takeover)).
 
 ### Arming
 
 1. The control process opens the backing and returns at once: the bootstrap (every generation's bitmaps, fetched
 concurrently) overlaps the VMM's start. The bootstrap and the listener have 120 s; the backing's open has 120 s.
 
-2. Once the VMM process exists, the control process sends the peer it expects: pid, start time, uid. The backing binds
-only after that, so its socket never exists before there is a peer to check.
+2. Once the VMM process exists, the driver names it to the control process, which sends the peer it expects: pid, start time,
+uid. The backing binds only after that, so its socket never exists before there is a peer to check. The start looks for the
+socket every 200 µs, and links it into the VM's run directory under a short name of its own, which is what the load names.
 
 3. It binds under a staging name (the final name with its last byte replaced by `~`, or by `#` where it already ends in
 `~`, so the name is never longer than the checked `sun_path`), sets mode 0600, gives it to the VMM's uid and renames it
@@ -482,7 +512,8 @@ exactly the image's bytes.
 6. It writes the VMM's identity and regions (`pager.vm.json`) before it serves, then starts the succession records.
 
 7. The fault loop publishes the armed receipt (`pager.armed.json`) just before its first wait. The control process waits
-at most 60 s for it, and no vCPU runs before it.
+for it once the load answered, at most until the start's deadline, and no vCPU runs before it. A backing that ends meanwhile
+fails the start at once.
 
 8. The pager keeps its end of the VMM's socket open and never reads it again: closing it would tell the VMM its handler is
 gone.
@@ -606,10 +637,15 @@ rename, and then the journal begins again. The mark is set meanwhile, so that no
 and whoever reads both reads **the journal first**: what it no longer holds, the bitmap does. A process that ends between the
 two steps leaves both, which say the same. A fold that fails keeps the journal and is tried once it grew by as much again.
 
-A replacement reads `pager.vm.json`, which must name the expected VMM, and refuses to serve where the reading mark is set,
-missing or unreadable. It finds the VMM's descriptor by the one `anon_inode:[userfaultfd]` entry of `/proc/<pid>/fd` (more
-than one refuses) and takes it with `pidfd_open` and `pidfd_getfd`, and then checks that the process started when the
-record says: the number of one that ended is given again. It refuses a journal that ends inside a record. It loads the published bitmap and the journal into its
+A replacement takes the VMMs' descriptors at its start, each by the `pager.vm.json` of its records, before it enters its
+ruleset and with one thread: a process that a ruleset holds traces none outside it, and the right to trace
+(`CAP_SYS_PTRACE`) is given up for good right after. It finds a VMM's descriptor by the one `anon_inode:[userfaultfd]`
+entry of `/proc/<pid>/fd` (more than one refuses) and takes it with `pidfd_open` and `pidfd_getfd`, and then checks that the
+process started when the record says: the number of one that ended is given again. Those that no reopened backing asks for
+are closed once all are reopened.
+
+A reopened pager's record must name the expected VMM, and it refuses to serve where the reading mark is set,
+missing or unreadable. It refuses a journal that ends inside a record. It loads the published bitmap and the journal into its
 removal set before it serves (the page count must equal the image's), wakes every region after arming so that a fault its
 predecessor read and never answered is sent round again, and plays nothing back. Its read record begins anew. What the
 guest does while nobody serves (a fault, a discard) waits in the kernel for the replacement.

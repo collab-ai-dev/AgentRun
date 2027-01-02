@@ -127,8 +127,45 @@ pub enum MemorySource<'a> {
         layers: &'a [PathBuf],
         runs: Option<&'a Path>,
     },
-    /// A pager: no plan takes it.
-    Pager { socket: BorrowedEndpoint<'a> },
+    /// A pager, which serves each page the guest's memory lacks: the whole memory, and the file
+    /// in the VM's directory that a writer of its pages stands on.
+    Pager {
+        pager: &'a dyn GuestPager,
+        base: &'a Path,
+    },
+}
+
+/// The process of a VMM, as its pager checks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PagedVmm {
+    pub pid: u32,
+    /// Its start time, in clock ticks since the host's boot.
+    pub start_ticks: u64,
+    /// The account it runs as.
+    pub uid: u32,
+}
+
+/// The pager of one restore.
+pub trait GuestPager: Sync + fmt::Debug {
+    /// Tells the pager the VMM it is to serve, and waits until its socket listens; answers the
+    /// socket's path, which the pager unlinks at the one connection it takes.
+    fn arrive(
+        &self,
+        vmm: PagedVmm,
+        deadline: Instant,
+    ) -> std::result::Result<PathBuf, agentrun_error::BoxError>;
+
+    /// Waits until the pager serves the faults of the VMM that connected: no vCPU runs before.
+    fn armed(&self, deadline: Instant) -> std::result::Result<(), agentrun_error::BoxError>;
+}
+
+/// What a paged guest gave back, as its pager recorded it.
+pub trait GuestDiscards: Sync + fmt::Debug {
+    /// The image bytes the guest gave back since its restore, whether or not it wrote them since:
+    /// page-aligned, sorted and disjoint. Asked while the guest is stopped.
+    fn given_back(
+        &self,
+    ) -> std::result::Result<Vec<std::ops::Range<u64>>, agentrun_error::BoxError>;
 }
 
 /// A restore from a checkpoint.
@@ -212,6 +249,9 @@ pub struct CaptureRequest<'a> {
     /// The checkpoint's directory, made empty by the node.
     pub dir: &'a Path,
     pub memory: MemoryForm,
+    /// Where a paged guest's given-back pages are read: for its first capture alone, as a page
+    /// given back and written before an earlier capture is that capture's.
+    pub discards: Option<&'a dyn GuestDiscards>,
     pub deadline: Instant,
 }
 

@@ -242,6 +242,8 @@ pub struct NodeSetup {
     pub trusts: Option<PathBuf>,
     /// Whether it is given a durable origin.
     pub origin: bool,
+    /// Its remote process finds no device driver on the host.
+    pub no_devices: bool,
 }
 
 /// What a managed node holds of its cell.
@@ -273,6 +275,7 @@ impl NodeSetup {
             extra: String::new(),
             trusts: None,
             origin: true,
+            no_devices: false,
         }
     }
 
@@ -994,12 +997,13 @@ impl Node {
     pub fn start_remote(&mut self) -> Outcome {
         let socket = self.configuration.node.run_dir.join("remote.sock");
         if crate::real::is_real() {
-            let mut process = Proc::spawn(
-                &["remote", "--config", &self.node_file()],
-                &log_path(&self.root, "remote"),
-                None,
-                None,
-            )?;
+            let arguments = &["remote", "--config", &self.node_file()];
+            let log = log_path(&self.root, "remote");
+            let mut process = if self.setup.no_devices {
+                Proc::spawn_without_devices(arguments, &log)?
+            } else {
+                Proc::spawn(arguments, &log, None, None)?
+            };
             let waited = until(
                 "the remote process listens",
                 Duration::from_secs(60),
